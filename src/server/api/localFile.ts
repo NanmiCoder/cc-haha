@@ -82,6 +82,7 @@ export function reconstructAbsolutePath(rest: string): string | null {
 export async function handleLocalFile(
   url: URL,
   reqHeaders?: Headers,
+  options?: { requiredCanonicalPath?: string },
 ): Promise<Response> {
   if (!url.pathname.startsWith(PREFIX)) {
     return new Response('forbidden', { status: 403 })
@@ -100,6 +101,9 @@ export async function handleLocalFile(
     return new Response('not found', { status: 404 })
   }
   if (!isAllowedFilesystemPath(canonicalPath)) {
+    return new Response('forbidden', { status: 403 })
+  }
+  if (options?.requiredCanonicalPath && canonicalPath !== options.requiredCanonicalPath) {
     return new Response('forbidden', { status: 403 })
   }
 

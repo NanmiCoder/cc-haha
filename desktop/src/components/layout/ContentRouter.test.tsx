@@ -181,8 +181,11 @@ describe('ContentRouter tab surfaces', () => {
     render(<ContentRouter />)
     const layer = screen.getByTestId('workspace-browser-guest-layer')
     // Same stacking context as the session content: it fades and goes inert
-    // with the panel when another page takes the window.
+    // with the panel when another page takes the window, and must not establish
+    // its own z-0 stacking context that would trap negative-z background
+    // composited <webview> slots above ActiveSession's opaque canvas.
     expect(screen.getByTestId('session-tab-panel')).toContainElement(layer)
+    expect(layer).not.toHaveClass('z-0')
 
     act(() => useTabStore.getState().setActiveTab(MARKET_TAB_ID))
     expect(screen.getByTestId('session-tab-panel')).toHaveAttribute('inert')

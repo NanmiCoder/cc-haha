@@ -62,6 +62,8 @@ public final class Daemon {
     private let socketPath: String
     private let cursor: VirtualCursor
     private let inputMonitor: PhysicalInputEpochMonitor
+    private let windowCaptureProvider: (any WindowCaptureProviding)?
+    private let livePreviewStreamer: LivePreviewStreamer
     private let router: CommandRouter
     private let displaySleepAssertion = ComputerUseDisplaySleepAssertion()
 
@@ -112,11 +114,22 @@ public final class Daemon {
             windowCaptureProvider = nil
         }
         self.cursor = cursor
+        self.windowCaptureProvider = windowCaptureProvider
+        let livePreviewCapture = LivePreviewWindowCaptureController()
+        let livePreviewStreamer = LivePreviewStreamer(
+            snapshotProvider: { windowCaptureProvider?.latestPreviewSnapshot() },
+            captureController: livePreviewCapture,
+            cursorPositionProvider: { cursor.position }
+        )
+        self.livePreviewStreamer = livePreviewStreamer
         self.router = CommandRouter(
             cursor: cursor,
             capabilities: Capabilities(headless: false),
             inputMonitor: inputMonitor,
-            windowCaptureProvider: windowCaptureProvider
+            windowCaptureProvider: windowCaptureProvider,
+            onResolvedTarget: { [weak livePreviewStreamer] target, windowID in
+                livePreviewStreamer?.setTarget(target, preferredWindowID: windowID)
+            }
         )
     }
 
@@ -215,6 +228,7 @@ public final class Daemon {
         unlink(socketPath)
         unlink(pidfilePath)
 
+        livePreviewStreamer.stop()
         stopOverlaySession()
 
         // Release any keys/buttons the daemon was holding, SYNCHRONOUSLY, so we
@@ -436,6 +450,7 @@ public final class Daemon {
     /// Park all session-owned state only when the generation gate says no
     /// request can still touch it.
     private func cleanupDisconnectedSession() {
+        livePreviewStreamer.stop()
         stopOverlaySession()
         Injection.releaseAllHeldSync()
         router.invalidateWindowCaptureStream()
@@ -490,8 +505,13 @@ public final class Daemon {
             let opensTurn = ComputerUseDaemonProtocol.isTurnScoped(command: request.cmd)
                 && turnGate.active == nil
             try turnGate.admit(metadata, command: request.cmd)
-            if opensTurn { displaySleepAssertion.acquire() }
-            let result = try await route(cmd: request.cmd, payload: payload)
+            if opensTurn {
+                displaySleepAssertion.acquire()
+                livePreviewStreamer.beginTurn { [weak conn] line in
+                    conn?.send(line)
+                }
+            }
+            let result = try await route(cmd: request.cmd, payload: payload, on: conn)
             if request.cmd == "turn_end" || request.cmd == "overlay_hide" {
                 try turnGate.finish(metadata)
                 displaySleepAssertion.release()
@@ -512,7 +532,7 @@ public final class Daemon {
 
     /// Control verbs short-circuit here; everything else flows through the
     /// shared CommandRouter.
-    private func route(cmd: String, payload: JSONValue) async throws -> JSONValue {
+    private func route(cmd: String, payload: JSONValue, on conn: Connection) async throws -> JSONValue {
         guard HelperClientPolicy.isDaemonCommandAllowed(cmd) else {
             throw CUError(
                 "bad_command",
@@ -520,6 +540,22 @@ public final class Daemon {
             )
         }
         switch cmd {
+        case "preview_configure":
+            let enabled = payload["enabled"]?.asBool ?? false
+            let intervalMs = payload["intervalMs"]?.asInt
+            let maxWidth = payload["maxWidth"]?.asInt
+            let jpegQuality = payload["jpegQuality"]?.asDouble
+            let nextConfig = LivePreviewConfig.normalized(
+                enabled: enabled,
+                intervalMs: intervalMs,
+                maxWidth: maxWidth,
+                jpegQuality: jpegQuality
+            )
+            livePreviewStreamer.configure(nextConfig) { [weak conn] line in
+                conn?.send(line)
+            }
+            return .bool(nextConfig.enabled)
+
         case "overlay_show":
             try showOverlay(payload: payload)
             return .bool(true)
@@ -584,6 +620,7 @@ public final class Daemon {
         // hidden rather than framing frontmost; the command's defer below will
         // re-aim as soon as the real process is resolved.
         cursor.setVisualTarget(explicitOverlayTarget)
+        livePreviewStreamer.setTarget(explicitOverlayTarget, preferredWindowID: nil)
         cursor.show()
     }
 
@@ -598,6 +635,7 @@ public final class Daemon {
         }
         explicitOverlayTarget = target
         cursor.setVisualTarget(target)
+        livePreviewStreamer.setTarget(target, preferredWindowID: nil)
     }
 
     private func stopOverlaySession() {
@@ -613,6 +651,7 @@ public final class Daemon {
     /// stream key itself proves process/window/config identity and retires on
     /// any target change, screen reconfiguration, disconnect, or shutdown.
     private func endTurn() {
+        livePreviewStreamer.endTurn()
         stopOverlaySession()
         Injection.releaseAllHeldSync()
         router.resetSessionState()
@@ -702,6 +741,7 @@ public final class Daemon {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.router.invalidateWindowCaptureStream()
+                self.livePreviewStreamer.invalidateCapture()
                 // Re-warm cursor windows for the new screen set.
                 self.cursor.preload()
             }

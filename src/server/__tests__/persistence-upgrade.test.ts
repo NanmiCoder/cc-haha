@@ -200,6 +200,35 @@ describe('persistent storage upgrade migrations', () => {
     expect(await new SettingsService().getAgentTeamsEnabled()).toBe(false)
   })
 
+  test('reads legacy settings without agentTeamsDefaultForNewSessions unchanged, persists booleans, and preserves unknown fields', async () => {
+    const userPath = path.join(tempDir, 'settings.json')
+    const legacy = {
+      env: { LEGACY_OTHER_ENV: 'preserved' },
+      unknownFuturePreference: { keep: true },
+    }
+    const original = JSON.stringify(legacy)
+    await fs.writeFile(userPath, original)
+
+    const service = new SettingsService()
+    expect((await service.getUserSettings()).agentTeamsDefaultForNewSessions).toBeUndefined()
+    expect(await fs.readFile(userPath, 'utf-8')).toBe(original)
+
+    await expect(service.updateUserSettings({ agentTeamsDefaultForNewSessions: 'true' }))
+      .rejects.toThrow('agentTeamsDefaultForNewSessions must be a boolean')
+    expect(await fs.readFile(userPath, 'utf-8')).toBe(original)
+
+    await service.updateUserSettings({ agentTeamsDefaultForNewSessions: true })
+    expect(JSON.parse(await fs.readFile(userPath, 'utf-8'))).toEqual({
+      ...legacy,
+      agentTeamsDefaultForNewSessions: true,
+    })
+    await service.updateUserSettings({ agentTeamsDefaultForNewSessions: false })
+    expect(JSON.parse(await fs.readFile(userPath, 'utf-8'))).toEqual({
+      ...legacy,
+      agentTeamsDefaultForNewSessions: false,
+    })
+  })
+
   test('upgrades the legacy lean mode preference on read without rewriting shared user settings', async () => {
     const userPath = path.join(tempDir, 'settings.json')
     const legacy = {
@@ -979,6 +1008,53 @@ describe('persistent storage upgrade migrations', () => {
     expect(rewritten.providers[1]).toEqual({ ...fixture.providers[1], name: 'Renamed' })
     expect(rewritten.providers[2]).toMatchObject({ id: gemini.id, apiFormat: 'gemini' })
     expect((await service.getProvider(gemini.id)).apiFormat).toBe('gemini')
+  })
+
+  test('upgrades schema v11 providers.json without autoCompactPercent and preserves unknown fields', async () => {
+    const dir = path.join(tempDir, 'cc-haha')
+    const file = path.join(dir, 'providers.json')
+    await fs.mkdir(dir, { recursive: true })
+    const models = { main: 'group/work', haiku: 'group/work', sonnet: 'group/work', opus: 'group/work' }
+    await fs.writeFile(file, JSON.stringify({
+      schemaVersion: 11,
+      activeId: 'magpie-v11',
+      providers: [
+        {
+          id: 'magpie-v11',
+          presetId: 'magpie',
+          name: 'Magpie',
+          apiKey: '',
+          baseUrl: 'http://127.0.0.1:3425',
+          apiFormat: 'anthropic',
+          runtimeKind: 'anthropic_compatible',
+          toolSearchEnabled: false,
+          models,
+          autoCompactWindow: 400000,
+          futureField: 'preserve-me',
+        },
+      ],
+      providerOrder: ['magpie-v11'],
+      officialProviderModels: {},
+    }, null, 2))
+
+    const report = await ensurePersistentStorageUpgraded()
+    expect(report.failures).toEqual([])
+    const migrated = JSON.parse(await fs.readFile(file, 'utf8'))
+    expect(migrated.schemaVersion).toBe(CURRENT_PROVIDER_INDEX_SCHEMA_VERSION)
+    expect(migrated.providers[0]).toMatchObject({
+      id: 'magpie-v11',
+      autoCompactWindow: 400000,
+      futureField: 'preserve-me',
+    })
+    expect(migrated.providers[0]).not.toHaveProperty('autoCompactPercent')
+
+    const service = new ProviderService()
+    const updated = await service.updateProvider('magpie-v11', {
+      autoCompactWindow: null,
+      autoCompactPercent: 40,
+    })
+    expect(updated.autoCompactWindow).toBeUndefined()
+    expect(updated.autoCompactPercent).toBe(40)
   })
 
   test('keeps old cc-haha/settings.json fixtures unchanged until General preferences are saved and preserves unknown fields', async () => {

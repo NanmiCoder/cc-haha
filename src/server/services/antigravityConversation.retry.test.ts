@@ -1,5 +1,8 @@
 import { describe, expect, test } from 'bun:test'
-import type { AntigravityAcp } from './antigravityAcp.js'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { AntigravityError, readLocalAntigravityAuthSnapshot, type AntigravityAcp } from './antigravityAcp.js'
 import {
   AntigravityConversation,
   parseAntigravityExecutorWarning,
@@ -244,6 +247,77 @@ describe('AntigravityConversation upstream executor warning handling and retry',
       result: 'NOT_FOUND (code 404): Requested entity was not found.',
     })
     expect(JSON.stringify(persisted)).not.toContain('NOT_FOUND (code 404)')
+  })
+
+  test('a failed prompt with an unfinished tool cannot block the next prompt on the same connection', async () => {
+    const emitted: Frame[] = []
+    const mock = createMockAcp(async (_blocks, { emit, sessionId }) => {
+      if (mock.prompts.length === 1) {
+        emit('session/update', {
+          sessionId,
+          update: { sessionUpdate: 'tool_call', toolCallId: 'orphan', name: 'read_file', status: 'in_progress' },
+        })
+        throw new AntigravityError('ANTIGRAVITY_TURN_FAILED', 'Prompt RPC failed')
+      }
+      emit('session/update', {
+        sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Recovered' } },
+      })
+      return { stopReason: 'end_turn' }
+    })
+    const conv = new AntigravityConversation(mock.acp, msg => emitted.push(msg), async () => {})
+
+    expect(conv.send([{ type: 'text', text: 'Read file' }], 'u1')).toBe(true)
+    await conv.pendingTurnCompletion
+    expect(conv.send([{ type: 'text', text: 'Retry' }], 'u2')).toBe(true)
+    await conv.pendingTurnCompletion
+    expect(conv.isResponding).toBe(false)
+    expect(emitted.filter(m => m.type === 'result').map(m => m.subtype)).toEqual(['error', 'success'])
+    expect(conv.send([{ type: 'text', text: 'Next' }], 'u3')).toBe(true)
+    await conv.pendingTurnCompletion
+  })
+
+  test('ignores late failed-turn tool updates but keeps daemons and waits for the current tool', async () => {
+    const persisted: Frame[] = []
+    const mock = createMockAcp(async (_blocks, { emit, sessionId }) => {
+      const startTool = (toolCallId: string, isDaemon = false) => emit('session/update', {
+        sessionId,
+        update: {
+          sessionUpdate: 'tool_call', toolCallId, name: 'run_command', status: 'in_progress',
+          rawInput: { CommandLine: toolCallId, IsDaemon: isDaemon },
+        },
+      })
+      if (mock.prompts.length === 1) {
+        startTool('daemon', true)
+        startTool('orphan')
+        throw new AntigravityError('ANTIGRAVITY_TURN_FAILED', 'Prompt RPC failed')
+      }
+      startTool('current')
+      return { stopReason: 'end_turn' }
+    })
+    const conv = new AntigravityConversation(mock.acp, () => {}, async entries => { persisted.push(...entries) })
+    const complete = (toolCallId: string) => mock.emit('session/update', {
+      sessionId: mock.sessionId,
+      update: { sessionUpdate: 'tool_call_update', toolCallId, status: 'completed' },
+    })
+
+    conv.send([{ type: 'text', text: 'Start tools' }], 'u1')
+    await conv.pendingTurnCompletion
+    conv.send([{ type: 'text', text: 'Run again' }], 'u2')
+    // Drain the mock prompt's microtasks so the current tool alone keeps the turn open.
+    await new Promise<void>(resolve => setImmediate(resolve))
+    complete('orphan')
+    expect(conv.isResponding).toBe(true)
+    complete('current')
+    await conv.pendingTurnCompletion
+    expect(conv.isResponding).toBe(false)
+    complete('daemon')
+    await conv.pendingTurnCompletion
+    const results = persisted.flatMap(entry => {
+      const content = (entry.message as { content?: Frame[] })?.content ?? []
+      return content.filter(block => block.type === 'tool_result').map(block => block.tool_use_id)
+    })
+    expect(results).toEqual(['current', 'daemon'])
   })
 
   test('converts non-retryable quota warning chunk directly into structured error without retrying', async () => {
@@ -665,5 +739,96 @@ describe('AntigravityConversation upstream executor warning handling and retry',
     expect(parseAntigravityExecutorWarning('\n⚠ Remember to update the docs.\n')).toBeNull()
     expect(parseAntigravityExecutorWarning('Line 1\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n')).toBeNull()
     expect(parseAntigravityExecutorWarning('NOT_FOUND (code 404): Requested entity was not found.')).toBeNull()
+  })
+
+  test('tags quota and RPC quota errors with the bound account and reports mid-turn account switches', async () => {
+    const tmpAppDir = await mkdtemp(join(tmpdir(), 'cchaha-agy-retry-acct-'))
+    const prevAppDir = process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR
+    process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR = tmpAppDir
+    try {
+      const tokenPath = join(tmpAppDir, 'antigravity-oauth-token')
+      await mkdir(tmpAppDir, { recursive: true })
+      await writeFile(tokenPath, JSON.stringify({
+        token: { refresh_token: 'ref-alice', access_token: 'acc-alice' },
+        auth_method: 'consumer',
+        id_token_email: 'alice@example.com',
+      }), 'utf8')
+      const snapA = readLocalAntigravityAuthSnapshot()
+
+      // 1) Normal quota warning while still on Account A -> tagged with Account: alice@example.com
+      const emittedA: Frame[] = []
+      const mockA = createMockAcp(async (_blocks, { emit, sessionId }) => {
+        emit('session/update', {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: '\n⚠ Individual quota reached. Resets in 1h.\n' },
+          },
+        })
+        return { stopReason: 'end_turn' }
+      })
+      Object.assign(mockA.acp, { account: snapA.account, authKey: snapA.authKey, authEpoch: 0 })
+      const convA = new AntigravityConversation(mockA.acp, msg => emittedA.push(msg), async () => {})
+      expect(convA.send([{ type: 'text', text: 'hi' }], 'u-a')).toBe(true)
+      await convA.pendingTurnCompletion
+      const errA = emittedA.find(m => m.type === 'assistant' && m.isApiErrorMessage === true) as {
+        message?: { content?: Array<{ text?: string }> }
+      }
+      expect(errA?.message?.content?.[0]?.text).toBe('Individual quota reached. Resets in 1h. (Account: alice@example.com)')
+
+      // 2) Switch local token to Account B mid-turn -> error notes both bound account and new account with reconnect hint
+      await writeFile(tokenPath, JSON.stringify({
+        token: { refresh_token: 'ref-bob', access_token: 'acc-bob' },
+        auth_method: 'consumer',
+        id_token_email: 'bob@example.com',
+      }), 'utf8')
+
+      const emittedMidSwitch: Frame[] = []
+      const mockMidSwitch = createMockAcp(async () => {
+        throw new AntigravityError('ANTIGRAVITY_TURN_FAILED', 'Antigravity model quota is exhausted. Try another model or wait for quota refresh.')
+      })
+      Object.assign(mockMidSwitch.acp, { account: snapA.account, authKey: snapA.authKey, authEpoch: 0 })
+      const convMain = new AntigravityConversation(mockMidSwitch.acp, msg => emittedMidSwitch.push(msg), async () => {})
+      expect(convMain.send([{ type: 'text', text: 'hi' }], 'u-mid')).toBe(true)
+      await convMain.pendingTurnCompletion
+      const errMain = emittedMidSwitch.find(m => m.type === 'assistant' && m.isApiErrorMessage === true) as {
+        message?: { content?: Array<{ text?: string }> }
+      }
+      expect(errMain?.message?.content?.[0]?.text).toContain('Account: alice@example.com')
+      expect(errMain?.message?.content?.[0]?.text).toContain('bob@example.com')
+      expect(errMain?.message?.content?.[0]?.text).toContain('retry to reconnect this session')
+
+      // 3) Side chat hitting quota after external switch -> advises starting a new chat
+      const emittedSide: Frame[] = []
+      const mockSide = createMockAcp(async (_blocks, { emit, sessionId }) => {
+        emit('session/update', {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: '\n⚠ Individual quota reached. Resets in 1h.\n' },
+          },
+        })
+        return { stopReason: 'end_turn' }
+      })
+      Object.assign(mockSide.acp, { account: snapA.account, authKey: snapA.authKey, authEpoch: 0 })
+      const convSide = new AntigravityConversation(
+        mockSide.acp,
+        msg => emittedSide.push(msg),
+        async () => {},
+        { isSideChat: true },
+      )
+      expect(convSide.send([{ type: 'text', text: 'hi side' }], 'u-side')).toBe(true)
+      await convSide.pendingTurnCompletion
+      const errSide = emittedSide.find(m => m.type === 'assistant' && m.isApiErrorMessage === true) as {
+        message?: { content?: Array<{ text?: string }> }
+      }
+      expect(errSide?.message?.content?.[0]?.text).toContain('Account: alice@example.com')
+      expect(errSide?.message?.content?.[0]?.text).toContain('bob@example.com')
+      expect(errSide?.message?.content?.[0]?.text).toContain('start a new chat')
+    } finally {
+      if (prevAppDir === undefined) delete process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR
+      else process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR = prevAppDir
+      await rm(tmpAppDir, { recursive: true, force: true })
+    }
   })
 })

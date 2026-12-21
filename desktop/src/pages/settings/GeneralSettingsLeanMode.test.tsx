@@ -23,6 +23,8 @@ describe('General settings lean mode availability', () => {
   })
   it('defaults off and saves both choices', async () => {
     render(<GeneralSettings />)
+    fireEvent.click(screen.getByRole('tab', { name: 'Agent 行为' }))
+    fireEvent.click(screen.getByRole('button', { name: '高级与实验性调优' }))
     const toggle = screen.getByRole('switch', { name: '启用精简模式' })
     expect(toggle).not.toBeChecked()
     fireEvent.click(toggle)
@@ -35,6 +37,8 @@ describe('General settings lean mode availability', () => {
   it('keeps the previous choice when saving fails', async () => {
     vi.mocked(settingsApi.updateUser).mockRejectedValue(new Error('fixture failure'))
     render(<GeneralSettings />)
+    fireEvent.click(screen.getByRole('tab', { name: 'Agent 行为' }))
+    fireEvent.click(screen.getByRole('button', { name: '高级与实验性调优' }))
     const toggle = screen.getByRole('switch', { name: '启用精简模式' })
     fireEvent.click(toggle)
     await waitFor(() => expect(toggle).not.toBeDisabled())

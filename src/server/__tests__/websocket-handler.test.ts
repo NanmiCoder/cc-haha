@@ -16,7 +16,10 @@ import {
   getSessionTurnState,
   getRuntimeSettings,
   handleWebSocket,
+  hasSessionPowerActivity,
   interruptUserSession,
+  listLiveSessionActivity,
+  listMobileSessionActivity,
   markSessionChatQueued,
   stopSessionTurn,
   __registerPendingSessionStartupForTests,
@@ -985,6 +988,262 @@ describe('WebSocket handler session isolation', () => {
       }
     })
   }
+
+  it('coalesces rapid queued set_permission_mode requests so superseded intermediate modes are skipped', async () => {
+    const sessionId = `coalesce-perm-${crypto.randomUUID()}`
+    const ws = makeClientSocket(sessionId)
+    const workDir = process.env.TMPDIR || '/tmp'
+    let releaseBlocker!: () => void
+    const blocker = new Promise<void>(resolve => { releaseBlocker = resolve })
+    const appliedModes: string[] = []
+    let currentMode = 'default'
+
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
+      filePath: `${workDir}/coalesce.jsonl`,
+      projectDir: workDir,
+      workDir,
+      transcriptMessageCount: 1,
+      permissionMode: 'default',
+    } as any)
+    spyOn(sessionService, 'appendSessionMetadata').mockResolvedValue(undefined)
+    spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    spyOn(conversationService, 'getSessionWorkDir').mockReturnValue(workDir)
+    spyOn(conversationService, 'getSessionPermissionMode').mockImplementation(() => currentMode)
+    spyOn(conversationService, 'setPermissionMode').mockImplementation(async (_id, mode) => {
+      appliedModes.push(mode)
+      currentMode = mode
+      return true
+    })
+    spyOn(conversationService, 'recordSessionPermissionMode').mockImplementation((_id, mode) => {
+      currentMode = mode
+      return true
+    })
+    spyOn(conversationService, 'onOutput').mockImplementation(() => {})
+    spyOn(conversationService, 'removeOutputCallback').mockImplementation(() => {})
+
+    try {
+      handleWebSocket.open(ws)
+      ws.sent.length = 0
+      void __enqueueRuntimeTransitionForTests(sessionId, blocker)
+      handleWebSocket.message(ws, JSON.stringify({ type: 'set_permission_mode', mode: 'plan' }))
+      handleWebSocket.message(ws, JSON.stringify({ type: 'set_permission_mode', mode: 'bypassPermissions' }))
+      handleWebSocket.message(ws, JSON.stringify({ type: 'set_permission_mode', mode: 'acceptEdits' }))
+      await flushMicrotasks(20)
+      expect(appliedModes).toEqual([])
+
+      releaseBlocker()
+      await flushMicrotasks(80)
+
+      expect(appliedModes).toEqual(['acceptEdits'])
+      const modeEvents = ws.sent
+        .map(payload => JSON.parse(payload))
+        .filter(message => message.type === 'permission_mode_changed')
+      expect(modeEvents).toEqual([{ type: 'permission_mode_changed', mode: 'acceptEdits' }])
+    } finally {
+      releaseBlocker()
+      await flushMicrotasks(20)
+    }
+  })
+
+  it('broadcasts permission_mode_pending when a legacy mid-turn bypass restart is deferred and replays it on reconnect', async () => {
+    const sessionId = `deferred-perm-pending-${crypto.randomUUID()}`
+    const ws1 = makeClientSocket(sessionId)
+    const ws2 = makeClientSocket(sessionId)
+    const workDir = process.env.TMPDIR || '/tmp'
+
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
+      filePath: `${workDir}/deferred.jsonl`,
+      projectDir: workDir,
+      workDir,
+      transcriptMessageCount: 1,
+      permissionMode: 'default',
+    } as any)
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
+    spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    spyOn(conversationService, 'getSessionWorkDir').mockReturnValue(workDir)
+    spyOn(conversationService, 'getSessionPermissionMode').mockReturnValue('default')
+    spyOn(conversationService, 'getAntigravityTurnCompletion').mockReturnValue(undefined)
+    spyOn(conversationService, 'setPermissionMode').mockRejectedValue(
+      new Error('Cannot set permission mode to bypassPermissions because the session was not launched with --dangerously-skip-permissions'),
+    )
+    spyOn(conversationService, 'onOutput').mockImplementation(() => {})
+    spyOn(conversationService, 'removeOutputCallback').mockImplementation(() => {})
+
+    handleWebSocket.open(ws1)
+    ws1.sent.length = 0
+    __markActiveTurnForTests(sessionId)
+    handleWebSocket.message(ws1, JSON.stringify({ type: 'set_permission_mode', mode: 'bypassPermissions' }))
+    await flushMicrotasks(60)
+
+    expect(ws1.sent.map(payload => JSON.parse(payload))).toContainEqual({
+      type: 'permission_mode_pending',
+      mode: 'bypassPermissions',
+      reason: 'after_turn',
+    })
+    expect(ws1.sent.map(payload => JSON.parse(payload)).some(m => m.type === 'permission_mode_changed')).toBe(false)
+
+    // Reconnecting / second tab immediately learns both the live active mode and the queued deferred switch.
+    handleWebSocket.open(ws2)
+    await flushMicrotasks(20)
+    expect(ws2.sent.map(payload => JSON.parse(payload))).toContainEqual({
+      type: 'permission_mode_changed',
+      mode: 'default',
+    })
+    expect(ws2.sent.map(payload => JSON.parse(payload))).toContainEqual({
+      type: 'permission_mode_pending',
+      mode: 'bypassPermissions',
+      reason: 'after_turn',
+    })
+
+    // A rejected subsequent invalid mode must tag scope='permission_mode' and re-emit the still-queued deferred mode.
+    ws1.sent.length = 0
+    handleWebSocket.message(ws1, JSON.stringify({ type: 'set_permission_mode', mode: 'bogus-mode' }))
+    await flushMicrotasks(30)
+    const afterReject = ws1.sent.map(payload => JSON.parse(payload))
+    expect(afterReject).toContainEqual(expect.objectContaining({
+      type: 'error',
+      code: 'PERMISSION_MODE_INVALID',
+      scope: 'permission_mode',
+    }))
+    expect(afterReject).toContainEqual({
+      type: 'permission_mode_pending',
+      mode: 'bypassPermissions',
+      reason: 'after_turn',
+    })
+  })
+
+  it('persists and acknowledges set_permission_mode when a pending startup (e.g. failed prewarm) exits without a live session', async () => {
+    const sessionId = `failed-prewarm-perm-${crypto.randomUUID()}`
+    const ws = makeClientSocket(sessionId)
+    const workDir = process.env.TMPDIR || '/tmp'
+    let rejectStartup!: (err: Error) => void
+    const failingStartup = new Promise<void>((_resolve, reject) => { rejectStartup = reject })
+    void failingStartup.catch(() => {})
+    const appended: Array<Record<string, unknown>> = []
+
+    __registerPendingSessionStartupForTests(sessionId, failingStartup)
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
+      filePath: `${workDir}/failed-prewarm.jsonl`,
+      projectDir: workDir,
+      workDir,
+      transcriptMessageCount: 2,
+      permissionMode: 'bypassPermissions',
+    } as any)
+    spyOn(sessionService, 'getSessionWorkDir').mockResolvedValue(workDir)
+    spyOn(sessionService, 'appendSessionMetadata').mockImplementation(async (_id, meta) => {
+      appended.push(meta as Record<string, unknown>)
+    })
+    spyOn(conversationService, 'hasSession').mockReturnValue(false)
+    spyOn(conversationService, 'getSessionWorkDir').mockReturnValue('')
+
+    handleWebSocket.open(ws)
+    ws.sent.length = 0
+    handleWebSocket.message(ws, JSON.stringify({ type: 'set_permission_mode', mode: 'plan' }))
+    await flushMicrotasks(20)
+    rejectStartup(new Error('prewarm proxy unavailable'))
+    await flushMicrotasks(60)
+
+    expect(appended).toContainEqual({ workDir, permissionMode: 'plan' })
+    expect(ws.sent.map(payload => JSON.parse(payload))).toContainEqual({
+      type: 'permission_mode_changed',
+      mode: 'plan',
+    })
+  })
+
+  it('clears deferred permission mode on /clear so reconnecting clients do not receive a stale pending banner', async () => {
+    const sessionId = `clear-deferred-perm-${crypto.randomUUID()}`
+    const ws1 = makeClientSocket(sessionId)
+    const ws2 = makeClientSocket(sessionId)
+    const workDir = process.env.TMPDIR || '/tmp'
+
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
+      filePath: `${workDir}/clear-deferred.jsonl`,
+      projectDir: workDir,
+      workDir,
+      transcriptMessageCount: 1,
+      permissionMode: 'default',
+    } as any)
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
+    spyOn(sessionService, 'clearSessionTranscript').mockResolvedValue(undefined)
+    spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    spyOn(conversationService, 'getSessionWorkDir').mockReturnValue(workDir)
+    spyOn(conversationService, 'getSessionPermissionMode').mockReturnValue('default')
+    spyOn(conversationService, 'getAntigravityTurnCompletion').mockReturnValue(undefined)
+    spyOn(conversationService, 'setPermissionMode').mockRejectedValue(
+      new Error('Cannot set permission mode to bypassPermissions because the session was not launched with --dangerously-skip-permissions'),
+    )
+    spyOn(conversationService, 'stopSession').mockImplementation(() => {})
+    spyOn(conversationService, 'clearOutputCallbacks').mockImplementation(() => {})
+    spyOn(conversationService, 'onOutput').mockImplementation(() => {})
+    spyOn(conversationService, 'removeOutputCallback').mockImplementation(() => {})
+
+    handleWebSocket.open(ws1)
+    __markActiveTurnForTests(sessionId)
+    handleWebSocket.message(ws1, JSON.stringify({ type: 'set_permission_mode', mode: 'bypassPermissions' }))
+    await flushMicrotasks(40)
+
+    handleWebSocket.message(ws1, JSON.stringify({ type: 'user_message', content: '/clear' }))
+    await flushMicrotasks(80)
+
+    handleWebSocket.open(ws2)
+    await flushMicrotasks(20)
+    expect(ws2.sent.map(payload => JSON.parse(payload)).some(m => m.type === 'permission_mode_pending')).toBe(false)
+  })
+
+  it('applies deferred permission mode when Stop cancels a pre-send turn and avoids stale pending replay', async () => {
+    const sessionId = `stop-deferred-perm-${crypto.randomUUID()}`
+    const ws1 = makeClientSocket(sessionId)
+    const ws2 = makeClientSocket(sessionId)
+    const workDir = process.env.TMPDIR || '/tmp'
+    let attempts = 0
+    let activeMode = 'default'
+
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
+      filePath: `${workDir}/stop-deferred.jsonl`,
+      projectDir: workDir,
+      workDir,
+      transcriptMessageCount: 1,
+      permissionMode: 'default',
+    } as any)
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
+    spyOn(sessionService, 'appendSessionMetadata').mockResolvedValue(undefined)
+    spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    spyOn(conversationService, 'getSessionWorkDir').mockReturnValue(workDir)
+    spyOn(conversationService, 'getSessionPermissionMode').mockImplementation(() => activeMode)
+    spyOn(conversationService, 'getAntigravityTurnCompletion').mockReturnValue(undefined)
+    spyOn(conversationService, 'setPermissionMode').mockImplementation(async (_id, mode) => {
+      attempts++
+      if (attempts === 1) {
+        throw new Error('Cannot set permission mode to bypassPermissions because the session was not launched with --dangerously-skip-permissions')
+      }
+      activeMode = mode
+      return true
+    })
+    spyOn(conversationService, 'recordSessionPermissionMode').mockImplementation((_id, mode) => {
+      activeMode = mode
+      return true
+    })
+    spyOn(conversationService, 'sendInterrupt').mockReturnValue(true)
+    spyOn(conversationService, 'onOutput').mockImplementation(() => {})
+    spyOn(conversationService, 'removeOutputCallback').mockImplementation(() => {})
+
+    handleWebSocket.open(ws1)
+    __markActiveTurnForTests(sessionId)
+    handleWebSocket.message(ws1, JSON.stringify({ type: 'set_permission_mode', mode: 'bypassPermissions' }))
+    await flushMicrotasks(40)
+
+    // Register a pre-send active turn (or idle stop) and cancel via stop_generation -> deferred mode drains cleanly.
+    __registerPendingUserTurnForTests(sessionId)
+    handleWebSocket.message(ws1, JSON.stringify({ type: 'stop_generation' }))
+    await flushMicrotasks(80)
+
+    expect(activeMode).toBe('bypassPermissions')
+    handleWebSocket.open(ws2)
+    await flushMicrotasks(20)
+    const ws2Msgs = ws2.sent.map(payload => JSON.parse(payload))
+    expect(ws2Msgs.some(m => m.type === 'permission_mode_pending')).toBe(false)
+    expect(ws2Msgs).toContainEqual({ type: 'permission_mode_changed', mode: 'bypassPermissions' })
+  })
 
   it('starts a control-requested CLI on the local endpoint even when the request came through the phone listener', async () => {
     const sessionId = `control-remote-start-${crypto.randomUUID()}`
@@ -7197,6 +7456,319 @@ describe('resumable streams over the real session handler', () => {
       clearTimeoutSpy.mockRestore()
       setTimeoutSpy.mockRestore()
       __resetDisconnectGraceMsForTests()
+    }
+  })
+
+  it('reports detached Antigravity responding turns as live in snapshots, sync_state, live status, and disconnect guard', () => {
+    const sessionId = `antigravity-detached-turn-${crypto.randomUUID()}`
+    const ws = makeClientSocket(sessionId)
+
+    let responding = true
+    spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    spyOn(conversationService, 'isAntigravityResponding').mockImplementation((id) => id === sessionId && responding)
+    spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([])
+    spyOn(conversationService, 'onOutput').mockImplementation(() => {})
+    spyOn(conversationService, 'removeOutputCallback').mockImplementation(() => {})
+    spyOn(conversationService, 'sendInterrupt').mockReturnValue(true)
+    const stopSession = spyOn(conversationService, 'stopSession').mockImplementation(() => {})
+
+    try {
+      handleWebSocket.open(ws)
+
+      const snapshot = ws.sent
+        .map((payload) => JSON.parse(payload))
+        .find((msg) => msg.type === 'permission_requests_snapshot')
+      expect(snapshot).toMatchObject({
+        type: 'permission_requests_snapshot',
+        turnActive: true,
+      })
+
+      ws.sent.length = 0
+      handleWebSocket.message(ws, JSON.stringify({ type: 'sync_state' }))
+      expect(ws.sent.map((payload) => JSON.parse(payload))).toContainEqual({
+        type: 'session_state',
+        turnState: 'running',
+        activeBackgroundTaskIds: [],
+      })
+      expect(getSessionChatActivityState(sessionId)).toBe('running')
+
+      // Disconnecting while Antigravity is still responding keeps the runtime alive.
+      handleWebSocket.close(ws, 1000, 'tab switched away')
+      expect(stopSession).not.toHaveBeenCalled()
+
+      // Stop request still suppresses turnActive even before isAntigravityResponding flips false.
+      const ws2 = makeClientSocket(sessionId)
+      handleWebSocket.open(ws2)
+      const pendingCu = [{ requestId: 'cu-req-1' }]
+      spyOn(computerUseApprovalService, 'getPendingRequests').mockImplementation((id) => (
+        id === sessionId ? pendingCu as any : []
+      ))
+      const cancelCu = spyOn(computerUseApprovalService, 'cancelSession').mockImplementation(() => {
+        pendingCu.length = 0
+      })
+      expect(hasSessionPowerActivity()).toBe(true)
+      expect(getSessionTurnState(sessionId)).toBe('blocked')
+      pendingCu.length = 0
+      expect(getSessionTurnState(sessionId)).toBe('running')
+
+      pendingCu.push({ requestId: 'cu-req-2' })
+      ws2.sent.length = 0
+      handleWebSocket.message(ws2, JSON.stringify({ type: 'stop_generation' }))
+      expect(cancelCu).toHaveBeenCalledWith(sessionId)
+      expect(ws2.sent.map((payload) => JSON.parse(payload))).toContainEqual({
+        type: 'permission_resolved',
+        requestId: 'cu-req-2',
+        permissionType: 'computer_use',
+        allowed: false,
+      })
+
+      ws2.sent.length = 0
+      handleWebSocket.message(ws2, JSON.stringify({ type: 'sync_state' }))
+      expect(ws2.sent.map((payload) => JSON.parse(payload))).toContainEqual({
+        type: 'session_state',
+        turnState: 'idle',
+        activeBackgroundTaskIds: [],
+      })
+
+      responding = false
+      expect(getSessionChatActivityState(sessionId)).toBe('idle')
+      expect(getSessionTurnState(sessionId)).toBe('idle')
+    } finally {
+      __resetWebSocketHandlerStateForTests()
+    }
+  })
+
+  it('forwards session_state_changed idle during Stop and allows a subsequent Antigravity detached wakeup turn after Stop settles', async () => {
+    const sessionId = `stop-then-wakeup-${crypto.randomUUID()}`
+    const sideSessionId = `side-ephemeral-${crypto.randomUUID()}`
+    const ws = makeClientSocket(sessionId)
+
+    const outputCallbacks = new Set<(msg: any) => void>()
+    spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    spyOn(conversationService, 'getActiveSessions').mockReturnValue([sessionId, sideSessionId])
+    spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([])
+    spyOn(conversationService, 'sendInterrupt').mockReturnValue(true)
+    spyOn(conversationService, 'sendMessage').mockResolvedValue(true)
+    spyOn(conversationService, 'getSessionWorkDir').mockReturnValue('/tmp')
+    spyOn(conversationService, 'onOutput').mockImplementation((sid, callback) => {
+      if (sid === sessionId) outputCallbacks.add(callback)
+    })
+    spyOn(conversationService, 'removeOutputCallback').mockImplementation((sid, callback) => {
+      if (sid === sessionId) outputCallbacks.delete(callback)
+    })
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
+      filePath: `/tmp/${sessionId}.jsonl`,
+      projectDir: '/tmp',
+      workDir: '/tmp',
+      transcriptMessageCount: 1,
+      customTitle: 'Test',
+    } as any)
+    spyOn(sessionService, 'shouldPersistSession').mockReturnValue(false)
+
+    const emit = (msg: any) => {
+      for (const callback of [...outputCallbacks]) callback(msg)
+    }
+
+    try {
+      handleWebSocket.open(ws)
+      __markActiveTurnForTests(sideSessionId)
+
+      // Ephemeral Side Chats are omitted from listLiveSessionActivity() and listMobileSessionActivity().
+      expect(listLiveSessionActivity().map((entry) => entry.id)).not.toContain(sideSessionId)
+      expect(listMobileSessionActivity().map((entry) => entry.id)).not.toContain(sideSessionId)
+
+      // Start a normal user turn and enter cli running state, then click Stop.
+      handleWebSocket.message(ws, JSON.stringify({ type: 'user_message', content: 'start work' }))
+      await flushMicrotasks(20)
+      emit({ type: 'system', subtype: 'session_state_changed', state: 'running' })
+      expect(getSessionChatActivityState(sessionId)).toBe('running')
+
+      ws.sent.length = 0
+      handleWebSocket.message(ws, JSON.stringify({ type: 'stop_generation' }))
+
+      // 1) Claude CLI style: result followed by session_state_changed: idle must reach the client.
+      emit({ type: 'result', subtype: 'success', is_error: false })
+      emit({ type: 'system', subtype: 'session_state_changed', state: 'idle' })
+      expect(ws.sent.map((payload) => JSON.parse(payload))).toContainEqual(expect.objectContaining({
+        type: 'system_notification',
+        subtype: 'session_state_changed',
+        data: expect.objectContaining({ state: 'idle' }),
+      }))
+      expect(getSessionChatActivityState(sessionId)).toBe('idle')
+
+      // 2) Antigravity style: cancelled ordinary turn finishes with ONLY `result` (no session_state_changed: idle),
+      //    then a detached wakeup starts later via session_state_changed: running and streams text.
+      handleWebSocket.message(ws, JSON.stringify({ type: 'user_message', content: 'second turn' }))
+      await flushMicrotasks(20)
+      handleWebSocket.message(ws, JSON.stringify({ type: 'stop_generation' }))
+      emit({ type: 'result', subtype: 'success', is_error: false })
+
+      ws.sent.length = 0
+      emit({ type: 'system', subtype: 'session_state_changed', state: 'running' })
+      emit({
+        type: 'stream_event',
+        parent_tool_use_id: null,
+        event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Detached wakeup reply' } },
+      })
+
+      expect(getSessionChatActivityState(sessionId)).toBe('running')
+      expect(ws.sent.map((payload) => JSON.parse(payload))).toContainEqual({
+        type: 'content_delta',
+        text: 'Detached wakeup reply',
+      })
+      ws.sent.length = 0
+      handleWebSocket.message(ws, JSON.stringify({ type: 'sync_state' }))
+      expect(ws.sent.map((payload) => JSON.parse(payload))).toContainEqual({
+        type: 'session_state',
+        turnState: 'running',
+        activeBackgroundTaskIds: [],
+      })
+    } finally {
+      __resetWebSocketHandlerStateForTests()
+    }
+  })
+
+  it('clears Stop latches for pre-commit cancelled turns and broadcasts idle when a running CLI crashes', async () => {
+    const preCommitId = `pre-commit-stop-${crypto.randomUUID()}`
+    const crashId = `crash-cli-idle-${crypto.randomUUID()}`
+    const preCommitWs = makeClientSocket(preCommitId)
+    const crashWs = makeClientSocket(crashId)
+
+    let crashSessionAlive = true
+    const callbacksBySession = new Map<string, Set<(msg: any) => void>>()
+    const emit = (sid: string, msg: any) => {
+      for (const callback of [...(callbacksBySession.get(sid) ?? [])]) callback(msg)
+    }
+
+    let resolvePendingInfo!: (value: any) => void
+    spyOn(conversationService, 'hasSession').mockImplementation((sid) => (
+      sid === crashId ? crashSessionAlive : true
+    ))
+    spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([])
+    spyOn(conversationService, 'sendInterrupt').mockReturnValue(true)
+    spyOn(conversationService, 'sendMessage').mockResolvedValue(true)
+    spyOn(conversationService, 'getSessionWorkDir').mockReturnValue('/tmp')
+    spyOn(conversationService, 'onOutput').mockImplementation((sid, callback) => {
+      let set = callbacksBySession.get(sid)
+      if (!set) {
+        set = new Set()
+        callbacksBySession.set(sid, set)
+      }
+      set.add(callback)
+    })
+    spyOn(conversationService, 'removeOutputCallback').mockImplementation((sid, callback) => {
+      callbacksBySession.get(sid)?.delete(callback)
+    })
+    spyOn(sessionService, 'getSessionLaunchInfo').mockImplementation(() => new Promise((resolve) => {
+      resolvePendingInfo = resolve
+    }))
+    spyOn(sessionService, 'shouldPersistSession').mockReturnValue(false)
+
+    try {
+      // 1) Pre-commit Stop: user sends message, clicks Stop before sendMessage commits.
+      handleWebSocket.open(preCommitWs)
+      handleWebSocket.message(preCommitWs, JSON.stringify({ type: 'user_message', content: 'abort early' }))
+      await flushMicrotasks(5)
+      handleWebSocket.message(preCommitWs, JSON.stringify({ type: 'stop_generation' }))
+      resolvePendingInfo({
+        filePath: `/tmp/${preCommitId}.jsonl`,
+        projectDir: '/tmp',
+        workDir: '/tmp',
+        transcriptMessageCount: 1,
+        customTitle: 'Test',
+      })
+      await flushMicrotasks(20)
+
+      // Subsequent detached wakeup turn is NOT swallowed and reports running cleanly.
+      preCommitWs.sent.length = 0
+      emit(preCommitId, { type: 'system', subtype: 'session_state_changed', state: 'running' })
+      emit(preCommitId, {
+        type: 'stream_event',
+        parent_tool_use_id: null,
+        event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Wakeup after pre-commit stop' } },
+      })
+      expect(getSessionChatActivityState(preCommitId)).toBe('running')
+      expect(preCommitWs.sent.map((payload) => JSON.parse(payload))).toContainEqual({
+        type: 'content_delta',
+        text: 'Wakeup after pre-commit stop',
+      })
+
+      // 2) Crashed CLI subprocess: emits synthetic error result after session removal,
+      //    server synthesizes session_state_changed: idle so connected clients reset cliRunState.
+      handleWebSocket.open(crashWs)
+      emit(crashId, { type: 'system', subtype: 'session_state_changed', state: 'running' })
+      expect(getSessionChatActivityState(crashId)).toBe('running')
+
+      crashWs.sent.length = 0
+      crashSessionAlive = false
+      emit(crashId, { type: 'result', subtype: 'error', is_error: true, result: 'CLI crashed' })
+      expect(getSessionChatActivityState(crashId)).toBe('idle')
+      expect(crashWs.sent.map((payload) => JSON.parse(payload))).toContainEqual(expect.objectContaining({
+        type: 'system_notification',
+        subtype: 'session_state_changed',
+        data: expect.objectContaining({ state: 'idle' }),
+      }))
+    } finally {
+      __resetWebSocketHandlerStateForTests()
+    }
+  })
+
+  it('reports foreground cli_run_state running turns without activeUserTurns as live on sync_state and reconnect snapshot', () => {
+    const sessionId = `cli-run-detached-turn-${crypto.randomUUID()}`
+    const ws = makeClientSocket(sessionId)
+
+    const outputCallbacks = new Set<(msg: any) => void>()
+    spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([])
+    spyOn(conversationService, 'onOutput').mockImplementation((_sid, callback) => {
+      outputCallbacks.add(callback)
+    })
+    spyOn(conversationService, 'removeOutputCallback').mockImplementation((_sid, callback) => {
+      outputCallbacks.delete(callback)
+    })
+
+    const emit = (msg: any) => {
+      for (const callback of [...outputCallbacks]) callback(msg)
+    }
+
+    try {
+      handleWebSocket.open(ws)
+
+      // A detached foreground CLI wakeup starts without activeUserTurns.
+      emit({ type: 'system', subtype: 'session_state_changed', state: 'running' })
+      expect(getSessionChatActivityState(sessionId)).toBe('running')
+
+      ws.sent.length = 0
+      handleWebSocket.message(ws, JSON.stringify({ type: 'sync_state' }))
+      expect(ws.sent.map((payload) => JSON.parse(payload))).toContainEqual({
+        type: 'session_state',
+        turnState: 'running',
+        activeBackgroundTaskIds: [],
+      })
+
+      // A reconnecting client sees turnActive: true in permission_requests_snapshot.
+      const wsReconnect = makeClientSocket(sessionId)
+      handleWebSocket.open(wsReconnect)
+      const reconnectSnapshot = wsReconnect.sent
+        .map((payload) => JSON.parse(payload))
+        .find((msg) => msg.type === 'permission_requests_snapshot')
+      expect(reconnectSnapshot).toMatchObject({
+        type: 'permission_requests_snapshot',
+        turnActive: true,
+      })
+
+      // When CLI returns to idle, sync_state reports idle again.
+      emit({ type: 'system', subtype: 'session_state_changed', state: 'idle' })
+      wsReconnect.sent.length = 0
+      handleWebSocket.message(wsReconnect, JSON.stringify({ type: 'sync_state' }))
+      expect(wsReconnect.sent.map((payload) => JSON.parse(payload))).toContainEqual({
+        type: 'session_state',
+        turnState: 'idle',
+        activeBackgroundTaskIds: [],
+      })
+      expect(getSessionChatActivityState(sessionId)).toBe('idle')
+    } finally {
+      __resetWebSocketHandlerStateForTests()
     }
   })
 })

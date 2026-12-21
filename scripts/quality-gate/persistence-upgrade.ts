@@ -74,6 +74,16 @@ const checks: Check[] = [
     command: ['bun', 'test', './src/utils/teammateMailbox.test.ts', '--test-name-pattern', 'legacy inbox files'],
   },
   {
+    title: 'Agent Teams workbench snapshot archive v1 to compact v2 migration and first-open compaction',
+    command: [
+      'bun',
+      'test',
+      './src/server/__tests__/teams.test.ts',
+      '--test-name-pattern',
+      'splits a legacy archive entry|migrates a frozen v1 workbench archive fixture|compacts an already-bloated legacy v1 workbench archive',
+    ],
+  },
+  {
     title: 'Agent Teams members recorded before deferred instructions rehydrate as already instructed',
     command: ['bun', 'test', './src/server/services/teamPlanRuntime.supervisor.test.ts', '--test-name-pattern', 'written before deferred instructions'],
   },
@@ -90,8 +100,14 @@ const checks: Check[] = [
     command: ['bun', 'test', './src/server/services/sessionCollaborationService.test.ts', './src/server/services/sessionCollaborationService.delegation.test.ts', '--test-name-pattern', 'migrat|recover'],
   },
   {
-    title: 'Connector installation state migrations',
-    command: ['bun', 'test', './src/server/services/connectorsPersistence.test.ts'],
+    title: 'Connector installation state, custom registry, and trust store migrations',
+    command: [
+      'bun',
+      'test',
+      './src/server/services/connectorsPersistence.test.ts',
+      './src/services/connectors/customRegistry.test.ts',
+      './src/services/connectors/trustStore.test.ts',
+    ],
   },
   {
     title: 'Mobile push registration encryption and schema migration',
@@ -116,6 +132,13 @@ const checks: Check[] = [
     command: [
       'bun', 'test', './src/server/services/localIndex/database.test.ts',
       '--test-name-pattern', 'frozen v[45]',
+    ],
+  },
+  {
+    title: 'Local index v8 to v9 migration adds activity_usage_records without losing rows',
+    command: [
+      'bun', 'test', './src/server/services/localIndex/database.test.ts',
+      '--test-name-pattern', 'frozen v8',
     ],
   },
   {
@@ -151,6 +174,16 @@ const checks: Check[] = [
     title: 'Desktop localStorage migrations',
     command: ['bun', 'run', 'test', '--', '--run', 'src/lib/persistenceMigrations.test.ts'],
     cwd: 'desktop',
+  },
+  {
+    title: 'ProjectConfig legacy TTFT metrics preserve compatibility without skewing averages',
+    command: [
+      'bun',
+      'test',
+      './src/services/api/claudeStreamAccounting.review.test.ts',
+      '--test-name-pattern',
+      'legacy project config|clears any prior session lastTtftMs',
+    ],
   },
 ]
 

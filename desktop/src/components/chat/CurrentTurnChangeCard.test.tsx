@@ -457,6 +457,27 @@ describe('CurrentTurnChangeCard – a document the workspace can draw', () => {
     expect(openSystemFileSpy).not.toHaveBeenCalled()
   })
 
+  it.each(['out/cover.png', 'out/demo.mp4', 'out/voiceover.wav'])(
+    'opens changed media (%s) directly in file preview rather than an empty binary diff',
+    (relative) => {
+      renderExpandedCard([`/w/proj/${relative}`])
+
+      fireEvent.click(screen.getByRole('button', { name: /turnChangesOpenInWorkspaceAria/ }))
+
+      expect(openPreviewSpy).toHaveBeenCalledWith('s1', relative, 'file', expect.objectContaining({ sourceTurnKey: 'msg-1' }))
+      expect(reviewOpenSpy).not.toHaveBeenCalled()
+      expect(openSystemFileSpy).not.toHaveBeenCalled()
+    },
+  )
+
+  it('keeps SVG images on the review diff since SVG is text', () => {
+    renderExpandedCard(['/w/proj/assets/logo.svg'])
+
+    fireEvent.click(screen.getByRole('button', { name: /turnChangesOpenInWorkspaceAria/ }))
+
+    expect(reviewOpenSpy).toHaveBeenCalledWith('s1', expect.objectContaining({ path: 'assets/logo.svg' }))
+  })
+
   it('labels the row as opening in the workspace, not as handing the file to another app', () => {
     renderExpandedCard(['/w/proj/out/thesis.pdf'])
 
@@ -810,5 +831,36 @@ describe('CurrentTurnChangeCard – read-only mode (showUndo=false)', () => {
       source: { kind: 'turn', turnKey: 'msg-1', userMessageIndex: 0 },
       path: 'src/app.ts',
     }))
+  })
+
+  it('keeps expanded file list un-faded when short and tracks scroll position when overflowing (#2084)', () => {
+    const { container } = renderExpandedCard(['/w/proj/src/a.ts', '/w/proj/src/b.ts'])
+    const list = container.querySelector<HTMLElement>('.scroll-edge-fade')!
+    expect(list).toBeTruthy()
+    expect(list).toHaveAttribute('data-fade-top', 'false')
+    expect(list).toHaveAttribute('data-fade-bottom', 'false')
+
+    let scrollTop = 0
+    Object.defineProperty(list, 'clientHeight', { configurable: true, get: () => 320 })
+    Object.defineProperty(list, 'scrollHeight', { configurable: true, get: () => 640 })
+    Object.defineProperty(list, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTop,
+      set: (value: number) => { scrollTop = value },
+    })
+
+    fireEvent.scroll(list)
+    expect(list).toHaveAttribute('data-fade-top', 'false')
+    expect(list).toHaveAttribute('data-fade-bottom', 'true')
+
+    scrollTop = 160
+    fireEvent.scroll(list)
+    expect(list).toHaveAttribute('data-fade-top', 'true')
+    expect(list).toHaveAttribute('data-fade-bottom', 'true')
+
+    scrollTop = 320
+    fireEvent.scroll(list)
+    expect(list).toHaveAttribute('data-fade-top', 'true')
+    expect(list).toHaveAttribute('data-fade-bottom', 'false')
   })
 })

@@ -1,8 +1,12 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises'
+import { basename, dirname } from 'node:path'
+import { stripBOM } from '../../utils/jsonRead.js'
 import { ApiError } from '../middleware/errorHandler.js'
+import { isBlankFileContent } from './blankFileContent.js'
+import { diagnosticsService } from './diagnosticsService.js'
 import { powerActivityClock } from './powerActivityClock.js'
+import { getAuthorizedSessionReferences } from './sessionTurnEvents.js'
 import type { SessionRuntimeSelection, SessionModelOption, SessionUserInstruction, SessionDelegationInput, SessionDelegationBatch, SessionModelChangeInput, SessionModelChange, SessionWorktreeMode, SessionDelegationWorkspaceContext, SessionDelegationUpdateSelection } from '../../shared/sessionDelegation.js'
 
 export type CollaborationState = 'queued' | 'running' | 'idle' | 'blocked' | 'completed' | 'failed' | 'stopped'
@@ -51,6 +55,10 @@ export type SessionCollaborationDependencies = {
   statePath: string
   sessions: {
     list(options: { query?: string; limit: number; offset: number; signal?: AbortSignal }): Promise<unknown>
+    /** Scoped metadata lookup restricted to an explicit set of authorized session ids. */
+    listByIds?(sessionIds: string[], options: { query?: string; limit: number; offset: number; signal?: AbortSignal }): Promise<{ sessions: Array<Record<string, unknown>>; total: number }>
+    /** Session ids explicitly @-referenced by human user messages in `sessionId`. */
+    referencedSessionIds?(sessionId: string, signal?: AbortSignal): Promise<string[]> | string[]
     read(sessionId: string, options: { cursor?: string; limit: number; signal?: AbortSignal }): Promise<unknown>
     exists(sessionId: string): Promise<boolean>
     /** False must prove absence; unreadable caller storage must reject. */
@@ -171,9 +179,15 @@ export function migrateCollaborationStore(value: unknown): Store {
     members: source.members as Store['members'], messages: source.messages.map(message => ({ ...message, revision: message.revision ?? revision })) as CollaborationMessage[] }
 }
 
+/** Read-only startup cannot declare a blank file healthy or move it during migration. */
+export class BlankCollaborationStateError extends Error {}
+
+function emptyStore(): Store { return { version: 1, revision: 0, members: {}, messages: [] } }
+
 export class SessionCollaborationService {
-  private store: Store = { version: 1, revision: 0, members: {}, messages: [] }
-  private ready: Promise<void>
+  private store: Store = emptyStore()
+  private loading?: Promise<void>
+  private resetBackup?: string
   private tail: Promise<unknown> = Promise.resolve()
   private pumping: Promise<void> | null = null
   private listeners = new Set<() => void>()
@@ -183,19 +197,67 @@ export class SessionCollaborationService {
   private userAdmissions = new Map<string, { token: symbol; previous: { state: CollaborationState; stopped: boolean } }>()
   private missingDecisionCallers = new Set<string>()
 
-  constructor(private readonly deps: SessionCollaborationDependencies) {
-    this.ready = readFile(deps.statePath, 'utf8').then(text => { this.store = migrateCollaborationStore(JSON.parse(text)) })
-      .catch(error => { if (error?.code !== 'ENOENT') throw error })
+  constructor(private readonly deps: SessionCollaborationDependencies) {}
+
+  get stateResetBackup(): string | undefined { return this.resetBackup }
+
+  private get ready(): Promise<void> { return this.load(false) }
+
+  private load(allowQuarantine: boolean): Promise<void> {
+    return this.loading ??= this.readStore(allowQuarantine).then(store => { this.store = store }, error => {
+      // Concurrent readers share one attempt, but a repaired file must be readable on the next one.
+      this.loading = undefined
+      throw error
+    })
+  }
+
+  private async readStore(allowQuarantine: boolean): Promise<Store> {
+    const path = this.deps.statePath
+    let text: string
+    try { text = await readFile(path, 'utf8') } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return emptyStore()
+      throw error
+    }
+    if (isBlankFileContent(text)) {
+      if (!allowQuarantine) throw new BlankCollaborationStateError('The session collaboration state file contains no data')
+      const backup = `${path}.corrupt-${Date.now()}-${randomUUID()}`
+      await rename(path, backup)
+      this.resetBackup = basename(backup)
+      void diagnosticsService.recordEvent({
+        type: 'session_collaboration_state_reset', severity: 'warn',
+        summary: 'Backed up the empty session collaboration file and reset delegation state',
+        details: { backup: this.resetBackup },
+      })
+      return emptyStore() // As with ENOENT, only the next mutation needs to create a file.
+    }
+    let parsed: unknown
+    try { parsed = JSON.parse(stripBOM(text)) } catch {
+      throw new Error('Cannot read session-collaboration/state.json. Back up and repair the file; its contents have not been changed.')
+    }
+    return migrateCollaborationStore(parsed)
   }
 
   /** Startup reads decisions without recovering, persisting or dispatching work. */
-  async loadForPowerActivity(): Promise<void> {
-    await this.ready
-    const callers = [...new Set(Object.values(this.store.batches ?? {})
-      .filter(batch => ['review', 'failed', 'launching'].includes(batch.state)).map(batch => batch.callerSessionId))]
-    const missing = await Promise.all(callers.map(async id =>
-      !await (this.deps.sessions.existsForPower?.(id) ?? this.deps.sessions.exists(id)) ? id : null))
-    this.missingDecisionCallers = new Set(missing.filter((id): id is string => id !== null))
+  loadForPowerActivity(): Promise<void> { return this.initialize(false) }
+
+  /** Normal host access owns recovery, before accepting new work. Never clears persisted Stop fences. */
+  recover(): Promise<void> { return this.initialize(true) }
+
+  private async initialize(recover: boolean): Promise<void> {
+    const load = this.load(recover)
+    await load
+    try {
+      const callers = [...new Set(Object.values(this.store.batches ?? {})
+        .filter(batch => ['review', 'failed', 'launching'].includes(batch.state)).map(batch => batch.callerSessionId))]
+      const missing = await Promise.all(callers.map(async id =>
+        !await (this.deps.sessions.existsForPower?.(id) ?? this.deps.sessions.exists(id)) ? id : null))
+      this.missingDecisionCallers = new Set(missing.filter((id): id is string => id !== null))
+      if (recover) await this.pauseInterruptedWork()
+    } catch (error) {
+      // Parsing alone is not a successful startup. Retry the on-disk snapshot, not this partial one.
+      if (this.loading === load) this.loading = undefined
+      throw error
+    }
   }
 
   private pausesOnRecovery(member: CollaborationMember): boolean {
@@ -227,6 +289,23 @@ export class SessionCollaborationService {
       })
   }
 
+  private async persistStore(): Promise<void> {
+    const path = this.deps.statePath
+    await mkdir(dirname(path), { recursive: true })
+    const temporary = `${path}.${randomUUID()}.tmp`
+    const file = await open(temporary, 'wx', 0o600)
+    try {
+      try {
+        await file.writeFile(JSON.stringify(this.store))
+        await file.sync()
+      } finally { await file.close() }
+      await rename(temporary, path)
+    } catch (error) {
+      await unlink(temporary).catch(() => {})
+      throw error
+    }
+  }
+
   private async mutate<T>(fn: () => T): Promise<T> {
     const operation = this.tail.then(async () => {
       await this.ready
@@ -241,10 +320,7 @@ export class SessionCollaborationService {
         for (const message of this.store.messages) {
           if (previousMessages.get(message.id) !== JSON.stringify(message)) message.revision = this.store.revision
         }
-        await mkdir(dirname(this.deps.statePath), { recursive: true })
-        const temporary = `${this.deps.statePath}.${randomUUID()}.tmp`
-        await writeFile(temporary, JSON.stringify(this.store), { mode: 0o600 })
-        await rename(temporary, this.deps.statePath)
+        await this.persistStore()
         for (const listener of this.listeners) listener()
         return structuredClone(result)
       } catch (error) { this.store = previous; this.userAdmissions = previousAdmissions; throw error }
@@ -626,7 +702,58 @@ export class SessionCollaborationService {
     }
   }
 
-  async list(options: { query?: string; limit?: number; offset?: number; signal?: AbortSignal } = {}): Promise<{ sessions: Array<Record<string, unknown> & { state: CollaborationState }> }> {
+  private getCollaborationGroupIds(callerSessionId: string): Set<string> {
+    const caller = this.store.members[callerSessionId]
+    if (!caller) return new Set([callerSessionId])
+    return new Set(
+      Object.values(this.store.members)
+        .filter(member => member.rootSessionId === caller.rootSessionId)
+        .map(member => member.sessionId),
+    )
+  }
+
+  private isInSameCollaborationGroup(callerSessionId: string, targetSessionId: string): boolean {
+    const caller = this.store.members[callerSessionId]
+    const target = this.store.members[targetSessionId]
+    return Boolean(caller && target && caller.rootSessionId === target.rootSessionId)
+  }
+
+  private async getReferencedSessionIds(callerSessionId: string, signal?: AbortSignal): Promise<Set<string>> {
+    const ids = new Set<string>()
+    for (const id of getAuthorizedSessionReferences(callerSessionId)) {
+      if (id && id !== callerSessionId) ids.add(id)
+    }
+    if (this.deps.sessions.referencedSessionIds) {
+      const persisted = await Promise.resolve(this.deps.sessions.referencedSessionIds(callerSessionId, signal))
+      signal?.throwIfAborted()
+      for (const id of persisted) {
+        const trimmed = id.trim()
+        if (trimmed && trimmed !== callerSessionId) ids.add(trimmed)
+      }
+    }
+    return ids
+  }
+
+  private async getAuthorizedReadableIds(callerSessionId: string, signal?: AbortSignal): Promise<Set<string>> {
+    const ids = this.getCollaborationGroupIds(callerSessionId)
+    ids.delete(callerSessionId)
+    for (const id of await this.getReferencedSessionIds(callerSessionId, signal)) {
+      ids.add(id)
+    }
+    return ids
+  }
+
+  private async canReadSession(callerSessionId: string, targetSessionId: string, signal?: AbortSignal): Promise<boolean> {
+    if (callerSessionId === targetSessionId) return true
+    if (this.isInSameCollaborationGroup(callerSessionId, targetSessionId)) return true
+    if (getAuthorizedSessionReferences(callerSessionId).has(targetSessionId)) return true
+    if (!this.deps.sessions.referencedSessionIds) return false
+    const persisted = await Promise.resolve(this.deps.sessions.referencedSessionIds(callerSessionId, signal))
+    signal?.throwIfAborted()
+    return persisted.includes(targetSessionId)
+  }
+
+  private async listAll(options: { query?: string; limit?: number; offset?: number; signal?: AbortSignal } = {}): Promise<{ sessions: Array<Record<string, unknown> & { state: CollaborationState }> }> {
     options.signal?.throwIfAborted()
     const page = await this.deps.sessions.list({ ...options, limit: Math.min(100, Math.max(1, options.limit ?? 30)), offset: Math.max(0, options.offset ?? 0) }) as { sessions: Array<Record<string, unknown>> }
     await this.ready
@@ -637,8 +764,45 @@ export class SessionCollaborationService {
     })) }
   }
 
+  async list(options: { callerSessionId: string; query?: string; limit?: number; offset?: number; signal?: AbortSignal }): Promise<{ sessions: Array<Record<string, unknown> & { state: CollaborationState }>; total: number }> {
+    options.signal?.throwIfAborted()
+    const callerSessionId = options.callerSessionId?.trim()
+    if (!callerSessionId) throw ApiError.forbidden('Caller session identity is required to list sessions', 'SESSION_ACCESS_DENIED')
+    await this.ready
+    await this.tail
+    options.signal?.throwIfAborted()
+    const authorizedIds = await this.getAuthorizedReadableIds(callerSessionId, options.signal)
+    if (authorizedIds.size === 0) return { sessions: [], total: 0 }
+    const limit = Math.min(100, Math.max(1, options.limit ?? 30))
+    const offset = Math.max(0, options.offset ?? 0)
+    const decorate = (session: Record<string, unknown>) => {
+      const id = String(session.sessionId ?? session.id)
+      const member = this.store.members[id]
+      const title = typeof session.title === 'string' && session.title.trim() && session.title !== 'Untitled Session'
+        ? session.title
+        : (member?.title ?? session.title)
+      return {
+        ...session,
+        ...(title !== undefined ? { title } : {}),
+        state: member?.state ?? 'idle',
+      }
+    }
+    if (this.deps.sessions.listByIds) {
+      const page = await this.deps.sessions.listByIds([...authorizedIds], { query: options.query, limit, offset, signal: options.signal })
+      options.signal?.throwIfAborted()
+      return { ...page, sessions: page.sessions.map(decorate) }
+    }
+    const page = await this.deps.sessions.list({ query: options.query, limit: 100, offset: 0, signal: options.signal }) as { sessions: Array<Record<string, unknown>> }
+    options.signal?.throwIfAborted()
+    const filtered = page.sessions.filter(session => authorizedIds.has(String(session.sessionId ?? session.id)))
+    return {
+      sessions: filtered.slice(offset, offset + limit).map(decorate),
+      total: filtered.length,
+    }
+  }
+
   async candidates(query?: string, signal?: AbortSignal): Promise<{ sessions: Array<{ sessionId: string; title: string; cwd: string; status: string; updatedAt: string }> }> {
-    const { sessions } = await this.list({ query, signal })
+    const { sessions } = await this.listAll({ query, signal })
     signal?.throwIfAborted()
     return { sessions: sessions.map(session => ({
       sessionId: String(session.sessionId ?? session.id), title: String(session.title ?? ''),
@@ -654,7 +818,19 @@ export class SessionCollaborationService {
     return this.status(snapshot.members.filter(member => member.rootSessionId === root).map(member => member.sessionId))
   }
 
-  async read(sessionId: string, options: { cursor?: string; limit?: number; includeOutputs?: boolean; maxOutputCharsPerItem?: number; signal?: AbortSignal } = {}): Promise<unknown> {
+  async read(sessionId: string, options: { callerSessionId: string; cursor?: string; limit?: number; includeOutputs?: boolean; maxOutputCharsPerItem?: number; signal?: AbortSignal }): Promise<unknown> {
+    options.signal?.throwIfAborted()
+    const callerSessionId = options.callerSessionId?.trim()
+    if (!callerSessionId) throw ApiError.forbidden('Caller session identity is required to read another session', 'SESSION_ACCESS_DENIED')
+    await this.ready
+    await this.tail
+    options.signal?.throwIfAborted()
+    if (!await this.canReadSession(callerSessionId, sessionId, options.signal)) {
+      throw ApiError.forbidden(
+        'Session access denied: sessions are isolated by default. Ask the user to reference the target session with @ or delegate work via CreateSession.',
+        'SESSION_ACCESS_DENIED',
+      )
+    }
     let baseCursor: string | undefined
     let end: number | undefined
     let sourceVersion: unknown
@@ -794,8 +970,22 @@ export class SessionCollaborationService {
   async send(callerSessionId: string, targetSessionId: string, content: string, messageId?: string): Promise<CollaborationMessage & { targetState: CollaborationState }> {
     if (!content?.trim()) throw ApiError.badRequest('content is required')
     if (callerSessionId === targetSessionId) throw ApiError.badRequest('A session cannot send a message to itself')
+    await this.ready
+    await this.tail
+    if (!this.isInSameCollaborationGroup(callerSessionId, targetSessionId)) {
+      throw ApiError.forbidden(
+        'Session collaboration denied: SendSessionMessage can only target sessions in the same collaboration group created via CreateSession/CreateSessions.',
+        'SESSION_COLLABORATION_DENIED',
+      )
+    }
     if (!await this.deps.sessions.exists(targetSessionId)) throw ApiError.notFound('Target session not found')
     const message = await this.mutate(() => {
+      if (!this.isInSameCollaborationGroup(callerSessionId, targetSessionId)) {
+        throw ApiError.forbidden(
+          'Session collaboration denied: SendSessionMessage can only target sessions in the same collaboration group created via CreateSession/CreateSessions.',
+          'SESSION_COLLABORATION_DENIED',
+        )
+      }
       if (this.ensureMember(callerSessionId).stopped) throw ApiError.conflict('Caller session was stopped; new user input is required')
       this.ensureMember(targetSessionId)
       const message = this.append(callerSessionId, targetSessionId, content, 'message', messageId)
@@ -841,21 +1031,48 @@ export class SessionCollaborationService {
 
   async wait(afterRevision: number, sessionIds?: string[], timeoutMs = COLLABORATION_WAIT_DEFAULT_MS, signal?: AbortSignal, callerSessionId?: string): Promise<CollaborationSnapshot> {
     if (signal?.aborted) throw signal.reason
+    const callerId = callerSessionId?.trim()
+    if (!callerId) {
+      throw ApiError.forbidden(
+        'Caller session identity is required to wait on collaboration sessions',
+        'SESSION_COLLABORATION_DENIED',
+      )
+    }
     const requestedTimeoutMs = timeoutMs
     const clampedTimeoutMs = Math.min(COLLABORATION_WAIT_MAX_MS, Math.max(COLLABORATION_WAIT_MIN_MS, requestedTimeoutMs))
     const noteTimeout = (snapshot: CollaborationSnapshot): CollaborationSnapshot => requestedTimeoutMs === clampedTimeoutMs ? snapshot : { ...snapshot, requestedTimeoutMs, timeoutMs: clampedTimeoutMs, guidance: [`Requested timeout of ${requestedTimeoutMs}ms was clamped to ${clampedTimeoutMs}ms.`, snapshot.guidance].filter(Boolean).join('\n\n') }
-    const inputVersion = callerSessionId ? this.userInputs.get(callerSessionId) ?? 0 : 0
-    const current = await this.status(sessionIds)
-    if (sessionIds?.length && callerSessionId && this.deps.sessions.teamMemberIdentities) {
+    const inputVersion = this.userInputs.get(callerId) ?? 0
+    await this.ready
+    await this.tail
+    if (signal?.aborted) throw signal.reason
+    const readScopedStatus = async (groupIds: Set<string>, requestedIds?: string[]): Promise<CollaborationSnapshot> => {
+      const targetIds = requestedIds?.length ? requestedIds : [...groupIds]
+      const snapshot = await this.status(targetIds)
+      return {
+        ...snapshot,
+        members: snapshot.members.filter(member => groupIds.has(member.sessionId)),
+        messages: snapshot.messages.filter(message => groupIds.has(message.sourceSessionId) && groupIds.has(message.targetSessionId)),
+      }
+    }
+    if (sessionIds?.length && this.deps.sessions.teamMemberIdentities) {
       // A team lead that waits on its own members' names or worker session ids
       // would block for the full timeout: nothing here ever updates them,
       // because members report through teammate messages instead.
-      const team = new Set(await Promise.resolve(this.deps.sessions.teamMemberIdentities(callerSessionId)).catch(() => []))
+      const team = new Set(await Promise.resolve(this.deps.sessions.teamMemberIdentities(callerId)).catch(() => []))
       if (sessionIds.every(id => team.has(id) && !this.store.members[id])) {
-        return noteTimeout({ ...this.projectWait(current, afterRevision), guidance: UNKNOWN_WAIT_TARGET_GUIDANCE })
+        const groupSnapshot = await readScopedStatus(this.getCollaborationGroupIds(callerId))
+        return noteTimeout({ ...this.projectWait(groupSnapshot, afterRevision), guidance: UNKNOWN_WAIT_TARGET_GUIDANCE })
       }
     }
-    const caller = callerSessionId ? this.store.members[callerSessionId] : undefined
+    const groupIds = this.getCollaborationGroupIds(callerId)
+    if (sessionIds?.length && sessionIds.some(id => !groupIds.has(id))) {
+      throw ApiError.forbidden(
+        'Session collaboration denied: WaitSessions can only observe sessions in the same collaboration group.',
+        'SESSION_COLLABORATION_DENIED',
+      )
+    }
+    const current = await readScopedStatus(groupIds, sessionIds)
+    const caller = this.store.members[callerId]
     if (caller && caller.sessionId !== caller.rootSessionId) {
       const workers = Object.values(this.store.members).filter(member => member.rootSessionId === caller.rootSessionId && member.sessionId !== member.rootSessionId)
       const capacityUsed = workers.filter(member => member.state === 'running' || member.state === 'blocked').length
@@ -873,13 +1090,13 @@ export class SessionCollaborationService {
       this.listeners.add(finish)
       signal?.addEventListener('abort', abort, { once: true })
       if (this.store.revision > afterRevision) finish()
-      else if (callerSessionId && (this.userInputs.get(callerSessionId) ?? 0) !== inputVersion) finish()
+      else if ((this.userInputs.get(callerId) ?? 0) !== inputVersion) finish()
       else if (signal?.aborted) abort()
     })
-    if (callerSessionId && (this.userInputs.get(callerSessionId) ?? 0) !== inputVersion) {
+    if ((this.userInputs.get(callerId) ?? 0) !== inputVersion) {
       throw new ApiError(409, 'Waiting ended because the user supplied new input', 'WAIT_INTERRUPTED')
     }
-    return noteTimeout(this.projectWait(await this.status(sessionIds), afterRevision))
+    return noteTimeout(this.projectWait(await readScopedStatus(this.getCollaborationGroupIds(callerId), sessionIds), afterRevision))
   }
 
   private projectWait(snapshot: CollaborationSnapshot, afterRevision: number): CollaborationSnapshot {
@@ -1075,9 +1292,7 @@ export class SessionCollaborationService {
     await this.pump()
   }
 
-  /** Call once during host startup, before accepting new work. Never clears persisted Stop fences. */
-  async recover(): Promise<void> {
-    await this.loadForPowerActivity()
+  private async pauseInterruptedWork(): Promise<void> {
     await this.mutate(() => {
       for (const member of Object.values(this.store.members)) {
         if (this.pausesOnRecovery(member)) {

@@ -4,11 +4,13 @@ import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/messages.mjs
 import { randomUUID } from 'crypto'
 import last from 'lodash-es/last.js'
 import {
-  addToTotalGenerationDuration,
+  addToTotalDecodeDuration,
+  commitSessionTtft,
   getMainLoopModelOverride,
   getSessionId,
   getMainThreadAgentType,
   isSessionPersistenceDisabled,
+  setInFlightTtftDuration,
 } from 'src/bootstrap/state.js'
 import { isGoalLocalCommandOutputContent } from './goals/goalState.js'
 import type {
@@ -206,6 +208,14 @@ type WorkerPresetState = { runtime?: Awaited<ReturnType<typeof import('./utils/s
 // ask() creates an engine per turn; SDK state accessors live for the worker session.
 const workerPresetSessions = new WeakMap<QueryEngineConfig['getAppState'], WorkerPresetState>()
 
+export type ExtraPromptInput = {
+  prompt: string | ContentBlockParam[]
+  uuid?: string
+  isMeta?: boolean
+  isSynthetic?: boolean
+  origin?: MessageOrigin
+}
+
 export class QueryEngine {
   private config: QueryEngineConfig
   private mutableMessages: Message[]
@@ -238,7 +248,13 @@ export class QueryEngine {
 
   async *submitMessage(
     prompt: string | ContentBlockParam[],
-    options?: { uuid?: string; isMeta?: boolean; origin?: MessageOrigin },
+    options?: {
+      uuid?: string
+      isMeta?: boolean
+      isSynthetic?: boolean
+      origin?: MessageOrigin
+      extraPrompts?: ExtraPromptInput[]
+    },
   ): AsyncGenerator<SDKMessage, void, unknown> {
     const {
       cwd,
@@ -528,7 +544,7 @@ export class QueryEngine {
       ? prompt
       : lastInputBlock?.type === 'text' ? lastInputBlock.text : null
     const parsedCommand = commandInput?.startsWith('/') ? parseSlashCommand(commandInput) : null
-    const localCommand = parsedCommand && !isPendingSessionMessage(options?.uuid)
+    const localCommand = parsedCommand && !options?.isSynthetic && !isPendingSessionMessage(options?.uuid)
       ? findCommand(parsedCommand.commandName, commands)
       : undefined
     if (parsedCommand && localCommand?.type === 'local' && !localCommand.isSensitive) {
@@ -541,49 +557,83 @@ export class QueryEngine {
       } as SDKMessage
     }
 
-    const {
-      messages: messagesFromUserInput,
-      shouldQuery,
-      allowedTools,
-      model: modelFromUserInput,
-      resultText,
-    }: ProcessUserInputBaseResult = await processUserInput({
-      input: prompt,
-      mode: 'prompt',
-      setToolJSX: () => {},
-      context: {
-        ...processUserInputContext,
-        messages: this.mutableMessages,
+    const segments: ExtraPromptInput[] = [
+      {
+        prompt,
+        uuid: options?.uuid,
+        isMeta: options?.isMeta,
+        isSynthetic: options?.isSynthetic,
+        origin: options?.origin,
       },
-      messages: this.mutableMessages,
-      uuid: options?.uuid,
-      isMeta: options?.isMeta,
-      skipSlashCommands: isPendingSessionMessage(options?.uuid),
-      skipAttachments: isPendingSessionMessage(options?.uuid),
-      querySource: 'sdk',
-    })
+      ...(options?.extraPrompts ?? []),
+    ]
+    const messagesFromUserInput: ProcessUserInputBaseResult['messages'] = []
+    let shouldQuery = false
+    let allowedTools: string[] | undefined
+    let modelFromUserInput: string | undefined
+    let resultText: string | undefined
+    const consumedSessionMessageUuids: string[] = []
 
-    const isSessionMessage = isPendingSessionMessage(options?.uuid)
-    const scheduledTask = getPendingScheduledTask(options?.uuid)
-    // A prompt that is not the human's own input (a task notification starting
-    // its own turn, a channel message) keeps its origin on the messages it
-    // produces, as handlePromptSubmit does for the REPL. Without it the turn
-    // reads as the user's: a lean session would take a `/skill` the model wrote
-    // into a notification for the user's explicit selection.
-    const origin: MessageOrigin | undefined = isSessionMessage
-      ? { kind: 'channel', server: scheduledTask ? 'scheduled-task' : 'session-collaboration' }
-      : options?.origin
-    if (origin) {
-      for (const message of messagesFromUserInput) {
-        if (message.type === 'user') {
-          message.origin = origin
-          if (scheduledTask) {
-            message.scheduledTask = scheduledTask
-            message.isMeta = false
+    for (const seg of segments) {
+      const segIsSessionMessage = isPendingSessionMessage(seg.uuid)
+      const segScheduledTask = getPendingScheduledTask(seg.uuid)
+      const skipNonHumanProcessing = Boolean(seg.isSynthetic) || segIsSessionMessage
+      const segmentResult: ProcessUserInputBaseResult = await processUserInput({
+        input: seg.prompt,
+        mode: 'prompt',
+        setToolJSX: () => {},
+        context: {
+          ...processUserInputContext,
+          messages: this.mutableMessages,
+        },
+        messages: this.mutableMessages,
+        uuid: seg.uuid,
+        isMeta: seg.isMeta,
+        skipSlashCommands: skipNonHumanProcessing,
+        skipAttachments: skipNonHumanProcessing,
+        querySource: 'sdk',
+      })
+
+      // A prompt that is not the human's own input (a task notification starting
+      // its own turn, a channel message, or a synthetic host notice) keeps its
+      // provenance on the messages it produces, as handlePromptSubmit does for
+      // the REPL. Without it the turn reads as the user's: a lean session would
+      // take a `/skill` the model wrote into a notification for the user's
+      // explicit selection, and transcript readers could not distinguish host
+      // notices from human prompts.
+      const segOrigin: MessageOrigin | undefined = segIsSessionMessage
+        ? { kind: 'channel', server: segScheduledTask ? 'scheduled-task' : 'session-collaboration' }
+        : seg.origin
+      if (seg.isSynthetic || segOrigin) {
+        for (const message of segmentResult.messages) {
+          if (message.type === 'user') {
+            if (seg.isSynthetic) {
+              message.isSynthetic = true
+            }
+            if (segOrigin) {
+              message.origin = segOrigin
+              if (segScheduledTask) {
+                message.scheduledTask = segScheduledTask
+                message.isMeta = false
+              }
+            }
           }
         }
       }
+
+      messagesFromUserInput.push(...segmentResult.messages)
+      shouldQuery = shouldQuery || segmentResult.shouldQuery
+      if (segmentResult.allowedTools) {
+        allowedTools = allowedTools
+          ? [...new Set([...allowedTools, ...segmentResult.allowedTools])]
+          : segmentResult.allowedTools
+      }
+      if (segmentResult.model !== undefined) modelFromUserInput = segmentResult.model
+      if (segmentResult.resultText !== undefined) resultText = segmentResult.resultText
+      if (segIsSessionMessage && seg.uuid) consumedSessionMessageUuids.push(seg.uuid)
     }
+
+    const isSessionMessage = consumedSessionMessageUuids.length > 0
 
     // Push new messages, including user input and any attachments
     this.mutableMessages.push(...messagesFromUserInput)
@@ -621,7 +671,9 @@ export class QueryEngine {
       }
     }
 
-    if (isSessionMessage && options?.uuid) consumeSessionMessage(options.uuid)
+    for (const uuid of consumedSessionMessageUuids) {
+      consumeSessionMessage(uuid)
+    }
 
     // Filter messages that should be acknowledged after transcript
     const replayableMessages = messagesFromUserInput.filter(
@@ -759,7 +811,7 @@ export class QueryEngine {
             uuid: msg.uuid,
             timestamp: msg.timestamp,
             isReplay: !msg.isCompactSummary,
-            isSynthetic: msg.isMeta || msg.isVisibleInTranscriptOnly,
+            isSynthetic: msg.isSynthetic || msg.isMeta || msg.isVisibleInTranscriptOnly,
           } as SDKUserMessageReplay
         }
 
@@ -851,9 +903,30 @@ export class QueryEngine {
 
     // Track current message usage (reset on each message_start)
     let currentMessageUsage: NonNullableUsage = EMPTY_USAGE
-    // Same scope as currentMessageUsage: an attempt that dies before message_stop must
+    // Same scope as currentMessageUsage: an attempt that dies before committing must
     // discard its timings too, otherwise a retried request bills prefill time twice.
-    let currentMessageTtftMs = 0
+    let currentMessageTtftMs: number | undefined = undefined
+    let currentMessageTtftCommitted = false
+    let currentMessageProducedAssistant = false
+    const discardPendingTtft = () => {
+      currentMessageTtftMs = undefined
+      currentMessageTtftCommitted = false
+      currentMessageProducedAssistant = false
+      setInFlightTtftDuration(null)
+    }
+    const settlePendingTtft = () => {
+      if (currentMessageTtftMs !== undefined && !currentMessageTtftCommitted) {
+        if (currentMessageProducedAssistant) {
+          this.totalTtftMs += currentMessageTtftMs
+          commitSessionTtft(currentMessageTtftMs)
+          currentMessageTtftCommitted = true
+        } else {
+          setInFlightTtftDuration(null)
+        }
+      } else {
+        setInFlightTtftDuration(null)
+      }
+    }
     let turnCount = 1
     let hasAcknowledgedInitialMessages = false
     // Track structured output from StructuredOutput tool calls
@@ -870,7 +943,8 @@ export class QueryEngine {
       ? countToolCalls(this.mutableMessages, SYNTHETIC_OUTPUT_TOOL_NAME)
       : 0
 
-    for await (const message of withFileHistoryCompletion(query({
+    try {
+      for await (const message of withFileHistoryCompletion(query({
       messages,
       systemPrompt,
       userContext,
@@ -950,6 +1024,7 @@ export class QueryEngine {
                 parent_tool_use_id: null,
                 uuid: msgToAck.uuid,
                 timestamp: msgToAck.timestamp,
+                ...(msgToAck.isSynthetic ? { isSynthetic: true } : {}),
                 ...(msgToAck.scheduledTask ? { scheduledTask: msgToAck.scheduledTask } : {}),
                 isReplay: true,
               } as SDKUserMessageReplay
@@ -967,6 +1042,12 @@ export class QueryEngine {
           // Tombstone messages are control signals for removing messages, skip them
           break
         case 'assistant':
+          if (message.isApiErrorMessage) {
+            // Synthetic error messages from failed requests must never commit a failed stream's TTFT.
+            discardPendingTtft()
+          } else {
+            currentMessageProducedAssistant = true
+          }
           // Capture stop_reason if already set (synthetic messages). For
           // streamed responses, this is null at content_block_stop time;
           // the real value arrives via message_delta (handled below).
@@ -995,13 +1076,27 @@ export class QueryEngine {
           break
         case 'stream_event':
           if (message.event.type === 'message_start') {
-            // Reset current message usage for new message
+            // Settle any prior stream that ended without message_stop (#1481) while discarding
+            // abandoned retry attempts that produced no assistant message.
+            settlePendingTtft()
+            // Reset current message usage and in-flight TTFT for new attempt.
             currentMessageUsage = EMPTY_USAGE
             currentMessageUsage = updateUsage(
               currentMessageUsage,
               message.event.message.usage,
             )
-            currentMessageTtftMs = message.ttftMs ?? 0
+            currentMessageTtftMs = undefined
+            currentMessageTtftCommitted = false
+            currentMessageProducedAssistant = false
+            setInFlightTtftDuration(null)
+          }
+          if (
+            typeof message.ttftMs === 'number' &&
+            Number.isFinite(message.ttftMs) &&
+            currentMessageTtftMs === undefined
+          ) {
+            currentMessageTtftMs = message.ttftMs
+            setInFlightTtftDuration(message.ttftMs)
           }
           if (message.event.type === 'message_delta') {
             currentMessageUsage = updateUsage(
@@ -1023,13 +1118,16 @@ export class QueryEngine {
               currentMessageUsage,
             )
             this.totalDecodeMs += message.decodeMs ?? 0
-            this.totalTtftMs += currentMessageTtftMs
             // Session-scoped twin of the turn totals above: survives across turns so the
-            // usage snapshot can report generation speed for the whole conversation.
-            addToTotalGenerationDuration(
-              message.decodeMs ?? 0,
-              currentMessageTtftMs,
-            )
+            // usage snapshot can report generation speed & TTFT for the whole conversation.
+            addToTotalDecodeDuration(message.decodeMs ?? 0)
+            if (currentMessageTtftMs !== undefined && !currentMessageTtftCommitted) {
+              this.totalTtftMs += currentMessageTtftMs
+              commitSessionTtft(currentMessageTtftMs)
+              currentMessageTtftCommitted = true
+            } else {
+              setInFlightTtftDuration(null)
+            }
           }
 
           if (includePartialMessages) {
@@ -1079,11 +1177,14 @@ export class QueryEngine {
               }
             }
             await completeCheckpoint()
+            settlePendingTtft()
             yield {
               type: 'result',
               subtype: 'error_max_turns',
               duration_ms: Date.now() - startTime,
               duration_api_ms: getTotalAPIDuration(),
+              ttft_ms: this.totalTtftMs,
+              decode_ms: this.totalDecodeMs,
               is_error: true,
               num_turns: message.attachment.turnCount,
               stop_reason: lastStopReason,
@@ -1182,6 +1283,8 @@ export class QueryEngine {
             }
           }
           if (message.subtype === 'api_error') {
+            // Stream retry backoff supersedes any uncommitted in-flight TTFT from the failed attempt.
+            discardPendingTtft()
             yield {
               type: 'system',
               subtype: 'api_retry' as const,
@@ -1196,6 +1299,8 @@ export class QueryEngine {
             }
           }
           if (message.subtype === 'streaming_fallback') {
+            // Non-streaming fallback replaces the broken stream; never commit the discarded stream's TTFT.
+            discardPendingTtft()
             yield {
               type: 'system',
               subtype: 'streaming_fallback' as const,
@@ -1230,11 +1335,14 @@ export class QueryEngine {
           }
         }
         await completeCheckpoint()
+        settlePendingTtft()
         yield {
           type: 'result',
           subtype: 'error_max_budget_usd',
           duration_ms: Date.now() - startTime,
           duration_api_ms: getTotalAPIDuration(),
+          ttft_ms: this.totalTtftMs,
+          decode_ms: this.totalDecodeMs,
           is_error: true,
           num_turns: turnCount,
           stop_reason: lastStopReason,
@@ -1274,11 +1382,14 @@ export class QueryEngine {
             }
           }
           await completeCheckpoint()
+          settlePendingTtft()
           yield {
             type: 'result',
             subtype: 'error_max_structured_output_retries',
             duration_ms: Date.now() - startTime,
             duration_api_ms: getTotalAPIDuration(),
+            ttft_ms: this.totalTtftMs,
+            decode_ms: this.totalDecodeMs,
             is_error: true,
             num_turns: turnCount,
             stop_reason: lastStopReason,
@@ -1299,6 +1410,9 @@ export class QueryEngine {
           return
         }
       }
+      }
+    } finally {
+      settlePendingTtft()
     }
 
     // Stop hooks yield progress/attachment messages AFTER the assistant
@@ -1342,6 +1456,8 @@ export class QueryEngine {
         subtype: 'error_during_execution',
         duration_ms: Date.now() - startTime,
         duration_api_ms: getTotalAPIDuration(),
+        ttft_ms: this.totalTtftMs,
+        decode_ms: this.totalDecodeMs,
         is_error: true,
         num_turns: turnCount,
         stop_reason: lastStopReason,
@@ -1397,6 +1513,8 @@ export class QueryEngine {
       is_error: isApiError,
       duration_ms: Date.now() - startTime,
       duration_api_ms: getTotalAPIDuration(),
+      ttft_ms: this.totalTtftMs,
+      decode_ms: this.totalDecodeMs,
       num_turns: turnCount,
       result: textResult,
       stop_reason: lastStopReason,
@@ -1487,7 +1605,9 @@ export async function* ask({
   prompt,
   promptUuid,
   isMeta,
+  isSynthetic,
   origin,
+  extraPrompts,
   cwd,
   tools,
   mcpClients,
@@ -1520,7 +1640,9 @@ export async function* ask({
   prompt: string | Array<ContentBlockParam>
   promptUuid?: string
   isMeta?: boolean
+  isSynthetic?: boolean
   origin?: MessageOrigin
+  extraPrompts?: ExtraPromptInput[]
   cwd: string
   tools: Tools
   verbose?: boolean
@@ -1592,7 +1714,9 @@ export async function* ask({
     yield* engine.submitMessage(prompt, {
       uuid: promptUuid,
       isMeta,
+      isSynthetic,
       origin,
+      extraPrompts,
     })
   } finally {
     setReadFileCache(engine.getReadFileState())

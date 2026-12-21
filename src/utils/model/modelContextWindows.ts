@@ -2,6 +2,9 @@ import { readProviderEnvForModel } from './providerEnvScope.js'
 
 export const MODEL_CONTEXT_WINDOWS_ENV_KEY = 'CLAUDE_CODE_MODEL_CONTEXT_WINDOWS'
 export const AUTO_COMPACT_WINDOW_ENV_KEY = 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'
+export const AUTO_COMPACT_PERCENT_ENV_KEY = 'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE'
+export const AUTO_COMPACT_PERCENT_MIN = 10
+export const AUTO_COMPACT_PERCENT_MAX = 100
 export const MODEL_CONTEXT_WINDOW_MIN = 16_000
 export const MODEL_CONTEXT_WINDOW_MAX = 10_000_000
 /**
@@ -15,16 +18,23 @@ export const MODEL_MAX_OUTPUT_TOKENS_MAX = MODEL_CONTEXT_WINDOW_MAX
 
 const DIRECT_MODEL_CONTEXT_WINDOWS: Record<string, number> = {
   'claude-fable-5-2': 1_000_000,
+  'claude-fable-5.2': 1_000_000,
   'claude-fable-5-1': 1_000_000,
+  'claude-fable-5.1': 1_000_000,
   'claude-fable-5': 1_000_000,
   'claude-opus-5-5': 1_000_000,
+  'claude-opus-5.5': 1_000_000,
   'claude-opus-5': 1_000_000,
   'claude-opus-4-8': 1_000_000,
+  'claude-opus-4.8': 1_000_000,
   'claude-opus-4-7': 1_000_000,
+  'claude-opus-4.7': 1_000_000,
   'claude-sonnet-5-5': 1_000_000,
+  'claude-sonnet-5.5': 1_000_000,
   'claude-sonnet-5': 1_000_000,
   'claude-sonnet-4-6': 200_000,
   'claude-haiku-5-5': 1_000_000,
+  'claude-haiku-5.5': 1_000_000,
   'claude-haiku-4-5': 200_000,
   'deepseek-v4-pro': 1_000_000,
   'deepseek-ai/deepseek-v4-pro': 1_000_000,

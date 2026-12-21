@@ -6,7 +6,7 @@ import { useProviderStore } from '@/stores/providerStore'
 import { useHahaOAuthStore } from '@/stores/hahaOAuthStore'
 import { useHahaOpenAIOAuthStore } from '@/stores/hahaOpenAIOAuthStore'
 import { useHahaGrokOAuthStore } from '@/stores/hahaGrokOAuthStore'
-import type { TeamPlanRecord } from '../../../src/shared/teamPlan'
+import { TEAM_PLAN_OWNER_LOST, type TeamPlanRecord } from '../../../src/shared/teamPlan'
 import type { SavedProvider } from '@/types/provider'
 
 export const TEAM_PLAN_GALLERY_SESSION = 'gallery-team-plan'
@@ -67,13 +67,24 @@ export function installTeamPlanGalleryFixture() {
   }
   teamPlansApi.act = async (expected, action, _requestId, feedback) => {
     if (expected.revision !== plan.revision) throw new ApiError(409, { message: 'Fixture revision conflict' })
-    plan = { ...plan, revision: plan.revision + 1, feedback, state: action === 'approve' ? 'running' : action === 'cancel' ? 'cancelled' : action === 'retry' ? 'review_pending' : 'draft' }
+    if (action === 'approve' || action === 'recover') {
+      plan = { ...plan, revision: plan.revision + 1, state: 'running', launch: { ...plan.launch, status: 'running', error: undefined } }
+    } else {
+      plan = { ...plan, revision: plan.revision + 1, feedback, state: action === 'cancel' || action === 'end' ? 'cancelled' : action === 'retry' ? 'review_pending' : 'draft' }
+    }
     return { plan: clone(plan) }
   }
   return {
     reset: () => { plan = createTeamPlanGalleryFixture(); useTeamPlanStore.setState({ bySession: {} }); void useTeamPlanStore.getState().refresh(TEAM_PLAN_GALLERY_SESSION) },
     conflict: () => { plan = { ...plan, revision: plan.revision + 1 }; void useTeamPlanStore.getState().refresh(TEAM_PLAN_GALLERY_SESSION) },
-    interrupt: () => { plan = { ...plan, revision: plan.revision + 1, state: 'interrupted' }; void useTeamPlanStore.getState().refresh(TEAM_PLAN_GALLERY_SESSION) },
+    interrupt: () => {
+      plan = {
+        ...plan, revision: plan.revision + 1, state: 'interrupted',
+        approvedSnapshot: { revision: plan.revision, members: plan.members, tasks: plan.tasks, leaderRuntime: plan.leaderRuntime, approvedAt: Date.now(), requestId: 'gallery-approval' },
+        launch: { status: 'failed', error: TEAM_PLAN_OWNER_LOST, memberIds: Object.fromEntries(plan.members.map(member => [member.id, `gallery-${member.id}`])) },
+      }
+      void useTeamPlanStore.getState().refresh(TEAM_PLAN_GALLERY_SESSION)
+    },
     dispose: () => {
       Object.assign(teamPlansApi, oldApi)
       useChatStore.setState({ stopGeneration: oldStop })

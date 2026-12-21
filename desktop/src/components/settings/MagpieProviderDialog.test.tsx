@@ -161,6 +161,39 @@ describe('editing Magpie', () => {
     render(<MagpieProviderDialog open onClose={vi.fn()} provider={provider} />)
     fireEvent.click(await screen.findByRole('radio', { name: 'When nearly full' }))
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
-    await waitFor(() => expect(update).toHaveBeenCalledWith('magpie-1', expect.objectContaining({ autoCompactWindow: null })))
+    await waitFor(() => expect(update).toHaveBeenCalledWith('magpie-1', expect.objectContaining({ autoCompactWindow: null, autoCompactPercent: null })))
+  })
+
+  it('saves a percentage-based auto-compact threshold and clears any fixed window (#2098)', async () => {
+    vi.spyOn(providersApi, 'magpie').mockResolvedValue(RUNNING)
+    const update = vi.spyOn(providersApi, 'update').mockImplementation(async (_id, input) => ({
+      provider: { ...savedMagpie, ...input } as SavedProvider,
+    }))
+    const provider = { ...savedMagpie, autoCompactWindow: 400_000 }
+
+    render(<MagpieProviderDialog open onClose={vi.fn()} provider={provider} />)
+    fireEvent.click(await screen.findByRole('radio', { name: 'By percentage' }))
+    const input = screen.getByLabelText('Compact at (% of context)')
+    // Out-of-range value disables saving and shows range validation error.
+    fireEvent.change(input, { target: { value: '5' } })
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+    expect(screen.getByText('Must be between 10 and 100.')).toBeInTheDocument()
+
+    fireEvent.change(input, { target: { value: '40' } })
+    expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(update).toHaveBeenCalledWith('magpie-1', expect.objectContaining({
+      autoCompactWindow: null,
+      autoCompactPercent: 40,
+    })))
+  })
+
+  it('reopens in percentage mode when autoCompactPercent is saved (#2098)', async () => {
+    vi.spyOn(providersApi, 'magpie').mockResolvedValue(RUNNING)
+    const provider = { ...savedMagpie, autoCompactPercent: 40 }
+
+    render(<MagpieProviderDialog open onClose={vi.fn()} provider={provider} />)
+    expect(await screen.findByRole('radio', { name: 'By percentage' })).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByLabelText('Compact at (% of context)')).toHaveValue('40')
   })
 })

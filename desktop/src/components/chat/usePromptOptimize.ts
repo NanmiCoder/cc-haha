@@ -13,8 +13,18 @@ export type PromptOptimizeRestoreSnapshot = {
   mentions: ComposerMention[]
 }
 
+export type DraftPromptOptimizeContext = {
+  workDir?: string
+  providerId?: string | null
+  modelId?: string
+}
+
 export type UsePromptOptimizeOptions = {
   sessionId: string | null
+  /** Identifies a stateless draft composer when `sessionId` is null. */
+  draftContextKey?: string | null
+  /** Supplies optional workspace/runtime metadata for stateless draft optimization. */
+  getDraftContext?: () => DraftPromptOptimizeContext
   disabled: boolean
   getDraft: () => { text: string; mentions: ComposerMention[] }
   applyDraft: (text: string, mentions: ComposerMention[], options?: { flash?: boolean }) => void
@@ -58,6 +68,8 @@ export function isOptimizablePrompt(text: string): boolean {
 
 export function usePromptOptimize({
   sessionId,
+  draftContextKey = null,
+  getDraftContext,
   disabled,
   getDraft,
   applyDraft,
@@ -67,15 +79,22 @@ export function usePromptOptimize({
   const [restoreSnapshot, setRestoreSnapshot] = useState<PromptOptimizeRestoreSnapshot | null>(null)
   const activeRef = useRef<{
     requestId: string
-    sessionId: string
+    mode: 'session' | 'draft'
+    sessionId: string | null
+    scopeKey: string
     controller: AbortController
     baselineText: string
     baselineMentions: ComposerMention[]
   } | null>(null)
   const applyingRef = useRef(false)
   const noticeIdRef = useRef(0)
+  const scopeKey = sessionId ? `session:${sessionId}` : draftContextKey !== null ? `draft:${draftContextKey}` : null
+  const scopeKeyRef = useRef(scopeKey)
+  scopeKeyRef.current = scopeKey
   const sessionIdRef = useRef(sessionId)
   sessionIdRef.current = sessionId
+  const getDraftContextRef = useRef(getDraftContext)
+  getDraftContextRef.current = getDraftContext
 
   const cancel = useCallback(() => {
     const active = activeRef.current
@@ -83,7 +102,11 @@ export function usePromptOptimize({
     activeRef.current = null
     active.controller.abort()
     setIsOptimizing(false)
-    void sessionsApi.cancelOptimizePrompt(active.sessionId, active.requestId).catch(() => {})
+    if (active.mode === 'session' && active.sessionId) {
+      void sessionsApi.cancelOptimizePrompt(active.sessionId, active.requestId).catch(() => {})
+    } else {
+      void sessionsApi.cancelOptimizeDraftPrompt(active.requestId).catch(() => {})
+    }
   }, [])
 
   const dismissRestore = useCallback(() => {
@@ -96,18 +119,21 @@ export function usePromptOptimize({
     setRestoreSnapshot(null)
   }, [cancel])
 
-  // Switching tabs/sessions or unmounting aborts any in-flight optimization so
-  // a late response can never overwrite another chat's composer draft.
+  // Switching tabs/sessions/drafts or unmounting aborts any in-flight optimization
+  // so a late response can never overwrite another chat's composer draft.
   useEffect(() => {
     setRestoreSnapshot(null)
     return () => {
       cancel()
     }
-  }, [sessionId, cancel])
+  }, [scopeKey, cancel])
 
   const optimize = useCallback(async () => {
     const targetSessionId = sessionIdRef.current
-    if (!targetSessionId || disabled || activeRef.current) return
+    const targetScopeKey = scopeKeyRef.current
+    const draftContextGetter = getDraftContextRef.current
+    const isDraftMode = !targetSessionId && Boolean(draftContextGetter) && targetScopeKey !== null
+    if ((!targetSessionId && !isDraftMode) || !targetScopeKey || disabled || activeRef.current) return
     const draft = getDraft()
     if (!isOptimizablePrompt(draft.text)) return
 
@@ -115,7 +141,9 @@ export function usePromptOptimize({
     const controller = new AbortController()
     const active = {
       requestId,
+      mode: (isDraftMode ? 'draft' : 'session') as 'session' | 'draft',
       sessionId: targetSessionId,
+      scopeKey: targetScopeKey,
       controller,
       baselineText: draft.text,
       baselineMentions: draft.mentions,
@@ -125,13 +153,27 @@ export function usePromptOptimize({
     setIsOptimizing(true)
 
     try {
-      const response = await sessionsApi.optimizePrompt(
-        targetSessionId,
-        { requestId, prompt: draft.text },
-        controller.signal,
-      )
+      const response = isDraftMode
+        ? await (() => {
+            const ctx = draftContextGetter?.() ?? {}
+            return sessionsApi.optimizeDraftPrompt(
+              {
+                requestId,
+                prompt: draft.text,
+                ...(ctx.workDir ? { workDir: ctx.workDir } : {}),
+                ...(ctx.providerId !== undefined ? { providerId: ctx.providerId } : {}),
+                ...(ctx.modelId ? { modelId: ctx.modelId } : {}),
+              },
+              controller.signal,
+            )
+          })()
+        : await sessionsApi.optimizePrompt(
+            targetSessionId!,
+            { requestId, prompt: draft.text },
+            controller.signal,
+          )
       if (activeRef.current !== active || controller.signal.aborted) return
-      if (sessionIdRef.current !== targetSessionId) return
+      if (scopeKeyRef.current !== targetScopeKey) return
       // Guard against any edit that slipped in without going through onChange.
       if (getDraft().text !== active.baselineText) return
 

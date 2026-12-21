@@ -723,6 +723,14 @@ export class ChromeConnectionManager {
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-background-networking',
+      '--window-size=1280,800',
+      // Keep the compositor ticking when Managed Chrome runs on a headless
+      // Mac mini, a locked/asleep display, or behind other windows so CDP
+      // Page.startScreencast never stalls at 0 FPS.
+      '--disable-background-timer-throttling',
+      '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding',
+      '--disable-features=CalculateNativeWinOcclusion',
       ...(useHeadless ? ['--headless=new'] : []),
       ...(isContainerized ? ['--disable-dev-shm-usage'] : []),
       ...(needsNoSandbox ? ['--no-sandbox'] : []),

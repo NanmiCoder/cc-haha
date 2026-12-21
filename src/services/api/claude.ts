@@ -1,4 +1,5 @@
 ﻿import { getConfiguredProviderOutputBudget, getOutputBudgetHeaders, markOutputBudgetSource } from './outputBudget.js'
+import { resolveOutboundSessionId } from './requestSessionIdentity.js'
 import { OpenAICodexTurnState } from '../openaiAuth/turnState.js';
 import { getOutputBudgetSource, isLocalProtocolProxy } from './outputBudget.js'
 import type {
@@ -251,7 +252,7 @@ import {
   StreamWatchdogTimeoutError,
   createStreamWatchdogState,
 } from "./streamWatchdog.js";
-import { StreamDecodeSpan } from "./streamDecodeSpan.js";
+import { StreamDecodeSpan, isFirstTokenStreamEvent } from "./streamDecodeSpan.js";
 import { jsonStringify } from "../../utils/slowOperations.js";
 import {
   isBetaTracingEnabled,
@@ -607,7 +608,10 @@ export function configureTaskBudgetParams(
   }
 }
 
-export function getAPIMetadata() {
+export function getAPIMetadata(options?: {
+  querySource?: string;
+  agentId?: string;
+}) {
   // https://docs.google.com/document/d/1dURO9ycXXQCBS0V4Vhl4poDBRgkelFc5t2BNPoEgH5Q/edit?tab=t.0#heading=h.5g7nec5b09w5
   let extra: JsonObject = {};
   const extraStr = process.env.CLAUDE_CODE_EXTRA_METADATA;
@@ -629,7 +633,11 @@ export function getAPIMetadata() {
       device_id: getOrCreateUserID(),
       // Only include OAuth account UUID when actively using OAuth authentication
       account_uuid: getOauthAccountUuid(),
-      session_id: getSessionId(),
+      session_id: resolveOutboundSessionId({
+        rootSessionId: getSessionId(),
+        querySource: options?.querySource,
+        agentId: options?.agentId,
+      }),
     }),
   };
 }
@@ -665,7 +673,7 @@ export async function verifyApiKey(
             messages,
             temperature: 1,
             ...(betas.length > 0 && { betas }),
-            metadata: getAPIMetadata(),
+            metadata: getAPIMetadata({ querySource: "verify_api_key" }),
             ...getExtraBodyParams(),
           });
           return true;
@@ -1715,6 +1723,7 @@ async function* queryModel(
 
   const startIncludingRetries = Date.now();
   let start = Date.now();
+  let requestSentPerfAt = performance.now();
   let attemptNumber = 0;
   const attemptStartTimes: number[] = [];
   let stream: Stream<BetaRawMessageStreamEvent> | undefined = undefined;
@@ -2000,7 +2009,10 @@ async function* queryModel(
       tools: allTools,
       tool_choice: options.toolChoice,
       ...(betasParams.length > 0 && { betas: betasParams }),
-      metadata: getAPIMetadata(),
+      metadata: getAPIMetadata({
+        querySource: options.querySource,
+        agentId: options.agentId,
+      }),
       max_tokens: maxOutputTokens,
       thinking,
       ...(temperature !== undefined && { temperature }),
@@ -2052,7 +2064,7 @@ async function* queryModel(
     // Keep local tools buffered until we know the response was not truncated.
     deferToolUseCommit: true,
   });
-  let ttftMs = 0;
+  let ttftMs: number | undefined = undefined;
   // Decode span for this request: first generated delta -> message_stop. Deliberately excludes
   // the prefill/TTFT phase, so output_tokens / decodeMs is real generation speed rather than a
   // number diluted by prompt processing. Tool execution happens between API requests, so it
@@ -2189,6 +2201,7 @@ async function* queryModel(
         // awaits until response headers arrive, so this MUST be before the await
         // or the "Network TTFB" phase measurement is wrong.
         queryCheckpoint("query_api_request_sent");
+        requestSentPerfAt = performance.now();
         if (!options.agentId) {
           headlessProfilerCheckpoint("api_request_sent");
         }
@@ -2261,7 +2274,7 @@ async function* queryModel(
 
     // reset state
     newMessages.length = 0;
-    ttftMs = 0;
+    ttftMs = undefined;
     decodeSpan.reset();
     partialMessage = undefined;
     contentBlocks.length = 0;
@@ -2488,8 +2501,14 @@ async function* queryModel(
         const receivedFirstContentDelta = streamWatchdogState.recordEvent(part);
         resetStreamIdleTimer();
         const now = Date.now();
+        // Measure TTFT on the first real model-generated token (text, thinking, tool call, or
+        // redacted reasoning), never on protocol envelopes such as message_start / response.created.
+        const isFirstToken = ttftMs === undefined && isFirstTokenStreamEvent(part);
+        if (isFirstToken) {
+          ttftMs = Math.round(Math.max(0, performance.now() - requestSentPerfAt));
+        }
 
-        decodeSpan.record(receivedFirstContentDelta, now);
+        decodeSpan.record(receivedFirstContentDelta || isFirstToken, now);
 
         // Detect and log streaming stalls (only after first event to avoid counting TTFB)
         if (lastEventTime !== null) {
@@ -2546,7 +2565,6 @@ async function* queryModel(
                   role: normalizeAssistantRole(part.message.role),
                 }
               : part.message;
-            ttftMs = Date.now() - start;
             usage = updateUsage(usage, part.message?.usage);
             // Capture research from message_start if available (internal only).
             // Always overwrite with the latest value.
@@ -2906,7 +2924,7 @@ async function* queryModel(
         yield {
           type: "stream_event",
           event: part,
-          ...(part.type === "message_start" ? { ttftMs } : undefined),
+          ...(isFirstToken && ttftMs !== undefined ? { ttftMs } : undefined),
           // message_stop is the last event of the stream, so `now` closes the decode span.
           // Absent when the span never opened (see StreamDecodeSpan).
           ...(part.type === "message_stop"
@@ -3287,6 +3305,9 @@ async function* queryModel(
         { level: "error" },
       );
       didFallBackToNonStreaming = true;
+      // The streaming attempt failed and is being replaced by a non-streaming request, which
+      // cannot measure TTFT; discard the failed stream's first-token timestamp.
+      ttftMs = undefined;
       if (options.onStreamingFallback) {
         options.onStreamingFallback();
       }
@@ -3400,6 +3421,9 @@ async function* queryModel(
         { level: "warn" },
       );
       didFallBackToNonStreaming = true;
+      // The streaming attempt failed and is being replaced by a non-streaming request, which
+      // cannot measure TTFT; discard the failed stream's first-token timestamp.
+      ttftMs = undefined;
       if (options.onStreamingFallback) {
         options.onStreamingFallback();
       }
@@ -3642,7 +3666,7 @@ async function* queryModel(
       messageTokens: logMessageTokens,
       requestId: streamRequestId ?? null,
       stopReason,
-      ttftMs,
+      ttftMs: ttftMs ?? null,
       didFallBackToNonStreaming,
       querySource: options.querySource,
       headers: responseHeaders,

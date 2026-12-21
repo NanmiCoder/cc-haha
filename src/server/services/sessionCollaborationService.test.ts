@@ -1,5 +1,5 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import { mkdir, mkdtemp, open, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionCollaborationService, projectCollaborationHistory, type SessionCollaborationDependencies, type CollaborationMessage } from './sessionCollaborationService.js'
@@ -28,25 +28,35 @@ beforeEach(async () => {
 })
 afterEach(async () => { await rm(directory, { recursive: true, force: true }) })
 
+async function seedCollaborationGroup(rootSessionId: string, peerIds: string[]): Promise<void> {
+  const members: Record<string, unknown> = {
+    [rootSessionId]: { sessionId: rootSessionId, rootSessionId, parentSessionId: null, state: 'idle', stopped: false },
+  }
+  for (const peerId of peerIds) {
+    members[peerId] = { sessionId: peerId, rootSessionId, parentSessionId: rootSessionId, state: 'idle', stopped: false }
+  }
+  await writeFile(deps.statePath, JSON.stringify({ version: 1, revision: 0, members, messages: [] }))
+  service = new SessionCollaborationService(deps)
+}
+
 describe('session collaboration', () => {
-  test('lists observed collaboration states without changing the metadata page', async () => {
+  test('lists observed collaboration states for authorized sessions without changing the metadata page', async () => {
     const sessions = [
       { id: 'finished', title: 'Finished' },
       { id: 'paused', title: 'Paused' },
       { id: 'untracked', title: 'Untracked' },
+      { id: 'outsider', title: 'Outsider' },
     ]
-    const page = { sessions, total: 12, truncated: true, totalIsLowerBound: true }
-    deps.sessions.list = async ({ query, limit, offset }) => {
-      expect({ query, limit, offset }).toEqual({ query: 'query', limit: 3, offset: 2 })
-      return page
-    }
+    await seedCollaborationGroup('caller', ['finished', 'paused'])
+    deps.sessions.referencedSessionIds = () => ['untracked']
+    deps.sessions.list = async () => ({ sessions, total: 12 })
     await service.onSessionState('finished', 'completed')
     await service.onStopped('paused')
     await service.onSessionState('off-page', 'running')
     service.status = async () => { throw new Error('Listing must not clone collaboration history') }
 
-    expect(await service.list({ query: 'query', limit: 3, offset: 2 })).toEqual({
-      ...page,
+    expect(await service.list({ callerSessionId: 'caller', query: 'query', limit: 3, offset: 0 })).toEqual({
+      total: 3,
       sessions: [
         { id: 'finished', title: 'Finished', state: 'completed' },
         { id: 'paused', title: 'Paused', state: 'stopped' },
@@ -57,6 +67,7 @@ describe('session collaboration', () => {
   })
 
   test('send distinguishes a paused target from a consumed handoff on the same message id', async () => {
+    await seedCollaborationGroup('root', ['target'])
     await service.onStopped('target')
     const queued = await service.send('root', 'target', 'handoff', 'stable-id')
     expect(queued).toMatchObject({ id: 'stable-id', status: 'queued', targetState: 'stopped' })
@@ -126,6 +137,7 @@ describe('session collaboration', () => {
   })
 
   test('injects into existing busy sessions and deduplicates retry ids', async () => {
+    await seedCollaborationGroup('root', ['existing'])
     deps.runtime.getState = () => 'running'
     await service.send('root', 'existing', 'hello', 'stable-id')
     await service.send('root', 'existing', 'hello', 'stable-id')
@@ -248,8 +260,9 @@ describe('session collaboration', () => {
   })
 
   test('wait wakes on incoming messages and user input interrupts the caller wait', async () => {
+    await seedCollaborationGroup('root', ['other'])
     const initial = await service.status()
-    const waiting = service.wait(initial.revision, undefined, 1000)
+    const waiting = service.wait(initial.revision, undefined, 1000, undefined, 'root')
     await service.send('root', 'other', 'news')
     expect((await waiting).revision).toBeGreaterThan(initial.revision)
     const revision = (await service.status()).revision
@@ -281,9 +294,9 @@ describe('session collaboration', () => {
       { type: 'user', content: 'second' }, { type: 'assistant', content: 'answer2' },
       { type: 'user', content: 'third' }, { type: 'assistant', content: 'answer3' },
     ], page: { historyComplete: true, sourceVersion: 'v1', nextCursor: null } })
-    const third = await service.read('root') as any
-    const second = await service.read('root', { cursor: third.page.nextCursor }) as any
-    const first = await service.read('root', { cursor: second.page.nextCursor }) as any
+    const third = await service.read('root', { callerSessionId: 'root' }) as any
+    const second = await service.read('root', { callerSessionId: 'root', cursor: third.page.nextCursor }) as any
+    const first = await service.read('root', { callerSessionId: 'root', cursor: second.page.nextCursor }) as any
     expect([third.messages[0].content, second.messages[0].content, first.messages[0].content]).toEqual(['third', 'second', 'first'])
     expect(first.page.nextCursor).toBeNull()
   })
@@ -296,7 +309,7 @@ describe('session collaboration', () => {
     let cursor: string | undefined
     const messages: any[] = []
     do {
-      const result = await service.read('root', { cursor }) as any
+      const result = await service.read('root', { callerSessionId: 'root', cursor }) as any
       messages.unshift(...result.messages)
       cursor = result.page.nextCursor ?? undefined
     } while (cursor)
@@ -317,7 +330,7 @@ describe('session collaboration', () => {
     let cursor: string | undefined
     let pages = 0
     do {
-      const result = await service.read('root', { cursor }) as any
+      const result = await service.read('root', { callerSessionId: 'root', cursor }) as any
       pages += 1
       cursor = result.page.nextCursor ?? undefined
     } while (cursor)
@@ -347,6 +360,7 @@ describe('session collaboration', () => {
   })
 
   test('two waiting peers return promptly when either receives a message', async () => {
+    await seedCollaborationGroup('root', ['a', 'b'])
     await service.onUserInput('a')
     await service.onUserInput('b')
     const revision = (await service.status()).revision
@@ -472,18 +486,20 @@ describe('session collaboration', () => {
   })
 
   test('a short wait is raised to the minimum and says so, while a newer revision still returns immediately', async () => {
+    await seedCollaborationGroup('root', ['peer'])
     const startedAt = Date.now()
-    const raised = await service.wait(0, undefined, 0)
+    const raised = await service.wait(0, undefined, 0, undefined, 'root')
     expect(Date.now() - startedAt).toBeGreaterThanOrEqual(10_000)
     expect(raised).toMatchObject({ requestedTimeoutMs: 0, timeoutMs: 10_000, messages: [] })
     expect(raised.guidance).toContain('clamped to 10000ms')
     await service.send('root', 'peer', 'arrived', 'arrived')
-    const fresh = await service.wait(raised.revision, ['peer'], 0)
+    const fresh = await service.wait(raised.revision, ['peer'], 0, undefined, 'root')
     expect(fresh.messages.map(message => message.id)).toEqual(['arrived'])
     expect(fresh).toMatchObject({ requestedTimeoutMs: 0, timeoutMs: 10_000 })
   }, 20_000)
 
   test("a team lead waiting on its own members returns at once with guidance instead of blocking", async () => {
+    await seedCollaborationGroup('root', ['peer'])
     deps.sessions.teamMemberIdentities = sessionId => sessionId === 'root' ? ['reviewer', 'reviewer@team', 'worker-session'] : []
     const startedAt = Date.now()
     const result = await service.wait(0, ['reviewer', 'worker-session'], 300_000, undefined, 'root')
@@ -495,33 +511,39 @@ describe('session collaboration', () => {
     expect((await stillWaits).guidance ?? '').not.toContain('Agent Team members')
     // Another session's member names are not this caller's team.
     deps.sessions.teamMemberIdentities = () => []
+    deps.sessions.create = async () => ({ sessionId: 'reviewer' })
+    await service.create('root', { prompt: 'review work' })
     const otherCaller = service.wait((await service.status()).revision, ['reviewer'], 1000, undefined, 'root')
     await service.send('root', 'reviewer', 'later', 'later')
     expect((await otherCaller).guidance ?? '').not.toContain('Agent Team members')
   })
 
   test('wait cursor omits unchanged messages but returns a changed delivery receipt', async () => {
+    await seedCollaborationGroup('root', ['peer'])
     await service.send('root', 'peer', 'message', 'stable')
-    const first = await service.wait(0, ['peer'], 0)
+    const first = await service.wait(0, ['peer'], 0, undefined, 'root')
     expect(first.messages.map(message => message.id)).toEqual(['stable'])
     expect((await service.status(['peer'])).revision).toBe(first.revision)
     await service.onMessageConsumed('stable', 'peer')
-    const consumed = await service.wait(first.revision, ['peer'], 0)
+    const consumed = await service.wait(first.revision, ['peer'], 0, undefined, 'root')
     expect(consumed.messages).toHaveLength(1)
     expect(consumed.messages[0]?.status).toBe('consumed')
     expect((await service.status(['peer'])).messages).toHaveLength(1)
   })
 
   test('legacy message revisions migrate once and bounded wait does not change complete UI status', async () => {
-    await writeFile(deps.statePath, JSON.stringify({ version: 1, revision: 5, members: {}, messages: [
+    await writeFile(deps.statePath, JSON.stringify({ version: 1, revision: 5, members: {
+      a: { sessionId: 'a', rootSessionId: 'a', parentSessionId: null, state: 'idle', stopped: false },
+      b: { sessionId: 'b', rootSessionId: 'a', parentSessionId: 'a', state: 'idle', stopped: false },
+    }, messages: [
       { id: 'legacy', sourceSessionId: 'a', targetSessionId: 'b', content: 'legacy text', kind: 'message', status: 'consumed', createdAt: 'old' },
     ] }))
     service = new SessionCollaborationService(deps)
-    const migrated = await service.wait(0, undefined, 0)
+    const migrated = await service.wait(0, undefined, 0, undefined, 'a')
     expect(migrated.messages[0]?.revision).toBe(5)
     await service.onStopped('b')
     for (let index = 0; index < 60; index++) await service.send('a', 'b', 'x'.repeat(3000), `message-${index}`)
-    const bounded = await service.wait(5, undefined, 0)
+    const bounded = await service.wait(5, undefined, 0, undefined, 'a')
     expect(bounded.truncated).toBe(true)
     expect(bounded.omittedMessages).toBeGreaterThan(0)
     expect(JSON.stringify(bounded).length).toBeLessThan(50_000)
@@ -559,6 +581,7 @@ describe('reviewed admission and cancellation invariants', () => {
   })
 
   test('explicit retry and new user input recover delivery errors without reviving cancelled messages', async () => {
+    await seedCollaborationGroup('root', ['peer'])
     let attempts = 0
     deps.runtime.getState = () => 'running'
     deps.runtime.enqueue = async () => { attempts++; if (attempts === 1 || attempts === 3) throw new Error('temporary disconnect') }
@@ -569,6 +592,7 @@ describe('reviewed admission and cancellation invariants', () => {
     await service.onUserInput('peer')
     expect(attempts).toBe(4)
     await service.stopGroup('peer')
+    await service.onUserInput('root')
     await service.send('root', 'peer', 'next', 'input-retry')
     await service.onUserInput('peer')
     expect(attempts).toBe(4)
@@ -656,6 +680,7 @@ test('a reserved manual turn does not accept inbox messages until its CLI input 
 
 
 test('sending while the host temporarily blocks admission does not persist a permission block', async () => {
+  await seedCollaborationGroup('root', ['peer'])
   deps.runtime.getState = () => 'blocked'
   await service.send('root', 'peer', 'wait for admission', 'pending-admission')
   expect((await service.status()).members.find(member => member.sessionId === 'peer')?.state).toBe('idle')
@@ -665,7 +690,44 @@ test('sending while the host temporarily blocks admission does not persist a per
 })
 
 
+test('if quarantine fails, the blank file is not overwritten and manual removal needs no restart', async () => {
+  const blank = Buffer.alloc(612)
+  await writeFile(deps.statePath, blank)
+  const fs = await import('node:fs/promises')
+  const rename = spyOn(fs, 'rename').mockRejectedValueOnce(Object.assign(new Error('File is in use'), { code: 'EPERM' }))
+  try {
+    await expect(service.recover()).rejects.toMatchObject({ code: 'EPERM' })
+    await expect(service.onStopped('peer')).rejects.toThrow()
+    expect(service.stateResetBackup).toBeUndefined()
+    expect(await readFile(deps.statePath)).toEqual(blank)
+    expect(await readdir(directory)).toEqual(['state.json'])
+  } finally { rename.mockRestore() }
+  await fs.rename(deps.statePath, join(directory, 'manual-backup'))
+  await service.recover()
+  expect((await service.status()).members).toEqual([])
+  expect(service.stateResetBackup).toBeUndefined()
+  expect(await readdir(directory)).toEqual(['manual-backup'])
+})
+
+test('a failed disk flush does not publish the next collaboration revision', async () => {
+  await service.resume('peer')
+  const before = await readFile(deps.statePath, 'utf8')
+  const handle = await open(deps.statePath, 'r')
+  const prototype = Object.getPrototypeOf(handle) as typeof handle
+  await handle.close()
+  const sync = spyOn(prototype, 'sync').mockRejectedValueOnce(new Error('Disk flush failed'))
+  try {
+    await expect(service.onStopped('peer')).rejects.toThrow('Disk flush failed')
+  } finally { sync.mockRestore() }
+  expect(await readFile(deps.statePath, 'utf8')).toBe(before)
+  expect(await readdir(directory)).toEqual(['state.json'])
+  expect((await service.status()).members[0]?.stopped).toBe(false)
+  await service.onStopped('peer')
+  expect(JSON.parse(await readFile(deps.statePath, 'utf8')).members.peer.stopped).toBe(true)
+})
+
 test('a failed reservation persistence write cannot leave an invisible admission lock', async () => {
+  await seedCollaborationGroup('root', ['peer'])
   await service.resume('peer')
   const persisted = await readFile(deps.statePath, 'utf8')
   await rm(deps.statePath)

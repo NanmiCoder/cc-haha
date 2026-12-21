@@ -13,6 +13,7 @@ import { runWithCwdOverride } from '../../utils/cwd.js'
 import { normalizePathForConfigKey } from '../../utils/path.js'
 import * as mcpHostPreflight from '../services/mcpHostPreflight.js'
 import { handleMcpApi } from '../api/mcp.js'
+import { AntigravityError } from '../services/antigravityAcp.js'
 import { conversationService } from '../services/conversationService.js'
 import { sessionService } from '../services/sessionService.js'
 
@@ -1032,6 +1033,47 @@ describe('MCP API', () => {
       expect(requestControl.mock.calls.map(call => call[0])).toEqual(['standard-1'])
     } finally {
       launchInfoSpy.mockRestore()
+    }
+  })
+
+  it('skips Antigravity sessions as unsupported_runtime without failing sibling Claude session sync', async () => {
+    const create = makeRequest('POST', '/api/mcp', {
+      cwd: projectRoot, name: 'ag-sync', scope: 'local',
+      config: { type: 'stdio', command: 'mock', args: [], env: {} },
+    })
+    await handleMcpApi(create.req, create.url, create.segments)
+    conversationService.getActiveSessions = () => ['ag-1', 'claude-1']
+    conversationService.hasSession = () => true
+    conversationService.getSessionWorkDir = () => projectRoot
+    const requestControl = mock(async () => ({}))
+    conversationService.requestControl = requestControl as typeof conversationService.requestControl
+    const agSpy = spyOn(conversationService, 'isAntigravitySession').mockImplementation((id: string) => id === 'ag-1')
+    try {
+      const agToggle = makeRequest('POST', '/api/mcp/ag-sync/toggle', { cwd: projectRoot, sessionId: 'ag-1' })
+      const agBody = await (await handleMcpApi(agToggle.req, agToggle.url, agToggle.segments)).json()
+      expect(agBody.sessionSync).toEqual({ applied: false, reason: 'unsupported_runtime' })
+      expect(agBody.server.enabled).toBe(false)
+      expect(requestControl.mock.calls.map(call => call[0])).toEqual(['claude-1'])
+
+      requestControl.mockClear()
+      const claudeToggle = makeRequest('POST', '/api/mcp/ag-sync/toggle', { cwd: projectRoot, sessionId: 'claude-1' })
+      const claudeBody = await (await handleMcpApi(claudeToggle.req, claudeToggle.url, claudeToggle.segments)).json()
+      expect(claudeBody.sessionSync).toEqual({ applied: true })
+      expect(requestControl.mock.calls.map(call => call[0])).toEqual(['claude-1'])
+
+      // Defensive catch path: ANTIGRAVITY_UNSUPPORTED thrown by requestControl is treated as unsupported_runtime
+      agSpy.mockReturnValue(false)
+      conversationService.requestControl = (async (id: string) => {
+        if (id === 'ag-1') {
+          throw new AntigravityError('ANTIGRAVITY_UNSUPPORTED', 'Unavailable in Antigravity')
+        }
+        return {}
+      }) as typeof conversationService.requestControl
+      const fallbackToggle = makeRequest('POST', '/api/mcp/ag-sync/toggle', { cwd: projectRoot, sessionId: 'claude-1' })
+      const fallbackBody = await (await handleMcpApi(fallbackToggle.req, fallbackToggle.url, fallbackToggle.segments)).json()
+      expect(fallbackBody.sessionSync).toEqual({ applied: true })
+    } finally {
+      agSpy.mockRestore()
     }
   })
 

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
-import type { ChangeEvent, ClipboardEvent, KeyboardEvent } from 'react'
+import { useCallback, useEffect, useId, useImperativeHandle, useMemo, useRef, useState } from 'react'
+import type { ChangeEvent, ClipboardEvent, KeyboardEvent, RefObject, TextareaHTMLAttributes } from 'react'
 import {
   listPendingPermissions,
   useChatStore,
@@ -20,6 +20,7 @@ import {
   filesToComposerAttachments,
   getDataTransferFiles,
   isSupportedImageFile,
+  rememberDesktopImagePreview,
   selectNativeImageAttachments,
   type ComposerAttachment,
 } from '../../lib/composerAttachments'
@@ -28,12 +29,62 @@ import { formatBytes } from '../../lib/formatBytes'
 import { checkUserMessageBudget } from '../../lib/userMessageBudget'
 import type { AttachmentRef, ClientMessage } from '../../types/chat'
 import { AttachmentGallery, type AttachmentPreview } from './AttachmentGallery'
+import { useComposerDictation, type DictationEditor } from '@/features/voiceInput/useComposerDictation'
+import { VoiceInputButton } from '@/features/voiceInput/VoiceInputButton'
+import { VoiceRecordingBar } from '@/features/voiceInput/VoiceRecordingBar'
 import { PendingDecisionMarker } from './PendingDecisionMarker'
 import { useComposerFileDrop } from './useComposerFileDrop'
 import {
   ASK_USER_QUESTION_CLARIFY_WITH_QUESTIONS_PREFIX,
   ASK_USER_QUESTION_EXPIRED_ANSWER_PREFIX,
 } from '../../../../src/constants/messages'
+
+function QuestionReply({
+  textareaRef, contextKey, value, onEdit, onCompositionStart, onCompositionEnd, ...props
+}: TextareaHTMLAttributes<HTMLTextAreaElement> & {
+  textareaRef: RefObject<HTMLTextAreaElement>
+  contextKey: string | null
+  value: string
+  onEdit: (value: string) => void
+}) {
+  const editor = useRef<DictationEditor>(null)
+  useImperativeHandle(editor, () => ({
+    focus: () => textareaRef.current?.focus(),
+    hasFocus: () => document.activeElement === textareaRef.current,
+    getSelectionOffsets: () => ({
+      start: textareaRef.current!.selectionStart,
+      end: textareaRef.current!.selectionEnd,
+    }),
+    insertTextAtOffsets: (start, end, text) => {
+      const field = textareaRef.current!
+      field.setRangeText(text, start, end, 'end')
+      onEdit(field.value)
+    },
+  }), [textareaRef, onEdit])
+  const dictation = useComposerDictation({
+    composerRef: editor, draft: value, blocked: !contextKey, contextKey,
+  })
+
+  return (
+    <>
+      <textarea
+        {...props}
+        ref={textareaRef}
+        value={value}
+        onChange={event => onEdit(event.target.value)}
+        onCompositionStart={event => { onCompositionStart?.(event); dictation.compositionHandlers.onCompositionStart() }}
+        onCompositionEnd={event => { onCompositionEnd?.(event); dictation.compositionHandlers.onCompositionEnd() }}
+      />
+      {contextKey && (
+        <div className="relative flex items-center justify-end px-2">
+          {dictation.phase === 'idle'
+            ? <VoiceInputButton dictation={dictation} />
+            : <VoiceRecordingBar dictation={dictation} showSend={false} />}
+        </div>
+      )}
+    </>
+  )
+}
 
 type QuestionOption = {
   label: string
@@ -175,6 +226,9 @@ function isSupportedImageAttachment(attachment: ComposerAttachment): boolean {
 }
 
 function toAttachmentRef(attachment: ComposerAttachment): AttachmentRef {
+  if (attachment.path && attachment.previewUrl && !attachment.data) {
+    rememberDesktopImagePreview(attachment.path, attachment.previewUrl)
+  }
   return {
     type: 'image',
     name: attachment.name,
@@ -264,8 +318,8 @@ export function AskUserQuestion({
   const [selections, setSelections] = useState<QuestionSelections>(storedDraft?.selections ?? {})
   const [draftFreeTexts, setFreeTexts] = useState<QuestionFreeTexts>(storedDraft?.freeTexts ?? EMPTY_FREE_TEXTS)
   const [draftImages, setImagesByQuestion] = useState<QuestionImages>(storedDraft?.images ?? EMPTY_QUESTION_IMAGES)
-  const [hasSubmitted, setHasSubmitted] = useState(allowFreeText && storedDraft?.submitted === true)
-  const [handedOff, setHasRequestedChat] = useState(storedDraft?.handedOff === true)
+  const [hasSubmitted, setHasSubmitted] = useState(!pendingRequest && storedDraft?.submitted === true)
+  const [handedOff, setHasRequestedChat] = useState(!pendingRequest && storedDraft?.handedOff === true)
   // The question had no live request left, so the answers went out as a message.
   const [sentAsMessage, setHasSentAsMessage] = useState(storedDraft?.sentAsMessage === true)
   // Fixed-choice questions cannot restore free-text, image, or chat-handoff drafts.
@@ -316,18 +370,6 @@ export function AskUserQuestion({
     cardRef.current?.focus({ preventScroll: true })
   }, [clampedActiveTab])
 
-  // If the server rejects attachment materialization and restores the pending
-  // permission, reopen the card with the user's draft intact so they can retry.
-  useEffect(() => {
-    const prevId = prevPendingRequestIdRef.current
-    const currentId = pendingRequest?.requestId ?? null
-    prevPendingRequestIdRef.current = currentId
-    if (!prevId && currentId && (hasSubmitted || hasRequestedChat)) {
-      setHasSubmitted(false)
-      setHasRequestedChat(false)
-    }
-  }, [hasRequestedChat, hasSubmitted, pendingRequest?.requestId])
-
   // A choice can be made before the SDK permission request reaches the UI.
   // Protect that draft as soon as the matching request arrives.
   useEffect(() => {
@@ -372,6 +414,19 @@ export function AskUserQuestion({
   const hasTerminalResult = hasStructuredAnswers || resultHandedOff || resultText.length > 0
   const isHandedOff = hasRequestedChat || resultHandedOff
   const submitted = hasTerminalResult || hasSubmitted || isHandedOff || hasSentAsMessage
+
+  // If the server rejects attachment materialization or a genuine post-reconnect
+  // replay restores the pending permission, reopen the card with the user's
+  // draft intact so they can retry.
+  useEffect(() => {
+    const prevId = prevPendingRequestIdRef.current
+    const currentId = pendingRequest?.requestId ?? null
+    prevPendingRequestIdRef.current = currentId
+    if (!hasTerminalResult && !prevId && currentId && (hasSubmitted || hasRequestedChat)) {
+      setHasSubmitted(false)
+      setHasRequestedChat(false)
+    }
+  }, [hasRequestedChat, hasSubmitted, hasTerminalResult, pendingRequest?.requestId])
 
   // Mid-turn states. Here "no request yet" means "not yet", not "never": the card
   // renders as soon as the tool_use block is complete (`tool_use_complete` clears
@@ -504,14 +559,10 @@ export function AskUserQuestion({
       return
     }
     if (hasSubmitted) {
-      if (hasImages) {
-        // Keep the draft while async server-side image processing is in flight
-        // so unmounting before `tool_result` neither resurrects an empty form
-        // nor drops the user's images if materialization fails and retries.
-        store.setAskUserQuestionDraft(targetSessionId, toolUseId, { ...draft, submitted: true })
-      } else {
-        store.clearAskUserQuestionDraft(targetSessionId, toolUseId)
-      }
+      // Keep the draft until `tool_result` arrives so unmounting in flight
+      // (tab switch, virtualized scroll, history key reconciliation) neither
+      // resurrects an open form nor drops the user's answer on retry.
+      store.setAskUserQuestionDraft(targetSessionId, toolUseId, { ...draft, submitted: true })
       return
     }
     store.setAskUserQuestionDraft(targetSessionId, toolUseId, draft)
@@ -1188,11 +1239,14 @@ export function AskUserQuestion({
                     />
                   </div>
                 )}
-                <textarea
-                  ref={textareaRef}
+                <QuestionReply
+                  textareaRef={textareaRef}
+                  contextKey={pendingRequest && targetSessionId === activeTabId && isDesktopRuntime()
+                    ? JSON.stringify([targetSessionId, pendingRequest.requestId, safeActiveTab])
+                    : null}
                   id={textareaId}
                   value={freeTexts[safeActiveTab] ?? ''}
-                  onChange={(e) => handleFreeTextChange(safeActiveTab, e.target.value)}
+                  onEdit={value => handleFreeTextChange(safeActiveTab, value)}
                   onPaste={(e) => handlePaste(safeActiveTab, e)}
                   onCompositionStart={() => { composingRef.current = true }}
                   onCompositionEnd={() => { composingRef.current = false }}

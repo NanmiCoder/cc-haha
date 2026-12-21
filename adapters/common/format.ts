@@ -120,8 +120,13 @@ export function splitMessageByBytes(text: string, maxBytes: number): string[] {
     if (splitAt <= 0) splitAt = end
 
     // Never split inside a surrogate pair — that produces invalid UTF-8.
+    // When the byte budget cannot hold the whole pair, emit it as a single
+    // chunk even if that slightly exceeds the cap (same rule as splitMessage).
     if (splitAt < remaining.length && isLowSurrogate(remaining.charCodeAt(splitAt))) {
-      splitAt -= 1
+      const preceding = remaining.charCodeAt(splitAt - 1)
+      if (preceding >= 0xd800 && preceding <= 0xdbff) {
+        splitAt = splitAt === 1 ? 2 : splitAt - 1
+      }
     }
     if (splitAt <= 0) splitAt = end
 

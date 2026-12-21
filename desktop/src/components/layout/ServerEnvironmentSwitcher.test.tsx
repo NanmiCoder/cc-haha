@@ -92,6 +92,21 @@ describe('ServerEnvironmentSwitcher', () => {
     expect(await screen.findByTestId('sidebar-server-switcher-menu')).toBeInTheDocument()
   })
 
+  it('warns when task status is unknown and offers to keep the runtime running', async () => {
+    const requestSwitchProfile = vi.fn()
+    useServerConnectionStore.setState({
+      requestSwitchProfile,
+      pendingBusySwitch: {
+        targetProfileId: 'srv-ubuntu',
+        busy: { localRunning: true, activeTasks: null, publicAccessActive: false },
+      },
+    })
+    render(<ServerEnvironmentSwitcher expanded />)
+    expect(await screen.findByRole('dialog')).toHaveTextContent(/could not check|无法确认/i)
+    fireEvent.click(screen.getByRole('button', { name: /Keep local|保持本机/i }))
+    expect(requestSwitchProfile).toHaveBeenCalledWith('srv-ubuntu', 'keep')
+  })
+
   it('renders the busy local runtime ActionDialog and dispatches keep vs stop policies', async () => {
     const switchSpy = vi.fn().mockResolvedValue(true)
     const cancelSpy = vi.fn()
@@ -154,5 +169,19 @@ describe('ServerEnvironmentSwitcher', () => {
     fireEvent.click(connectRemoteItem)
     expect(useUIStore.getState().activeSettingsTab).toBe('serverConnection')
     expect(useTabStore.getState().activeTabId).toBe(SETTINGS_TAB_ID)
+  })
+
+  it('opens cleanly in both expanded and collapsed modes when the sidebar is docked right', async () => {
+    useUIStore.setState({ sidebarPosition: 'right' })
+    try {
+      const { rerender } = render(<ServerEnvironmentSwitcher expanded={false} />)
+      fireEvent.click(screen.getByTestId('sidebar-server-switcher-trigger'))
+      expect(await screen.findByTestId('sidebar-server-switcher-menu')).toBeInTheDocument()
+
+      rerender(<ServerEnvironmentSwitcher expanded />)
+      expect(screen.getByTestId('sidebar-server-switcher-trigger')).toBeInTheDocument()
+    } finally {
+      useUIStore.setState({ sidebarPosition: 'left' })
+    }
   })
 })

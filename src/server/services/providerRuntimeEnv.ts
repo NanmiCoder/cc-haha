@@ -83,6 +83,7 @@ export const MANAGED_PROVIDER_ENV_KEYS = [
   'ANTHROPIC_DEFAULT_OPUS_MODEL',
   'ANTHROPIC_DEFAULT_OPUS_MODEL_SUPPORTED_CAPABILITIES',
   'CLAUDE_CODE_AUTO_COMPACT_WINDOW',
+  'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE',
   ATTRIBUTION_HEADER_ENV_KEY,
   MODEL_CONTEXT_WINDOWS_ENV_KEY,
   MODEL_MAX_OUTPUT_TOKENS_ENV_KEY,
@@ -622,6 +623,9 @@ export function buildProviderManagedEnv(
     ...(provider.autoCompactWindow !== undefined && {
       CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(provider.autoCompactWindow),
     }),
+    ...(provider.autoCompactPercent !== undefined && {
+      CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: String(provider.autoCompactPercent),
+    }),
     ...(Object.keys(modelContextWindows).length > 0 && {
       [MODEL_CONTEXT_WINDOWS_ENV_KEY]: JSON.stringify(modelContextWindows),
     }),
@@ -757,6 +761,40 @@ export function activeProviderNeedsProxy(configDir: string): boolean {
   }
 }
 
+export function resolveManagedSettingsModelForActiveProvider(
+  settings: Record<string, unknown>,
+  activeProviderId: string,
+  activeProvider?: SavedProvider | null,
+): { model?: string; modelContext?: string; envModel?: string } {
+  if (settings.providerEnvOwner !== activeProviderId) {
+    return {}
+  }
+  const env = (settings.env as Record<string, unknown> | undefined) ?? {}
+  const envModel = typeof env.ANTHROPIC_MODEL === 'string' && env.ANTHROPIC_MODEL.trim()
+    ? env.ANTHROPIC_MODEL.trim()
+    : undefined
+  if (activeProvider) {
+    const expectedMain = applyModel1mSupportMapping(
+      normalizeModelMapping(activeProvider.models),
+      activeProvider.model1mSupport,
+    ).main
+    // When providers.json is updated externally (for example Magpie switches the
+    // active model without rewriting cc-haha/settings.json), env.ANTHROPIC_MODEL
+    // still reflects the previous main model. Ignore stale settings overrides so
+    // the updated providers.json entry wins.
+    if (envModel && expectedMain && envModel !== expectedMain) {
+      return {}
+    }
+  }
+  const model = typeof settings.model === 'string' && settings.model.trim()
+    ? settings.model.trim()
+    : undefined
+  const modelContext = typeof settings.modelContext === 'string' && settings.modelContext.trim()
+    ? settings.modelContext.trim()
+    : undefined
+  return { model, modelContext, envModel }
+}
+
 export function mergeActiveProviderManagedEnv(
   settingsEnv: Record<string, string>,
   configDir: string,
@@ -785,7 +823,11 @@ export function mergeActiveProviderManagedEnv(
       cleanedEnv.CLAUDE_CODE_SUBAGENT_MODEL = settingsEnv.CLAUDE_CODE_SUBAGENT_MODEL
     }
   } else if (typeof options?.settingsProviderId === 'string') {
-    // A failed switch to Official may leave the previous provider's file behind.
+    // A failed switch to Official or an external Disconnect back to activeId: null
+    // may leave the previous provider's managed env behind in cc-haha/settings.json.
+    for (const key of getManagedEnvKeys()) {
+      delete cleanedEnv[key]
+    }
     delete cleanedEnv.CLAUDE_CODE_SUBAGENT_MODEL
   }
   return cleanedEnv

@@ -1,5 +1,5 @@
-import { randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
@@ -11,6 +11,7 @@ import {
   getNetworkProxyFetchOptions,
   loadNetworkSettings,
 } from './networkSettings.js'
+import { antigravityBrainDir, isSafeAntigravityId } from './antigravityTranscriptAdapter.js'
 
 export const ANTIGRAVITY_PROVIDER_ID = 'antigravity-acp'
 export const ANTIGRAVITY_DEFAULT_MODEL = 'agent-default'
@@ -35,8 +36,6 @@ const STRICT_SEMVER_RE = /^\d+\.\d+\.\d+$/
 const MAX_FRAME_CHARS = 16 * 1024 * 1024
 const MAX_SESSION_TITLE_CHARS = 120
 const LOGIN_MESSAGE = 'Antigravity CLI is not signed in. Run `agy acp --login` in a terminal on the server machine, then retry.'
-const BYPASS_CAPABILITY_UNAVAILABLE =
-  'Cannot set permission mode to bypassPermissions because the session was not launched with --dangerously-skip-permissions'
 export const ANTIGRAVITY_BYPASS_EXIT_REQUIRES_RESTART =
   'Cannot leave bypassPermissions in-process because the Antigravity session was launched with --dangerously-skip-permissions'
 
@@ -73,6 +72,18 @@ export type AntigravityTierInfo = {
   name?: string
 }
 
+export type AntigravityAccountInfo = {
+  email?: string
+  name?: string
+  authMethod?: string
+  fingerprint?: string
+}
+
+export type AntigravityAuthSnapshot = {
+  authKey: string
+  account?: AntigravityAccountInfo
+}
+
 export type AntigravityStatus = {
   id: typeof ANTIGRAVITY_PROVIDER_ID
   kind: 'acp'
@@ -82,6 +93,7 @@ export type AntigravityStatus = {
   currentEffortLevel?: string
   version?: string
   tier?: AntigravityTierInfo
+  account?: AntigravityAccountInfo
 }
 
 export type AntigravityUpdateCheckResult = {
@@ -164,6 +176,18 @@ export function ccHahaPermissionModeToAcpMode(mode: string | undefined): Antigra
   }
 }
 
+export function parseAntigravityAcpMode(mode: string | undefined): AntigravityAcpMode | undefined {
+  switch (mode) {
+    case 'default':
+    case 'accept-edits':
+    case 'auto':
+    case 'plan':
+      return mode
+    default:
+      return undefined
+  }
+}
+
 export function acpModeToCcHahaPermissionMode(mode: string | undefined): 'default' | 'acceptEdits' | 'auto' | 'plan' | undefined {
   switch (mode) {
     case 'default':
@@ -189,9 +213,13 @@ export function acpObject(value: unknown): RpcObject | undefined {
 
 function executable(env: NodeJS.ProcessEnv = process.env): string | null {
   // 桌面端启动时 PATH 可能不含官方安装器的 ~/.local/bin 或 Windows %LOCALAPPDATA%\agy\bin。
-  // 忽略相对路径，避免工作目录中的文件冒充 AGY。
+  // 忽略相对路径，避免工作目录中的文件冒充 AGY；优先读 env.HOME/USERPROFILE，避免 Bun 缓存的 homedir 逃出测试沙箱。
   const dirs = (env.PATH ?? '').split(delimiter).filter(isAbsolute)
-  dirs.push(join(homedir(), '.local', 'bin'))
+  const userHome =
+    (process.platform === 'win32' ? env.USERPROFILE : env.HOME)?.trim() ||
+    env.HOME?.trim() ||
+    homedir()
+  dirs.push(join(userHome, '.local', 'bin'))
   if (process.platform === 'win32' && env.LOCALAPPDATA) {
     dirs.push(join(env.LOCALAPPDATA, 'agy', 'bin'))
   }
@@ -250,6 +278,7 @@ class AntigravityRpc {
     cwd: string,
     env: NodeJS.ProcessEnv,
     private readonly epoch: number = statusEpoch,
+    private readonly authKey: string = readLocalAntigravityAuthSnapshot(env).authKey,
   ) {
     try {
       this.proc = Bun.spawn([binary, ...args], {
@@ -327,7 +356,7 @@ class AntigravityRpc {
 
   private requireLogin(error: AntigravityError): void {
     if (this.epoch === statusEpoch) {
-      lastStatus = { binary: this.binary, report: report('login_required') }
+      lastStatus = { binary: this.binary, authKey: this.authKey, report: report('login_required') }
     }
     this.fail(error)
   }
@@ -448,15 +477,209 @@ function parseTier(result: RpcObject): AntigravityTierInfo | undefined {
   return { ...(id ? { id } : {}), ...(name ? { name } : {}) }
 }
 
-let lastStatus: { binary: string; report: AntigravityStatus } | undefined
+const MAX_ACCOUNT_EMAIL_CHARS = 320
+const MAX_ACCOUNT_FIELD_CHARS = 128
+const MAX_LOCAL_AUTH_FILE_BYTES = 64 * 1024
+
+function sha256Hex(value: string): string {
+  return createHash('sha256').update(value).digest('hex')
+}
+
+function shortFingerprint(value: string): string {
+  return sha256Hex(value).slice(0, 8)
+}
+
+function isTruthyEnvFlag(value: string | undefined): boolean {
+  if (!value) return false
+  const normalized = value.trim().toLowerCase()
+  return normalized !== '' && normalized !== '0' && normalized !== 'false' && normalized !== 'no' && normalized !== 'off'
+}
+
+function normalizeAccountEmail(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (!trimmed || trimmed.length > MAX_ACCOUNT_EMAIL_CHARS || /\s/.test(trimmed) || !trimmed.includes('@')) {
+    return undefined
+  }
+  return trimmed
+}
+
+function normalizeAccountField(value: unknown, maxChars = MAX_ACCOUNT_FIELD_CHARS): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (!trimmed || trimmed.length > maxChars) return undefined
+  return trimmed
+}
+
+export function resolveAntigravityAppDataDir(env: NodeJS.ProcessEnv = process.env): string {
+  const configured = env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR?.trim()
+  if (configured) return configured
+  const home = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir()
+  return join(home, '.gemini', 'antigravity-cli')
+}
+
+/**
+ * Strictly read-only inspection of the local Antigravity CLI credential state.
+ * Extracts only non-secret identity metadata (`email`, `authMethod`, short hash
+ * `fingerprint`) and a stable `authKey` that ignores routine OAuth access-token
+ * refreshes for the same account.
+ */
+export function readLocalAntigravityAuthSnapshot(
+  env: NodeJS.ProcessEnv = process.env,
+): AntigravityAuthSnapshot {
+  if (isTruthyEnvFlag(env.AGY_ADC_AUTH)) {
+    const credsPath = env.GOOGLE_APPLICATION_CREDENTIALS?.trim() ?? ''
+    const project = env.GOOGLE_CLOUD_PROJECT?.trim() ?? ''
+    const location = env.GOOGLE_CLOUD_LOCATION?.trim() ?? ''
+    let clientEmail: string | undefined
+    if (credsPath) {
+      try {
+        const raw = readFileSync(credsPath, 'utf8')
+        if (raw.length <= MAX_LOCAL_AUTH_FILE_BYTES) {
+          const parsed = acpObject(JSON.parse(raw))
+          clientEmail = normalizeAccountEmail(parsed?.client_email)
+        }
+      } catch {
+        // ADC credentials file may be missing, unreadable, or metadata-server backed.
+      }
+    }
+    const material = ['adc', credsPath, project, location, clientEmail?.toLowerCase() ?? ''].join('\0')
+    return {
+      authKey: `adc:${sha256Hex(material)}`,
+      account: {
+        ...(clientEmail ? { email: clientEmail } : {}),
+        authMethod: 'adc',
+        fingerprint: shortFingerprint(clientEmail?.toLowerCase() || material),
+      },
+    }
+  }
+
+  const tokenPath = join(resolveAntigravityAppDataDir(env), 'antigravity-oauth-token')
+  let raw: string
+  try {
+    raw = readFileSync(tokenPath, 'utf8')
+  } catch {
+    return { authKey: 'none' }
+  }
+  if (!raw || raw.length > MAX_LOCAL_AUTH_FILE_BYTES) {
+    return { authKey: 'none' }
+  }
+
+  let parsed: RpcObject | undefined
+  try {
+    parsed = acpObject(JSON.parse(raw))
+  } catch {
+    return { authKey: 'none' }
+  }
+  if (!parsed) return { authKey: 'none' }
+
+  const email = normalizeAccountEmail(parsed.id_token_email)
+  const authMethod = normalizeAccountField(parsed.auth_method, 64)
+  const writerId = normalizeAccountField(parsed.writer_id, 256)
+  const tokenObj = acpObject(parsed.token)
+  const refreshToken = typeof tokenObj?.refresh_token === 'string' && tokenObj.refresh_token.trim()
+    ? tokenObj.refresh_token.trim()
+    : undefined
+  const accessToken = typeof tokenObj?.access_token === 'string' && tokenObj.access_token.trim()
+    ? tokenObj.access_token.trim()
+    : undefined
+
+  let authKey: string
+  if (refreshToken) {
+    // Key on auth_method + email + refresh_token so routine access_token / expiry / writer_id
+    // refreshes for the same account keep the same authKey while account switches or re-logins change it.
+    authKey = `oauth:${sha256Hex(['refresh', authMethod ?? '', (email ?? '').toLowerCase(), refreshToken].join('\0'))}`
+  } else if (email) {
+    authKey = `oauth-email:${sha256Hex(['email', authMethod ?? '', email.toLowerCase()].join('\0'))}`
+  } else if (accessToken) {
+    authKey = `oauth-access:${sha256Hex(['access', authMethod ?? '', accessToken].join('\0'))}`
+  } else if (writerId) {
+    authKey = `oauth-writer:${sha256Hex(['writer', authMethod ?? '', writerId].join('\0'))}`
+  } else {
+    return { authKey: 'none' }
+  }
+
+  const fingerprintSeed = email ? email.toLowerCase() : (refreshToken ?? accessToken ?? writerId)!
+  return {
+    authKey,
+    account: {
+      ...(email ? { email } : {}),
+      ...(authMethod ? { authMethod } : {}),
+      fingerprint: shortFingerprint(fingerprintSeed),
+    },
+  }
+}
+
+function parseAccount(result: RpcObject): AntigravityAccountInfo | undefined {
+  const agyMeta = acpObject(acpObject(result._meta)?.antigravity)
+  const raw = acpObject(result.account) ?? acpObject(agyMeta?.account) ?? acpObject(agyMeta?.user)
+  if (!raw) return undefined
+  const email = normalizeAccountEmail(raw.email)
+  const name = normalizeAccountField(raw.name ?? raw.displayName)
+  const authMethod = normalizeAccountField(raw.authMethod ?? raw.auth_method, 64)
+  const fingerprint = normalizeAccountField(raw.fingerprint, 32)
+    ?? (email ? shortFingerprint(email.toLowerCase()) : undefined)
+  if (!email && !name && !authMethod && !fingerprint) return undefined
+  return {
+    ...(email ? { email } : {}),
+    ...(name ? { name } : {}),
+    ...(authMethod ? { authMethod } : {}),
+    ...(fingerprint ? { fingerprint } : {}),
+  }
+}
+
+function mergeAntigravityAccount(
+  acpAccount?: AntigravityAccountInfo,
+  localAccount?: AntigravityAccountInfo,
+): AntigravityAccountInfo | undefined {
+  if (!acpAccount && !localAccount) return undefined
+  const email = acpAccount?.email ?? localAccount?.email
+  const name = acpAccount?.name ?? localAccount?.name
+  const authMethod = acpAccount?.authMethod ?? localAccount?.authMethod
+  const fingerprint = acpAccount?.fingerprint
+    ?? localAccount?.fingerprint
+    ?? (email ? shortFingerprint(email.toLowerCase()) : undefined)
+  if (!email && !name && !authMethod && !fingerprint) return undefined
+  return {
+    ...(email ? { email } : {}),
+    ...(name ? { name } : {}),
+    ...(authMethod ? { authMethod } : {}),
+    ...(fingerprint ? { fingerprint } : {}),
+  }
+}
+
+export function formatAntigravityAccountLabel(account?: AntigravityAccountInfo): string | undefined {
+  if (!account) return undefined
+  if (account.email?.trim()) return account.email.trim()
+  if (account.name?.trim()) return account.name.trim()
+  if (account.authMethod === 'adc') return 'ADC'
+  if (account.fingerprint?.trim()) return `#${account.fingerprint.trim()}`
+  return undefined
+}
+
+function sameAntigravityAccount(a?: AntigravityAccountInfo, b?: AntigravityAccountInfo): boolean {
+  return (
+    (a?.email ?? undefined) === (b?.email ?? undefined) &&
+    (a?.name ?? undefined) === (b?.name ?? undefined) &&
+    (a?.authMethod ?? undefined) === (b?.authMethod ?? undefined) &&
+    (a?.fingerprint ?? undefined) === (b?.fingerprint ?? undefined)
+  )
+}
+
+let lastStatus: { binary: string; authKey: string; report: AntigravityStatus } | undefined
 let lastDiscoveredCommands: { binary: string; commands: AntigravitySlashCommand[] } | undefined
 let pendingDiscovery: Promise<AntigravityStatus> | undefined
 let pendingDiscoveryEpoch = -1
 let statusEpoch = 0
+let authEpoch = 0
 let lastUpdateCheck: { binary: string; cachedAt: number; result: AntigravityUpdateCheckResult } | undefined
 let pendingUpdateCheck: Promise<AntigravityUpdateCheckResult> | undefined
 let pendingCliUpdate: Promise<AntigravityUpdateResult> | undefined
 let loginFlowGeneration = 0
+
+export function getAntigravityAuthEpoch(): number {
+  return authEpoch
+}
 
 function invalidateAntigravityStatusCache(): void {
   statusEpoch += 1
@@ -507,7 +730,14 @@ function report(status: AntigravityStatus['status'], extra?: Partial<Antigravity
 export function getAntigravityStatus(): AntigravityStatus {
   const binary = executable()
   if (!binary) return report('not_installed')
-  return lastStatus?.binary === binary ? lastStatus.report : report('unchecked')
+  const auth = readLocalAntigravityAuthSnapshot()
+  if (lastStatus?.binary === binary) {
+    if (lastStatus.authKey === auth.authKey) {
+      return lastStatus.report
+    }
+    invalidateAntigravityStatusCache()
+  }
+  return report('unchecked', auth.account ? { account: auth.account } : undefined)
 }
 
 export function getAntigravityDiscoveredCommands(): AntigravitySlashCommand[] {
@@ -518,6 +748,7 @@ export function getAntigravityDiscoveredCommands(): AntigravitySlashCommand[] {
 
 export function resetAntigravityStatusForTests(): void {
   invalidateAntigravityStatusCache()
+  authEpoch = 0
   lastUpdateCheck = undefined
   pendingUpdateCheck = undefined
   pendingCliUpdate = undefined
@@ -530,6 +761,8 @@ type AntigravityAcpInitState = {
   modelId: string | undefined
   effortLevel: string | undefined
   permissionMode: AntigravityCcHahaPermissionMode
+  /** Raw ACP `mode` configOption `currentValue` reported by `agy acp` (preserved even if unrecognized). */
+  acpMode?: string
   launchedWithBypassPermissions: boolean
   supportsImages: boolean
   supportsHttpMcp: boolean
@@ -538,6 +771,9 @@ type AntigravityAcpInitState = {
   supportsNativeFork: boolean
   version?: string
   tier?: AntigravityTierInfo
+  account?: AntigravityAccountInfo
+  authKey: string
+  authEpoch: number
   modelConfigId?: string
   effortConfigId?: string
   modeConfigId?: string
@@ -563,6 +799,9 @@ export class AntigravityAcp {
   readonly supportsNativeFork: boolean
   readonly version?: string
   readonly tier?: AntigravityTierInfo
+  readonly account?: AntigravityAccountInfo
+  readonly authKey: string
+  readonly authEpoch: number
   initialAvailableCommands: AntigravitySlashCommand[]
   initialContextUsage?: AntigravityInitialContextUsage
   initialSessionTitle?: string
@@ -570,6 +809,8 @@ export class AntigravityAcp {
   private modelConfigId?: string
   private effortConfigId?: string
   private modeConfigId?: string
+  private acpMode?: string
+  private pendingVirtualBypass = false
   private availableModels: AntigravityModelInfo[]
   private availableModes: string[]
 
@@ -581,6 +822,11 @@ export class AntigravityAcp {
     this.modelId = state.modelId
     this.effortLevel = state.effortLevel
     this.permissionMode = state.permissionMode
+    this.acpMode = state.acpMode !== undefined
+      ? state.acpMode
+      : state.modeConfigId
+        ? ccHahaPermissionModeToAcpMode(state.permissionMode)
+        : undefined
     this.launchedWithBypassPermissions = state.launchedWithBypassPermissions
     this.supportsImages = state.supportsImages
     this.supportsHttpMcp = state.supportsHttpMcp
@@ -589,6 +835,9 @@ export class AntigravityAcp {
     this.supportsNativeFork = state.supportsNativeFork
     this.version = state.version
     this.tier = state.tier
+    this.account = state.account
+    this.authKey = state.authKey
+    this.authEpoch = state.authEpoch
     this.modelConfigId = state.modelConfigId
     this.effortConfigId = state.effortConfigId
     this.modeConfigId = state.modeConfigId
@@ -604,6 +853,7 @@ export class AntigravityAcp {
   get drained() { return this.rpc.drained }
   get isOpen() { return this.rpc.isOpen }
   get hasEffortConfig() { return Boolean(this.effortConfigId) }
+  get advertisedModels(): readonly AntigravityModelInfo[] { return this.availableModels }
   set onMessage(handler: AntigravityRpc['onMessage']) { this.rpc.onMessage = handler }
   prompt(prompt: unknown[]) { return this.rpc.request('session/prompt', { sessionId: this.sessionId, prompt }, 0) }
   cancel() { return this.rpc.notify('session/cancel', { sessionId: this.sessionId }) }
@@ -660,10 +910,38 @@ export class AntigravityAcp {
     if (typeof mode?.id === 'string') this.modeConfigId = mode.id
     const modeChoices = selectOptionEntries(mode?.options).map(o => o.id)
     if (modeChoices.length > 0) this.availableModes = modeChoices
-    if (!this.launchedWithBypassPermissions && typeof mode?.currentValue === 'string') {
-      const mapped = acpModeToCcHahaPermissionMode(mode.currentValue)
-      if (mapped) this.permissionMode = mapped
+    if (typeof mode?.currentValue === 'string') {
+      this.applyObservedAcpMode(mode.currentValue)
     }
+  }
+
+  /**
+   * Reconciles an ACP `mode` update from `agy acp` against our effective
+   * cc-haha `permissionMode`.
+   *
+   * Virtual Turbo (`bypassPermissions` overlaid on ACP `default`) keeps the
+   * subprocess alive across Turbo <-> non-Turbo transitions:
+   * - `default` updates while entering/holding virtual Turbo are expected
+   *   echoes (including model/effort `config_option_update` frames) and must
+   *   not downgrade `permissionMode` back to `default`.
+   * - Non-`default` updates (such as the agent entering `plan` via `/plan`)
+   *   are explicit mode transitions and are mirrored to `permissionMode`.
+   */
+  applyObservedAcpMode(modeValue: string | undefined): AntigravityCcHahaPermissionMode | undefined {
+    if (typeof modeValue !== 'string' || !modeValue) return undefined
+    // Preserve raw ACP mode string even when unrecognized so future switches
+    // to 'default' or virtual Turbo never falsely short-circuit.
+    this.acpMode = modeValue
+    const nextAcpMode = parseAntigravityAcpMode(modeValue)
+    if (!nextAcpMode) return undefined
+    if (this.launchedWithBypassPermissions) return undefined
+    if (this.pendingVirtualBypass && nextAcpMode === 'default') return undefined
+    if (this.permissionMode === 'bypassPermissions' && nextAcpMode === 'default') return undefined
+    const mapped = acpModeToCcHahaPermissionMode(nextAcpMode)
+    if (!mapped) return undefined
+    const changed = this.permissionMode !== mapped
+    this.permissionMode = mapped
+    return changed ? mapped : undefined
   }
 
   /**
@@ -751,7 +1029,32 @@ export class AntigravityAcp {
         this.permissionMode = 'bypassPermissions'
         return
       }
-      throw new Error(BYPASS_CAPABILITY_UNAVAILABLE)
+      if (this.permissionMode === 'bypassPermissions' && this.acpMode === 'default') {
+        return
+      }
+      // Virtual Turbo rides on ACP `default` with host-side `allow_once`
+      // approval (`antigravityConversation.ts`), avoiding a full `agy acp`
+      // subprocess restart when entering or leaving Turbo.
+      this.pendingVirtualBypass = true
+      try {
+        if (this.modeConfigId && this.acpMode !== 'default') {
+          const selection = await this.rpc.request('session/set_config_option', {
+            sessionId: this.sessionId,
+            configId: this.modeConfigId,
+            value: 'default',
+          })
+          const confirmed = configOption(selection, 'mode')?.currentValue
+          if (confirmed !== 'default') {
+            throw connectionError(`Antigravity did not confirm permission mode "${mode}".`)
+          }
+          this.syncConfigOptionsFromResponse(selection)
+          this.acpMode = 'default'
+        }
+        this.permissionMode = 'bypassPermissions'
+      } finally {
+        this.pendingVirtualBypass = false
+      }
+      return
     }
     const acpMode = ccHahaPermissionModeToAcpMode(mode)
     if (!acpMode) {
@@ -762,6 +1065,7 @@ export class AntigravityAcp {
     }
     if (!this.modeConfigId) {
       if (acpMode === 'default') {
+        this.acpMode = 'default'
         this.permissionMode = 'default'
         return
       }
@@ -769,6 +1073,10 @@ export class AntigravityAcp {
     }
     if (this.availableModes.length > 0 && !this.availableModes.includes(acpMode)) {
       throw new AntigravityError('ANTIGRAVITY_UNSUPPORTED', `Permission mode "${mode}" is not supported by this Antigravity CLI.`)
+    }
+    if (this.acpMode === acpMode) {
+      this.permissionMode = mode as AntigravityCcHahaPermissionMode
+      return
     }
     const selection = await this.rpc.request('session/set_config_option', {
       sessionId: this.sessionId,
@@ -779,8 +1087,9 @@ export class AntigravityAcp {
     if (confirmed !== acpMode) {
       throw connectionError(`Antigravity did not confirm permission mode "${mode}".`)
     }
-    this.syncConfigOptionsFromResponse(selection)
+    this.acpMode = acpMode
     this.permissionMode = mode as AntigravityCcHahaPermissionMode
+    this.syncConfigOptionsFromResponse(selection)
   }
 }
 
@@ -801,6 +1110,8 @@ export async function openAntigravityAcp(
   } = options
 
   const epoch = statusEpoch
+  const sessionAuthEpoch = authEpoch
+  const authSnapshot = readLocalAntigravityAuthSnapshot()
   const binary = executable()
   if (!binary) {
     throw new AntigravityError('ANTIGRAVITY_NOT_INSTALLED', 'Install Antigravity CLI so `agy` is available on the server machine.')
@@ -816,13 +1127,16 @@ export async function openAntigravityAcp(
     throw connectionError('Check the network proxy in Settings before connecting to Antigravity CLI.')
   }
 
-  const launchedWithBypassPermissions = permissionMode === 'bypassPermissions'
+  // Never bake `--dangerously-skip-permissions` into the subprocess argv:
+  // `agy acp` has no `--allow-dangerously-skip-permissions` flag, so baking it
+  // in forced a multi-second process restart on every Turbo <-> non-Turbo switch.
+  // Instead, Turbo runs in-process over ACP `default` with host-side `allow_once`.
+  const launchedWithBypassPermissions = false
   const spawnArgs = [
     'acp',
     '--process-per-session',
-    ...(launchedWithBypassPermissions ? ['--dangerously-skip-permissions'] : []),
   ]
-  const rpc = new AntigravityRpc(binary, spawnArgs, cwd, { ...process.env, ...networkEnv }, epoch)
+  const rpc = new AntigravityRpc(binary, spawnArgs, cwd, { ...process.env, ...networkEnv }, epoch, authSnapshot.authKey)
   let initialAvailableCommands: AntigravitySlashCommand[] = []
   let initialContextUsage: AntigravityInitialContextUsage | undefined
   let initialSessionTitle: string | undefined
@@ -938,8 +1252,13 @@ export async function openAntigravityAcp(
     const currentModelId = typeof modelOpt?.currentValue === 'string' ? modelOpt.currentValue : undefined
     const currentEffortLevel = typeof effortOpt?.currentValue === 'string' ? effortOpt.currentValue : undefined
     const tier = parseTier(result)
+    const parsedAccount = parseAccount(result)
 
-    const previous = lastStatus?.binary === binary && lastStatus.report.status === 'ready' ? lastStatus.report : undefined
+    const previous = lastStatus?.binary === binary && lastStatus.authKey === authSnapshot.authKey && lastStatus.report.status === 'ready'
+      ? lastStatus.report
+      : undefined
+    const resolvedTier = tier ?? (nativeSessionId ? previous?.tier : undefined)
+    const resolvedAccount = mergeAntigravityAccount(parsedAccount, authSnapshot.account) ?? (nativeSessionId ? previous?.account : undefined)
     const previousById = new Map((previous?.models ?? []).map(entry => [entry.id, entry]))
     const enrichedModels: AntigravityModelInfo[] = rawModels.map(entry => {
       if (entry.id === currentModelId) {
@@ -964,26 +1283,28 @@ export async function openAntigravityAcp(
     if (epoch === statusEpoch) {
       lastStatus = {
         binary,
+        authKey: authSnapshot.authKey,
         report: report('ready', {
           models: enrichedModels.length > 0 ? enrichedModels : previous?.models ?? [],
           currentModelId: nativeSessionId ? previous?.currentModelId ?? currentModelId : currentModelId,
           currentEffortLevel: nativeSessionId ? previous?.currentEffortLevel ?? currentEffortLevel : currentEffortLevel,
           ...(typeof version === 'string' ? { version } : previous?.version ? { version: previous.version } : {}),
-          ...(tier ? { tier } : previous?.tier ? { tier: previous.tier } : {}),
+          ...(resolvedTier ? { tier: resolvedTier } : {}),
+          ...(resolvedAccount ? { account: resolvedAccount } : {}),
         }),
       }
     }
 
     const currentAcpMode = typeof modeOpt?.currentValue === 'string' ? modeOpt.currentValue : undefined
-    const initialMode: AntigravityCcHahaPermissionMode = launchedWithBypassPermissions
-      ? 'bypassPermissions'
-      : acpModeToCcHahaPermissionMode(currentAcpMode) ?? 'default'
+    const initialMode: AntigravityCcHahaPermissionMode =
+      acpModeToCcHahaPermissionMode(currentAcpMode) ?? 'default'
 
     acp = new AntigravityAcp(rpc, {
       sessionId: nativeId,
       modelId: currentModelId,
       effortLevel: currentEffortLevel,
       permissionMode: initialMode,
+      acpMode: currentAcpMode,
       launchedWithBypassPermissions,
       supportsImages: acpObject(capabilities?.promptCapabilities)?.image === true,
       supportsHttpMcp,
@@ -991,7 +1312,10 @@ export async function openAntigravityAcp(
       supportsSessionClose: Boolean(sessionCaps?.close),
       supportsNativeFork: Boolean(sessionCaps?.fork),
       ...(typeof version === 'string' ? { version } : {}),
-      ...(tier ? { tier } : {}),
+      ...(resolvedTier ? { tier: resolvedTier } : {}),
+      ...(resolvedAccount ? { account: resolvedAccount } : {}),
+      authKey: authSnapshot.authKey,
+      authEpoch: sessionAuthEpoch,
       modelConfigId: typeof modelOpt?.id === 'string' ? modelOpt.id : undefined,
       effortConfigId: typeof effortOpt?.id === 'string' ? effortOpt.id : undefined,
       modeConfigId: typeof modeOpt?.id === 'string' ? modeOpt.id : undefined,
@@ -1011,7 +1335,9 @@ export async function openAntigravityAcp(
         await acp.setEffortLevel(effortLevel)
       }
     }
-    if (!launchedWithBypassPermissions) {
+    if (permissionMode === 'bypassPermissions') {
+      await acp.setPermissionMode('bypassPermissions')
+    } else {
       const targetAcpMode = ccHahaPermissionModeToAcpMode(permissionMode) ?? 'default'
       if (typeof modeOpt?.id === 'string') {
         if (currentAcpMode !== targetAcpMode) {
@@ -1033,13 +1359,14 @@ export async function openAntigravityAcp(
   } catch (error) {
     await terminateAcpSubprocess(rpc, { waitForExit: waitForExitOnError })
     if (error instanceof AntigravityError && error.code === 'ANTIGRAVITY_LOGIN_REQUIRED' && epoch === statusEpoch) {
-      lastStatus = { binary, report: report('login_required') }
+      lastStatus = { binary, authKey: authSnapshot.authKey, report: report('login_required') }
     }
     throw error
   }
 }
 
 export type DiscoverAntigravityOptions = {
+  force?: boolean
   exitTimeoutMs?: number
   /** @internal Test hooks for deterministic Windows process-tree and temp-dir cleanup coverage. */
   platform?: NodeJS.Platform
@@ -1162,6 +1489,17 @@ async function waitForSubprocessExit(
 }
 
 export function discoverAntigravity(options?: DiscoverAntigravityOptions): Promise<AntigravityStatus> {
+  const previousReady = lastStatus?.report.status === 'ready' ? lastStatus.report : undefined
+  const previousAuthKey = lastStatus?.authKey
+  const currentAuth = readLocalAntigravityAuthSnapshot()
+  const authKeyChanged = previousAuthKey !== undefined && previousAuthKey !== currentAuth.authKey
+  if (options?.force || authKeyChanged) {
+    invalidateAntigravityStatusCache()
+  }
+  const bumpedEpochForForce = Boolean(options?.force && (currentAuth.authKey === 'none' || authKeyChanged))
+  if (bumpedEpochForForce) {
+    authEpoch += 1
+  }
   const epoch = statusEpoch
   if (pendingDiscovery && pendingDiscoveryEpoch === epoch) return pendingDiscovery
   const tracked = (async () => {
@@ -1180,6 +1518,7 @@ export function discoverAntigravity(options?: DiscoverAntigravityOptions): Promi
         if (probedModels.length > 0 && lastStatus?.binary === binary && lastStatus.report.status === 'ready') {
           lastStatus = {
             binary,
+            authKey: lastStatus.authKey,
             report: {
               ...lastStatus.report,
               models: probedModels,
@@ -1187,6 +1526,21 @@ export function discoverAntigravity(options?: DiscoverAntigravityOptions): Promi
               ...(initialEffortLevel ? { currentEffortLevel: initialEffortLevel } : {}),
             },
           }
+        }
+        const latestReady = lastStatus?.binary === binary && lastStatus.report.status === 'ready'
+          ? lastStatus.report
+          : undefined
+        if (
+          !bumpedEpochForForce &&
+          previousReady &&
+          latestReady &&
+          (
+            !sameAntigravityAccount(previousReady.account, latestReady.account) ||
+            (previousReady.tier?.id ?? undefined) !== (latestReady.tier?.id ?? undefined) ||
+            (previousReady.tier?.name ?? undefined) !== (latestReady.tier?.name ?? undefined)
+          )
+        ) {
+          authEpoch += 1
         }
       }
       await acp.closeSession()
@@ -1197,7 +1551,10 @@ export function discoverAntigravity(options?: DiscoverAntigravityOptions): Promi
       const previousVersion = lastStatus?.binary === binary ? lastStatus.report.version : undefined
       const failed = report(status, previousVersion ? { version: previousVersion } : undefined)
       if (epoch === statusEpoch) {
-        lastStatus = { binary, report: failed }
+        lastStatus = { binary, authKey: readLocalAntigravityAuthSnapshot().authKey, report: failed }
+        if (!bumpedEpochForForce && previousReady && status === 'login_required') {
+          authEpoch += 1
+        }
       }
       return epoch === statusEpoch ? failed : getAntigravityStatus()
     } finally {
@@ -1353,6 +1710,7 @@ export function checkAntigravityUpdate(options?: CheckAntigravityUpdateOptions):
     if (currentVersion && lastStatus?.binary === binary && lastStatus.report.version !== currentVersion) {
       lastStatus = {
         binary,
+        authKey: lastStatus.authKey,
         report: { ...lastStatus.report, version: currentVersion },
       }
     }
@@ -1527,7 +1885,7 @@ export function updateAntigravityCli(options?: { timeoutMs?: number }): Promise<
       if (currentVersion && !antigravity.version) {
         antigravity = { ...antigravity, version: currentVersion }
         if (lastStatus?.binary === binary) {
-          lastStatus = { binary, report: antigravity }
+          lastStatus = { binary, authKey: lastStatus.authKey, report: antigravity }
         }
       }
       if (currentVersion && previousKnownLatest) {
@@ -1878,6 +2236,7 @@ export async function completeAntigravityLogin(
     disposeActiveLoginFlow(flow)
   }
 
+  authEpoch += 1
   invalidateAntigravityStatusCache()
   const antigravity = await discoverAntigravity()
   return { antigravity }
@@ -1931,9 +2290,10 @@ export async function logoutAntigravity(options?: { exitTimeoutMs?: number }): P
     rpc.close()
     await waitForSubprocessExit(rpc.proc, options?.exitTimeoutMs ?? DISCOVERY_EXIT_TIMEOUT_MS)
 
+    authEpoch += 1
     invalidateAntigravityStatusCache()
     const next = report('login_required', resolvedVersion ? { version: resolvedVersion } : undefined)
-    lastStatus = { binary, report: next }
+    lastStatus = { binary, authKey: readLocalAntigravityAuthSnapshot().authKey, report: next }
     return next
   } catch (error) {
     rpc.close()
@@ -1941,5 +2301,62 @@ export async function logoutAntigravity(options?: { exitTimeoutMs?: number }): P
     throw error
   } finally {
     await rm(cwd, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
+const EPHEMERAL_CLEAN_TIMEOUT_MS = 5_000
+
+/**
+ * Best-effort cleanup for a short-lived Antigravity ACP conversation created
+ * exclusively for internal helper work (prompt optimization / next-prompt
+ * suggestions). Runs `agy conversations clean -y <id>` to remove the CLI DB
+ * entry and removes the corresponding `brain/<id>` directory left on disk.
+ * Never call with a user-owned conversation ID.
+ */
+export async function deleteAntigravityEphemeralConversation(
+  nativeSessionId: string,
+  options?: {
+    appDataDir?: string
+    env?: NodeJS.ProcessEnv
+    timeoutMs?: number
+    skipCliClean?: boolean
+  },
+): Promise<void> {
+  if (!isSafeAntigravityId(nativeSessionId)) return
+  const env = options?.env ?? process.env
+  const binary = options?.skipCliClean ? null : executable(env)
+  if (binary) {
+    const cwd = tmpdir()
+    let proc: Bun.Subprocess<'ignore', 'ignore', 'ignore'> | undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      proc = Bun.spawn([binary, 'conversations', 'clean', '-y', nativeSessionId], {
+        cwd,
+        env: antigravityEnvironment(cwd, env),
+        stdin: 'ignore',
+        stdout: 'ignore',
+        stderr: 'ignore',
+        windowsHide: true,
+      })
+      const timeoutMs = options?.timeoutMs ?? EPHEMERAL_CLEAN_TIMEOUT_MS
+      await Promise.race([
+        proc.exited.then(() => undefined),
+        new Promise<void>(resolve => {
+          timer = setTimeout(resolve, timeoutMs)
+        }),
+      ])
+      if (proc.exitCode === null) {
+        try { proc.kill('SIGKILL') } catch { /* already exited */ }
+        await waitForSubprocessExit(proc, 500, 500)
+      }
+    } catch {
+      // Best-effort cleanup; never fail caller flows on CLI cleanup errors.
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+  const brainDir = antigravityBrainDir(nativeSessionId, options?.appDataDir)
+  if (brainDir) {
+    await rm(brainDir, { recursive: true, force: true }).catch(() => {})
   }
 }

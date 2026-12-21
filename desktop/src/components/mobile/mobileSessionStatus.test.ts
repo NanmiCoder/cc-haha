@@ -76,4 +76,18 @@ describe('deriveMobileSessionStatus', () => {
 
     expect(status.runningIds.has('tab')).toBe(true)
   })
+
+  it('marks a connected mobile session as running when cliRunState is running or a turn is preparing', () => {
+    const status = deriveMobileSessionStatus(
+      [],
+      {
+        'cli-running': chat({ chatState: 'idle', cliRunState: 'running' }),
+        'preparing-turn': chat({ chatState: 'idle', isPreparingTurn: true }),
+      },
+      new Map(),
+    )
+
+    expect(status.runningIds.has('cli-running')).toBe(true)
+    expect(status.runningIds.has('preparing-turn')).toBe(true)
+  })
 })

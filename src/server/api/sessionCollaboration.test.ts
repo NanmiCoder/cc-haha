@@ -7,15 +7,17 @@ const request = (body: unknown) => new Request('http://127.0.0.1/api/session-col
 test('UI and tool search pass request cancellation to the query service', async () => {
   const controller = new AbortController()
   const signals: AbortSignal[] = []
+  const listCalls: Array<{ callerSessionId?: string }> = []
   const service = {
     candidates: async (_query: string, signal: AbortSignal) => { signals.push(signal); return { sessions: [] } },
-    list: async ({ signal }: { signal: AbortSignal }) => { signals.push(signal); return { sessions: [] } },
+    list: async ({ callerSessionId, signal }: { callerSessionId?: string; signal: AbortSignal }) => { listCalls.push({ callerSessionId }); signals.push(signal); return { sessions: [], total: 0 } },
   } as unknown as SessionCollaborationService
   const url = new URL('http://127.0.0.1/api/session-collaboration?query=repair')
   const uiRequest = new Request(url, { signal: controller.signal })
   expect((await handleSessionCollaborationUiApi(uiRequest, url, service)).status).toBe(200)
   const toolRequest = new Request(url, { method: 'POST', body: JSON.stringify({ query: 'repair' }), signal: controller.signal })
   expect((await handleSessionCollaborationApi(toolRequest, 'list', 'caller', service)).status).toBe(200)
+  expect(listCalls).toEqual([{ callerSessionId: 'caller' }])
   controller.abort()
   expect(signals).toHaveLength(2)
   expect(signals.every(signal => signal.aborted)).toBe(true)
@@ -27,6 +29,17 @@ test('tool API derives message sender from authenticated caller, not request bod
   const response = await handleSessionCollaborationApi(request({ sourceSessionId: 'spoofed', targetSessionId: 'target', content: 'text', messageId: 'm' }), 'send', 'authenticated', service)
   expect(response.status).toBe(200)
   expect(args).toEqual(['authenticated', 'target', 'text', 'm'])
+})
+
+test('tool API forwards authenticated callerSessionId to read and list', async () => {
+  const readCalls: unknown[][] = []
+  const service = {
+    read: async (...args: unknown[]) => { readCalls.push(args); return { messages: [] } },
+  } as unknown as SessionCollaborationService
+  const response = await handleSessionCollaborationApi(request({ sessionId: 'target', limit: 2 }), 'read', 'authenticated-caller', service)
+  expect(response.status).toBe(200)
+  expect(readCalls[0]?.[0]).toBe('target')
+  expect(readCalls[0]?.[1]).toMatchObject({ callerSessionId: 'authenticated-caller', limit: 2 })
 })
 
 test('tool API rejects malformed read/wait inputs before invoking the service', async () => {

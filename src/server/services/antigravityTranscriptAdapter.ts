@@ -37,8 +37,22 @@ export type AntigravityTranscriptStepUsage = {
   cacheCreationInputTokens: number
 }
 
+export type AntigravityTranscriptCheckpointInfo = {
+  stepIndex?: number
+  summaryTokens: number
+  requestTotalTokens: number
+  inputTokens: number
+  outputTokens: number
+  cacheReadInputTokens: number
+  cacheCreationInputTokens: number
+}
+
 export type AntigravityTranscriptUsageSummary = {
   latestStep: AntigravityTranscriptStepUsage
+  /** Present when the latest completed context step is a CHECKPOINT with no subsequent PLANNER_RESPONSE yet. */
+  trailingCheckpoint?: AntigravityTranscriptCheckpointInfo
+  /** Estimated system/tool baseline tokens from the initial PLANNER_RESPONSE when the transcript head was scanned. */
+  firstTurnBaselineTokens?: number
   totals: {
     inputTokens: number
     outputTokens: number
@@ -125,7 +139,11 @@ export function resolveAntigravityAppDataDir(override?: string): string {
   const configured = override?.trim()
     || process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR?.trim()
   if (configured) return path.resolve(configured)
-  return path.join(os.homedir(), '.gemini', 'antigravity-cli')
+  const userHome =
+    (process.platform === 'win32' ? process.env.USERPROFILE : process.env.HOME)?.trim() ||
+    process.env.HOME?.trim() ||
+    os.homedir()
+  return path.join(userHome, '.gemini', 'antigravity-cli')
 }
 
 export function isSafeAntigravityId(value: unknown): value is string {
@@ -764,9 +782,78 @@ export async function readAntigravityTranscript(
   }
 }
 
+const TRANSCRIPT_HEAD_BASELINE_BYTES = 128 * 1024
+
 function positiveTokenCount(value: unknown): number {
   const num = finiteNumber(value)
   return num !== undefined && num > 0 ? num : 0
+}
+
+function isCompletedTranscriptStatus(status: unknown): boolean {
+  const normalized = typeof status === 'string' ? status.toUpperCase() : ''
+  return !normalized || normalized === 'DONE' || normalized === 'COMPLETED' || normalized === 'SUCCESS'
+}
+
+/**
+ * Estimate Antigravity's fixed system-prompt + tool-declaration baseline from the
+ * head of `transcript.jsonl` (first `PLANNER_RESPONSE` prompt minus estimated first
+ * user prompt tokens).
+ */
+export function parseAntigravityFirstTurnBaseline(content: string): number | undefined {
+  let firstUserChars: number | undefined
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line) continue
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (!isRecord(parsed)) continue
+    const step = parsed as RawTranscriptStep
+    const stepType = typeof step.type === 'string' ? step.type.toUpperCase() : ''
+    const stepSource = typeof step.source === 'string' ? step.source.toUpperCase() : ''
+    if (firstUserChars === undefined && (stepType === 'USER_INPUT' || stepSource === 'USER_EXPLICIT')) {
+      firstUserChars = typeof step.content === 'string' ? step.content.length : 0
+      continue
+    }
+    if (stepType === 'PLANNER_RESPONSE' && isCompletedTranscriptStatus(step.status)) {
+      const observedPromptTokens =
+        positiveTokenCount(step.input_tokens) +
+        positiveTokenCount(step.cache_read_tokens ?? step.cache_read_input_tokens) +
+        positiveTokenCount(step.cache_creation_tokens ?? step.cache_creation_input_tokens)
+      if (observedPromptTokens > 0) {
+        const estimatedUserTokens = Math.ceil((firstUserChars ?? 0) / 3.5)
+        return Math.max(0, observedPromptTokens - estimatedUserTokens)
+      }
+    }
+  }
+  return undefined
+}
+
+async function readAntigravityHeadBaseline(
+  filePath: string,
+  signal?: AbortSignal,
+): Promise<number | undefined> {
+  signal?.throwIfAborted()
+  let handle: Awaited<ReturnType<typeof fs.open>> | undefined
+  try {
+    handle = await fs.open(filePath, 'r')
+    const buf = Buffer.alloc(TRANSCRIPT_HEAD_BASELINE_BYTES)
+    const { bytesRead } = await handle.read(buf, 0, buf.length, 0)
+    if (bytesRead <= 0) return undefined
+    let chunk = buf.subarray(0, bytesRead).toString('utf8')
+    if (bytesRead === buf.length) {
+      const lastNewline = chunk.lastIndexOf('\n')
+      if (lastNewline >= 0) chunk = chunk.slice(0, lastNewline)
+    }
+    return parseAntigravityFirstTurnBaseline(chunk)
+  } catch {
+    return undefined
+  } finally {
+    await handle?.close().catch(() => {})
+  }
 }
 
 /**
@@ -775,13 +862,19 @@ function positiveTokenCount(value: unknown): number {
  *
  * Each completed `PLANNER_RESPONSE` step represents one parent-session model
  * call (excluding subagent totals and naturally reflecting any internal
- * auto-compaction drops).
+ * auto-compaction drops). A trailing completed `CHECKPOINT` step (compaction
+ * with no subsequent `PLANNER_RESPONSE` yet) is surfaced separately so callers
+ * can compute post-compaction context instead of displaying stale pre-compact
+ * summarization request totals.
  */
 export function parseAntigravityTranscriptUsageSummary(
   content: string,
   truncated = false,
 ): AntigravityTranscriptUsageSummary | null {
   let latestStep: AntigravityTranscriptStepUsage | null = null
+  let trailingCheckpoint: AntigravityTranscriptCheckpointInfo | undefined
+  let firstUserChars: number | undefined
+  let firstTurnBaselineTokens: number | undefined
   let totalInput = 0
   let totalOutput = 0
   let totalCacheRead = 0
@@ -802,9 +895,13 @@ export function parseAntigravityTranscriptUsageSummary(
     if (!isRecord(parsed)) continue
     const step = parsed as RawTranscriptStep
     const stepType = typeof step.type === 'string' ? step.type.toUpperCase() : ''
-    if (stepType !== 'PLANNER_RESPONSE') continue
-    const status = typeof step.status === 'string' ? step.status.toUpperCase() : ''
-    if (status && status !== 'DONE' && status !== 'COMPLETED' && status !== 'SUCCESS') continue
+    const stepSource = typeof step.source === 'string' ? step.source.toUpperCase() : ''
+    if (!truncated && firstUserChars === undefined && (stepType === 'USER_INPUT' || stepSource === 'USER_EXPLICIT')) {
+      firstUserChars = typeof step.content === 'string' ? step.content.length : 0
+      continue
+    }
+    if (stepType !== 'PLANNER_RESPONSE' && stepType !== 'CHECKPOINT') continue
+    if (!isCompletedTranscriptStatus(step.status)) continue
 
     const stepIndex = finiteNumber(step.step_index)
     if (stepIndex !== undefined) {
@@ -816,12 +913,52 @@ export function parseAntigravityTranscriptUsageSummary(
     const outputTokens = positiveTokenCount(step.output_tokens)
     const cacheReadInputTokens = positiveTokenCount(step.cache_read_tokens ?? step.cache_read_input_tokens)
     const cacheCreationInputTokens = positiveTokenCount(step.cache_creation_tokens ?? step.cache_creation_input_tokens)
-    if (inputTokens === 0 && outputTokens === 0 && cacheReadInputTokens === 0 && cacheCreationInputTokens === 0) {
+    const promptTokens = inputTokens + cacheReadInputTokens + cacheCreationInputTokens
+    const stepTotalTokens = promptTokens + outputTokens
+
+    if (stepType === 'CHECKPOINT') {
+      const summaryContentChars = typeof step.content === 'string' ? step.content.trim().length : 0
+      const summaryTokens = outputTokens > 0
+        ? outputTokens
+        : summaryContentChars > 0
+          ? Math.ceil(summaryContentChars / 4)
+          : 0
+      trailingCheckpoint = {
+        ...(stepIndex !== undefined ? { stepIndex } : {}),
+        summaryTokens,
+        requestTotalTokens: stepTotalTokens,
+        inputTokens,
+        outputTokens,
+        cacheReadInputTokens,
+        cacheCreationInputTokens,
+      }
+      if (stepTotalTokens > 0) {
+        totalInput += inputTokens
+        totalOutput += outputTokens
+        totalCacheRead += cacheReadInputTokens
+        totalCacheCreation += cacheCreationInputTokens
+        const ts = normalizeAntigravityTimestamp(step.updated_at) ?? normalizeAntigravityTimestamp(step.created_at)
+        if (ts) {
+          const time = Date.parse(ts)
+          if (!Number.isNaN(time)) {
+            firstStepAt = firstStepAt === null ? time : Math.min(firstStepAt, time)
+            lastStepAt = lastStepAt === null ? time : Math.max(lastStepAt, time)
+          }
+        }
+      }
       continue
     }
 
+    if (stepTotalTokens === 0) {
+      continue
+    }
+
+    if (!truncated && firstTurnBaselineTokens === undefined && promptTokens > 0) {
+      const estimatedUserTokens = Math.ceil((firstUserChars ?? 0) / 3.5)
+      firstTurnBaselineTokens = Math.max(0, promptTokens - estimatedUserTokens)
+    }
+
     const model = nonEmptyString(step.model)?.trim()
-    const promptTokens = inputTokens + cacheReadInputTokens + cacheCreationInputTokens
     if (promptTokens > 0 || !latestStep) {
       latestStep = {
         ...(model ? { model } : {}),
@@ -830,6 +967,9 @@ export function parseAntigravityTranscriptUsageSummary(
         cacheReadInputTokens,
         cacheCreationInputTokens,
       }
+    }
+    if (promptTokens > 0) {
+      trailingCheckpoint = undefined
     }
 
     totalInput += inputTokens
@@ -847,10 +987,17 @@ export function parseAntigravityTranscriptUsageSummary(
     }
   }
 
-  if (!latestStep) return null
+  if (!latestStep && !trailingCheckpoint) return null
 
   return {
-    latestStep,
+    latestStep: latestStep ?? {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadInputTokens: 0,
+      cacheCreationInputTokens: 0,
+    },
+    ...(trailingCheckpoint ? { trailingCheckpoint } : {}),
+    ...(firstTurnBaselineTokens !== undefined ? { firstTurnBaselineTokens } : {}),
     totals: {
       inputTokens: totalInput,
       outputTokens: totalOutput,
@@ -871,7 +1018,14 @@ export async function readAntigravityTranscriptUsageSummary(
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_TRANSCRIPT_BYTES
   const file = await readBoundedTextFile(filePath, maxBytes, options.signal)
   if (!file) return null
-  return parseAntigravityTranscriptUsageSummary(file.text, file.truncated)
+  const summary = parseAntigravityTranscriptUsageSummary(file.text, file.truncated)
+  if (summary?.trailingCheckpoint && summary.firstTurnBaselineTokens === undefined && file.truncated) {
+    const headBaseline = await readAntigravityHeadBaseline(filePath, options.signal)
+    if (headBaseline !== undefined) {
+      summary.firstTurnBaselineTokens = headBaseline
+    }
+  }
+  return summary
 }
 
 export async function readAntigravityTranscriptRaw(

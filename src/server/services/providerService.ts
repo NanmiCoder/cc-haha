@@ -65,10 +65,15 @@ import {
 } from './claudeOfficialRuntime.js'
 import { SettingsService } from './settingsService.js'
 import {
+  MAGPIE_DEFAULT_PORT,
   fetchMagpieModels,
+  isLoopbackMagpieBaseUrl,
   isMagpieProvider,
+  magpieBaseUrl,
   magpieModelLimits,
+  normalizeMagpieBaseUrl,
   probeMagpie,
+  resolveMagpieBaseUrl,
   type MagpieModel,
   type MagpieStatus,
 } from './magpieGateway.js'
@@ -194,6 +199,7 @@ function buildSavedProvider(input: ImportProviderInput): SavedProvider {
     models: normalizeModelMapping(input.models),
     ...(input.model1mSupport !== undefined && { model1mSupport: input.model1mSupport }),
     ...(input.autoCompactWindow !== undefined && { autoCompactWindow: input.autoCompactWindow }),
+    ...(input.autoCompactPercent !== undefined && { autoCompactPercent: input.autoCompactPercent }),
     ...(input.modelContextWindows !== undefined && { modelContextWindows: input.modelContextWindows }),
     ...(input.modelMaxOutputTokens !== undefined && { modelMaxOutputTokens: input.modelMaxOutputTokens }),
     toolSearchEnabled: input.toolSearchEnabled ?? false,
@@ -565,6 +571,7 @@ export class ProviderService {
         ...(input.models !== undefined && { models: normalizeModelMapping(input.models) }),
         ...(input.model1mSupport !== undefined && input.model1mSupport !== null && { model1mSupport: input.model1mSupport }),
         ...(typeof input.autoCompactWindow === 'number' && { autoCompactWindow: input.autoCompactWindow }),
+        ...(typeof input.autoCompactPercent === 'number' && { autoCompactPercent: input.autoCompactPercent }),
         ...(input.modelContextWindows !== undefined && input.modelContextWindows !== null && { modelContextWindows: input.modelContextWindows }),
         ...(input.modelMaxOutputTokens !== undefined && input.modelMaxOutputTokens !== null && { modelMaxOutputTokens: input.modelMaxOutputTokens }),
         ...(input.toolSearchEnabled !== undefined && { toolSearchEnabled: input.toolSearchEnabled }),
@@ -583,6 +590,9 @@ export class ProviderService {
       }
       if (input.autoCompactWindow === null) {
         delete updated.autoCompactWindow
+      }
+      if (input.autoCompactPercent === null) {
+        delete updated.autoCompactPercent
       }
       if (input.modelContextWindows === null) {
         delete updated.modelContextWindows
@@ -684,15 +694,60 @@ export class ProviderService {
   // --- Magpie (local gateway) ---
 
   /**
-   * Magpie as this computer runs it now, with its catalog. Saved Magpie
-   * providers follow it: a moved port and each model's window and reply limit
-   * are written back to them, so every session, settings sync and Agent route
-   * built from the saved provider sees the same limits.
+   * Magpie as this computer runs it now, with its catalog. Loopback Magpie
+   * providers follow a moved local port and each model's limits; non-loopback
+   * or explicitly configured Magpie providers keep their own baseUrl and use
+   * their saved apiKey when probing and fetching /v1/models.
    */
-  async getMagpieState(options?: { force?: boolean }): Promise<{ status: MagpieStatus; models: MagpieModel[] | null }> {
-    const status = await probeMagpie()
-    const models = status.running ? await fetchMagpieModels(status.baseUrl, { force: options?.force }) : null
-    if (status.running) await this.syncMagpieProviders(status.baseUrl, models)
+  async getMagpieState(
+    options?: { force?: boolean; providerId?: string },
+  ): Promise<{ status: MagpieStatus; models: MagpieModel[] | null }> {
+    const index = await this.readIndex()
+    const targetProvider = options?.providerId
+      ? index.providers.find((candidate) => candidate.id === options.providerId && isMagpieProvider(candidate))
+      : (index.providers.find((candidate) => candidate.id === index.activeId && isMagpieProvider(candidate))
+        ?? index.providers.find((candidate) => isMagpieProvider(candidate)))
+
+    const defaultBaseUrl = resolveMagpieBaseUrl()
+    const defaultPortUrl = magpieBaseUrl(MAGPIE_DEFAULT_PORT)
+    const providerBaseUrl = normalizeMagpieBaseUrl(targetProvider?.baseUrl)
+    const providerApiKey = targetProvider?.apiKey?.trim() || undefined
+
+    // Non-loopback Magpie providers (e.g. LAN / WSL via MAGPIE_ADDR) must be
+    // probed at their configured address and never overwritten with 127.0.0.1.
+    if (providerBaseUrl && !isLoopbackMagpieBaseUrl(providerBaseUrl)) {
+      const status = await probeMagpie({ baseUrl: providerBaseUrl, apiKey: providerApiKey })
+      const models = status.running
+        ? await fetchMagpieModels(status.baseUrl, { force: options?.force, apiKey: providerApiKey })
+        : null
+      if (status.running) {
+        await this.syncMagpieProviders(status.baseUrl, models, { targetProviderId: targetProvider?.id })
+      }
+      return { status, models }
+    }
+
+    // A saved loopback Magpie provider pinned to a non-default custom port
+    // (such as MAGPIE_ADDR=127.0.0.1:4199) is probed first so a separate local
+    // :3425 instance does not overwrite it.
+    if (providerBaseUrl && providerBaseUrl !== defaultBaseUrl && providerBaseUrl !== defaultPortUrl) {
+      const pinnedStatus = await probeMagpie({ baseUrl: providerBaseUrl, apiKey: providerApiKey })
+      if (pinnedStatus.running) {
+        const models = await fetchMagpieModels(pinnedStatus.baseUrl, { force: options?.force, apiKey: providerApiKey })
+        await this.syncMagpieProviders(pinnedStatus.baseUrl, models, { targetProviderId: targetProvider?.id })
+        return { status: pinnedStatus, models }
+      }
+    }
+
+    const status = await probeMagpie({ baseUrl: defaultBaseUrl, apiKey: providerApiKey })
+    const models = status.running
+      ? await fetchMagpieModels(status.baseUrl, { force: options?.force, apiKey: providerApiKey })
+      : null
+    if (status.running) {
+      await this.syncMagpieProviders(status.baseUrl, models, {
+        loopbackOnly: isLoopbackMagpieBaseUrl(status.baseUrl),
+        exactBaseUrlOnly: !isLoopbackMagpieBaseUrl(status.baseUrl),
+      })
+    }
     return { status, models }
   }
 
@@ -702,20 +757,36 @@ export class ProviderService {
     const provider = index.providers.find((candidate) => candidate.id === (id ?? index.activeId))
     if (!isMagpieProvider(provider)) return
     try {
-      await this.getMagpieState()
+      await this.getMagpieState({ providerId: provider.id })
     } catch {
       // Not running: the session reports that itself; the last limits stay.
     }
   }
 
-  private async syncMagpieProviders(baseUrl: string, models: MagpieModel[] | null): Promise<void> {
+  private async syncMagpieProviders(
+    baseUrl: string,
+    models: MagpieModel[] | null,
+    options?: { targetProviderId?: string; loopbackOnly?: boolean; exactBaseUrlOnly?: boolean },
+  ): Promise<void> {
+    const normalizedTarget = normalizeMagpieBaseUrl(baseUrl) ?? baseUrl
     const active = await this.withIndexMutation(async () => {
       const index = await this.readIndex()
       const limits = models ? magpieModelLimits(models) : null
       const changed: SavedProvider[] = []
       index.providers = index.providers.map((provider) => {
         if (!isMagpieProvider(provider)) return provider
-        const next: SavedProvider = { ...provider, baseUrl }
+        const normalizedProviderUrl = normalizeMagpieBaseUrl(provider.baseUrl)
+        if (options?.targetProviderId) {
+          if (provider.id !== options.targetProviderId && normalizedProviderUrl !== normalizedTarget) {
+            return provider
+          }
+        } else if (options?.exactBaseUrlOnly) {
+          if (normalizedProviderUrl !== normalizedTarget) return provider
+        } else if (options?.loopbackOnly && normalizedProviderUrl && !isLoopbackMagpieBaseUrl(normalizedProviderUrl)) {
+          // Never rewrite a non-loopback Magpie provider back to 127.0.0.1.
+          return provider
+        }
+        const next: SavedProvider = { ...provider, baseUrl: normalizedTarget }
         if (limits) {
           delete next.modelContextWindows
           delete next.modelMaxOutputTokens
@@ -797,6 +868,19 @@ export class ProviderService {
     return env
   }
 
+  /**
+   * Ensures cc-haha/settings.json is owned by and synced with `activeId` when
+   * providers.json was switched externally (for example by Magpie) before an
+   * explicit Desktop model selection writes to managed settings.
+   */
+  async ensureManagedSettingsOwner(activeId: string): Promise<void> {
+    const index = await this.readIndex()
+    if (index.activeId !== activeId) return
+    const provider = this.resolveProviderFromIndex(index, activeId)
+    if (!provider) return
+    await this.syncToSettings(provider)
+  }
+
   private async syncToSettings(provider: SavedProvider): Promise<void> {
     await this.managedSettingsService.updateSettings(async (settings) => {
       const index = await this.readIndex()
@@ -832,6 +916,13 @@ export class ProviderService {
       ) {
         nextSettings.model = currentProvider.models.main
         delete nextSettings.modelContext
+      } else if (
+        settings.providerEnvOwner !== currentProvider.id ||
+        (typeof existingEnv.ANTHROPIC_MODEL === 'string' &&
+          existingEnv.ANTHROPIC_MODEL !== providerEnv.ANTHROPIC_MODEL)
+      ) {
+        delete nextSettings.model
+        delete nextSettings.modelContext
       }
 
       return {
@@ -854,6 +945,8 @@ export class ProviderService {
         ...settings,
       }
       delete nextSettings.providerEnvOwner
+      delete nextSettings.model
+      delete nextSettings.modelContext
 
       if (Object.keys(env).length === 0) {
         delete nextSettings.env

@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react'
 import { desktopUiPreferencesApi } from '../api/desktopUiPreferences'
+import { isWindowsPathLike, normalizePathKey } from '../components/layout/sidebarTaskGroups'
 
 export type ProjectDisplayNames = Record<string, string>
 
@@ -22,7 +23,14 @@ let hydrationBarrierRevision = 0
 let snapshotRevision = 0
 
 export function resolveProjectDisplayName(projectKey: string): string | null {
-  return resolvedDisplayNames.get(projectKey) ?? null
+  const exact = resolvedDisplayNames.get(projectKey)
+  if (exact !== undefined) return exact
+  if (resolvedDisplayNames.size === 0 || !isWindowsPathLike(projectKey)) return null
+  const compareKey = normalizePathKey(projectKey)
+  for (const [key, displayName] of resolvedDisplayNames) {
+    if (normalizePathKey(key) === compareKey) return displayName
+  }
+  return null
 }
 
 export function subscribeProjectDisplayNameChanges(listener: Listener): () => void {

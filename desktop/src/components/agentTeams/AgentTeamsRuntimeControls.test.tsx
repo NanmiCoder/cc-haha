@@ -96,6 +96,27 @@ describe('AgentTeamsRuntimeControls', () => {
     expect(await screen.findByRole('button', { name: 'Edit member models' })).toBeDisabled()
   })
 
+  it('warns about an unrestored member but saves a confirmed-stopped member', async () => {
+    const partial: TeamRuntimeControlView = {
+      ...control('partial'), resumeEligibleCount: 0,
+      members: [
+        { ...control().members[0]!, modelEditable: true },
+        { ...control().members[1]!, status: 'unavailable', modelEditable: false },
+      ],
+    }
+    mocks.getRuntimeControl.mockResolvedValue({ control: partial })
+    mocks.updateMemberRuntime.mockResolvedValue({ ok: true, member: { agentId: 'reader@review-team', model: 'new-model' }, control: { ...partial, revision: 6 } })
+    render(<AgentTeamsRuntimeControls team={team} />)
+    expect(await screen.findByRole('alert')).toHaveTextContent("Couldn't restore writer.")
+    fireEvent.click(screen.getByRole('button', { name: 'Edit member models' }))
+    const dialog = screen.getByRole('dialog', { name: 'Edit member models' })
+    expect(within(dialog).queryByRole('checkbox', { name: 'writer' })).toBeNull()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'reader · Provider and model' }))
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save models' }))
+    await waitFor(() => expect(mocks.updateMemberRuntime).toHaveBeenCalledWith(team.name, 'reader@review-team', expect.objectContaining({ sessionId: 'reader-cli', modelId: 'new-model' })))
+    expect(mocks.resumeRuntime).not.toHaveBeenCalled()
+  })
+
   it('shows partial failures and retries the same explicit resume request', async () => {
     const failed = { ...control('partial', 6), error: 'writer could not restart', members: [{ ...control().members[1]!, status: 'failed' as const, error: 'writer could not restart' }] }
     mocks.resumeRuntime.mockResolvedValueOnce({ control: failed }).mockResolvedValueOnce({ control: control('running', 7) })

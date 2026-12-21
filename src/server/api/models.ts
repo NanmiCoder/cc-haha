@@ -56,6 +56,7 @@ import {
 import {
   getPresetDefaultEnv,
   getPresetReasoningProviderKind,
+  resolveManagedSettingsModelForActiveProvider,
 } from '../services/providerRuntimeEnv.js'
 import {
   getModelReasoningCapabilityOverride,
@@ -459,16 +460,24 @@ async function handleCurrentModel(req: Request): Promise<Response> {
     const isOpenAIProviderActive = isOpenAIOfficialProviderId(activeId)
     const isGrokProviderActive = isGrokOfficialProviderId(activeId)
     const activeProvider = await resolveActiveProvider(providers, activeId)
-    const settings = activeProvider || isOpenAIProviderActive || isGrokProviderActive
+    const isProviderScoped = Boolean(activeProvider || isOpenAIProviderActive || isGrokProviderActive)
+    const settings = isProviderScoped
       ? await providerService.getManagedSettings()
       : await settingsService.getUserSettings()
-    const explicitModel = (settings.model as string) || ''
-    const contextTier = (settings.modelContext as string) || undefined
+    const managedModel = isProviderScoped && activeId
+      ? resolveManagedSettingsModelForActiveProvider(settings, activeId, activeProvider)
+      : undefined
+    const explicitModel = isProviderScoped
+      ? (managedModel?.model ?? '')
+      : ((settings.model as string) || '')
+    const contextTier = isProviderScoped
+      ? managedModel?.modelContext
+      : ((settings.modelContext as string) || undefined)
     const env = (settings.env as Record<string, string>) || {}
     const runtimeEnvModel = process.env.ANTHROPIC_MODEL?.trim() || ''
-    const settingsEnvModel = typeof env.ANTHROPIC_MODEL === 'string'
-      ? env.ANTHROPIC_MODEL.trim()
-      : ''
+    const settingsEnvModel = isProviderScoped
+      ? (managedModel?.envModel ?? '')
+      : (typeof env.ANTHROPIC_MODEL === 'string' ? env.ANTHROPIC_MODEL.trim() : '')
     const claudeOfficialModel = activeId === null
       ? await resolveClaudeOfficialRuntimeModel(
           explicitModel || runtimeEnvModel || settingsEnvModel,
@@ -479,16 +488,15 @@ async function handleCurrentModel(req: Request): Promise<Response> {
     let currentModelName: string
 
     if (isOpenAIProviderActive) {
-      currentModelId = explicitModel || env.ANTHROPIC_MODEL || OPENAI_DEFAULT_MAIN_MODEL
+      currentModelId = explicitModel || settingsEnvModel || OPENAI_DEFAULT_MAIN_MODEL
       currentModelName = currentModelId
     } else if (isGrokProviderActive) {
-      currentModelId = explicitModel || env.ANTHROPIC_MODEL || GROK_DEFAULT_MAIN_MODEL
+      currentModelId = explicitModel || settingsEnvModel || GROK_DEFAULT_MAIN_MODEL
       currentModelName = currentModelId
     } else if (activeProvider) {
-      // Provider is active — only use the provider-managed cc-haha settings.
-      // This avoids leaking global ~/.claude/settings.json model choices into
-      // the active provider flow.
-      const providerEnvModel = env.ANTHROPIC_MODEL
+      // Provider is active — only use the provider-managed cc-haha settings
+      // when owned by and in sync with the active provider.
+      const providerEnvModel = settingsEnvModel
       if (providerEnvModel && !explicitModel) {
         currentModelId = providerEnvModel
         currentModelName = providerEnvModel
@@ -543,11 +551,12 @@ async function handleCurrentModel(req: Request): Promise<Response> {
       throw ApiError.badRequest('Missing or invalid "modelId" in request body')
     }
 
-    // Parse composite IDs like 'claude-opus-4-7-20250610:1m'
-    // Persist the base model ID for CLI compatibility and context tier separately
-    const colonIdx = modelId.indexOf(':')
-    const baseId = colonIdx !== -1 ? modelId.slice(0, colonIdx) : modelId
-    const contextTier = colonIdx !== -1 ? modelId.slice(colonIdx + 1) : undefined
+    // Parse composite IDs like 'claude-opus-4-7-20250610:1m'.
+    // Only split recognized context-tier suffixes so colon-tagged model IDs
+    // (such as Ollama 'ollama/qwen3.6:27b' or OpenRouter ':free') stay intact.
+    const contextMatch = /^(.+):(1m|200k)$/i.exec(modelId)
+    const baseId = contextMatch ? contextMatch[1]! : modelId
+    const contextTier = contextMatch ? contextMatch[2]!.toLowerCase() : undefined
 
     const updates: Record<string, unknown> = { model: baseId }
     if (contextTier) {
@@ -558,7 +567,11 @@ async function handleCurrentModel(req: Request): Promise<Response> {
     }
     const { activeId } = await providerService.listProviders()
     if (activeId) {
-      const currentManagedSettings = await providerService.getManagedSettings()
+      let currentManagedSettings = await providerService.getManagedSettings()
+      if (currentManagedSettings.providerEnvOwner !== activeId) {
+        await providerService.ensureManagedSettingsOwner(activeId)
+        currentManagedSettings = await providerService.getManagedSettings()
+      }
       const currentEnv =
         (currentManagedSettings.env as Record<string, string> | undefined) ?? {}
       await providerService.updateManagedSettings({

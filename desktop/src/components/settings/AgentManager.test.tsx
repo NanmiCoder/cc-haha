@@ -118,7 +118,7 @@ function chooseAgentSelect(label: string, option: string) {
 function chooseAgentModel(option: string | RegExp) {
   fireEvent.click(screen.getByRole('button', { name: 'Model' }))
   const picker = screen.getByTestId('model-selector-dropdown')
-  fireEvent.click(within(picker).getByRole('button', { name: option }))
+  fireEvent.click(within(picker).getByRole('option', { name: option }))
 }
 
 /** The effort track's stops, in order, as the user sees them. */
@@ -247,7 +247,7 @@ describe('AgentManager', () => {
     expect(screen.getByText('Target project: /workspace/selected')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Model' }))
     const modelPicker = screen.getByTestId('model-selector-dropdown')
-    const modelMenuOption = within(modelPicker).getByRole('button', { name: /fable/i })
+    const modelMenuOption = within(modelPicker).getByRole('option', { name: /fable/i })
     expect(modelMenuOption).toBeInTheDocument()
     expect(screen.getByRole('dialog', { name: 'Create Agent' })).not.toContainElement(modelPicker)
     expect(modelPicker).toHaveClass('fixed', 'z-[var(--z-dropdown)]')
@@ -560,7 +560,7 @@ describe('AgentManager', () => {
     // Session rows first, then each saved provider; account sign-ins never appear.
     expect(within(picker).getByText('Session provider')).toBeInTheDocument()
     expect(within(picker).getByText('DeepSeek')).toBeInTheDocument()
-    fireEvent.click(within(picker).getByRole('button', { name: /glm-5\.3/ }))
+    fireEvent.click(within(picker).getByRole('option', { name: /glm-5\.3/ }))
     expect(screen.getByRole('button', { name: 'Model' })).toHaveAccessibleName('Model')
     expect(screen.getByTitle('Zhipu · glm-5.3')).toBeInTheDocument()
 
@@ -634,8 +634,8 @@ describe('AgentManager', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
     fireEvent.click(screen.getByRole('button', { name: 'Model' }))
     const picker = screen.getByTestId('model-selector-dropdown')
-    expect(within(picker).getByRole('button', { name: /legacy\/provider-model.*not listed by the current provider/i })).toBeInTheDocument()
-    fireEvent.click(within(picker).getByRole('button', { name: /legacy\/provider-model/i }))
+    expect(within(picker).getByRole('option', { name: /legacy\/provider-model.*not listed by the current provider/i })).toBeInTheDocument()
+    fireEvent.click(within(picker).getByRole('option', { name: /legacy\/provider-model/i }))
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
 
     await waitFor(() => expect(apiUpdateMock).toHaveBeenCalledWith(
@@ -1001,9 +1001,9 @@ describe('AgentManager', () => {
     // inherit unreachable, and the default label is read from the server.
     fireEvent.click(screen.getByRole('button', { name: 'Model' }))
     const modelPicker = screen.getByTestId('model-selector-dropdown')
-    expect(within(modelPicker).getByRole('button', { name: /Built-in default \(haiku\)/ })).toBeInTheDocument()
-    expect(within(modelPicker).getByRole('button', { name: /Inherit from parent/ })).toBeInTheDocument()
-    fireEvent.click(within(modelPicker).getByRole('button', { name: /Built-in default \(haiku\)/ }))
+    expect(within(modelPicker).getByRole('option', { name: /Built-in default \(haiku\)/ })).toBeInTheDocument()
+    expect(within(modelPicker).getByRole('option', { name: /Inherit from parent/ })).toBeInTheDocument()
+    fireEvent.click(within(modelPicker).getByRole('option', { name: /Built-in default \(haiku\)/ }))
 
     expect(screen.getByRole('button', { name: 'Reasoning effort: Built-in default' })).toBeInTheDocument()
     chooseAgentEffort('High')

@@ -83,6 +83,16 @@ claude-haha server status --url http://127.0.0.1:3456 --token <admin-token>
 
 也可通过环境变量 `CC_HAHA_SERVER_ADMIN_TOKEN` 注入固定管理员令牌；若需要对接外部或 Docker Sidecar Chromium 容器，可设置 `CC_HAHA_CHROME_CDP_URL`（如 `http://cc-haha-browser:9222`）和 `CC_HAHA_CHROME_NO_SANDBOX=1`。若在 `remote` 模式或非回环地址启动且尚无任何管理员令牌，Server 会自动生成一枚初始 `bootstrap` 令牌并在终端打印一次。完整的 Docker、一键脚本、Mac mini 共享模式与公网安全接入步骤见 [云端部署与远程连接](../server/index.md)。
 
+### 远程模式通信与分层架构
+
+远程桌面端连接远端 `Bun.serve`（Mac 桌面共享 Sidecar 或 Linux 独立服务端）时的 4 层模块边界与安全隔离如下：
+
+![CC-Haha 服务器模式技术分层架构图：笔记本 Electron 客户端、加密传输与安全边界、远端服务端核心与远端执行运行时](../images/server/03-server-mode-architecture.png)
+
+从首次配对、30 秒短效 `ws-ticket` 换票建连到无头 OAuth 本机回环中继的完整时序见下图：
+
+![CC-Haha 服务器模式具体通信时序图：首次 10 秒配对、REST 与 30 秒 ws-ticket WebSocket 长连接、远程浏览器实时视图与无头 OAuth 回环中继](../images/server/02-server-mode-sequence.png)
+
 ## 提供 H5 页面
 
 源码运行时先构建桌面 Web 资源：

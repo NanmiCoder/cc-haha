@@ -301,7 +301,7 @@ export function getMemberWorkState(
   options: { isLead?: boolean; leadIsStreaming?: boolean } = {},
 ): MemberWorkState {
   if (member.status === 'completed' || member.activity === 'exited') return 'exited'
-  if (options.isLead) {
+  if (options.isLead && options.leadIsStreaming !== undefined) {
     if (member.status === 'error') return 'error'
     return options.leadIsStreaming ? 'working' : 'idle'
   }

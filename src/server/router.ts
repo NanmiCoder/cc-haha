@@ -40,9 +40,10 @@ import { handleThemesApi } from './api/themes.js'
 import { handleTracesApi } from './api/traces.js'
 import { handleWorkflowsApi } from './api/workflows.js'
 import { handleVoiceApi } from './api/voice.js'
+import { handleDraftPromptOptimizeRoute } from './api/promptOptimize.js'
 import { apiPerformanceMonitor } from './services/apiPerformanceMonitor.js'
 
-import { hasOnlyRemoteBrowserUsePatchKeys, projectRemoteBrowserUseConfig, projectRemoteProvider, projectRemoteSettings, remoteBrowserUseRouteAllowed, remoteProviderRouteAllowed, remoteSettingsRouteAllowed, replaceRemoteCompatibility, validateRemoteBrowserUseConfigPatch, validateRemoteSettingsPatch, type ApiRequestContext } from './remoteBrowserPolicy.js'
+import { hasOnlyRemoteBrowserUsePatchKeys, projectRemoteBrowserUseConfig, projectRemoteConnectors, projectRemoteProvider, projectRemoteSettings, remoteBrowserUseRouteAllowed, remoteProviderRouteAllowed, remoteSettingsRouteAllowed, replaceRemoteCompatibility, validateRemoteBrowserUseConfigPatch, validateRemoteSettingsPatch, type ApiRequestContext } from './remoteBrowserPolicy.js'
 import { ProviderService } from './services/providerService.js'
 import type { SavedProvider } from './types/provider.js'
 import { remoteProviderNeedsCredentials } from './remoteProviderCredentials.js'
@@ -68,7 +69,8 @@ async function handleApiRequestWithoutPerformance(req: Request, url: URL, contex
     parts[1] === 'server-auth' ||
     parts[1] === 'server-pair' ||
     (parts[1] === 'skills' && req.method !== 'GET') ||
-    (parts[1] === 'mcp' && parts[2] === 'preflight') ||
+    (parts[1] === 'plugins' && (req.method !== 'GET' || parts.length !== 2)) ||
+    (parts[1] === 'mcp' && (req.method !== 'GET' || parts[2] === 'preflight' || parts[3] === 'authorize')) ||
     (parts[1] === 'adapters' && parts[2] === 'runtime' && parts[3] === 'restart')
   ) {
     return Response.json({ error: 'Desktop-only capability' }, { status: 403 })
@@ -76,11 +78,13 @@ async function handleApiRequestWithoutPerformance(req: Request, url: URL, contex
   const isProvider = parts[1] === 'providers'
   const isSettings = parts[1] === 'settings'
   const isBrowserUse = parts[1] === 'browser-use'
-  if (!isProvider && !isSettings && !isBrowserUse) return routeApiRequest(req, url, context)
+  const isConnectors = parts[1] === 'connectors'
+  if (!isProvider && !isSettings && !isBrowserUse && !isConnectors) return routeApiRequest(req, url, context)
   if (
     (isProvider && !remoteProviderRouteAllowed(parts, req.method)) ||
     (isSettings && !remoteSettingsRouteAllowed(parts, req.method)) ||
-    (isBrowserUse && !remoteBrowserUseRouteAllowed(parts, req.method))
+    (isBrowserUse && !remoteBrowserUseRouteAllowed(parts, req.method)) ||
+    (isConnectors && !(parts.length === 2 && req.method === 'GET'))
   ) {
     return Response.json({ error: 'Desktop-only capability' }, { status: 403 })
   }
@@ -125,6 +129,7 @@ async function handleApiRequestWithoutPerformance(req: Request, url: URL, contex
     const body = await response.json() as Record<string, unknown>
     if (isSettings && req.method === 'GET') return Response.json(projectRemoteSettings(body))
     if (isBrowserUse) return Response.json(projectRemoteBrowserUseConfig(body), { status: response.status })
+    if (isConnectors) return Response.json(projectRemoteConnectors(body), { status: response.status })
     if (isProvider) {
       if (Array.isArray(body.providers)) body.providers = (body.providers as SavedProvider[]).map(projectRemoteProvider)
       if (body.provider && typeof body.provider === 'object') body.provider = projectRemoteProvider(body.provider as SavedProvider)
@@ -266,6 +271,9 @@ async function routeApiRequest(req: Request, url: URL, context: ApiRequestContex
 
     case 'voice':
       return handleVoiceApi(req, url, segments)
+
+    case 'prompt-optimize':
+      return handleDraftPromptOptimizeRoute(req, url, segments)
 
     case 'traces':
       return handleTracesApi(req, url, segments)

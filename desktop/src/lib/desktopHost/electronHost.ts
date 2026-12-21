@@ -143,6 +143,7 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
         const legacyPath = (file as File & { path?: unknown }).path
         return typeof legacyPath === 'string' ? legacyPath : ''
       },
+      readImagePreview: filePath => invoke(ELECTRON_IPC_CHANNELS.filesReadImagePreview, filePath),
     },
     events: {
       listen: (_eventName, handler) => subscribe(ELECTRON_EVENT_CHANNELS.event, handler),
@@ -153,6 +154,7 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
     shell: {
       open: target => invoke(ELECTRON_IPC_CHANNELS.shellOpen, target),
       openPath: path => invoke(ELECTRON_IPC_CHANNELS.shellOpenPath, path),
+      showItemInFolder: path => invoke(ELECTRON_IPC_CHANNELS.shellShowItemInFolder, path),
     },
     pets: {
       list: () => invoke(ELECTRON_IPC_CHANNELS.petsList),

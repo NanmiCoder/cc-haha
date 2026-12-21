@@ -47,6 +47,7 @@ describe('idle power settings', () => {
 
   it('exposes default-off controls on General and saves action, scope, and countdown through the host', async () => {
     render(<GeneralSettings />)
+    fireEvent.click(screen.getByRole('tab', { name: 'Desktop' }))
     const action = screen.getByRole('combobox', { name: 'When all tasks finish' })
     await waitFor(() => expect(action).toBeEnabled())
     expect(action).toHaveValue('none')

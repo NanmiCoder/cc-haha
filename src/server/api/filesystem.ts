@@ -66,6 +66,7 @@ type SearchIgnoreContext = {
 
 const IMAGE_MIME_TYPES: Record<string, string> = {
   '.png': 'image/png',
+  '.apng': 'image/apng',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.gif': 'image/gif',

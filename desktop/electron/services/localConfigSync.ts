@@ -27,6 +27,7 @@ const PORTABLE_SETTING_KEYS = [
   'defaultMode',
   'autoDreamEnabled',
   'agentTeamsEnabled',
+  'agentTeamsDefaultForNewSessions',
   'workflowKeywordTriggerEnabled',
   'nextPromptSuggestionsEnabled',
   'maxConcurrentSubagents',

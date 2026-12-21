@@ -131,6 +131,9 @@ export const browserHost: DesktopHost = {
       const legacyPath = (file as File & { path?: unknown }).path
       return typeof legacyPath === 'string' ? legacyPath : ''
     },
+    async readImagePreview() {
+      return null
+    },
   },
   events: {
     async listen() {
@@ -152,6 +155,9 @@ export const browserHost: DesktopHost = {
     },
     async openPath() {
       unsupported('Opening system file paths')
+    },
+    async showItemInFolder() {
+      unsupported('Revealing system file paths')
     },
   },
   pets: {

@@ -22,7 +22,7 @@ const saved: SavedProvider = {
 }
 beforeEach(() => {
   useSettingsStore.setState({ locale: 'en', outputStyle: 'default', responseLanguage: '', effortLevel: 'high', currentModel: { id: 'fixture-model', name: 'Fixture model', context: '', description: '', supportedReasoningEfforts: ['low', 'high'] } })
-  useUIStore.setState({ activeSettingsTab: 'providers', pendingSettingsTab: null })
+  useUIStore.setState({ activeSettingsTab: 'providers', pendingSettingsTab: null, sidebarPosition: 'left' })
   useProviderStore.setState({ providers: [saved], activeId: null, hasLoadedProviders: true })
   vi.spyOn(providersApi, 'list').mockResolvedValue({ providers: [saved], activeId: null })
   vi.spyOn(useSettingsStore.getState(), 'fetchAll').mockResolvedValue()
@@ -226,4 +226,51 @@ it('suppresses the duplicate inline subpage back bar when MobileShell owns back 
   expect(await screen.findByTestId('provider-fixture-provider')).toBeInTheDocument()
   expect(screen.queryByTestId('h5-settings-subpage-backbar')).not.toBeInTheDocument()
   expect(screen.queryByRole('button', { name: 'All settings' })).not.toBeInTheDocument()
+})
+
+it('lets desktop browser users switch primary sidebar position and hides it on touch H5', () => {
+  render(<H5Settings />)
+
+  const positionSelect = screen.getByLabelText('Primary sidebar position')
+  expect(positionSelect).toHaveValue('left')
+  fireEvent.change(positionSelect, { target: { value: 'right' } })
+  expect(useUIStore.getState().sidebarPosition).toBe('right')
+
+  cleanup()
+  document.documentElement.setAttribute('data-touch-h5', 'true')
+  try {
+    render(<H5Settings />)
+    expect(screen.queryByLabelText('Primary sidebar position')).not.toBeInTheDocument()
+  } finally {
+    document.documentElement.removeAttribute('data-touch-h5')
+  }
+})
+
+it('exposes autoQuestion toggle and timeout selector in H5 General Settings', async () => {
+  useSettingsStore.setState({ autoQuestion: { enabled: false, timeoutMinutes: 5 } })
+  const update = vi.spyOn(settingsApi, 'updateUser').mockResolvedValue({ ok: true })
+
+  const { rerender } = render(<H5Settings />)
+
+  const toggle = screen.getByRole('switch', { name: 'Answer questions automatically after a timeout' })
+  expect(toggle).not.toBeChecked()
+  expect(screen.queryByLabelText('Wait before answering')).not.toBeInTheDocument()
+
+  fireEvent.click(toggle)
+  await waitFor(() => {
+    expect(update).toHaveBeenCalledWith({
+      autoQuestion: { enabled: true, timeoutMinutes: 5 },
+    })
+  })
+
+  useSettingsStore.setState({ autoQuestion: { enabled: true, timeoutMinutes: 5 } })
+  rerender(<H5Settings />)
+
+  const timeoutSelect = screen.getByLabelText('Wait before answering')
+  fireEvent.change(timeoutSelect, { target: { value: '10' } })
+  await waitFor(() => {
+    expect(update).toHaveBeenCalledWith({
+      autoQuestion: { enabled: true, timeoutMinutes: 10 },
+    })
+  })
 })

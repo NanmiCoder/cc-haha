@@ -1,8 +1,8 @@
 import type { ApiClient } from './client'
-import { mergeComposerReferences, type ComposerReference } from './composerReferences'
+import { mergeComposerReferences, type ComposerReference, type SkillOrPluginReference } from './composerReferences'
 
 /** An explicit per-message request, separate from the computer's global grant. */
-export const computerUseReference: ComposerReference = {
+export const computerUseReference: SkillOrPluginReference = {
   kind: 'skill',
   id: 'computer-use',
   name: 'computer-use',

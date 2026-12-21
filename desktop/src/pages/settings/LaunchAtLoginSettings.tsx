@@ -1,11 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { RotateCw } from 'lucide-react'
 import { SettingsGroup, SettingsSection, SettingsSwitchRow } from '@/components/settings/SettingsSection'
 import { Button } from '@/components/ui/Button'
 import { useTranslation } from '@/i18n'
 import { getDesktopHost, type DesktopLaunchAtLoginOptions, type DesktopLaunchAtLoginStatus } from '@/lib/desktopHost'
 
-export function LaunchAtLoginSettings() {
+export function LaunchAtLoginSettings({
+  titleBadge,
+  onAvailabilityChange,
+}: {
+  titleBadge?: ReactNode
+  onAvailabilityChange?: (visible: boolean) => void
+} = {}) {
   const t = useTranslation()
   const isDesktop = getDesktopHost().isDesktop
   const [status, setStatus] = useState<DesktopLaunchAtLoginStatus | null>(null)
@@ -49,9 +55,15 @@ export function LaunchAtLoginSettings() {
     }
   }, [isDesktop, refresh])
 
-  if (!isDesktop) return null
-  if (status === null && error !== 'load') return null
-  if (status && !status.supported && status.reason === 'unsupported-platform') return null
+  const visible = isDesktop
+    && !(status === null && error !== 'load')
+    && !(status && !status.supported && status.reason === 'unsupported-platform')
+
+  useEffect(() => {
+    onAvailabilityChange?.(visible)
+  }, [onAvailabilityChange, visible])
+
+  if (!visible) return null
 
   async function update(options: DesktopLaunchAtLoginOptions) {
     if (savingRef.current || !status?.supported) return
@@ -78,7 +90,7 @@ export function LaunchAtLoginSettings() {
 
   return (
     <SettingsSection
-      title={t('settings.general.launchAtLoginTitle')}
+      title={titleBadge ? <span className="inline-flex flex-wrap items-center gap-1.5"><span>{t('settings.general.launchAtLoginTitle')}</span>{titleBadge}</span> : t('settings.general.launchAtLoginTitle')}
       action={error === 'load' ? (
         <Button
           variant="ghost"

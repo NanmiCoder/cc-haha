@@ -1,6 +1,7 @@
 import { confirmDiskTargets } from '@/hooks/useDiskConfirmedTargets'
 import type { UIMessage } from '@/types/chat'
-import { attachmentImageSource, isManagedGeneratedImagePath, localImageFileUrl } from '@/lib/attachmentImages'
+import { attachmentGallerySources, isManagedGeneratedImagePath, localImageFileUrl } from '@/lib/attachmentImages'
+import { getCachedDesktopImagePreview } from '@/lib/composerAttachments'
 import { extractAssistantOutputTargets, type AssistantOutputTarget } from '@/lib/assistantOutputTargets'
 import { createAssistantMarkdownImageResolver, localPathFromMarkdownImageUrl } from '@/lib/markdownImages'
 import { filesystemImageUrl, isAbsoluteLocalPath, isRootedLocalPath, previewFsUrl } from '@/lib/handlePreviewLink'
@@ -53,8 +54,16 @@ export function collectConversationImages(messages: readonly UIMessage[], contex
   for (const message of messages) {
     if (message.type === 'user_text') {
       for (const attachment of message.attachments ?? []) {
-        const src = attachment.type === 'image' ? attachmentImageSource(attachment) : undefined
-        if (src) add({ src, name: attachment.name, ...(attachment.path ? { path: attachment.path } : {}) })
+        if (attachment.type !== 'image') continue
+        const previewUrl = attachment.previewUrl ?? (!attachment.data ? getCachedDesktopImagePreview(attachment.path) : undefined)
+        const sources = attachmentGallerySources(previewUrl ? { ...attachment, previewUrl } : attachment)
+        if (sources) {
+          add({
+            ...sources,
+            name: attachment.name,
+            ...(attachment.path ? { path: attachment.path } : {}),
+          })
+        }
       }
     } else if (message.type === 'assistant_text') {
       for (const src of extractResolvedMarkdownImageSources(message.content, resolveProseImage)) {

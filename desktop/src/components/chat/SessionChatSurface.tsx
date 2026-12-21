@@ -80,6 +80,7 @@ export function SessionChatSurface({
   children,
   activityRail,
   sidePanel,
+  sidePanelSide = 'right',
   overlay,
   chatColumnHidden = false,
 }: {
@@ -94,6 +95,8 @@ export function SessionChatSurface({
   children: ReactNode
   activityRail?: ReactNode
   sidePanel?: ReactNode
+  /** Which side of the chat row `sidePanel` visually docks to. */
+  sidePanelSide?: 'left' | 'right'
   overlay?: ReactNode
   /**
    * Maximised workspace. The column is hidden rather than unmounted so the
@@ -109,7 +112,11 @@ export function SessionChatSurface({
       data-agent-run-kind={agentRunKind}
       className="v6c-main-canvas relative flex min-h-0 flex-1 overflow-hidden text-on-surface"
     >
-      <div data-testid={contentRowTestId} className="flex min-h-0 min-w-0 flex-1">
+      <div
+        data-testid={contentRowTestId}
+        data-side-panel-side={sidePanelSide}
+        className={`flex min-h-0 min-w-0 flex-1${sidePanelSide === 'left' ? ' flex-row-reverse' : ''}`}
+      >
         <div
           data-testid={chatColumnTestId}
           className={[
@@ -118,7 +125,7 @@ export function SessionChatSurface({
             activityRailOpen ? 'pr-[352px]' : '',
             chatColumnHidden ? 'hidden' : '',
             compact
-              ? compactColumnClassName ?? 'min-w-[400px] flex-1 bg-[var(--color-surface)]'
+              ? compactColumnClassName ?? 'session-chat-column-compact min-w-[400px] flex-1 bg-[var(--color-surface)]'
               : isMobileLayout
                 ? 'flex-1'
                 : 'min-w-[360px] flex-1',

@@ -1,10 +1,11 @@
 import type { SessionListItem } from '../../types/session'
 
 /**
- * 任务视图的分段。`running` 是状态段，其余五段是「最后活动时间」的自然日分桶。
- * 顺序即渲染顺序。
+ * 任务视图的分段。`pinned` 是置顶段，`running` 是状态段，其余五段是「最后活动时间」
+ * 的自然日分桶。顺序即渲染顺序。
  */
 export type SidebarTaskGroupId =
+  | 'pinned'
   | 'running'
   | 'today'
   | 'yesterday'
@@ -26,9 +27,44 @@ const TIME_GROUP_ORDER: readonly SidebarTaskGroupId[] = [
 ]
 
 const DAY_MS = 24 * 60 * 60 * 1000
+const WINDOWS_DRIVE_PATH_PATTERN = /^[a-zA-Z]:(?:\/|$)/
+const WINDOWS_UNC_PATH_PATTERN = /^\/\/[^/]/
 
 export function getSessionProjectKey(session: SessionListItem): string {
   return session.projectRoot || session.workDir || session.projectPath || 'unknown'
+}
+
+export function isWindowsPathLike(pathLike: string): boolean {
+  const withSlashes = pathLike.replace(/\\/g, '/')
+  return WINDOWS_DRIVE_PATH_PATTERN.test(withSlashes) || WINDOWS_UNC_PATH_PATTERN.test(withSlashes)
+}
+
+/**
+ * Canonical comparison key for project paths. Unifies `\` to `/`, collapses
+ * duplicate internal slashes on Windows paths while preserving leading `//`
+ * for UNC paths, strips trailing slashes while keeping POSIX root as `/` and
+ * Windows drive roots as `d:/`, and lowercases only Windows drive and UNC paths
+ * using ASCII/en-US semantics. Keep `normalizePathForCompare` when display
+ * casing must be preserved.
+ */
+export function normalizePathKey(pathLike: string): string {
+  const withSlashes = pathLike.replace(/\\/g, '/')
+  const isUnc = WINDOWS_UNC_PATH_PATTERN.test(withSlashes)
+  const isWindowsPath = WINDOWS_DRIVE_PATH_PATTERN.test(withSlashes) || isUnc
+  if (!isWindowsPath) {
+    const normalized = normalizePathForCompare(pathLike)
+    if (!normalized) return /^\/+$/.test(pathLike) ? '/' : ''
+    return normalized
+  }
+  let normalized = withSlashes.replace(/\/{2,}/g, '/')
+  if (isUnc && !normalized.startsWith('//')) normalized = `/${normalized}`
+  normalized = normalized.replace(/\/+$/, '')
+  if (/^[a-zA-Z]:$/.test(normalized)) normalized = `${normalized}/`
+  return normalized.toLocaleLowerCase('en-US')
+}
+
+export function getSessionProjectCompareKey(session: SessionListItem): string {
+  return normalizePathKey(getSessionProjectKey(session))
 }
 
 export function projectTitle(pathLike: string | null | undefined): string {
@@ -56,16 +92,25 @@ function stripPrivateAlias(pathLike: string): string {
 }
 
 export function isSameOrChildPath(childPath: string, parentPath: string): boolean {
-  const child = stripPrivateAlias(normalizePathForCompare(childPath))
-  const parent = stripPrivateAlias(normalizePathForCompare(parentPath))
-  return child === parent || child.startsWith(`${parent}/`)
+  const child = stripPrivateAlias(normalizePathKey(childPath))
+  const parent = stripPrivateAlias(normalizePathKey(parentPath))
+  if (!child || !parent) return false
+  const prefix = parent.endsWith('/') ? parent : `${parent}/`
+  return child === parent || child.startsWith(prefix)
 }
 
 export function isWorktreeSession(session: SessionListItem): boolean {
   if (!session.workDir) return false
   if (/[\\/]\.claude[\\/]worktrees[\\/]/.test(session.workDir)) return true
-  if (!session.projectRoot || session.workDir === session.projectRoot) return false
+  if (!session.projectRoot || normalizePathKey(session.workDir) === normalizePathKey(session.projectRoot)) return false
   return !isSameOrChildPath(session.workDir, session.projectRoot)
+}
+
+export function getSessionWorktreeName(session: SessionListItem): string | null {
+  if (!isWorktreeSession(session) || !session.workDir) return null
+  const match = session.workDir.match(/[\\/]\.claude[\\/]worktrees[\\/]([^\\/]+)/)
+  if (match?.[1]) return match[1]
+  return projectTitle(session.workDir)
 }
 
 /**
@@ -114,18 +159,29 @@ function resolveTimeGroupId(timestamp: number, now: number): SidebarTaskGroupId 
 }
 
 /**
- * 把会话切成任务视图的分段。正在跑的会话只出现在 `running` 段，不再按时间
- * 重复一次。空段不产出，调用方可以直接 map。
+ * 把会话切成任务视图的分段。置顶会话只出现在顶部的 `pinned` 段（保持置顶顺序），
+ * 其余正在跑的会话只出现在 `running` 段，不再按时间重复一次。空段不产出，调用方可以直接 map。
  */
 export function buildSidebarTaskGroups(
   sessions: SessionListItem[],
   runningSessionIds: ReadonlySet<string>,
   now: number,
+  pinnedSessionIds: readonly string[] = [],
 ): SidebarTaskGroup[] {
+  const pinnedOrder = new Map<string, number>()
+  for (const id of pinnedSessionIds) {
+    if (!pinnedOrder.has(id)) pinnedOrder.set(id, pinnedOrder.size)
+  }
+
+  const pinned: SessionListItem[] = []
   const running: SessionListItem[] = []
   const buckets = new Map<SidebarTaskGroupId, SessionListItem[]>()
 
   for (const session of sessions) {
+    if (pinnedOrder.has(session.id)) {
+      pinned.push(session)
+      continue
+    }
     if (runningSessionIds.has(session.id)) {
       running.push(session)
       continue
@@ -140,6 +196,12 @@ export function buildSidebarTaskGroups(
     getSessionModifiedTime(b) - getSessionModifiedTime(a)
 
   const groups: SidebarTaskGroup[] = []
+  if (pinned.length > 0) {
+    groups.push({
+      id: 'pinned',
+      sessions: [...pinned].sort((a, b) => (pinnedOrder.get(a.id) ?? 0) - (pinnedOrder.get(b.id) ?? 0)),
+    })
+  }
   if (running.length > 0) {
     groups.push({ id: 'running', sessions: [...running].sort(newestFirst) })
   }

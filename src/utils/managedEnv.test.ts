@@ -308,4 +308,31 @@ describe('managedEnv', () => {
     expect(process.env.ANTHROPIC_BASE_URL).toBeUndefined()
     expect(process.env.ANTHROPIC_MODEL).toBeUndefined()
   })
+
+  test('strips all stale provider-managed env when providers.json has activeId: null and settings.json still has providerEnvOwner', async () => {
+    await writeJson(path.join(tmpDir, 'cc-haha', 'providers.json'), {
+      schemaVersion: 11,
+      activeId: null,
+      providers: [],
+    })
+    await writeJson(path.join(tmpDir, 'cc-haha', 'settings.json'), {
+      providerEnvOwner: 'deleted-glm',
+      env: {
+        ANTHROPIC_BASE_URL: 'https://stale-glm.invalid/anthropic',
+        ANTHROPIC_AUTH_TOKEN: 'sk-stale-glm',
+        ANTHROPIC_MODEL: 'glm-5.1',
+        CLAUDE_CODE_SUBAGENT_MODEL: 'glm-4.5-air',
+        CUSTOM_USER_ENV: 'keep-me',
+      },
+    })
+
+    applySafeConfigEnvironmentVariables()
+    applyConfigEnvironmentVariables()
+
+    expect(process.env.ANTHROPIC_BASE_URL).toBeUndefined()
+    expect(process.env.ANTHROPIC_AUTH_TOKEN).toBeUndefined()
+    expect(process.env.ANTHROPIC_MODEL).toBeUndefined()
+    expect(process.env.CLAUDE_CODE_SUBAGENT_MODEL).toBeUndefined()
+    expect(process.env.CUSTOM_USER_ENV).toBe('keep-me')
+  })
 })

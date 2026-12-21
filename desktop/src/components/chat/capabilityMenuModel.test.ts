@@ -201,10 +201,10 @@ describe('buildCapabilitySections', () => {
     expect(item.count).toBe(3)
     // Feishu has an installed plugin candidate → mention; DingTalk does not → its detail.
     expect(item.children![0]).toMatchObject({ status: 'ok', group: 'chat.capabilities.connectorsConnected', action: { type: 'insertMention', reference: feishuPlugin } })
-    expect(item.children![1]!.action).toEqual({ type: 'market', section: 'plugins', connectorId: 'dingtalk' })
+    expect(item.children![1]!.action).toEqual({ type: 'market', section: 'connectors', connectorId: 'dingtalk' })
     expect(item.children![2]!.action).toEqual({ type: 'insertMention', reference: mcpPlugin })
 
-    const authorize = { type: 'market', section: 'plugins', connectorId: 'notion' }
+    const authorize = { type: 'market', section: 'connectors', connectorId: 'notion' }
     expect(item.children![3]).toMatchObject({
       status: 'attention',
       group: 'chat.capabilities.connectorsNeedsAction',
@@ -215,11 +215,11 @@ describe('buildCapabilitySections', () => {
 
     expect(item.children![5]).toMatchObject({
       group: 'chat.capabilities.connectorsSuggested',
-      button: { label: 'chat.capabilities.connectorConnect', action: { type: 'market', section: 'plugins', connectorId: 'github' } },
+      button: { label: 'chat.capabilities.connectorConnect', action: { type: 'market', section: 'connectors', connectorId: 'github' } },
     })
     expect(item.children!.at(-1)).toMatchObject({
       label: 'chat.capabilities.connectorsBrowseCount#9',
-      action: { type: 'market', section: 'plugins' },
+      action: { type: 'market', section: 'connectors' },
     })
   })
 
@@ -413,5 +413,66 @@ describe('Antigravity capability menu', () => {
       action: { type: 'toggleBrowserUse' },
       switch: { checked: false, disabled: false },
     })
+  })
+})
+
+describe('custom connectors in capability menu', () => {
+  it('surfaces ready custom connectors with a lucide icon and flags unapproved ones under needs-action', () => {
+    const readyCustom = connector('intranet-wiki', {
+      displayName: 'Intranet Wiki',
+      description: 'Internal knowledge base',
+      pluginId: 'intranet-wiki@haha-custom',
+      source: 'custom',
+      trustState: 'trusted',
+      installed: true,
+      enabled: true,
+      status: 'configured',
+      connection: 'disconnected',
+    })
+    const untrustedCustom = connector('erp-api', {
+      displayName: 'ERP API',
+      description: 'Intranet ERP',
+      pluginId: 'erp-api@haha-custom',
+      source: 'custom',
+      trustState: 'approval-required',
+      installed: true,
+      enabled: false,
+      status: 'needs-auth',
+      connection: 'disconnected',
+    })
+
+    const item = rootItem(buildInput({ connectors: [readyCustom, untrustedCustom], plugins: [] }), 'connectors')
+    const readyRow = item.children!.find((child) => child.key === 'connector:intranet-wiki')!
+    expect(readyRow).toMatchObject({
+      label: 'Intranet Wiki',
+      status: 'ok',
+      group: 'chat.capabilities.connectorsConnected',
+      icon: { kind: 'lucide' },
+    })
+
+    const untrustedRow = item.children!.find((child) => child.key === 'connector:erp-api')!
+    expect(untrustedRow).toMatchObject({
+      label: 'ERP API',
+      status: 'attention',
+      group: 'chat.capabilities.connectorsNeedsAction',
+      description: 'chat.capabilities.connectorNeedsApproval',
+      button: { label: 'chat.capabilities.connectorReview', action: { type: 'market', section: 'connectors', connectorId: 'erp-api' } },
+      icon: { kind: 'lucide' },
+    })
+  })
+
+  it('routes third-party plugin connectors to section=plugins so closing detail stays on the plugins list', () => {
+    const pluginConnector = connector('plugin:sentry@team', {
+      displayName: 'Sentry MCP',
+      pluginId: 'sentry@team',
+      source: 'plugin',
+      installed: true,
+      enabled: true,
+      status: 'needs-auth',
+      connection: 'needs-auth',
+    })
+    const item = rootItem(buildInput({ connectors: [pluginConnector], plugins: [] }), 'connectors')
+    const row = item.children!.find((child) => child.key === 'connector:plugin:sentry@team')!
+    expect(row.action).toEqual({ type: 'market', section: 'plugins', connectorId: 'plugin:sentry@team' })
   })
 })

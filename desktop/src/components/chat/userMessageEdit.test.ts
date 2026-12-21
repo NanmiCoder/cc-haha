@@ -238,6 +238,33 @@ describe('buildUserMessageResendPayload', () => {
     ])
   })
 
+  it('keeps a desktop previewUrl for the edited bubble without sending it over the wire', () => {
+    const draft = createUserMessageEditDraft({
+      content: 'Check this',
+      modelContent: '@"E:\\Tool\\Temp\\shot.png"\n\nCheck this',
+      attachments: [{
+        type: 'image',
+        name: 'shot.png',
+        path: 'E:\\Tool\\Temp\\shot.png',
+        previewUrl: 'data:image/png;base64,THUMB',
+        mimeType: 'image/png',
+      }],
+    })
+
+    expect(draft.attachments[0]?.previewUrl).toBe('data:image/png;base64,THUMB')
+    const payload = buildUserMessageResendPayload({ ...draft, text: 'Check this again' }, labels)!
+    expect(payload.attachments).toEqual([
+      { type: 'image', name: 'shot.png', mimeType: 'image/png', path: 'E:\\Tool\\Temp\\shot.png' },
+    ])
+    expect(payload.options.displayAttachments).toEqual([
+      expect.objectContaining({
+        type: 'image',
+        path: 'E:\\Tool\\Temp\\shot.png',
+        previewUrl: 'data:image/png;base64,THUMB',
+      }),
+    ])
+  })
+
   it('carries session references as an option, not inside the text', () => {
     const payload = buildUserMessageResendPayload(
       { text: 'Compare', attachments: [], sessionReferences: [{ sessionId: 'session-b' }] },

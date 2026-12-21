@@ -7,7 +7,9 @@ import type { TraceCallRecord, TraceSession } from '../types/trace'
 
 export type SessionsResponse = {
   sessions: SessionListItem[]
+  liveSessionIds?: string[]
   archivedSessionIds?: string[]
+  pinnedSessionIds?: string[]
   total: number
   projects?: Array<{
     projectRoot: string
@@ -18,6 +20,13 @@ export type SessionsResponse = {
 }
 export type ProjectSessionHistoryParams = {
   projectRoot: string
+  archived?: boolean
+  limit?: number
+  cursor?: string
+  beforeModifiedAt?: string
+  beforeId?: string
+}
+export type RecentSessionHistoryParams = {
   archived?: boolean
   limit?: number
   cursor?: string
@@ -79,12 +88,89 @@ export type SessionGitWorktreeInfo = {
   slug: string | null
   branch: string | null
 }
+export type SessionPendingLaunch = {
+  branch: string
+  worktree: boolean
+}
 export type SessionGitInfo = {
   branch: string | null
   repoName: string | null
   workDir: string
   changedFiles: number
   worktree: SessionGitWorktreeInfo | null
+  pendingLaunch?: SessionPendingLaunch | null
+}
+export type GitPrLifecycleState =
+  | 'default_clean'
+  | 'branch_local'
+  | 'branch_merged_local'
+  | 'pr_draft'
+  | 'pr_open_pending'
+  | 'pr_ci_failed'
+  | 'pr_open_conflict'
+  | 'pr_open_ready'
+  | 'pr_merged'
+  | 'pr_closed'
+export type GitPrCiStatus = 'failing' | 'pending' | 'passing' | 'none'
+export type GitPrCheckStatus =
+  | 'passing'
+  | 'failing'
+  | 'pending'
+  | 'skipped'
+  | 'neutral'
+  | 'unknown'
+export type GitPrCheckItem = {
+  name: string
+  status: GitPrCheckStatus
+  detailsUrl: string | null
+  workflow: string | null
+}
+export type GitPrChecksSummary = {
+  total: number
+  passed: number
+  failed: number
+  pending: number
+  failedNames: string[]
+}
+export type GitPrPullRequestInfo = {
+  number: number
+  url: string
+  title: string
+  state: 'open' | 'merged' | 'closed'
+  isDraft: boolean
+  baseBranch: string
+  headBranch: string
+  headSha: string | null
+  mergeable: 'MERGEABLE' | 'CONFLICTING' | 'UNKNOWN' | null
+  mergeStateStatus: string | null
+  reviewDecision: 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' | null
+  canMerge: boolean
+  ciStatus: GitPrCiStatus
+  checks: GitPrCheckItem[]
+  checksSummary: GitPrChecksSummary
+  mergedAt: string | null
+}
+export type SessionGitPrStatus = {
+  sessionId: string
+  workDir: string
+  isGitRepo: boolean
+  branch: string | null
+  defaultBranch: string | null
+  isDefaultBranch: boolean
+  isDetachedHead: boolean
+  headSha: string | null
+  dirtyFiles: number
+  ahead: number
+  behind: number
+  mergedLocally: boolean
+  repoFullName: string | null
+  state: GitPrLifecycleState
+  pr: GitPrPullRequestInfo | null
+  updatedAt: number
+  ghAvailable: boolean
+}
+export type SessionGitPrStatusesResponse = {
+  statuses: Record<string, SessionGitPrStatus>
 }
 export type CreateSessionRepositoryOptions = {
   branch?: string | null
@@ -219,6 +305,10 @@ export type SessionUsageSnapshot = {
   totalDecodeDuration?: number
   /** Milliseconds spent waiting for the first token, summed over the session's requests. */
   totalTtftDuration?: number
+  /** Number of timed requests/steps contributing to `totalTtftDuration` (denominator for avg TTFT). */
+  totalTtftCount?: number
+  /** Most recent timed request/step's TTFT in milliseconds, when reported. */
+  lastTtftDuration?: number | null
   totalDuration: number
   totalLinesAdded: number
   totalLinesRemoved: number
@@ -370,9 +460,10 @@ export type WorkspaceReadFileResult = {
   /**
    * `text` and `image` carry their payload in this response. A document type is
    * metadata only — its bytes are fetched separately, so a watcher reload never
-   * re-downloads a large file as JSON.
+   * re-downloads a large file as JSON. `video` and `audio` are metadata only
+   * and stream via byte-range HTTP routes.
    */
-  previewType?: 'text' | 'image' | WorkspaceDocumentPreviewType
+  previewType?: 'text' | 'image' | 'video' | 'audio' | WorkspaceDocumentPreviewType
   content?: string
   dataUrl?: string
   mimeType?: string
@@ -380,8 +471,10 @@ export type WorkspaceReadFileResult = {
   size: number
   truncated?: boolean
   readBytes?: number
-  /** Document types only: changes whenever the bytes may have changed. */
+  /** Document/media types only: changes whenever the bytes may have changed. */
   version?: string
+  /** Video/audio only: short-lived single-file grant for HTTP byte-range streaming. */
+  mediaToken?: string
   error?: string
 }
 
@@ -546,6 +639,17 @@ export const sessionsApi = {
     return api.get<ProjectSessionHistoryResponse>(`/api/sessions/project-history?${query.toString()}`, options)
   },
 
+  listRecentHistory(params?: RecentSessionHistoryParams, options?: ApiRequestOptions) {
+    const query = new URLSearchParams()
+    if (params?.limit !== undefined) query.set('limit', String(params.limit))
+    if (params?.cursor) query.set('cursor', params.cursor)
+    if (params?.beforeModifiedAt) query.set('beforeModifiedAt', params.beforeModifiedAt)
+    if (params?.beforeId) query.set('beforeId', params.beforeId)
+    if (params?.archived !== undefined) query.set('archived', String(params.archived))
+    const qs = query.toString()
+    return api.get<ProjectSessionHistoryResponse>(`/api/sessions/recent-history${qs ? `?${qs}` : ''}`, options)
+  },
+
   // The timeline receives one assembled transcript. Ordinary sessions fit in
   // `mode=full`; larger sessions continue within the server's request budgets.
   async getFullHistory(sessionId: string, options?: ApiRequestOptions): Promise<SessionHistoryPage> {
@@ -564,7 +668,7 @@ export const sessionsApi = {
       if (options?.signal?.aborted) throw options.signal.reason ?? new DOMException('Aborted', 'AbortError')
       if (seen.has(cursor)) throw new Error('Session history cursor did not advance')
       seen.add(cursor)
-      const query: URLSearchParams = new URLSearchParams({ cursor })
+      const query: URLSearchParams = new URLSearchParams({ cursor, batch: 'large' })
       const older: SessionHistoryPage = await api.get<SessionHistoryPage>(`/api/sessions/${sessionId}/messages?${query}`, options)
       if (options?.signal?.aborted) throw options.signal.reason ?? new DOMException('Aborted', 'AbortError')
       if (!older.page || older.page.sourceVersion !== newest.page.sourceVersion) {
@@ -685,6 +789,20 @@ export const sessionsApi = {
     return api.patch<{ success: true; archived: boolean }>(`/api/sessions/${sessionId}/archive`, { archived })
   },
 
+  setPinned(
+    sessionId: string,
+    pinned: boolean,
+    options?: { replaceSessionId?: string },
+  ) {
+    return api.patch<{ success: true; pinned: boolean; pinnedSessionIds: string[] }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/pin`,
+      {
+        pinned,
+        ...(options?.replaceSessionId ? { replaceSessionId: options.replaceSessionId } : {}),
+      },
+    )
+  },
+
   getRecentProjects(limit?: number, scan?: number) {
     const params = new URLSearchParams()
     if (typeof limit === 'number') params.set('limit', String(limit))
@@ -703,6 +821,20 @@ export const sessionsApi = {
   },
 
   getGitInfo: getSessionGitInfo,
+
+  getGitPrStatuses(
+    sessionIds: string[],
+    options?: { force?: boolean; signal?: AbortSignal },
+  ) {
+    return api.post<SessionGitPrStatusesResponse>(
+      '/api/sessions/git-pr-status',
+      {
+        sessionIds,
+        ...(options?.force ? { force: true } : {}),
+      },
+      options?.signal ? { signal: options.signal } : undefined,
+    )
+  },
 
   invalidateGitInfo(sessionId: string) {
     // A cwd notification or explicit refresh supersedes requests reading an older checkout.
@@ -909,6 +1041,29 @@ export const sessionsApi = {
   cancelOptimizePrompt(sessionId: string, requestId: string) {
     return api.delete<{ requestId: string; cancelled: boolean }>(
       `/api/sessions/${sessionId}/optimize-prompt/${requestId}`,
+    )
+  },
+
+  optimizeDraftPrompt(
+    body: {
+      requestId: string
+      prompt: string
+      workDir?: string
+      providerId?: string | null
+      modelId?: string
+    },
+    signal?: AbortSignal,
+  ) {
+    return api.post<{ requestId: string; optimizedPrompt: string }>(
+      '/api/prompt-optimize',
+      body,
+      { timeout: 120_000, signal },
+    )
+  },
+
+  cancelOptimizeDraftPrompt(requestId: string) {
+    return api.delete<{ requestId: string; cancelled: boolean }>(
+      `/api/prompt-optimize/${requestId}`,
     )
   },
 }

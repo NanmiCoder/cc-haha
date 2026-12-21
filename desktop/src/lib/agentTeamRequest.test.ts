@@ -3,6 +3,7 @@ import { extractRestoredUserDisplay } from '@/stores/chatStore'
 import {
   AGENT_TEAM_REQUEST_INSTRUCTION,
   isAntigravitySwarmRequest,
+  isLeadingSlashCommand,
   stripAgentTeamRequest,
   withAgentTeamRequest,
   withAntigravitySwarmRequest,
@@ -50,5 +51,26 @@ describe('agent team request', () => {
     expect(isAntigravitySwarmRequest('/swarm')).toBe(true)
     expect(isAntigravitySwarmRequest('/swarming')).toBe(false)
     expect(isAntigravitySwarmRequest('hello')).toBe(false)
+  })
+
+  it('distinguishes leading slash commands from Unix file paths and comments', () => {
+    expect(isLeadingSlashCommand('/clear')).toBe(true)
+    expect(isLeadingSlashCommand('/init')).toBe(true)
+    expect(isLeadingSlashCommand('  /plan refactor auth')).toBe(true)
+    expect(isLeadingSlashCommand('/my-plugin:review arg')).toBe(true)
+    expect(isLeadingSlashCommand('/mcp:tool (MCP) arg')).toBe(true)
+    expect(isLeadingSlashCommand('/v1.2-release')).toBe(true)
+    expect(isLeadingSlashCommand('/next.js-audit check')).toBe(true)
+    expect(isLeadingSlashCommand('/db.prod:query (MCP) select 1')).toBe(true)
+
+    expect(isLeadingSlashCommand('/Users/alice/spec.md implement this')).toBe(false)
+    expect(isLeadingSlashCommand('/tmp/plan.md review')).toBe(false)
+    expect(isLeadingSlashCommand('/tmp/out.log')).toBe(false)
+    expect(isLeadingSlashCommand('/.env check')).toBe(false)
+    expect(isLeadingSlashCommand('/- item')).toBe(false)
+    expect(isLeadingSlashCommand('/---')).toBe(false)
+    expect(isLeadingSlashCommand('// comment\nfix bug')).toBe(false)
+    expect(isLeadingSlashCommand('/ not a command')).toBe(false)
+    expect(isLeadingSlashCommand('regular prompt')).toBe(false)
   })
 })

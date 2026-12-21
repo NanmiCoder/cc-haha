@@ -68,7 +68,10 @@ describe('desktopRuntime browser H5 bootstrap', () => {
     await expect(initializeDesktopServerUrl()).resolves.toBe(window.location.origin)
     expect(clientMocks.setBaseUrl).toHaveBeenLastCalledWith(window.location.origin)
     expect(clientMocks.setAuthToken).toHaveBeenLastCalledWith(null)
-    expect(globalThis.fetch).toHaveBeenCalledExactlyOnceWith(`${window.location.origin}/health`, { cache: 'no-store' })
+    expect(globalThis.fetch).toHaveBeenCalledExactlyOnceWith(`${window.location.origin}/health`, {
+      cache: 'no-store',
+      signal: expect.any(AbortSignal),
+    })
     expect(clientMocks.postVerify).not.toHaveBeenCalled()
   })
 
@@ -173,6 +176,7 @@ describe('desktopRuntime browser H5 bootstrap', () => {
     expect(clientMocks.setAuthToken).toHaveBeenLastCalledWith(null)
     expect(globalThis.fetch).toHaveBeenCalledWith(`${window.location.origin}/health`, {
       cache: 'no-store',
+      signal: expect.any(AbortSignal),
     })
     expect(globalThis.fetch).toHaveBeenCalledWith(`${window.location.origin}/api/status`, {
       cache: 'no-store',
@@ -201,6 +205,7 @@ describe('desktopRuntime browser H5 bootstrap', () => {
     expect(clientMocks.setAuthToken).toHaveBeenLastCalledWith('desktop-local-token')
     expect(globalThis.fetch).toHaveBeenCalledWith(`${serverUrl}/health`, {
       cache: 'no-store',
+      signal: expect.any(AbortSignal),
     })
     expect(globalThis.fetch).toHaveBeenCalledTimes(1)
   })
@@ -288,9 +293,11 @@ describe('desktopRuntime browser H5 bootstrap', () => {
     expect(clientMocks.setAuthToken).toHaveBeenLastCalledWith(null)
     expect(globalThis.fetch).toHaveBeenCalledWith(`${window.location.origin}/health`, {
       cache: 'no-store',
+      signal: expect.any(AbortSignal),
     })
     expect(globalThis.fetch).toHaveBeenCalledWith('http://127.0.0.1:3456/health', {
       cache: 'no-store',
+      signal: expect.any(AbortSignal),
     })
   })
 
@@ -366,6 +373,7 @@ describe('desktopRuntime browser H5 bootstrap', () => {
     expect(clientMocks.setAuthToken).toHaveBeenLastCalledWith(null)
     expect(globalThis.fetch).toHaveBeenCalledWith('http://127.0.0.1:55189/health', {
       cache: 'no-store',
+      signal: expect.any(AbortSignal),
     })
     expect(globalThis.fetch).toHaveBeenCalledWith('http://127.0.0.1:55189/api/status', {
       cache: 'no-store',
@@ -544,5 +552,69 @@ describe('desktopRuntime browser H5 bootstrap', () => {
       serverUrl: 'http://192.168.0.102:28670',
       reason: 'missing-token',
     } satisfies Partial<H5ConnectionRequiredError>)
+  })
+
+  it('times out promptly when a remote LAN desktop server silently drops connections', async () => {
+    vi.useFakeTimers()
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const lanUrl = 'http://192.168.1.50:3456'
+    window.desktopHost = {
+      ...browserHost,
+      kind: 'electron',
+      isDesktop: true,
+      runtime: {
+        getServerUrl: vi.fn().mockResolvedValue(lanUrl),
+        getLocalAccessToken: vi.fn().mockResolvedValue('remote-lan-token'),
+      },
+    }
+    globalThis.fetch = vi.fn((_input, init) => new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal
+      signal?.addEventListener('abort', () => {
+        reject(new DOMException('The operation was aborted', 'AbortError'))
+      }, { once: true })
+    })) as typeof fetch
+
+    try {
+      const startup = expect(initializeDesktopServerUrl()).rejects.toThrow(
+        `Server healthcheck failed: Timed out connecting to ${lanUrl} after 5s`,
+      )
+      await vi.advanceTimersByTimeAsync(5_000)
+      await startup
+      // A powered-off LAN host must stop on the first timeout instead of
+      // repeating 30 hanging attempts.
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1)
+    } finally {
+      consoleError.mockRestore()
+    }
+  })
+
+  it('aborts an in-flight remote healthcheck immediately when the caller cancels startup', async () => {
+    const lanUrl = 'http://192.168.1.50:3456'
+    window.desktopHost = {
+      ...browserHost,
+      kind: 'electron',
+      isDesktop: true,
+      runtime: {
+        getServerUrl: vi.fn().mockResolvedValue(lanUrl),
+        getLocalAccessToken: vi.fn().mockResolvedValue('remote-lan-token'),
+      },
+    }
+    let fetchSignal: AbortSignal | undefined
+    globalThis.fetch = vi.fn((_input, init) => new Promise<Response>((_resolve, reject) => {
+      fetchSignal = init?.signal ?? undefined
+      fetchSignal?.addEventListener('abort', () => {
+        reject(new DOMException('The operation was aborted', 'AbortError'))
+      }, { once: true })
+    })) as typeof fetch
+
+    const controller = new AbortController()
+    const startup = initializeDesktopServerUrl({ signal: controller.signal })
+    await vi.waitFor(() => {
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1)
+    })
+
+    controller.abort()
+    await expect(startup).rejects.toMatchObject({ name: 'AbortError' })
+    expect(fetchSignal?.aborted).toBe(true)
   })
 })

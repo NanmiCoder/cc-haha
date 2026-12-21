@@ -53,6 +53,9 @@ Choose the profile combination that matches your setup:
 # 1) Standard server (binds 0.0.0.0:3456)
 docker compose -f deploy/server/docker-compose.yml up -d --build
 
+# Mainland China VMs: add CN_MIRROR=1 to use Aliyun APT + npmmirror during image build
+CN_MIRROR=1 docker compose -f deploy/server/docker-compose.yml up -d --build
+
 # 2) With Remote Browser Use (adds isolated Chromium CDP sidecar)
 docker compose -f deploy/server/docker-compose.yml --profile browser up -d --build
 
@@ -68,6 +71,7 @@ Key environment variables (set in `deploy/server/.env` or inline):
 | Variable | Default | Purpose |
 |---|---|---|
 | `CC_HAHA_PUBLIC_URL` | Empty | **Strongly recommended on cloud VMs**, e.g. `https://code.example.com` or `http://100.x.y.z:3456`. Ensures pairing strings carry your real external URL instead of a container bridge IP |
+| `CN_MIRROR` | `0` | Set to `1` on Mainland China VMs to use Aliyun Debian APT mirrors and `npmmirror` for Node / npm downloads during image builds |
 | `CC_HAHA_BIND` | `0.0.0.0:3456` | Host bind address. Change to `127.0.0.1:3456` when fronting with Caddy or Nginx on the same host |
 | `CC_HAHA_WORKSPACE_DIR` | `./workspace` | Host directory mounted at `/workspace` inside the container |
 | `PUID` / `PGID` | `10001` | Container runtime UID / GID. When mounting an existing host repo (often `1000:1000`), pass `PUID=$(id -u) PGID=$(id -g)` to avoid write-permission errors |
@@ -115,9 +119,9 @@ Common installer flags:
 
 | Flag | Purpose |
 |---|---|
-| `--cn` | Use China-friendly npm / package mirrors (set `CC_HAHA_REPO_URL=<mirror-url>` beforehand if GitHub cloning is also slow) |
+| `--cn` | Use China-friendly `registry.npmmirror.com` for both Bun runtime and npm packages (set `CC_HAHA_REPO_URL=<mirror-url>` beforehand if GitHub cloning is slow) |
 | `--public-url <url>` | Set the external URL embedded in pairing strings (such as `https://code.example.com` or `http://100.x.y.z:3456`) |
-| `--with-browser` | Also install headless Chromium and CJK fonts (`fonts-noto-cjk`) so Remote Browser Use renders Chinese pages without missing-glyph boxes |
+| `--no-browser` | Skip installing headless Chrome / Chromium and CJK fonts (installed by default so Remote Browser Use works out of the box; pass this on ultra-minimal VMs) |
 | `--port <port>` | Override the listening port (default `3456`) |
 | `--host <host>` | Override the bind address (default `0.0.0.0`; set `127.0.0.1` when fronting with Caddy / Nginx) |
 | `--uninstall` | Stop and remove the registered systemd service and installation directory cleanly |

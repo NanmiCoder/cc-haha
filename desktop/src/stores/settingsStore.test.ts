@@ -1451,6 +1451,57 @@ describe('settingsStore Agent Teams persistence', () => {
     await rejected
     expect(useSettingsStore.getState().agentTeamsEnabled).toBe(previous)
   })
+
+  it.each([
+    [{}, false],
+    [{ agentTeamsDefaultForNewSessions: 'true' }, false],
+    [{ agentTeamsDefaultForNewSessions: false }, false],
+    [{ agentTeamsDefaultForNewSessions: true }, true],
+  ])('hydrates agentTeamsDefaultForNewSessions from user settings %j as %s', async (settings, expected) => {
+    getUser.mockResolvedValue(settings)
+    const { useSettingsStore } = await import('./settingsStore')
+    expect(useSettingsStore.getState().agentTeamsDefaultForNewSessions).toBe(false)
+    await useSettingsStore.getState().fetchAll()
+    expect(useSettingsStore.getState().agentTeamsDefaultForNewSessions).toBe(expected)
+  })
+
+  it('persists toggling agentTeamsDefaultForNewSessions on and off', async () => {
+    const { useSettingsStore } = await import('./settingsStore')
+    await useSettingsStore.getState().setAgentTeamsDefaultForNewSessions(true)
+    expect(useSettingsStore.getState().agentTeamsDefaultForNewSessions).toBe(true)
+    await useSettingsStore.getState().setAgentTeamsDefaultForNewSessions(false)
+    expect(updateUser).toHaveBeenNthCalledWith(1, { agentTeamsDefaultForNewSessions: true })
+    expect(updateUser).toHaveBeenNthCalledWith(2, { agentTeamsDefaultForNewSessions: false })
+    expect(useSettingsStore.getState().agentTeamsDefaultForNewSessions).toBe(false)
+  })
+
+  it.each([false, true])('rolls back optimistic agentTeamsDefaultForNewSessions from %s on save failure', async (previous) => {
+    const { useSettingsStore } = await import('./settingsStore')
+    useSettingsStore.setState({ agentTeamsDefaultForNewSessions: previous })
+    const deferred = createDeferred<{ ok: boolean }>()
+    updateUser.mockReturnValueOnce(deferred.promise)
+    const saving = useSettingsStore.getState().setAgentTeamsDefaultForNewSessions(!previous)
+    expect(useSettingsStore.getState().agentTeamsDefaultForNewSessions).toBe(!previous)
+    const failure = new Error('disk full')
+    const rejected = expect(saving).rejects.toBe(failure)
+    deferred.reject(failure)
+    await rejected
+    expect(useSettingsStore.getState().agentTeamsDefaultForNewSessions).toBe(previous)
+  })
+
+  it('keeps a freshly saved agentTeamsDefaultForNewSessions toggle when an overlapping slow fetchAll resolves with stale data', async () => {
+    const staleUserFetch = createDeferred<Record<string, unknown>>()
+    getUser.mockReturnValueOnce(staleUserFetch.promise)
+    const { useSettingsStore } = await import('./settingsStore')
+
+    const fetching = useSettingsStore.getState().fetchAll()
+    await useSettingsStore.getState().setAgentTeamsDefaultForNewSessions(true)
+    expect(useSettingsStore.getState().agentTeamsDefaultForNewSessions).toBe(true)
+
+    staleUserFetch.resolve({ agentTeamsDefaultForNewSessions: false })
+    await fetching
+    expect(useSettingsStore.getState().agentTeamsDefaultForNewSessions).toBe(true)
+  })
 })
 
 describe('settingsStore Auto-dream persistence', () => {

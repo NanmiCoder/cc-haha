@@ -17,6 +17,7 @@ function makeEnv(overrides: Partial<TouchH5Environment> = {}): TouchH5Environmen
   return {
     hasDesktopHost: false,
     coarsePointer: false,
+    finePointer: false,
     maxTouchPoints: 0,
     userAgent: 'Mozilla/5.0',
     platform: 'MacIntel',
@@ -32,6 +33,7 @@ const ANDROID_UA =
 type MockWindowEnvOptions = {
   desktopHost?: boolean
   coarsePointer?: boolean
+  finePointer?: boolean
   maxTouchPoints?: number
   userAgent?: string
   platform?: string
@@ -47,6 +49,7 @@ function defineMocked(target: object, key: string, value: unknown) {
 function mockWindowEnv({
   desktopHost = false,
   coarsePointer = false,
+  finePointer = false,
   maxTouchPoints = 0,
   userAgent = 'Mozilla/5.0',
   platform = 'MacIntel',
@@ -55,7 +58,10 @@ function mockWindowEnv({
     defineMocked(window, 'desktopHost', { isDesktop: true })
   }
   defineMocked(window, 'matchMedia', (query: string) => ({
-    matches: query === '(pointer: coarse)' ? coarsePointer : false,
+    matches:
+      query === '(pointer: coarse)' ? coarsePointer
+        : query === '(pointer: fine)' ? finePointer
+          : false,
     media: query,
     addEventListener: () => {},
     removeEventListener: () => {},
@@ -106,7 +112,11 @@ describe('isTouchH5Environment', () => {
   })
 
   it('accepts touch devices even when matchMedia is unavailable', () => {
-    expect(isTouchH5Environment(makeEnv({ coarsePointer: false, maxTouchPoints: 5 }))).toBe(true)
+    expect(isTouchH5Environment(makeEnv({ coarsePointer: false, finePointer: false, maxTouchPoints: 5 }))).toBe(true)
+  })
+
+  it('rejects touch-screen laptops whose primary pointer is fine (#2145)', () => {
+    expect(isTouchH5Environment(makeEnv({ coarsePointer: false, finePointer: true, maxTouchPoints: 30 }))).toBe(false)
   })
 })
 
@@ -132,18 +142,33 @@ describe('detectTouchH5Environment', () => {
     expect(detectTouchH5Environment(window)).toEqual({
       hasDesktopHost: true,
       coarsePointer: true,
+      finePointer: false,
       maxTouchPoints: 5,
       userAgent: IPHONE_UA,
       platform: 'iPhone',
     })
   })
 
-  it('treats a throwing matchMedia as a fine pointer', () => {
+  it('detects a fine primary pointer on touch-screen laptops', () => {
+    mockWindowEnv({ coarsePointer: false, finePointer: true, maxTouchPoints: 30, platform: 'Win32' })
+
+    expect(detectTouchH5Environment(window)).toMatchObject({
+      hasDesktopHost: false,
+      coarsePointer: false,
+      finePointer: true,
+      maxTouchPoints: 30,
+    })
+  })
+
+  it('treats a throwing matchMedia as neither coarse nor fine', () => {
     defineMocked(window, 'matchMedia', () => {
       throw new Error('not implemented')
     })
 
-    expect(detectTouchH5Environment(window).coarsePointer).toBe(false)
+    expect(detectTouchH5Environment(window)).toMatchObject({
+      coarsePointer: false,
+      finePointer: false,
+    })
   })
 })
 
@@ -157,6 +182,14 @@ describe('initializeTouchH5', () => {
 
   it('does nothing in desktop browsers', () => {
     mockWindowEnv({})
+
+    expect(initializeTouchH5(window)).toBe(false)
+    expect(document.documentElement.hasAttribute(TOUCH_H5_ATTRIBUTE)).toBe(false)
+    expect(getViewportMeta()).toBeNull()
+  })
+
+  it('does nothing on touch-screen laptops with a fine primary pointer (#2145)', () => {
+    mockWindowEnv({ coarsePointer: false, finePointer: true, maxTouchPoints: 30, platform: 'Win32' })
 
     expect(initializeTouchH5(window)).toBe(false)
     expect(document.documentElement.hasAttribute(TOUCH_H5_ATTRIBUTE)).toBe(false)

@@ -94,11 +94,22 @@ export function verifyIntegrity(bytes: Uint8Array, integrity: string): void {
   if (actual !== integrity.slice(separator + 1)) throw new Error('Connector artifact checksum mismatch')
 }
 
-export async function downloadVerified(urls: string[], integrity: string, signal: AbortSignal): Promise<Uint8Array> {
+export type DownloadVerifiedOptions = {
+  timeoutMs?: number
+  onResolvedIndex?: (index: number) => void
+}
+
+export async function downloadVerified(
+  urls: string[],
+  integrity: string,
+  signal: AbortSignal,
+  options?: DownloadVerifiedOptions,
+): Promise<Uint8Array> {
+  const timeoutMs = options?.timeoutMs ?? 120_000
   for (let index = 0; index < urls.length; index++) {
     signal.throwIfAborted()
     try {
-      const response = await fetch(urls[index]!, { signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]) })
+      const response = await fetch(urls[index]!, { signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) })
       if (!response.ok || !response.body) throw new Error('Connector download unavailable')
       const reader = response.body.getReader()
       const chunks: Uint8Array[] = []
@@ -114,6 +125,7 @@ export async function downloadVerified(urls: string[], integrity: string, signal
       } finally { await reader.cancel() }
       const bytes = Buffer.concat(chunks)
       verifyIntegrity(bytes, integrity)
+      options?.onResolvedIndex?.(index)
       return bytes
     } catch (error) {
       signal.throwIfAborted()
