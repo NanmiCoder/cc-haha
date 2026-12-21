@@ -348,4 +348,75 @@ describe('official model catalog API refresh', () => {
     expect((await sessionWindows())[model]).toBeUndefined()
     expect(catalogRequests).toBe(2)
   })
+
+  test('cold-start /api/models/catalog waits for the in-flight initial fetch started by /api/models instead of returning bundled fallback', async () => {
+    const providers = new ProviderService()
+    await providers.activateProvider('openai-official')
+
+    const upstreamReply = Promise.withResolvers<Response>()
+    let catalogRequests = 0
+    fetchSpy.mockImplementation((async (input) => {
+      if ((OPENAI_CODEX_RELEASE_SOURCES as readonly string[]).includes(String(input))) {
+        return Response.json({ version: OPENAI_CODEX_CLIENT_VERSION })
+      }
+      expect(String(input)).toStartWith(fixtures[0]!.url)
+      catalogRequests += 1
+      return upstreamReply.promise
+    }) as typeof fetch)
+
+    // Startup `/api/models` stays non-blocking and returns bundled fallback immediately.
+    const coldList = await (await handleModelsApi(...request('/api/models'))).json() as {
+      models: Array<{ id: string }>
+    }
+    expect(coldList.models.map((model) => model.id)).not.toContain('gpt-6.2-sol')
+
+    // Picker/Settings `/api/models/catalog` joins the in-flight fetch and returns live models.
+    const catalogPromise = handleModelsApi(...request('/api/models/catalog?provider=openai-official'))
+    upstreamReply.resolve(Response.json({
+      models: [
+        { slug: 'gpt-6.2-sol', display_name: 'GPT-6.2-Sol', visibility: 'list', context_window: 500_000, max_context_window: 872_000 },
+      ],
+    }))
+    const catalogBody = await (await catalogPromise).json() as {
+      models: Array<{ id: string }>
+      fallback?: boolean
+    }
+    expect(catalogBody.models.map((model) => model.id)).toEqual(['gpt-6.2-sol'])
+    expect(catalogBody.fallback).toBeUndefined()
+    expect(catalogRequests).toBe(1)
+  })
+
+  test('cold-start /api/models/catalog waits for initial fetch on claude-official and grok-official too', async () => {
+    for (const fixture of fixtures.filter((item) => item.provider !== 'openai-official')) {
+      let calls = 0
+      fetchSpy.mockImplementation((async (input) => {
+        const url = new URL(String(input))
+        expect(url.origin + url.pathname).toBe(fixture.url)
+        calls += 1
+        return Response.json(fixture.body(`${fixture.model}-cold`))
+      }) as typeof fetch)
+
+      const response = await handleModelsApi(...request(`/api/models/catalog?provider=${fixture.provider}`))
+      expect(response.status).toBe(200)
+      const body = await response.json() as { models: Array<{ id: string }>; fallback?: boolean }
+      expect(body.models.map((model) => model.id)).toEqual([`${fixture.model}-cold`])
+      expect(body.fallback).toBeUndefined()
+      expect(calls).toBe(1)
+    }
+  })
+
+  test('marks /api/models/catalog responses with fallback=true when initial upstream discovery fails', async () => {
+    fetchSpy.mockImplementation((async (input) => {
+      if ((OPENAI_CODEX_RELEASE_SOURCES as readonly string[]).includes(String(input))) {
+        return Response.json({ version: OPENAI_CODEX_CLIENT_VERSION })
+      }
+      return new Response(null, { status: 503 })
+    }) as typeof fetch)
+
+    const response = await handleModelsApi(...request('/api/models/catalog?provider=openai-official'))
+    expect(response.status).toBe(200)
+    const body = await response.json() as { models: Array<{ id: string }>; fallback?: boolean }
+    expect(body.models.length).toBeGreaterThan(0)
+    expect(body.fallback).toBe(true)
+  })
 })

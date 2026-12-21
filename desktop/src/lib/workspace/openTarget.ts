@@ -1,5 +1,6 @@
 import { useTabStore } from '../../stores/tabStore'
 import { useWorkspaceStore, type WorkspaceOrigin } from '../../stores/workspaceStore'
+import { resolveWorkspaceSessionId } from '../sideChatSessions'
 import type { WorkspaceOpenOptions, WorkspaceTarget } from './types'
 
 export type WorkspaceOpenRequest = WorkspaceOpenOptions & {
@@ -25,12 +26,22 @@ export type WorkspaceOpenRequest = WorkspaceOpenOptions & {
  */
 export function openWorkspaceTarget(request: WorkspaceOpenRequest): string | null {
   const { sessionId, target, origin, ...options } = request
+  const workspaceSessionId = resolveWorkspaceSessionId(sessionId)
+  // Background task and remote-browser live tabs belong to the active protocol
+  // session and cannot be opened under a parent workspace for a side chat.
+  if ((target.kind === 'background-task' || target.kind === 'remote-browser') && workspaceSessionId !== sessionId) {
+    return null
+  }
   const activeTabId = useTabStore.getState().activeTabId
-  const isForeground = activeTabId === sessionId
+  const isForeground = activeTabId === workspaceSessionId
 
-  if (origin) useWorkspaceStore.getState().setOrigin(sessionId, origin)
+  // Side chats render inside their parent workspace rather than the main chat
+  // column, so a side-chat origin element cannot be restored in the parent list.
+  if (origin && workspaceSessionId === sessionId) {
+    useWorkspaceStore.getState().setOrigin(workspaceSessionId, origin)
+  }
 
-  return useWorkspaceStore.getState().openTarget(sessionId, target, {
+  return useWorkspaceStore.getState().openTarget(workspaceSessionId, target, {
     ...options,
     background: options.background === true || !isForeground,
   })
@@ -89,6 +100,27 @@ export const workspaceOpen = {
     return openWorkspaceTarget({
       sessionId,
       target: { kind: 'browser', ...(url ? { url } : {}) },
+      ...(options?.background ? { background: true } : {}),
+      ...(options?.origin ? { origin: options.origin } : {}),
+    })
+  },
+  remoteBrowser(sessionId: string, options?: {
+    remoteTabId?: string | null
+    url?: string | null
+    title?: string | null
+    hostLabel?: string | null
+    background?: boolean
+    origin?: WorkspaceOrigin
+  }) {
+    return openWorkspaceTarget({
+      sessionId,
+      target: {
+        kind: 'remote-browser',
+        ...(options?.remoteTabId !== undefined ? { remoteTabId: options.remoteTabId } : {}),
+        ...(options?.url !== undefined ? { url: options.url } : {}),
+        ...(options?.title !== undefined ? { title: options.title } : {}),
+        ...(options?.hostLabel !== undefined ? { hostLabel: options.hostLabel } : {}),
+      },
       ...(options?.background ? { background: true } : {}),
       ...(options?.origin ? { origin: options.origin } : {}),
     })

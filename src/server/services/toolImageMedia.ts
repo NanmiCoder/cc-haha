@@ -1,4 +1,5 @@
-import { createReadStream } from 'node:fs'
+import { createReadStream, promises as fsPromises } from 'node:fs'
+import * as path from 'node:path'
 import { createInterface } from 'node:readline'
 import { getImageProcessor } from '../../tools/FileReadTool/imageProcessor.js'
 import { readImageHeaderDimensions } from '../../utils/imageResizer.js'
@@ -343,6 +344,39 @@ async function thumbnail(original: Buffer, mediaType: string): Promise<RenderedT
   }
 }
 
+/** Raster image formats allowed for session-scoped local media image proxying (SVG excluded). */
+const SESSION_MEDIA_IMAGE_MIME_TYPES: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.avif': 'image/avif',
+  '.bmp': 'image/bmp',
+}
+const MAX_SESSION_MEDIA_IMAGE_BYTES = 50 * 1024 * 1024
+
+export function sessionMediaImageMimeType(filePath: string): string | null {
+  const ext = path.extname(filePath).toLowerCase()
+  return SESSION_MEDIA_IMAGE_MIME_TYPES[ext] ?? null
+}
+
+function cacheRenderedImage(key: string, result: RenderedToolImage): void {
+  if (result.bytes.length > RENDER_CACHE_BYTES / 4) return
+  const existing = rendered.get(key)
+  if (existing) {
+    rendered.delete(key)
+    renderedBytes -= existing.bytes.length
+  }
+  rendered.set(key, result)
+  renderedBytes += result.bytes.length
+  for (const [oldest, entry] of rendered) {
+    if (renderedBytes <= RENDER_CACHE_BYTES) break
+    rendered.delete(oldest)
+    renderedBytes -= entry.bytes.length
+  }
+}
+
 /** Resolve and render one referenced image; null when it is unknown or not a servable type. */
 export async function loadRenderedToolImage(
   sessionId: string,
@@ -362,16 +396,65 @@ export async function loadRenderedToolImage(
   if (!image || !isServedToolImageType(image.mediaType)) return null
   const original = Buffer.from(image.data, 'base64')
   const result = variant === 'full' ? { bytes: original, mediaType: image.mediaType } : await thumbnail(original, image.mediaType)
-  if (result.bytes.length <= RENDER_CACHE_BYTES / 4) {
-    rendered.set(key, result)
-    renderedBytes += result.bytes.length
-    for (const [oldest, entry] of rendered) {
-      if (renderedBytes <= RENDER_CACHE_BYTES) break
-      rendered.delete(oldest)
-      renderedBytes -= entry.bytes.length
-    }
-  }
+  cacheRenderedImage(key, result)
   return result
+}
+
+/**
+ * Render an already-authorized local raster image file for mobile/remote clients.
+ * Cache key includes mtimeMs + size so regenerated screenshots immediately update.
+ */
+export async function loadRenderedSessionMediaImage(
+  canonicalPath: string,
+  variant: ToolImageVariant,
+): Promise<RenderedToolImage | null> {
+  const mediaType = sessionMediaImageMimeType(canonicalPath)
+  if (!mediaType) return null
+  let stat: Awaited<ReturnType<typeof fsPromises.stat>>
+  try {
+    stat = await fsPromises.stat(canonicalPath)
+  } catch {
+    return null
+  }
+  if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_SESSION_MEDIA_IMAGE_BYTES) return null
+  const key = `media\n${canonicalPath}\n${stat.mtimeMs}\n${stat.size}\n${variant}`
+  const cached = rendered.get(key)
+  if (cached) {
+    rendered.delete(key)
+    rendered.set(key, cached)
+    return cached
+  }
+  const original = await fsPromises.readFile(canonicalPath)
+  const result = variant === 'full' ? { bytes: original, mediaType } : await thumbnail(original, mediaType)
+  cacheRenderedImage(key, result)
+  return result
+}
+
+/**
+ * Stream-scans a session transcript to confirm that at least one of `needles`
+ * (e.g. a canonical local path or its `~/` alias) was referenced in the session.
+ */
+export async function transcriptMentionsAnyPath(
+  filePath: string,
+  needles: readonly string[],
+): Promise<boolean> {
+  const unique = [...new Set(needles.filter((n) => n.length > 0))]
+  if (unique.length === 0) return false
+  const stream = createReadStream(filePath, { encoding: 'utf8' })
+  const lines = createInterface({ input: stream, crlfDelay: Infinity })
+  try {
+    for await (const line of lines) {
+      for (const needle of unique) {
+        if (line.includes(needle)) return true
+      }
+    }
+    return false
+  } catch {
+    return false
+  } finally {
+    lines.close()
+    stream.destroy()
+  }
 }
 
 /** Test seam: process-level caches outlive individual requests. */

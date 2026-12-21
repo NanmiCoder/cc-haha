@@ -10,6 +10,7 @@ import { computerUseApi, type ComputerUseStatus } from '../api/computerUse'
 import { useTranslation } from '../i18n'
 import { ComputerUseEnableDialog } from '@/components/computer-use/ComputerUseEnableDialog'
 import { COMPUTER_USE_ENABLE_REQUEST, needsComputerUsePermissionCard } from '@/lib/computerUseEnable'
+import { useServerConnectionStore } from '../stores/serverConnectionStore'
 import {
   SettingsBlock,
   SettingsGroup,
@@ -57,6 +58,14 @@ function Notice({ tone, children }: { tone: NoticeTone; children: ReactNode }) {
 
 export function ComputerUseSettings() {
   const t = useTranslation()
+  const remoteMode = useServerConnectionStore((s) => s.activeMode === 'remote')
+  const capabilities = useServerConnectionStore((s) => s.capabilities)
+  const hostInfo = useServerConnectionStore((s) => s.hostInfo)
+  const remoteComputerUseAllowed = remoteMode && capabilities.computerUse && !capabilities.localOpenWith
+  const blockForRemoteMode = remoteMode && !remoteComputerUseAllowed
+  const remoteHostName = remoteMode
+    ? (hostInfo?.hostname || t('serverConnection.remoteHostFallback'))
+    : undefined
   const [status, setStatus] = useState<ComputerUseStatus | null>(null)
   const [checkState, setCheckState] = useState<CheckState>('loading')
   const [configState, setConfigState] = useState<CheckState>('loading')
@@ -108,9 +117,10 @@ export function ComputerUseSettings() {
   }, [applyConfig])
 
   useEffect(() => {
+    if (blockForRemoteMode) return
     fetchStatus()
     fetchConfig()
-  }, [fetchStatus, fetchConfig])
+  }, [fetchStatus, fetchConfig, blockForRemoteMode])
 
   const toggleComputerUseEnabled = async (value: boolean): Promise<boolean> => {
     const requestSeq = ++configMutationSeqRef.current
@@ -164,9 +174,23 @@ export function ComputerUseSettings() {
     setEnableSaving(false)
     if (!saved) return
     setEnableConfirmOpen(false)
-    if (needsComputerUsePermissionCard(status)) {
+    if (!remoteMode && needsComputerUsePermissionCard(status)) {
       await openPermissionCard()
     }
+  }
+
+  if (blockForRemoteMode) {
+    return (
+      <div className={PAGE_CLASS}>
+        <SettingsPageHeader
+          title={t('settings.computerUse.controlTitle')}
+          description={t('settings.computerUse.controlSubtitle')}
+        />
+        <div className="mt-6">
+          <Notice tone="warning">{t('serverConnection.remoteComputerUseNotice')}</Notice>
+        </div>
+      </div>
+    )
   }
 
   const enableDialog = (
@@ -174,6 +198,7 @@ export function ComputerUseSettings() {
       open={enableConfirmOpen}
       loading={enableSaving}
       platform={status?.platform === 'darwin' ? 'darwin' : status?.platform === 'linux' ? 'linux' : 'win32'}
+      remoteHostName={remoteHostName}
       onClose={() => setEnableConfirmOpen(false)}
       onConfirm={confirmComputerUseEnabled}
     />
@@ -258,6 +283,7 @@ export function ComputerUseSettings() {
           t={t}
           status={status}
           enabled={computerUseEnabled}
+          remoteHostName={remoteHostName}
           onToggleEnabled={requestComputerUseEnabled}
           configError={configError}
           statusError={checkState === 'error'}
@@ -338,6 +364,7 @@ function NativeComputerUse({
   t,
   status,
   enabled,
+  remoteHostName,
   onToggleEnabled,
   configError,
   statusError,
@@ -349,6 +376,7 @@ function NativeComputerUse({
   t: Translate
   status: ComputerUseStatus
   enabled: boolean
+  remoteHostName?: string
   onToggleEnabled: (value: boolean) => void
   configError: string | null
   statusError: boolean
@@ -382,10 +410,19 @@ function NativeComputerUse({
     </div>
   ) : null
 
+  const remoteHostNotice = remoteHostName ? (
+    <div className="mt-6" data-testid="computer-use-remote-host-banner">
+      <Notice tone="warning">
+        {t('serverConnection.remoteComputerUseHostBanner', { host: remoteHostName })}
+      </Notice>
+    </div>
+  ) : null
+
   if (statusError) {
     return (
       <div className={PAGE_CLASS}>
         {header}
+        {remoteHostNotice}
         {configErrorNotice}
         <ErrorState
           className="mt-6"
@@ -406,6 +443,7 @@ function NativeComputerUse({
     return (
       <div className={PAGE_CLASS}>
         {header}
+        {remoteHostNotice}
         {configErrorNotice}
         {!enabled && (
           <div className="mt-6">
@@ -483,6 +521,7 @@ function NativeComputerUse({
   return (
     <div className={PAGE_CLASS}>
       {header}
+      {remoteHostNotice}
       {configErrorNotice}
 
       {/* ─── 控制 (Control) ─── */}
@@ -526,6 +565,11 @@ function NativeComputerUse({
                 {t('settings.computerUse.recheckBtn')}
               </Button>
             </div>
+            {remoteHostName ? (
+              <p className="mt-2 text-xs leading-[1.5] text-[var(--color-text-tertiary)]">
+                {t('serverConnection.remoteComputerUseTccHint', { host: remoteHostName })}
+              </p>
+            ) : null}
             {cardError && (
               <p className="mt-2 flex items-center gap-1.5 text-xs text-[var(--color-error)]">
                 <CircleAlert size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />

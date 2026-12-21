@@ -1,15 +1,18 @@
 import { describe, expect, it } from 'vitest'
 import { translate } from '../../i18n'
 import {
+  compactSingleLine,
   countDiffLines,
   countReadLines,
   describeBrowserToolCall,
+  formatDetailedToolTarget,
   formatTakeoverReason,
   hasToolVerb,
   isBrowserUseToolName,
   parseSearchResult,
   parseShellExitCode,
   parseTodos,
+  shortFilePath,
   toolVerb,
 } from './toolCallPresentation'
 
@@ -206,5 +209,103 @@ describe('Browser Use presentation helpers', () => {
       'Dismiss browser dialog',
       'Interact with page',
     ])
+  })
+})
+
+describe('Detailed tool target formatting', () => {
+  it('formats short file paths and Read line ranges cleanly', () => {
+    expect(shortFilePath('/Users/dev/repo/desktop/src/components/chat/ActivityGroup.tsx')).toBe('chat/ActivityGroup.tsx')
+    expect(shortFilePath('C:\\repo\\src\\App.tsx')).toBe('src/App.tsx')
+    expect(compactSingleLine('bun run test\n  --run  foo.test.ts')).toBe('bun run test --run foo.test.ts')
+
+    expect(formatDetailedToolTarget('Read', {
+      file_path: '/repo/desktop/src/components/chat/ActivityGroup.tsx',
+      offset: 100,
+      limit: 80,
+    })).toEqual({
+      text: 'chat/ActivityGroup.tsx:100-179',
+      mono: true,
+      title: '/repo/desktop/src/components/chat/ActivityGroup.tsx',
+    })
+
+    expect(formatDetailedToolTarget('Read', {
+      file_path: '/repo/desktop/src/components/chat/ActivityGroup.tsx',
+      offset: 25,
+    }).text).toBe('chat/ActivityGroup.tsx:25+')
+
+    expect(formatDetailedToolTarget('Edit', {
+      file_path: '/repo/desktop/src/components/chat/ActivityGroup.tsx',
+    }).text).toBe('chat/ActivityGroup.tsx')
+  })
+
+  it('surfaces shell commands alongside descriptions without repeating identical text', () => {
+    expect(formatDetailedToolTarget('Bash', {
+      description: 'Run desktop tests',
+      command: 'bun run test -- ActivityGroup',
+    })).toEqual({
+      text: 'bun run test -- ActivityGroup',
+      mono: true,
+      title: 'bun run test -- ActivityGroup',
+    })
+
+    expect(formatDetailedToolTarget('Bash', {
+      description: 'bun run lint',
+      command: 'bun run lint',
+    })).toEqual({
+      text: '',
+      mono: true,
+      title: 'bun run lint',
+    })
+  })
+
+  it('includes search scope, TodoWrite active progress, subagent type, and safe MCP hints', () => {
+    expect(formatDetailedToolTarget('Grep', {
+      pattern: 'ThinkingBlock',
+      path: '/repo/desktop/src/components/chat',
+      glob: '*.tsx',
+    })).toEqual({
+      text: 'ThinkingBlock · components/chat · *.tsx',
+      mono: true,
+      title: 'ThinkingBlock · /repo/desktop/src/components/chat · *.tsx',
+    })
+
+    expect(formatDetailedToolTarget('TodoWrite', {
+      todos: [
+        { content: 'Add store', status: 'completed' },
+        { content: 'Wire settings UI', status: 'in_progress' },
+        { content: 'Verify build', status: 'pending' },
+      ],
+    })).toEqual({
+      text: '1/3 · Wire settings UI',
+      mono: false,
+      title: '1/3 · Wire settings UI',
+    })
+
+    expect(formatDetailedToolTarget('Agent', {
+      subagent_type: 'research',
+      description: 'Inspect persistence migrations',
+    })).toEqual({
+      text: 'research · Inspect persistence migrations',
+      mono: false,
+      title: 'research · Inspect persistence migrations',
+    })
+
+    expect(formatDetailedToolTarget('mcp__github__search', {
+      token: 'fake-token-fixture',
+      query: 'is:issue is:open 2119',
+    })).toEqual({
+      text: 'is:issue is:open 2119',
+      mono: false,
+      title: 'is:issue is:open 2119',
+    })
+
+    expect(formatDetailedToolTarget('mcp__vault__auth', {
+      apiKey: 'secret',
+      password: 'hidden',
+    })).toEqual({
+      text: '',
+      mono: false,
+      title: undefined,
+    })
   })
 })

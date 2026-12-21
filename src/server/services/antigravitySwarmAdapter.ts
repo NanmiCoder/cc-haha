@@ -1400,6 +1400,7 @@ export async function readAntigravitySwarmMemberTranscriptPage(
   const parsed = parseAntigravityTranscriptContent(conversationId, raw.text, {
     truncated: raw.truncated,
     historyComplete: !raw.truncated,
+    isFullTranscript: raw.isFullTranscript,
   })
   const allMessages: TranscriptMessage[] = parsed.messages.map((message) => ({
     id: message.id,

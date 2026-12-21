@@ -297,9 +297,16 @@ test('power owns a paused member message from admission through queued resume an
     }
     return originalWrite(...args)
   })
-  const acknowledge = spyOn(mailbox, 'markMessagesAsReadByPredicate').mockImplementation(async (...args) => {
-    const result = await originalAcknowledge(...args)
-    if (args[0] === 'reader' && args[2] === h.teamName) {
+  const instruction = 'Resume with the next task'
+  const acknowledge = spyOn(mailbox, 'markMessagesAsReadByPredicate').mockImplementation(async (name, matches, team) => {
+    // Resume also clears stale commands. Hold only the delivery of this instruction.
+    let matchedInstruction = false
+    const result = await originalAcknowledge(name, message => {
+      const matched = matches(message)
+      if (matched && message.from === 'user' && message.text === instruction) matchedInstruction = true
+      return matched
+    }, team)
+    if (name === 'reader' && team === h.teamName && matchedInstruction) {
       acknowledgementHeld = true
       await acknowledgementGate
     }
@@ -308,7 +315,7 @@ test('power owns a paused member message from admission through queued resume an
   let sending: Promise<void> | undefined
   try {
     await waitFor(() => supervisorHeld, 'paused supervisor read')
-    sending = teamService.sendMemberMessage(h.teamName, h.member()!.agentId, 'Resume with the next task')
+    sending = teamService.sendMemberMessage(h.teamName, h.member()!.agentId, instruction)
     void sending.catch(() => {})
     await waitFor(() => writeHeld, 'member message disk admission')
     const admitted = await getPowerSnapshot()
@@ -328,6 +335,7 @@ test('power owns a paused member message from admission through queued resume an
 
     releaseSupervisor()
     await waitFor(() => acknowledgementHeld && h.requests.length === 2, 'resumed worker to consume queued message')
+    expect(h.requests[1]!.prompt).toContain(instruction)
     expect(await originalRead('reader', h.teamName)).toEqual([])
     expect((await getPowerSnapshot()).busy).toBe(true)
     h.requests[1]!.reply('Resumed task complete')

@@ -24,6 +24,21 @@ import {
   subscribeThemeStorageChanges,
 } from '../theme/systemAppearance'
 
+import {
+  hydrateCachedCustomThemeOverlay,
+  paintCustomThemeOverlay,
+  subscribeCustomThemeOverlayStorage,
+} from '../theme/customThemeRuntime'
+import {
+  normalizeSidebarPosition,
+  readStoredSidebarPosition,
+  SIDEBAR_POSITION_STORAGE_KEY,
+  writeStoredSidebarPosition,
+  type SidebarPosition,
+} from '../lib/sidebarPosition'
+
+export { SIDEBAR_POSITION_STORAGE_KEY, type SidebarPosition }
+
 const ACTIVE_SETTINGS_TAB_STORAGE_KEY = 'cc-haha-active-settings-tab'
 const SIDEBAR_WIDTH_STORAGE_KEY = 'cc-haha-sidebar-width'
 
@@ -43,8 +58,11 @@ function getStoredSidebarWidth(): number {
   return SIDEBAR_DEFAULT_WIDTH
 }
 
+export type GeneralSettingsCategory = 'appearance' | 'workflow' | 'agent' | 'desktop' | 'network'
+
 const SETTINGS_TABS = [
   'providers',
+  'serverConnection',
   'activity',
   'general',
   'voice',
@@ -165,10 +183,18 @@ function notifyHostAppearance(theme: ThemeMode, followSystem: boolean, lightThem
 
 let stopSystemAppearanceWatch: (() => void) | null = null
 let stopStorageSync: (() => void) | null = null
+let stopCustomOverlaySync: (() => void) | null = null
 
 export function initializeTheme() {
   const state = useUIStore.getState()
-  applyTheme(state.theme, state.followSystemTheme, state.lightTheme, state.darkTheme)
+  const expectedGround = isDarkTheme(state.theme) ? 'dark' : 'light'
+  const hydratedCustom = hydrateCachedCustomThemeOverlay({
+    followSystem: state.followSystemTheme,
+    expectedGround,
+  })
+  if (!hydratedCustom) {
+    applyTheme(state.theme, state.followSystemTheme, state.lightTheme, state.darkTheme)
+  }
   // Pin down the inferred default so it survives the next launch.
   persistThemeState({
     theme: state.theme,
@@ -196,9 +222,14 @@ export function initializeTheme() {
       systemAppearance: appearance,
     })
     if (next === current.theme) return
+    // Clear any stale custom overlay from the previous polarity before painting the new OS ground.
+    paintCustomThemeOverlay(null, { persistCache: false, notifyHost: false })
     applyTheme(next, true, lightTheme, darkTheme)
     persistThemeState({ theme: next, lightTheme, darkTheme, followSystem: true })
     useUIStore.setState({ theme: next, lightTheme, darkTheme, followSystemTheme: true })
+    void import('./customThemeStore').then(({ useCustomThemeStore }) => {
+      useCustomThemeStore.getState().syncAppliedOverlay()
+    })
   })
 
   stopStorageSync?.()
@@ -218,6 +249,25 @@ export function initializeTheme() {
     useUIStore.setState({ theme, lightTheme, darkTheme, followSystemTheme })
     if (typeof document !== 'undefined') paintDocumentTheme(theme)
   })
+
+  stopCustomOverlaySync?.()
+  stopCustomOverlaySync = subscribeCustomThemeOverlayStorage((overlay) => {
+    if (overlay) {
+      paintCustomThemeOverlay(overlay, { persistCache: false, notifyHost: false })
+      const nextTheme: ThemeMode = overlay.baseGround === 'dark' ? 'dark' : 'white'
+      if (useUIStore.getState().theme !== nextTheme) {
+        useUIStore.setState({ theme: nextTheme })
+      }
+    } else {
+      paintCustomThemeOverlay(null, { persistCache: false, notifyHost: false })
+      const current = useUIStore.getState()
+      if (typeof document !== 'undefined') paintDocumentTheme(current.theme)
+    }
+    void import('./customThemeStore').then(({ useCustomThemeStore }) => {
+      useCustomThemeStore.setState((s) => ({ overlayRevision: s.overlayRevision + 1 }))
+      void useCustomThemeStore.getState().loadThemes()
+    })
+  })
 }
 
 /** Test seam: drop the listeners installed by initializeTheme. */
@@ -226,6 +276,8 @@ export function teardownTheme() {
   stopSystemAppearanceWatch = null
   stopStorageSync?.()
   stopStorageSync = null
+  stopCustomOverlaySync?.()
+  stopCustomOverlaySync = null
 }
 
 export type Toast = {
@@ -238,13 +290,14 @@ export type Toast = {
 }
 
 export type MarketTarget = {
-  section: 'plugins' | 'skills'
+  section: 'all' | 'connectors' | 'plugins' | 'skills'
   /** Open this connector's detail once the catalog loads. */
   connectorId?: string
 }
 
 export type SettingsTab =
   | 'providers'
+  | 'serverConnection'
   | 'activity'
   | 'general'
   | 'voice'
@@ -301,9 +354,12 @@ type UIStore = {
   sidebarOpen: boolean
   /** Expanded-state sidebar width in px, user-resizable within the clamp range. */
   sidebarWidth: number
+  /** Which edge of the desktop window the primary navigation sidebar docks to. */
+  sidebarPosition: SidebarPosition
   activeView: ActiveView
   activeSettingsTab: SettingsTab
   pendingSettingsTab: SettingsTab | null
+  pendingGeneralSettingsCategory: GeneralSettingsCategory | null
   pendingMemoryPath: string | null
   /** Where the extension market should open next (set by the composer + menu). */
   pendingMarketTarget: MarketTarget | null
@@ -325,9 +381,11 @@ type UIStore = {
   toggleSidebar: () => void
   setSidebarOpen: (open: boolean) => void
   setSidebarWidth: (width: number) => void
+  setSidebarPosition: (position: SidebarPosition) => void
   setActiveView: (view: ActiveView) => void
   setActiveSettingsTab: (tab: SettingsTab) => void
   setPendingSettingsTab: (tab: SettingsTab | null) => void
+  setPendingGeneralSettingsCategory: (category: GeneralSettingsCategory | null) => void
   setPendingMemoryPath: (path: string | null) => void
   setPendingMarketTarget: (target: MarketTarget | null) => void
   requestNewSession: () => void
@@ -357,9 +415,11 @@ export const useUIStore = create<UIStore>((set) => ({
   darkTheme: readStoredDarkTheme(),
   sidebarOpen: true,
   sidebarWidth: getStoredSidebarWidth(),
+  sidebarPosition: readStoredSidebarPosition(),
   activeView: 'code',
   activeSettingsTab: getStoredSettingsTab(),
   pendingSettingsTab: null,
+  pendingGeneralSettingsCategory: null,
   pendingMemoryPath: null,
   pendingMarketTarget: null,
   newSessionRequest: 0,
@@ -431,12 +491,18 @@ export const useUIStore = create<UIStore>((set) => ({
     persist(SIDEBAR_WIDTH_STORAGE_KEY, String(clamped))
     set({ sidebarWidth: clamped })
   },
+  setSidebarPosition: (position) => {
+    const normalized = normalizeSidebarPosition(position)
+    writeStoredSidebarPosition(normalized)
+    set({ sidebarPosition: normalized })
+  },
   setActiveView: (view) => set({ activeView: view }),
   setActiveSettingsTab: (tab) => {
     try { localStorage.setItem(ACTIVE_SETTINGS_TAB_STORAGE_KEY, tab) } catch { /* noop */ }
     set({ activeSettingsTab: tab })
   },
   setPendingSettingsTab: (tab) => set({ pendingSettingsTab: tab }),
+  setPendingGeneralSettingsCategory: (category) => set({ pendingGeneralSettingsCategory: category }),
   setPendingMemoryPath: (path) => set({ pendingMemoryPath: path }),
   setPendingMarketTarget: (target) => set({ pendingMarketTarget: target }),
   startNewSessionDraft: (workDir) => set(state => {

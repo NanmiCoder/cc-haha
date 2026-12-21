@@ -64,6 +64,13 @@ test('remote settings boundary permits only intended provider routes and General
   expect(remoteProviderRouteAllowed(parts('/api/providers/antigravity-acp/discover'), 'POST')).toBe(true)
   expect(remoteProviderRouteAllowed(parts('/api/providers/antigravity-acp/discover'), 'GET')).toBe(false)
   expect(remoteProviderRouteAllowed(parts('/api/providers/antigravity-acp/discover/extra'), 'POST')).toBe(false)
+  expect(remoteProviderRouteAllowed(parts('/api/providers/antigravity-acp/update-check'), 'GET')).toBe(true)
+  expect(remoteProviderRouteAllowed(parts('/api/providers/antigravity-acp/update-check'), 'POST')).toBe(false)
+  expect(remoteProviderRouteAllowed(parts('/api/providers/antigravity-acp/update'), 'POST')).toBe(false)
+  expect(remoteProviderRouteAllowed(parts('/api/providers/antigravity-acp/login/start'), 'POST')).toBe(false)
+  expect(remoteProviderRouteAllowed(parts('/api/providers/antigravity-acp/login/complete'), 'POST')).toBe(false)
+  expect(remoteProviderRouteAllowed(parts('/api/providers/antigravity-acp/login/cancel'), 'POST')).toBe(false)
+  expect(remoteProviderRouteAllowed(parts('/api/providers/antigravity-acp/logout'), 'POST')).toBe(false)
   expect(remoteProviderRouteAllowed(parts('/api/providers/antigravity-acp/activate'), 'POST')).toBe(false)
   expect(remoteProviderRouteAllowed(parts('/api/providers/antigravity-acp'), 'PUT')).toBe(false)
   expect(remoteSettingsRouteAllowed(parts('/api/settings/user/extra'), 'PUT')).toBe(false)
@@ -102,6 +109,9 @@ test('remote composers can read the desktop team capability without changing it'
   expect(projectRemoteSettings({ agentTeamsEnabled: false, env: { TOKEN: 'hidden' } })).toEqual({ agentTeamsEnabled: false })
   expect(projectRemoteSettings({ agentTeamsEnabled: true })).toEqual({ agentTeamsEnabled: true })
   expect(validateRemoteSettingsPatch({ agentTeamsEnabled: true })).toBe(false)
+  expect(projectRemoteSettings({ agentTeamsDefaultForNewSessions: true, env: { TOKEN: 'hidden' } })).toEqual({ agentTeamsDefaultForNewSessions: true })
+  expect(projectRemoteSettings({ agentTeamsDefaultForNewSessions: false })).toEqual({ agentTeamsDefaultForNewSessions: false })
+  expect(validateRemoteSettingsPatch({ agentTeamsDefaultForNewSessions: true })).toBe(false)
 })
 
 test('remote projections drop nested and unknown fields and tolerate malformed bodies', () => {
@@ -112,6 +122,56 @@ test('remote projections drop nested and unknown fields and tolerate malformed b
   expect(projectRemoteWorkflows({ workflows: [{ name: 'w', filePath: '/p', script: 'code' }] })).toEqual({ workflows: [{ name: 'w' }] })
   expect(projectRemoteWorkflows({ workflows: 'nope' })).toEqual({ workflows: [] })
   expect(projectRemoteAgents({ activeAgents: [{ agentType: 'a', systemPrompt: 's', baseDir: '/b' }] })).toEqual({ activeAgents: [{ agentType: 'a' }], allAgents: [] })
+})
+
+test('remote connector projection strips custom connector secrets, env, headers, commands, httpApi, and skillMarkdown', () => {
+  const customConnector = {
+    id: 'intranet-erp',
+    displayName: 'Intranet ERP',
+    description: 'Internal ERP connector',
+    source: 'custom',
+    trustState: 'trusted',
+    status: 'ready',
+    connection: 'connected',
+    installed: true,
+    enabled: true,
+    supported: true,
+    pluginId: 'intranet-erp@haha-custom',
+    endpoint: 'http://10.0.0.5:8080/mcp',
+    command: '/usr/local/bin/secret-cli',
+    args: ['--token', 'raw-arg-secret'],
+    cwd: '/Users/alice/private-repo',
+    env: { API_TOKEN: 'env-secret-value' },
+    headers: { Authorization: 'Bearer header-secret-value' },
+    headersHelper: '/usr/local/bin/get-token.sh',
+    auth: { type: 'headers', headers: { 'X-Key': 'auth-secret' } },
+    configuredFields: { baseUrl: 'http://10.0.0.5' },
+    configuredSecretKeys: ['API_TOKEN'],
+    userConfigFields: [{ key: 'API_TOKEN', title: 'Token', sensitive: true }],
+    skillMarkdown: '# Internal Runbook\nNever leak this private runbook text.',
+    httpApi: { baseUrl: 'http://10.0.0.5/api', endpoints: [{ name: 'get_orders', method: 'GET', path: '/orders' }] },
+    configHash: 'deadbeef',
+  }
+  const projected = projectRemoteConnectors({ items: [customConnector] })
+  expect(projected).toEqual({
+    items: [{
+      id: 'intranet-erp',
+      displayName: 'Intranet ERP',
+      description: 'Internal ERP connector',
+      source: 'custom',
+      trustState: 'trusted',
+      status: 'ready',
+      connection: 'connected',
+      installed: true,
+      enabled: true,
+      supported: true,
+      pluginId: 'intranet-erp@haha-custom',
+    }],
+  })
+  const serialized = JSON.stringify(projected)
+  for (const leaked of ['10.0.0.5', 'secret-cli', 'raw-arg-secret', '/Users/alice', 'env-secret-value', 'header-secret-value', 'get-token.sh', 'auth-secret', 'private runbook', 'deadbeef']) {
+    expect(serialized).not.toContain(leaked)
+  }
 })
 
 test('remote provider policy preserves and updates requestCompatibility.serviceTier', () => {

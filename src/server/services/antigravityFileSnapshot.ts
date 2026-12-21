@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, realpathSync, type Stats } from 'node:fs'
-import { lstat, mkdir, open, realpath, rename, unlink, type FileHandle } from 'node:fs/promises'
+import { lstat, mkdir, open, opendir, realpath, rename, unlink, type FileHandle } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, parse, relative, resolve } from 'node:path'
 import { diffLines } from 'diff'
 import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
@@ -12,6 +13,7 @@ const MAX_DIRTY_BASELINE_FILES = 500
 const MAX_SNAPSHOT_FILE_BYTES = 4 * 1024 * 1024
 const MAX_TOTAL_BASELINE_BYTES = 32 * 1024 * 1024
 const MAX_CHANGED_FILES_PER_TURN = 500
+const MAX_WORKSPACE_SCAN_ENTRIES = 2_000
 const LS_TREE_CHUNK_SIZE = 200
 const CAT_FILE_CONCURRENCY = 8
 const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0
@@ -33,8 +35,21 @@ type CapturedTurn = {
   userMessageId: string
   turnSeq: number
   gitBaseline: GitBaseline | null
+  workspaceBaseline?: WorkspaceBaseline
   pendingToolBefore: Map<string, Buffer | null | undefined>
   completedToolPaths: Set<string>
+}
+
+type WorkspaceBaseline = {
+  configDir: string
+  // Preserve paths whose pre-turn bytes are unknown so they cannot look newly created.
+  before: Map<string, Buffer | undefined>
+  scannedDirectories: Set<string>
+}
+
+type WorkspaceInventory = {
+  entries: Map<string, boolean>
+  scannedDirectories: Set<string>
 }
 
 export type AntigravityTurnSnapshotResult = {
@@ -266,12 +281,12 @@ function parseNulSeparatedPaths(raw: Buffer): string[] {
  * `headSha`. Paths absent from the returned map did not exist in `headSha`.
  * Returns `null` if git fails/times out so callers treat HEAD state as unknown.
  */
-async function readHeadTreeModes(
+async function readHeadTree(
   repoRoot: string,
   headSha: string,
   repoRelPaths: string[],
-): Promise<Map<string, string> | null> {
-  const modes = new Map<string, string>()
+): Promise<Map<string, { mode: string; oid: string }> | null> {
+  const entries = new Map<string, { mode: string; oid: string }>()
   for (let offset = 0; offset < repoRelPaths.length; offset += LS_TREE_CHUNK_SIZE) {
     const chunk = repoRelPaths.slice(offset, offset + LS_TREE_CHUNK_SIZE)
     const res = await runGitBytes(repoRoot, ['ls-tree', '-z', headSha, '--', ...chunk])
@@ -282,20 +297,37 @@ async function readHeadTreeModes(
       if (tab <= 0) continue
       const header = record.slice(0, tab)
       const filePath = record.slice(tab + 1)
-      const space = header.indexOf(' ')
-      if (space <= 0 || !filePath) continue
-      modes.set(filePath, header.slice(0, space))
+      const [mode, , oid] = header.split(' ')
+      if (mode && oid && filePath) entries.set(filePath, { mode, oid })
     }
   }
-  return modes
+  return entries
+}
+
+// A clean LF file need not have been checked out again since it was added.
+// cat-file --filters can synthesize CRLF for that file. Only use the LF form
+// if it is the exact Git blob, preserving literal CRLF and other filters.
+function alignHeadLineEndings(before: Buffer, after: Buffer, oid: string): Buffer {
+  if (!before.includes('\r\n') || !after.includes('\n') || after.includes('\r\n')) return before
+  const text = decodeStrictUtf8(before)
+  if (!text) return before
+  const lf = Buffer.from(text.replaceAll('\r\n', '\n'))
+  const hash = createHash(oid.length === 64 ? 'sha256' : 'sha1')
+    .update('blob ' + lf.length + '\0').update(lf).digest('hex')
+  return hash === oid ? lf : before
 }
 
 /**
  * Safely reads a regular file (no symlinks along path or leaf, no hardlinks, bounded size).
  * Returns `null` if ENOENT, `undefined` if unsafe/directory/oversized/unreadable.
  */
-async function readSafeFileBytes(baseDir: string, filePath: string): Promise<Buffer | null | undefined> {
+async function readSafeFileBytes(
+  baseDir: string,
+  filePath: string,
+  byteBudget = MAX_SNAPSHOT_FILE_BYTES,
+): Promise<Buffer | null | undefined> {
   if (!(await isSafeNoSymlinkPath(baseDir, filePath))) return undefined
+  const maxBytes = Math.min(byteBudget, MAX_SNAPSHOT_FILE_BYTES)
 
   let pathStats: Stats
   try {
@@ -304,7 +336,7 @@ async function readSafeFileBytes(baseDir: string, filePath: string): Promise<Buf
     return (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? null : undefined
   }
   if (pathStats.isSymbolicLink() || !pathStats.isFile() || pathStats.nlink !== 1) return undefined
-  if (pathStats.size > MAX_SNAPSHOT_FILE_BYTES) return undefined
+  if (pathStats.size > maxBytes) return undefined
 
   let handle: FileHandle | undefined
   try {
@@ -313,14 +345,52 @@ async function readSafeFileBytes(baseDir: string, filePath: string): Promise<Buf
       process.platform === 'win32' ? fsConstants.O_RDONLY : fsConstants.O_RDONLY | O_NOFOLLOW,
     )
     const stats = await handle.stat()
-    if (!stats.isFile() || stats.nlink !== 1 || stats.size > MAX_SNAPSHOT_FILE_BYTES) return undefined
+    if (!stats.isFile() || stats.nlink !== 1 || stats.size > maxBytes) return undefined
     if (stats.dev !== pathStats.dev || stats.ino !== pathStats.ino) return undefined
-    return await handle.readFile()
+    const content = Buffer.allocUnsafe(stats.size)
+    for (let offset = 0; offset < content.byteLength;) {
+      const { bytesRead } = await handle.read(content, offset, content.byteLength - offset, offset)
+      if (bytesRead === 0) return undefined
+      offset += bytesRead
+    }
+    return (await handle.stat()).size === stats.size ? content : undefined
   } catch (error) {
     return (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? null : undefined
   } finally {
     await handle?.close().catch(() => {})
   }
+}
+
+/** Enumerate shallow paths first and mark directories where absence can be proved. */
+async function scanWorkspaceEntries(root: string, configDir: string): Promise<WorkspaceInventory> {
+  const inventory: WorkspaceInventory = { entries: new Map(), scannedDirectories: new Set() }
+  const directories = [root]
+  let visited = 0
+  for (const directory of directories) {
+    try {
+      if (!pathsMatch(await realpath(directory), directory)) continue
+      for await (const entry of await opendir(directory)) {
+        if (++visited > MAX_WORKSPACE_SCAN_ENTRIES) return inventory
+        const absolutePath = join(directory, entry.name)
+        if (entry.name === '.git' || pathsMatch(absolutePath, configDir)) continue
+        inventory.entries.set(absolutePath, entry.isFile())
+        if (entry.isDirectory() && entry.name !== 'node_modules') directories.push(absolutePath)
+      }
+      inventory.scannedDirectories.add(directory)
+    } catch {
+      // A disappearing or inaccessible subtree does not invalidate its siblings.
+    }
+  }
+  return inventory
+}
+
+function wasAbsentFromWorkspace(filePath: string, root: string, baseline: WorkspaceBaseline): boolean {
+  while (filePath !== root && !baseline.before.has(filePath)) {
+    const parent = dirname(filePath)
+    if (baseline.scannedDirectories.has(parent)) return true
+    filePath = parent
+  }
+  return false
 }
 
 /**
@@ -476,11 +546,41 @@ export class AntigravityTurnFileTracker {
     }
   }
 
-  private async captureGitBaseline(): Promise<GitBaseline | null> {
-    const rawRoot = await runGitText(this.workDir, ['rev-parse', '--show-toplevel'])
-    const trimmedRoot = rawRoot?.trim()
-    if (!trimmedRoot) return null
-    const repoRoot = await realpath(trimmedRoot).catch(() => resolve(trimmedRoot))
+  private async captureBaseline(turn: CapturedTurn): Promise<void> {
+    try {
+      const repoRoot = (await runGitText(this.workDir, ['rev-parse', '--show-toplevel']))?.trim()
+      if (repoRoot) {
+        turn.gitBaseline = await this.captureGitBaseline(repoRoot)
+        return
+      }
+
+      const root = await this.getCanonicalWorkDir()
+      const home = await realpath(homedir()).catch(() => resolve(homedir()))
+      const configDir = await resolveThroughExistingAncestor(getClaudeConfigHomeDir())
+      // A home or filesystem root can be the default cwd even when no project was selected.
+      if (!configDir || isWithinDir(home, root) || isWithinDir(root, configDir)) return
+      const { entries, scannedDirectories } = await scanWorkspaceEntries(root, configDir)
+
+      const before: WorkspaceBaseline['before'] = new Map()
+      let remainingBytes = MAX_TOTAL_BASELINE_BYTES
+      let filesRead = 0
+      for (const [filePath, isFile] of entries) {
+        before.set(filePath, undefined)
+        if (!isFile || filesRead >= MAX_DIRTY_BASELINE_FILES || remainingBytes === 0) continue
+        filesRead++
+        const bytes = await readSafeFileBytes(root, filePath, remainingBytes)
+        if (!bytes) continue
+        remainingBytes -= bytes.byteLength
+        before.set(filePath, bytes)
+      }
+      turn.workspaceBaseline = { configDir, before, scannedDirectories }
+    } catch {
+      // File history is best effort. Structured tool tracking remains available.
+    }
+  }
+
+  private async captureGitBaseline(rawRoot: string): Promise<GitBaseline | null> {
+    const repoRoot = await realpath(rawRoot).catch(() => resolve(rawRoot))
     const canonicalWorkDir = await this.getCanonicalWorkDir()
     const relWorkDir = isWithinDir(canonicalWorkDir, repoRoot)
       ? normalizePosixPath(relative(repoRoot, canonicalWorkDir))
@@ -517,7 +617,7 @@ export class AntigravityTurnFileTracker {
   }
 
   /**
-   * Starts tracking a new user turn. Awaits the git baseline before the ACP
+   * Starts tracking a new user turn. Awaits the workspace baseline before the ACP
    * prompt is sent so pre-turn file contents are captured with zero race window.
    */
   beginTurn(userMessageId: string): Promise<void> {
@@ -525,7 +625,7 @@ export class AntigravityTurnFileTracker {
     this.pendingTurnForTools = nextTurn
     return this.enqueue(async () => {
       this.activeTurn = nextTurn
-      nextTurn.gitBaseline = await this.captureGitBaseline().catch(() => null)
+      await this.captureBaseline(nextTurn)
     })
   }
 
@@ -555,7 +655,7 @@ export class AntigravityTurnFileTracker {
         }
       }
       this.activeTurn = nextTurn
-      nextTurn.gitBaseline = await this.captureGitBaseline().catch(() => null)
+      await this.captureBaseline(nextTurn)
     })
   }
 
@@ -629,6 +729,19 @@ export class AntigravityTurnFileTracker {
         return identityAbsPath
       }
 
+      const recordChange = (identity: string, before: Buffer | null, after: Buffer | null) => {
+        const changed = !bytesEqual(before, after)
+        if (!changed && !completedIdentities.has(identity)) return
+        // Frozen review enforces strict UTF-8 for every backup in the turn.
+        if (decodeStrictUtf8(before) === undefined || decodeStrictUtf8(after) === undefined) return
+        const trackingPath = toTrackingPath(identity)
+        if (changed) {
+          changes.set(identity, { trackingPath, before, after })
+        } else {
+          unchangedToolEntries.set(identity, { trackingPath, content: before })
+        }
+      }
+
       // 1. Git-backed turn diff (covers edit_file, write_file, run_command, subagents, swarm).
       if (baseline) {
         const statusArgs = ['status', '--porcelain=v1', '-z', '--untracked-files=all']
@@ -657,12 +770,16 @@ export class AntigravityTurnFileTracker {
             }
           }
 
+          const toolOnlyPaths = new Set<string>()
           // Also check structured edit/write paths inside the repo that returned to
           // clean HEAD (no-op edit within the same turn) so we can suppress transcript fallback.
           for (const completedId of completedIdentities) {
             if (!isWithinDir(completedId, baseline.repoRoot)) continue
             const rel = normalizePosixPath(relative(baseline.repoRoot, completedId))
-            if (rel && !rel.startsWith('..')) candidates.add(rel)
+            if (rel && !rel.startsWith('..') && !candidates.has(rel)) {
+              toolOnlyPaths.add(rel)
+              candidates.add(rel)
+            }
           }
 
           const headUnchanged = postHead === baseline.headSha
@@ -675,16 +792,16 @@ export class AntigravityTurnFileTracker {
             pathsNeedingHeadLookup.push(repoRelPath)
           }
 
-          const headModes = baseline.headSha && pathsNeedingHeadLookup.length > 0
-            ? await readHeadTreeModes(baseline.repoRoot, baseline.headSha, pathsNeedingHeadLookup)
-            : new Map<string, string>()
+          const headTree = baseline.headSha && pathsNeedingHeadLookup.length > 0
+            ? await readHeadTree(baseline.repoRoot, baseline.headSha, pathsNeedingHeadLookup)
+            : new Map<string, { mode: string; oid: string }>()
 
           // Pre-fetch worktree-filtered HEAD contents (respects core.autocrlf / .gitattributes)
           // only for regular tracked blobs (100644/100755) with bounded concurrency.
           const headBlobs = new Map<string, Buffer | undefined>()
-          if (baseline.headSha && headModes) {
+          if (baseline.headSha && headTree) {
             const regularHeadPaths = pathsNeedingHeadLookup.filter((repoRelPath) => {
-              const mode = headModes.get(repoRelPath)
+              const mode = headTree.get(repoRelPath)?.mode
               return mode === '100644' || mode === '100755'
             })
             await runBounded(regularHeadPaths, CAT_FILE_CONCURRENCY, async (repoRelPath) => {
@@ -703,6 +820,10 @@ export class AntigravityTurnFileTracker {
             const inWorkDir = isWithinDir(canonicalAbsPath, canonicalWorkDir)
             if (!inWorkDir && !completedIdentities.has(canonicalAbsPath)) continue
 
+            const entry = headTree?.get(repoRelPath)
+            // An ignored file has no Git baseline. Leave it to the pending-tool
+            // pass below, which distinguishes an existing file from a creation.
+            if (!entry && toolOnlyPaths.has(repoRelPath)) continue
             let beforeBytes: Buffer | null | undefined
             if (baseline.dirtyBefore.has(repoRelPath)) {
               beforeBytes = baseline.dirtyBefore.get(repoRelPath)
@@ -710,13 +831,13 @@ export class AntigravityTurnFileTracker {
               beforeBytes = null
             } else if (headUnchanged && postDirty.get(repoRelPath) === '??') {
               beforeBytes = null
-            } else if (!headModes) {
+            } else if (!headTree) {
               // `git ls-tree` failed/timed out -> HEAD state unknown, skip rather than misreporting creation.
               beforeBytes = undefined
-            } else if (!headModes.has(repoRelPath)) {
+            } else if (!entry) {
               beforeBytes = null
             } else {
-              const mode = headModes.get(repoRelPath)
+              const mode = entry.mode
               if (mode !== '100644' && mode !== '100755') {
                 // Symlink (120000) or submodule (160000) in HEAD: skip safely.
                 beforeBytes = undefined
@@ -728,30 +849,39 @@ export class AntigravityTurnFileTracker {
 
             const afterBytes = await readSafeFileBytes(baseline.repoRoot, canonicalAbsPath)
             if (afterBytes === undefined) continue
-            // Frozen turn review enforces strict UTF-8 on every recorded backup; skip
-            // non-UTF-8 binary files so screenshots/artifacts never poison the whole turn.
-            if (decodeStrictUtf8(beforeBytes) === undefined || decodeStrictUtf8(afterBytes) === undefined) continue
-
-            if (bytesEqual(beforeBytes, afterBytes)) {
-              if (completedIdentities.has(canonicalAbsPath)) {
-                unchangedToolEntries.set(canonicalAbsPath, {
-                  trackingPath: toTrackingPath(canonicalAbsPath),
-                  content: beforeBytes,
-                })
-              }
-              continue
+            if (entry && beforeBytes && afterBytes) {
+              beforeBytes = alignHeadLineEndings(beforeBytes, afterBytes, entry.oid)
             }
-
-            changes.set(canonicalAbsPath, {
-              trackingPath: toTrackingPath(canonicalAbsPath),
-              before: beforeBytes,
-              after: afterBytes,
-            })
+            recordChange(canonicalAbsPath, beforeBytes, afterBytes)
           }
         }
       }
 
-      // 2. Non-Git / outside-repo / ignored files captured before pending tool execution.
+      // 2. Non-Git command output and other changes within the workspace.
+      const workspaceBaseline = turn.workspaceBaseline
+      if (workspaceBaseline) {
+        const { before, configDir } = workspaceBaseline
+        const { entries: after } = await scanWorkspaceEntries(canonicalWorkDir, configDir)
+        const candidates = new Map<string, Buffer | null>()
+        for (const [filePath, isFile] of after) {
+          if (isFile && wasAbsentFromWorkspace(filePath, canonicalWorkDir, workspaceBaseline)) {
+            candidates.set(filePath, null)
+          }
+        }
+        for (const [filePath, bytes] of before) {
+          if (bytes) candidates.set(filePath, bytes)
+        }
+        let remainingBytes = MAX_TOTAL_BASELINE_BYTES
+        for (const [filePath, beforeBytes] of candidates) {
+          if (changes.size >= MAX_CHANGED_FILES_PER_TURN) break
+          const afterBytes = await readSafeFileBytes(canonicalWorkDir, filePath, remainingBytes)
+          if (afterBytes === undefined) continue
+          remainingBytes -= afterBytes?.byteLength ?? 0
+          recordChange(filePath, beforeBytes, afterBytes)
+        }
+      }
+
+      // 3. Outside-repo, ignored, or unsampled files captured before pending tool execution.
       // Never dereference symlinks via `realpath()` before checking path safety.
       for (const [rawAbsPath, beforeBytes] of turn.pendingToolBefore) {
         if (changes.size >= MAX_CHANGED_FILES_PER_TURN) break
@@ -760,23 +890,7 @@ export class AntigravityTurnFileTracker {
         if (beforeBytes === undefined) continue
         const afterBytes = await readSafeFileBytes(this.workDir, rawAbsPath)
         if (afterBytes === undefined) continue
-        if (decodeStrictUtf8(beforeBytes) === undefined || decodeStrictUtf8(afterBytes) === undefined) continue
-
-        if (bytesEqual(beforeBytes, afterBytes)) {
-          if (completedIdentities.has(identityAbsPath)) {
-            unchangedToolEntries.set(identityAbsPath, {
-              trackingPath: toTrackingPath(identityAbsPath),
-              content: beforeBytes,
-            })
-          }
-          continue
-        }
-
-        changes.set(identityAbsPath, {
-          trackingPath: toTrackingPath(identityAbsPath),
-          before: beforeBytes,
-          after: afterBytes,
-        })
+        recordChange(identityAbsPath, beforeBytes, afterBytes)
       }
 
       if (changes.size === 0 && unchangedToolEntries.size === 0) return null

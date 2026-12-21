@@ -21,6 +21,7 @@ import {
 } from '../stores/tabStore'
 import { useSessionStore } from '../stores/sessionStore'
 import { useSessionRuntimeStore } from '../stores/sessionRuntimeStore'
+import { useUIStore } from '../stores/uiStore'
 import { useChatStore } from '../stores/chatStore'
 import { ANTIGRAVITY_ACP_PROVIDER_ID } from '../constants/antigravityAcp'
 import { useCLITaskStore } from '../stores/cliTaskStore'
@@ -41,6 +42,7 @@ import { NewSessionStarter } from '@/components/layout/NewSessionStarter'
 import { getSessionProjectKey, getSessionWorkspaceLabel } from '@/components/layout/sidebarTaskGroups'
 import { resolveProjectDisplayName, useProjectDisplayNameRevision } from '../stores/projectDisplayNameStore'
 import { MessageList } from '../components/chat/MessageList'
+import { LiveAutomationPip } from '../components/chat/LiveAutomationPip'
 import { ChatInput } from '../components/chat/ChatInput'
 import { TrajectoryViewSwitch } from '../components/trajectory/TrajectoryViewSwitch'
 import { TrajectoryLinkContext } from '../components/trajectory/TrajectoryLinkContext'
@@ -51,6 +53,10 @@ import {
   type SessionHeaderMetaItem,
 } from '@/components/chat/SessionChatSurface'
 import { getWorktreeDisplayName, WorktreeDetails } from '../components/chat/WorktreeDetails'
+import { GitPrStatusIcon } from '@/components/layout/SidebarGitPrPopover'
+import { openExternalHttpUrl } from '@/lib/docsLinks'
+import { formatGitPrPillPresentation, GIT_PR_PILL_TONE_CLASSES } from '@/lib/gitPrStatusPresentation'
+import { useGitPrStatusStore } from '@/stores/gitPrStatusStore'
 import { WorkspaceSurface } from '../components/workbench/WorkspaceSurface'
 import { AgentTeamsStrip } from '../components/agentTeams/AgentTeamsSummary'
 import { endedBeforeAnyMemberJoined, getWorkbenchPhase, snapshotWithHistoricalMembers } from '../components/agentTeams/agentTeamsModel'
@@ -59,7 +65,12 @@ import {
   SessionActivityPanel,
   type OpenSubagentPayload,
 } from '../components/activity/SessionActivityPanel'
-import { getMainSessionActivityModel, hasVisibleSessionActivity, type ActivityRow } from '../components/activity/sessionActivityModel'
+import {
+  countRunningSessionActivity,
+  getMainSessionActivityModel,
+  hasVisibleSessionActivity,
+  type ActivityRow,
+} from '../components/activity/sessionActivityModel'
 import { runsForSession, useWorkflowStore } from '../stores/workflowStore'
 import type { SessionListItem } from '../types/session'
 import type { ActiveGoalState, TokenUsage } from '../types/chat'
@@ -188,7 +199,15 @@ function ActiveGoalStrip({
  */
 const WORKSPACE_SPLIT_PANEL_BOUNDS = 'max-w-[min(70%,calc(100%_-_401px))] min-w-[min(420px,54%,calc(100%_-_401px))]'
 
-function WorkspaceResizeHandle({ panelRef, active }: { panelRef: RefObject<HTMLElement>; active: boolean }) {
+function WorkspaceResizeHandle({
+  panelRef,
+  active,
+  side = 'right',
+}: {
+  panelRef: RefObject<HTMLElement>
+  active: boolean
+  side?: 'left' | 'right'
+}) {
   const t = useTranslation()
   const width = useWorkspaceStore((state) => state.sideWidth)
   const setWidth = useWorkspaceStore((state) => state.setSideWidth)
@@ -235,7 +254,8 @@ function WorkspaceResizeHandle({ panelRef, active }: { panelRef: RefObject<HTMLE
         stopDrag()
         return
       }
-      const next = current.startWidth + (current.startX - event.clientX) / current.scale
+      const delta = side === 'left' ? event.clientX - current.startX : current.startX - event.clientX
+      const next = current.startWidth + delta / current.scale
       const available = measureWorkspaceSidePanel(panelRef.current, current.startWidth).bounds
       setWidth(constrainWorkspaceSideWidth(next, available))
     }
@@ -256,7 +276,7 @@ function WorkspaceResizeHandle({ panelRef, active }: { panelRef: RefObject<HTMLE
       window.removeEventListener('blur', stopDrag)
       if (drag && drag.target.hasPointerCapture?.(drag.pointerId)) drag.target.releasePointerCapture(drag.pointerId)
     }
-  }, [dragging, panelRef, setWidth, stopDrag])
+  }, [dragging, panelRef, setWidth, side, stopDrag])
 
   return (
     <div
@@ -284,7 +304,8 @@ function WorkspaceResizeHandle({ panelRef, active }: { panelRef: RefObject<HTMLE
         if (!active || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight')) return
         event.preventDefault()
         const measured = measureWorkspaceSidePanel(panelRef.current, width)
-        const next = measured.width + (event.key === 'ArrowLeft' ? WORKSPACE_RESIZE_STEP : -WORKSPACE_RESIZE_STEP)
+        const growKey = side === 'left' ? 'ArrowRight' : 'ArrowLeft'
+        const next = measured.width + (event.key === growKey ? WORKSPACE_RESIZE_STEP : -WORKSPACE_RESIZE_STEP)
         setWidth(constrainWorkspaceSideWidth(next, measured.bounds))
       }}
       className="relative z-[var(--z-raised)] w-px shrink-0 touch-none cursor-col-resize bg-[var(--color-border)] outline-none transition-colors hover:bg-[var(--color-border-focus)] focus-visible:bg-[var(--color-border-focus)]"
@@ -442,13 +463,41 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
     messageCount: sessionMessageCount,
     secondaryRefreshKey: sessionSlashCommandCount,
   })
-  const activeWorkspaceIsSideChat = useWorkspaceStore(state => {
+  const activeGitPrStatus = useGitPrStatusStore((state) => (
+    isSessionTab && activeTabId ? state.statusesBySessionId[activeTabId] ?? null : null
+  ))
+  useEffect(() => {
+    if (!isSessionTab || !active || !activeTabId || !currentGitInfo?.branch) return
+    void useGitPrStatusStore.getState().fetchStatuses([activeTabId])
+  }, [active, activeTabId, currentGitInfo?.branch, currentGitInfo?.changedFiles, isSessionTab])
+  const previousActiveChatRef = useRef<{ sessionId: string | null; busy: boolean }>({
+    sessionId: null,
+    busy: false,
+  })
+  useEffect(() => {
+    const isBusy = chatState !== 'idle'
+    const previous = previousActiveChatRef.current
+    previousActiveChatRef.current = { sessionId: activeTabId, busy: isBusy }
+    if (
+      previous.sessionId === activeTabId &&
+      previous.busy &&
+      !isBusy &&
+      isSessionTab &&
+      active &&
+      activeTabId
+    ) {
+      void useGitPrStatusStore.getState().fetchStatuses([activeTabId], { force: true })
+    }
+  }, [active, activeTabId, chatState, isSessionTab])
+  const mobileSideChatWorkspace = useWorkspaceStore((state) => {
     const workspace = activeTabId ? state.bySession[activeTabId] : undefined
-    return Boolean(workspace?.tabs.some(tab => tab.id === workspace.activeSideTabId && tab.kind === 'side-chat'))
+    if (!workspace?.tabs.some((tab) => tab.kind === 'side-chat')) return false
+    const activeTab = workspace.tabs.find((tab) => tab.id === workspace.activeSideTabId)
+    return activeTab?.kind === 'side-chat' || activeTab?.kind === 'file' || activeTab?.kind === 'browser' || activeTab?.kind === 'remote-browser'
   })
   const workspaceEnabled = Boolean(activeTabId) &&
     isSessionTabState(activeTabId, activeTabType) &&
-    (!isMobileLayout || activeWorkspaceIsSideChat)
+    (!isMobileLayout || mobileSideChatWorkspace)
   const workspaceLayout = useWorkspaceStore((state) =>
     workspaceEnabled && activeTabId ? state.bySession[activeTabId]?.layout ?? 'hidden' : 'hidden',
   )
@@ -463,6 +512,8 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
   const compactWorkspace = useWorkspaceAdaptiveLayout(workbenchPanelRef, showWorkbench)
   const isWorkspaceFull = workspaceLayout === 'full' || compactWorkspace || (showWorkbench && isMobileLayout)
   const rightPanelWidth = useWorkspaceStore((state) => state.sideWidth)
+  const sidebarPosition = useUIStore((state) => state.sidebarPosition)
+  const workspacePanelSide: 'left' | 'right' = !isMobileLayout && sidebarPosition === 'right' ? 'left' : 'right'
   const showTerminalPanel = useWorkspaceStore((state) =>
     workspaceEnabled && activeTabId ? state.bySession[activeTabId]?.bottomOpen ?? false : false,
   )
@@ -639,14 +690,14 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
     workflowRuns,
   ])
   const hasVisibleActivity = activityModel ? hasVisibleSessionActivity(activityModel) : false
-  const activityBadgeCount = activityModel?.badgeCount ?? 0
+  const runningActivityCount = activityModel ? countRunningSessionActivity(activityModel) : 0
 
   // The phone's top bar lives outside this page; it draws the activity pill
   // from what is published here.
   useEffect(() => {
     if (!isMobileLayout || !active || !activeTabId) return
-    useActivityPanelStore.getState().setMobileSummary(activeTabId, { visible: hasVisibleActivity, count: activityBadgeCount })
-  }, [active, activeTabId, activityBadgeCount, hasVisibleActivity, isMobileLayout])
+    useActivityPanelStore.getState().setMobileSummary(activeTabId, { visible: hasVisibleActivity, count: runningActivityCount })
+  }, [active, activeTabId, hasVisibleActivity, isMobileLayout, runningActivityCount])
 
   useEffect(() => {
     if (!activeTabId || !isActivityPanelOpen || hasVisibleActivity) return
@@ -719,6 +770,14 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
     return t('session.timeDays', { n: Math.floor(diff / 86400000) })
   }, [session?.modifiedAt, t])
 
+  const headerGitPrPresentation = useMemo(() => {
+    if (!activeGitPrStatus) return null
+    if (activeGitPrStatus.state === 'default_clean' || activeGitPrStatus.state === 'branch_local') {
+      return null
+    }
+    return formatGitPrPillPresentation(activeGitPrStatus, t)
+  }, [activeGitPrStatus, t])
+
   if (!activeTabId) return null
 
   // The activity rail is an absolutely positioned overlay, so it no longer
@@ -769,6 +828,56 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
               <span className="min-w-0 truncate">{headerBranch}</span>
             </span>
           ),
+        }
+      : null,
+    headerGitPrPresentation && activeGitPrStatus
+      ? {
+          key: 'gitPrStatus',
+          content: (() => {
+            const pr = activeGitPrStatus.pr
+            const tooltipTitle = pr
+              ? `#${pr.number} ${pr.title}${pr.checksSummary.failedNames.length > 0 ? ` — ${pr.checksSummary.failedNames.join(', ')}` : ''}`
+              : headerGitPrPresentation.statusLabel
+            // Do not display sidebar cleanup hint ("Clean"/"可归档") inside an external PR link button.
+            const showHeaderSecondary =
+              Boolean(headerGitPrPresentation.secondaryText) &&
+              activeGitPrStatus.state !== 'pr_merged' &&
+              activeGitPrStatus.state !== 'branch_merged_local'
+            const pillContent = (
+              <>
+                <GitPrStatusIcon kind={headerGitPrPresentation.icon} size={11} />
+                <span className={headerGitPrPresentation.monoPillText ? 'truncate font-mono' : 'truncate'}>
+                  {headerGitPrPresentation.pillText}
+                </span>
+                {showHeaderSecondary ? (
+                  <span className="shrink-0 tabular-nums">{headerGitPrPresentation.secondaryText}</span>
+                ) : null}
+              </>
+            )
+            const pillClass = `inline-flex max-w-[220px] shrink-0 items-center gap-1 rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[11px] leading-none transition-opacity hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${GIT_PR_PILL_TONE_CLASSES[headerGitPrPresentation.tone]}`
+            return pr ? (
+              <button
+                type="button"
+                data-testid="session-header-git-pr-status"
+                data-git-pr-state={activeGitPrStatus.state}
+                className={pillClass}
+                title={tooltipTitle}
+                aria-label={`${headerGitPrPresentation.pillText} — ${t('sidebar.gitPr.openPr')}`}
+                onClick={() => void openExternalHttpUrl(pr.url)}
+              >
+                {pillContent}
+              </button>
+            ) : (
+              <span
+                data-testid="session-header-git-pr-status"
+                data-git-pr-state={activeGitPrStatus.state}
+                className={pillClass}
+                title={tooltipTitle}
+              >
+                {pillContent}
+              </span>
+            )
+          })(),
         }
       : null,
     isActive
@@ -872,20 +981,22 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
         />
       ) : null}
       chatColumnHidden={isWorkspaceFull}
+      sidePanelSide={workspacePanelSide}
       sidePanel={<>
         {showWorkbench ? (
         <>
-          {isWorkspaceFull ? null : <WorkspaceResizeHandle key={activeTabId} panelRef={workbenchPanelRef} active={active} />}
+          {isWorkspaceFull ? null : <WorkspaceResizeHandle key={activeTabId} panelRef={workbenchPanelRef} active={active} side={workspacePanelSide} />}
           <aside
             ref={workbenchPanelRef}
             data-testid="workbench-panel"
             data-workspace-layout={isWorkspaceFull ? 'full' : workspaceLayout}
+            data-workspace-side={workspacePanelSide}
             className={`flex h-full flex-col bg-[var(--color-surface)] ${isWorkspaceFull ? 'min-w-0' : WORKSPACE_SPLIT_PANEL_BOUNDS}`}
             style={isWorkspaceFull
               ? { flex: '1 1 auto' }
               : { width: rightPanelWidth, flex: '0 0 auto' }}
           >
-            {isMobileLayout && sideChatOpen && <div className="flex shrink-0 items-center border-b border-[var(--color-border)] px-2 py-1">
+            {isMobileLayout && showWorkbench && <div className="flex shrink-0 items-center border-b border-[var(--color-border)] px-2 py-1">
               <IconButton icon={<ArrowLeft size={18} strokeWidth={1.75} aria-hidden="true" />} label={t('tabs.hideWorkspace')} size="2xl"
                 onClick={() => useWorkspaceStore.getState().setLayout(activeTabId, 'hidden')} />
               <span className="text-[13px] text-[var(--color-text-secondary)]">{t('sideChat.title')}</span>
@@ -1045,7 +1156,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
               )}
 
               {/* The chat stays mounted under 轨迹 so its scroll position, measured heights and draft survive the switch. */}
-              <div className={showTrajectory ? 'hidden' : 'contents'}>
+              <div className={showTrajectory ? 'hidden' : 'relative flex min-h-0 flex-1 flex-col overflow-hidden'}>
                 {isHistoryLoading ? (
                   <div className="flex flex-1 items-center justify-center p-8">
                     <LoadingState label={t('common.loading')} variant="inline" size="md" />
@@ -1060,6 +1171,11 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
                       compact={showRightPanel} mobileLayout={isMobileLayout} decisionsInComposer={isMobileLayout} />
                   </TrajectoryLinkContext.Provider>
                 )}
+                <LiveAutomationPip
+                  sessionId={activeTabId}
+                  visible={active && !showTrajectory && !isWorkspaceFull}
+                  compact={showRightPanel}
+                />
               </div>
               {trajectoryOpened && activeTabId && !isMobileLayout ? (
                 <div className={showTrajectory ? 'flex min-h-0 flex-1 flex-col' : 'hidden'} data-testid="session-trajectory-panel">

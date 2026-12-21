@@ -206,6 +206,7 @@ const legacyRoutes = [
   '/desktop/04-installation', '/desktop/05-FAQ', '/desktop/06-h5-access',
   '/desktop/07-electron-migration-research', '/desktop/08-electron-migration-tasks',
   '/desktop/09-electron-migration-validation-checklist', '/desktop/10-release-auto-update',
+  '/desktop/cloud-server',
   '/docs', '/features/computer-use', '/features/computer-use-architecture',
   '/guide/cli-reference', '/guide/contributing', '/guide/env-vars', '/guide/faq',
   '/guide/global-usage', '/guide/quick-start', '/guide/third-party-models',

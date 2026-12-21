@@ -9,7 +9,12 @@ import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { SelectField } from '@/components/ui/SelectField'
 import { cx } from '@/lib/cx'
 import { useTranslation } from '../../i18n'
-import { getAutoCompactWindowErrorKey, parseAutoCompactWindowInput } from '../../lib/providerModelContext'
+import {
+  getAutoCompactPercentErrorKey,
+  getAutoCompactWindowErrorKey,
+  parseAutoCompactPercentInput,
+  parseAutoCompactWindowInput,
+} from '../../lib/providerModelContext'
 import { useProviderStore } from '../../stores/providerStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import {
@@ -23,9 +28,10 @@ import type { MagpieModel, ModelMapping, SavedProvider } from '../../types/provi
 /** Magpie's own default for Claude Code on models with a longer window (its "working window"). */
 export const MAGPIE_WORKING_WINDOW = 272_000
 
-type CompactMode = 'full' | 'working' | 'custom'
+type CompactMode = 'full' | 'working' | 'percent' | 'custom'
 
-function compactModeOf(window: number | undefined): CompactMode {
+function compactModeOf(window: number | undefined, percent: number | undefined): CompactMode {
+  if (percent !== undefined) return 'percent'
   if (window === undefined) return 'full'
   return window === MAGPIE_WORKING_WINDOW ? 'working' : 'custom'
 }
@@ -72,9 +78,16 @@ export function MagpieProviderDialog({
   const [background, setBackground] = useState(
     provider && provider.models.haiku !== provider.models.main ? provider.models.haiku : '',
   )
-  const [compactMode, setCompactMode] = useState<CompactMode>(compactModeOf(provider?.autoCompactWindow))
+  const [compactMode, setCompactMode] = useState<CompactMode>(
+    compactModeOf(provider?.autoCompactWindow, provider?.autoCompactPercent),
+  )
   const [customCompact, setCustomCompact] = useState(
-    compactModeOf(provider?.autoCompactWindow) === 'custom' ? String(provider?.autoCompactWindow) : '',
+    compactModeOf(provider?.autoCompactWindow, provider?.autoCompactPercent) === 'custom'
+      ? String(provider?.autoCompactWindow)
+      : '',
+  )
+  const [percentCompact, setPercentCompact] = useState(
+    provider?.autoCompactPercent !== undefined ? String(provider.autoCompactPercent) : '',
   )
   const [saving, setSaving] = useState(false)
   const [failed, setFailed] = useState(false)
@@ -95,6 +108,12 @@ export function MagpieProviderDialog({
   const unknownWindow = models.filter((model) => !model.isGroup && model.contextWindow === undefined)
   const customError = compactMode === 'custom' ? getAutoCompactWindowErrorKey(customCompact) : null
   const customMissing = compactMode === 'custom' && parseAutoCompactWindowInput(customCompact) === undefined
+  const percentError = compactMode === 'percent' ? getAutoCompactPercentErrorKey(percentCompact) : null
+  const parsedPercent = compactMode === 'percent' ? parseAutoCompactPercentInput(percentCompact) : undefined
+  const percentMissing = compactMode === 'percent' && parsedPercent === undefined
+  const percentPreviewTokens = parsedPercent !== undefined && selected?.contextWindow !== undefined
+    ? Math.floor(selected.contextWindow * (parsedPercent / 100))
+    : undefined
 
   const handleOpenApp = async () => {
     const result = await openApp()
@@ -107,14 +126,17 @@ export function MagpieProviderDialog({
     setSaving(true)
     setFailed(false)
     const mapping: ModelMapping = { main, haiku: background || main, sonnet: main, opus: main }
-    const autoCompactWindow = compactMode === 'full'
-      ? null
-      : compactMode === 'working'
-        ? MAGPIE_WORKING_WINDOW
-        : parseAutoCompactWindowInput(customCompact) ?? null
+    const autoCompactWindow = compactMode === 'working'
+      ? MAGPIE_WORKING_WINDOW
+      : compactMode === 'custom'
+        ? parseAutoCompactWindowInput(customCompact) ?? null
+        : null
+    const autoCompactPercent = compactMode === 'percent'
+      ? parseAutoCompactPercentInput(percentCompact) ?? null
+      : null
     try {
       if (editing) {
-        await updateProvider(provider.id, { models: mapping, autoCompactWindow })
+        await updateProvider(provider.id, { models: mapping, autoCompactWindow, autoCompactPercent })
       } else {
         const created = await createProvider({
           presetId: MAGPIE_PRESET_ID,
@@ -124,6 +146,7 @@ export function MagpieProviderDialog({
           apiFormat: 'anthropic',
           models: mapping,
           ...(autoCompactWindow !== null && { autoCompactWindow }),
+          ...(autoCompactPercent !== null && { autoCompactPercent }),
         })
         // The server writes each model's window and reply limit onto the new
         // provider when it reads the catalog; do that before it becomes the
@@ -165,7 +188,7 @@ export function MagpieProviderDialog({
           <Button
             onClick={() => void handleSave()}
             loading={saving}
-            disabled={!main || !running || customMissing}
+            disabled={!main || !running || customMissing || percentMissing}
           >
             {t(editing ? 'common.save' : 'settings.providers.magpie.connectAndActivate')}
           </Button>
@@ -284,10 +307,28 @@ export function MagpieProviderDialog({
                     items={[
                       { value: 'full', label: t('settings.providers.magpie.compactFull') },
                       { value: 'working', label: t('settings.providers.magpie.compactWorking') },
+                      { value: 'percent', label: t('settings.providers.magpie.compactPercent') },
                       { value: 'custom', label: t('settings.providers.magpie.compactCustom') },
                     ]}
                   />
                 </div>
+                {compactMode === 'percent' && (
+                  <Input
+                    containerClassName="mt-3 max-w-[260px]"
+                    label={t('settings.providers.magpie.compactPercentLabel')}
+                    inputMode="numeric"
+                    placeholder={t('settings.providers.magpie.compactPercentPlaceholder')}
+                    value={percentCompact}
+                    onChange={(event) => setPercentCompact(event.target.value)}
+                    hint={percentPreviewTokens !== undefined && selected?.contextWindow !== undefined
+                      ? t('settings.providers.magpie.compactPercentPreview', {
+                          window: formatTokenLimit(selected.contextWindow),
+                          tokens: formatTokenLimit(percentPreviewTokens),
+                        })
+                      : undefined}
+                    error={percentError ? t(percentError === 'number' ? 'settings.providers.autoCompactPercentNumberError' : 'settings.providers.autoCompactPercentRangeError') : undefined}
+                  />
+                )}
                 {compactMode === 'custom' && (
                   <Input
                     containerClassName="mt-3 max-w-[260px]"

@@ -69,6 +69,8 @@ export type ReconstructedWorkflowRun = {
   endedAt?: number
   result?: string
   error?: string
+  incomplete?: boolean
+  statusUncertain?: boolean
   progress?: WorkflowProgressEvent[]
   agents: {
     agentId: string
@@ -526,6 +528,26 @@ function toActivityRun(run: WorkflowLiveRun): WorkflowActivityRun {
   }
 }
 
+/**
+ * True when a reconstructed run's `status === 'running'` cannot be trusted as
+ * active because terminal evidence may have been truncated out of budget.
+ */
+export function isUncertainRunningWorkflow(
+  run: Pick<ReconstructedWorkflowRun, 'status' | 'incomplete' | 'statusUncertain'>
+): boolean {
+  return run.status === 'running' && (run.statusUncertain ?? run.incomplete === true)
+}
+
+/**
+ * True when a reconstructed run has positive evidence of still running (i.e.
+ * not merely missing its terminal record due to bounded history truncation).
+ */
+export function isConfirmedRunningReconstructed(
+  run: Pick<ReconstructedWorkflowRun, 'status' | 'incomplete' | 'statusUncertain'>
+): boolean {
+  return run.status === 'running' && !isUncertainRunningWorkflow(run)
+}
+
 function terminalWorkflowTaskIds(
   reconstructed?: readonly ReconstructedWorkflowRun[],
   background?: readonly BackgroundTask[]
@@ -581,6 +603,9 @@ export function buildWorkflowActivityRuns(input: {
 
   for (const run of input.reconstructed ?? []) {
     if (run.ownerAgentId) continue
+    // Bounded reconstruction without a terminal event must not falsely enter
+    // the active "running" view or drive polling unless live/background confirms it.
+    if (isUncertainRunningWorkflow(run)) continue
     put(reconstructedToLiveRun(run), false)
   }
   for (const run of Object.values(input.live ?? {})) {
@@ -622,6 +647,7 @@ export function buildWorkflowActivityRuns(input: {
 export type WorkflowHistoryPhase = {
   index: number
   title: string
+  agents: WorkflowAgentRow[]
 }
 
 export type WorkflowHistoryRun = {
@@ -629,63 +655,106 @@ export type WorkflowHistoryRun = {
   runId: string
   taskId: string
   workflowName: string
-  status: Exclude<WorkflowRunStatus, 'running'>
+  status: WorkflowRunStatus
+  incomplete?: boolean
+  statusUncertain?: boolean
   startedAt: number
   endedAt?: number
   error?: string
   phases: WorkflowHistoryPhase[]
 }
 
-export function extractHistoryPhases(
-  run: Pick<WorkflowLiveRun, 'workflowName' | 'progress'> | ReconstructedWorkflowRun
-): WorkflowHistoryPhase[] {
-  const phaseTitles = new Map<number, string>()
-  const progress = run.progress ?? []
+function reconstructedAgentsToProgress(
+  run: Pick<ReconstructedWorkflowRun, 'workflowName' | 'agents'>
+): WorkflowProgressEvent[] {
+  const phaseTitles = new Map<number, string | undefined>()
+  for (const agent of run.agents) {
+    if (!phaseTitles.has(agent.phaseIndex)) {
+      phaseTitles.set(agent.phaseIndex, agent.phaseTitle)
+    }
+  }
+  const events: WorkflowProgressEvent[] = []
+  for (const [index, title] of [...phaseTitles.entries()].sort(([a], [b]) => a - b)) {
+    events.push({
+      type: 'workflow_phase',
+      index,
+      title: title ?? '',
+    })
+  }
+  for (const agent of run.agents) {
+    events.push({
+      type: 'workflow_agent',
+      index: agent.agentIndex,
+      label: agent.label,
+      state: agent.state,
+      phaseIndex: agent.phaseIndex,
+      ...(agent.phaseTitle ? { phaseTitle: agent.phaseTitle } : {}),
+      agentId: agent.agentId,
+      ...(agent.error ? { error: agent.error } : {}),
+      ...(agent.skipped ? { skipped: true } : {}),
+    })
+  }
+  return events
+}
 
-  for (const event of progress) {
+export function extractHistoryPhases(
+  run: Pick<WorkflowLiveRun, 'taskId' | 'workflowName' | 'progress'> | ReconstructedWorkflowRun
+): WorkflowHistoryPhase[] {
+  const progress = run.progress ?? []
+  const hasProgressAgents = progress.some((event) => event.type === 'workflow_agent')
+  const combinedProgress =
+    !hasProgressAgents && 'agents' in run && run.agents.length > 0
+      ? [...progress, ...reconstructedAgentsToProgress(run)]
+      : progress
+
+  const explicitTitles = new Map<number, string>()
+  for (const event of combinedProgress) {
     if (event.type === 'workflow_phase') {
-      if (!phaseTitles.has(event.index) || (!phaseTitles.get(event.index) && event.title)) {
-        phaseTitles.set(event.index, event.title.trim())
+      const trimmed = event.title.trim()
+      if (!explicitTitles.has(event.index) || (!explicitTitles.get(event.index) && trimmed)) {
+        explicitTitles.set(event.index, trimmed)
       }
       continue
     }
     const index = event.phaseIndex ?? 0
-    const title = event.phaseTitle?.trim() ?? ''
-    if (!phaseTitles.has(index) || (!phaseTitles.get(index) && title)) {
-      phaseTitles.set(index, title)
+    const trimmed = event.phaseTitle?.trim() ?? ''
+    if (!explicitTitles.has(index) || (!explicitTitles.get(index) && trimmed)) {
+      explicitTitles.set(index, trimmed)
     }
   }
 
-  if (phaseTitles.size === 0 && 'agents' in run) {
-    for (const agent of run.agents) {
-      const title = agent.phaseTitle?.trim() ?? ''
-      if (!phaseTitles.has(agent.phaseIndex) || (!phaseTitles.get(agent.phaseIndex) && title)) {
-        phaseTitles.set(agent.phaseIndex, title)
-      }
+  const built = buildWorkflowPhases({
+    taskId: run.taskId,
+    workflowName: run.workflowName,
+    progress: combinedProgress,
+  })
+  const hasAnyNamed = built.some((phase) => (explicitTitles.get(phase.index) ?? '').length > 0)
+  return built.map((phase, position) => {
+    const trimmed = explicitTitles.get(phase.index) ?? ''
+    const title = trimmed
+      ? trimmed
+      : hasAnyNamed || built.length > 1
+        ? `阶段 ${position + 1}`
+        : run.workflowName
+    return {
+      index: phase.index,
+      title,
+      agents: phase.agents,
     }
-  }
+  })
+}
 
-  const sorted = [...phaseTitles.entries()].sort(([a], [b]) => a - b)
-  const named = sorted.filter(([, title]) => title.length > 0)
-  if (named.length > 0) {
-    return sorted.map(([index, title], position) => ({
-      index,
-      title: title || `阶段 ${position + 1}`,
-    }))
-  }
-  if (sorted.length > 0) {
-    return sorted.map(([index], position) => ({
-      index,
-      title: sorted.length === 1 ? run.workflowName : `阶段 ${position + 1}`,
-    }))
-  }
-  return []
+function isPinnedRunningHistoryRun(
+  run: Pick<WorkflowHistoryRun, 'status' | 'incomplete' | 'statusUncertain'>
+): boolean {
+  return run.status === 'running' && !isUncertainRunningWorkflow(run)
 }
 
 /**
- * Finished workflow runs for the session's "Workflow 记录" sheet.
- * Disk reconstruction is authoritative; recently finished live runs fill in any
- * gap before disk persistence finishes.
+ * Workflow runs for the session's "Workflow 记录" sheet.
+ * Active running runs are pinned at the top; finished runs follow newest first.
+ * Disk reconstruction is authoritative; live runs fill in running state and
+ * recently finished runs before disk persistence finishes.
  */
 export function buildWorkflowHistoryRuns(input: {
   reconstructed?: readonly ReconstructedWorkflowRun[]
@@ -694,9 +763,10 @@ export function buildWorkflowHistoryRuns(input: {
   const byKey = new Map<string, WorkflowHistoryRun>()
   const keyByRunId = new Map<string, string>()
   const keyByTaskId = new Map<string, string>()
+  const terminalTaskIds = terminalWorkflowTaskIds(input.reconstructed)
 
   for (const run of input.reconstructed ?? []) {
-    if (run.ownerAgentId || run.status === 'running') continue
+    if (run.ownerAgentId) continue
     const key = run.runId || run.taskId
     byKey.set(key, {
       id: key,
@@ -704,6 +774,8 @@ export function buildWorkflowHistoryRuns(input: {
       taskId: run.taskId,
       workflowName: run.workflowName,
       status: run.status,
+      ...(run.incomplete ? { incomplete: true } : {}),
+      ...(run.statusUncertain !== undefined ? { statusUncertain: run.statusUncertain } : {}),
       startedAt: run.startedAt,
       ...(run.endedAt !== undefined ? { endedAt: run.endedAt } : {}),
       ...(run.error ? { error: run.error } : {}),
@@ -714,19 +786,47 @@ export function buildWorkflowHistoryRuns(input: {
   }
 
   for (const run of Object.values(input.live ?? {})) {
-    if (run.status === 'running') continue
+    if (run.status === 'running' && terminalTaskIds.has(run.taskId)) continue
     const existingKey =
       (run.runId ? keyByRunId.get(run.runId) : undefined) ?? keyByTaskId.get(run.taskId)
     const livePhases = extractHistoryPhases(run)
     if (existingKey) {
       const existing = byKey.get(existingKey)!
+      if (run.taskId !== existing.taskId) {
+        // Guard against an old stale live entry replacing a much newer completed attempt,
+        // while tolerating minor mobile-vs-server clock skew on a resumed run.
+        const staleOldAttempt =
+          existing.status !== 'running' && run.startedAt < existing.startedAt - 60_000
+        if (staleOldAttempt) continue
+        if (run.status === 'running' || existing.status === 'running' || run.startedAt >= existing.startedAt) {
+          byKey.set(existingKey, {
+            ...existing,
+            taskId: run.taskId,
+            status: run.status,
+            incomplete: undefined,
+            statusUncertain: undefined,
+            startedAt: run.startedAt,
+            endedAt: run.endedAt,
+            error: run.error,
+            phases: livePhases.length > 0 ? livePhases : existing.phases,
+          })
+          keyByTaskId.set(run.taskId, existingKey)
+        }
+        continue
+      }
+      const preferLive = existing.status === 'running'
       byKey.set(existingKey, {
         ...existing,
+        ...(preferLive
+          ? { status: run.status, incomplete: undefined, statusUncertain: undefined }
+          : {}),
         ...(existing.endedAt === undefined && run.endedAt !== undefined
           ? { endedAt: run.endedAt }
           : {}),
         ...(!existing.error && run.error ? { error: run.error } : {}),
-        ...(existing.phases.length === 0 && livePhases.length > 0 ? { phases: livePhases } : {}),
+        ...(livePhases.length > 0 && (existing.phases.length === 0 || preferLive)
+          ? { phases: livePhases }
+          : {}),
       })
       continue
     }
@@ -746,21 +846,43 @@ export function buildWorkflowHistoryRuns(input: {
     if (run.taskId) keyByTaskId.set(run.taskId, key)
   }
 
-  return [...byKey.values()].sort((a, b) => b.startedAt - a.startedAt)
+  return [...byKey.values()].sort((a, b) => {
+    const aPinned = isPinnedRunningHistoryRun(a)
+    const bPinned = isPinnedRunningHistoryRun(b)
+    if (aPinned !== bPinned) return aPinned ? -1 : 1
+    return b.startedAt - a.startedAt
+  })
 }
 
 /* ───────────── Read-only API loaders ───────────── */
+
+export type SessionWorkflowRunsSnapshot = {
+  runs: ReconstructedWorkflowRun[]
+  truncated: boolean
+}
+
+export async function loadSessionWorkflowRunsSnapshot(
+  client: ApiClient,
+  sessionId: string,
+  signal?: AbortSignal
+): Promise<SessionWorkflowRunsSnapshot> {
+  const response = await client.get<{ runs?: ReconstructedWorkflowRun[]; truncated?: boolean }>(
+    `/api/workflows/session-runs/${encodeURIComponent(sessionId)}`,
+    { signal }
+  )
+  return {
+    runs: (response.runs ?? []).filter((run) => !run.ownerAgentId),
+    truncated: response.truncated === true,
+  }
+}
 
 export async function loadSessionWorkflowRuns(
   client: ApiClient,
   sessionId: string,
   signal?: AbortSignal
 ): Promise<ReconstructedWorkflowRun[]> {
-  const response = await client.get<{ runs?: ReconstructedWorkflowRun[] }>(
-    `/api/workflows/session-runs/${encodeURIComponent(sessionId)}`,
-    { signal }
-  )
-  return (response.runs ?? []).filter((run) => !run.ownerAgentId)
+  const { runs } = await loadSessionWorkflowRunsSnapshot(client, sessionId, signal)
+  return runs
 }
 
 export async function loadSessionWorkflowRunsSafe(

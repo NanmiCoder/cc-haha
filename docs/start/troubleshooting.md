@@ -207,6 +207,17 @@ order: 4
 
 完整说明见 [Computer Use](../desktop/computer-use.md)。
 
+## 云端服务端或 Mac mini 远程连不上
+
+**现象** — 在 **设置 → 服务端连接** 配对超时、报 `401` / `403`、WebSocket 反复重连，或远程浏览器打不开。
+
+**怎么办** — 先确认你的目标地址不是 **手机连接** 的 `17463` 端口地址，再按报错症状直接查 [云端部署与远程连接排障 FAQ](../server/troubleshooting.md)：
+
+- 连接超时 / 安全组与内网 IP 排查：[连接超时与安全组](../server/troubleshooting.md#timeout)
+- 401 / 403 / 配对码过期或锁定：[认证与配对排障](../server/troubleshooting.md#auth)
+- WebSocket 断连与反向代理配置：[WebSocket 与流式中断](../server/troubleshooting.md#websocket)
+- 客户端与服务端版本不一致：[协议版本不兼容](../server/troubleshooting.md#version)
+
 ## 还是没解决
 
 去「设置 → 诊断」：

@@ -78,6 +78,7 @@ export type StreamAttachedFrame = {
 const STREAM_ID = /^[A-Za-z0-9_-]{22}$/
 const EPOCH = /^[A-Za-z0-9_-]{1,64}$/
 const CLIENT_SEQUENCE = /^\{"cseq":(\d{1,15}),/
+const EPHEMERAL_FRAME_TYPE = /^\{\s*"type"\s*:\s*"computer_use_preview"\s*[,}]/
 
 /** Reads `stream`, `ack` and `epoch`; anything malformed means "no resume". */
 export function parseResumeRequest(params: URLSearchParams): ResumeRequest | undefined {
@@ -162,6 +163,11 @@ export function createResumableSocketHandler<T extends InnerHandler>(inner: T, o
 
   const send = (stream: Stream, text: string) => {
     if (stream.ended) return 0
+    if (EPHEMERAL_FRAME_TYPE.test(text.slice(0, 64))) {
+      // Ephemeral preview frames are never numbered or buffered for replay so
+      // they cannot evict durable session frames or overflow a detached buffer.
+      return write(stream.physical, text)
+    }
     stream.seq++
     // Number the frame by prefixing the handler's own JSON object.
     const numbered = text === '{}' ? `{"seq":${stream.seq}}`

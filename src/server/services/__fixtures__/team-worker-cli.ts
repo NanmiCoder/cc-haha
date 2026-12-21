@@ -50,6 +50,19 @@ sdk.onmessage = async event => {
         process.stderr.write('Error: fixture member could not load its settings\n', () => process.exit(2))
         continue
       }
+      // A member can stall before replying to set_model, exercising timeout cleanup diagnostics.
+      if (message.request?.subtype === 'set_model' && arg('--agent-name') === process.env.FIXTURE_HANG_ON_SET_MODEL) {
+        process.stderr.write('fixture worker stalled before set_model reply\n')
+        continue
+      }
+      // A member can drop its SDK WebSocket mid-handshake while its process stays alive briefly.
+      if (message.request?.subtype === 'set_model' && arg('--agent-name') === process.env.FIXTURE_DISCONNECT_ON_SET_MODEL) {
+        process.stderr.write('fixture worker dropped sdk socket during set_model\n', () => {
+          sdk.close(1000, 'fixture disconnect')
+          setTimeout(() => process.exit(0), 5_000)
+        })
+        continue
+      }
       if (arg('--agent-name') === 'reader') await new Promise(resolve => setTimeout(resolve, 100))
       if (sdk.readyState !== WebSocket.OPEN) continue
       sdk.send(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response: {} } }))

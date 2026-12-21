@@ -31,10 +31,13 @@ export type WorkspaceFileEntry = {
   mimeType?: string
   previewType?: NonNullable<WorkspaceReadFileResult['previewType']>
   /**
-   * Document types only. A viewer fetches the bytes again when this changes, and
-   * only then — a watcher reload that finds the same version costs no download.
+   * Document/media types only. A viewer fetches or streams again when this
+   * changes, and only then — a watcher reload that finds the same version costs
+   * no download.
    */
   version?: string
+  /** Video/audio only: short-lived single-file grant for HTTP byte-range streaming. */
+  mediaToken?: string
   language?: string
   size?: number
   truncated?: boolean
@@ -267,6 +270,7 @@ export const useWorkspaceContentStore = create<WorkspaceContentStore>((set, get)
               mimeType: result.mimeType,
               previewType: result.previewType ?? 'text',
               version: result.version,
+              mediaToken: result.mediaToken,
               language: result.language,
               size: result.size,
               truncated: result.truncated,

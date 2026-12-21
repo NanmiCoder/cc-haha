@@ -52,7 +52,11 @@ import type {
 //     persisted per-model dollars of sessions that already ran it.
 // 15: conversation entries whose nested message.role is omitted or blank fall back to entry.type;
 //     rebuild already-indexed sessions so messageCount, modifiedAt, and firstUserTitle refresh.
-export const SESSION_SUMMARY_PARSER_VERSION = 15
+// 16: exclude pure Antigravity ACP wrapper transcripts from Claude activity projections so they
+//     are counted once via Antigravity's native SQLite databases without double-counting.
+// 17: persist per-reply activity_usage_records so usage can be deduplicated across transcripts
+//     (e.g. `agent-acompact-*.jsonl` inheriting parent history) before daily/model aggregation.
+export const SESSION_SUMMARY_PARSER_VERSION = 17
 
 export type SessionSourceCandidate = {
   path: string

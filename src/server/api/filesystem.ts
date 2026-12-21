@@ -19,6 +19,7 @@ import {
   isWithinRegisteredFilesystemRoot,
 } from '../services/filesystemAccessRoots.js'
 import { canonicalizeExistingFilesystemPath } from '../services/filesystemPathSecurity.js'
+import { getDiscoverableWorkspaceRoots } from '../services/serverRuntimeMode.js'
 import {
   isSameOrInsidePathForPlatform,
   normalizeDriveRootPathForPlatform,
@@ -65,6 +66,7 @@ type SearchIgnoreContext = {
 
 const IMAGE_MIME_TYPES: Record<string, string> = {
   '.png': 'image/png',
+  '.apng': 'image/apng',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.gif': 'image/gif',
@@ -120,9 +122,14 @@ export async function handleFilesystemRoute(
   url: URL,
   signal?: AbortSignal,
   reqHeaders?: Headers,
+  req?: Request,
 ): Promise<Response> {
   if (pathname === '/api/filesystem/browse') {
     return handleBrowse(url, signal)
+  }
+
+  if (pathname === '/api/filesystem/mkdir' && req?.method === 'POST') {
+    return handleMkdir(req)
   }
 
   if (pathname === '/api/filesystem/file') {
@@ -130,6 +137,35 @@ export async function handleFilesystemRoute(
   }
 
   return new Response(JSON.stringify({ error: 'Not found' }), { status: 404 })
+}
+
+async function handleMkdir(req: Request): Promise<Response> {
+  let body: unknown
+  try {
+    body = await req.json()
+  } catch {
+    return json({ error: 'Invalid JSON body' }, 400)
+  }
+  const rawPath = body && typeof body === 'object' && 'path' in body && typeof (body as { path?: unknown }).path === 'string'
+    ? (body as { path: string }).path.trim()
+    : ''
+  if (!rawPath || rawPath.includes('\0')) {
+    return json({ error: 'Missing or invalid path' }, 400)
+  }
+  const resolvedPath = path.resolve(normalizeDriveRootPathForPlatform(expandTilde(rawPath)))
+  if (!isAllowedFilesystemPath(resolvedPath)) {
+    return json({ error: 'Access denied: path outside allowed directory' }, 403)
+  }
+  try {
+    await fs.promises.mkdir(resolvedPath, { recursive: true })
+    const canonicalPath = await canonicalizeExistingFilesystemPath(resolvedPath)
+    if (!canonicalPath || !isAllowedFilesystemPath(canonicalPath)) {
+      return json({ error: 'Access denied: path outside allowed directory' }, 403)
+    }
+    return json({ path: canonicalPath, created: true })
+  } catch (err) {
+    return json({ error: `Cannot create directory: ${err instanceof Error ? err.message : String(err)}` }, 500)
+  }
 }
 
 async function handleServeFile(url: URL, reqHeaders?: Headers): Promise<Response> {
@@ -245,6 +281,7 @@ async function handleBrowse(url: URL, requestSignal?: AbortSignal): Promise<Resp
       return json({
         currentPath: canonicalPath,
         parentPath: path.dirname(canonicalPath),
+        roots: getDiscoverableWorkspaceRoots(),
         entries: results,
         query: searchQuery,
       })
@@ -273,6 +310,7 @@ async function handleBrowse(url: URL, requestSignal?: AbortSignal): Promise<Resp
     return json({
       currentPath: canonicalPath,
       parentPath: path.dirname(canonicalPath),
+      roots: getDiscoverableWorkspaceRoots(),
       entries: entries_list,
     })
   } catch (err) {

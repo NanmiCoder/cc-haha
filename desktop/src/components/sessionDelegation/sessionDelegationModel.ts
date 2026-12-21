@@ -1,5 +1,19 @@
 import type { SessionDelegationSnapshot } from '@/api/sessionCollaboration'
-import type { SessionDelegationBatch, SessionDelegationEntry, SessionModelChange, SessionRuntimeSelection } from '../../../../src/shared/sessionDelegation'
+import type { SelectOption } from '@/components/ui/SelectField'
+import type { useTranslation } from '@/i18n'
+import type {
+  SessionDelegationBatch,
+  SessionDelegationEntry,
+  SessionDelegationWorkspaceContext,
+  SessionModelChange,
+  SessionRuntimeSelection,
+  SessionWorktreeMode,
+} from '../../../../src/shared/sessionDelegation'
+
+export type WorkspaceDraft = {
+  workDir: string | null
+  worktreeMode: SessionWorktreeMode
+}
 
 export type DelegationSessionState = NonNullable<SessionDelegationSnapshot['sessions']>[number]
 
@@ -136,4 +150,161 @@ export function delegationChangeSummaries(snapshot: SessionDelegationSnapshot | 
 /** Batches that wait on the user before any session starts: the only delegation state the composer dock shows. */
 export function delegationDecisionBatches(snapshot: SessionDelegationSnapshot | null | undefined): SessionDelegationBatch[] {
   return snapshot?.batches.filter(batch => batch.state === 'review' || batch.state === 'failed' || batch.state === 'launching') ?? []
+}
+
+export function normalizeWorkspacePath(rawPath: string): string {
+  const normalized = rawPath.trim().replaceAll('\\', '/')
+  const withoutTrailing = normalized.replace(/\/+$/, '')
+  const result = !withoutTrailing
+    ? (normalized.startsWith('/') ? '/' : '')
+    : /^[A-Za-z]:$/.test(withoutTrailing)
+      ? `${withoutTrailing}/`
+      : withoutTrailing
+  return /^[A-Za-z]:/.test(result) ? `${result[0]!.toLowerCase()}${result.slice(1)}` : result
+}
+
+export function sameWorkspacePath(a: string | null | undefined, b: string | null | undefined): boolean {
+  return !!a && !!b && normalizeWorkspacePath(a) === normalizeWorkspacePath(b)
+}
+
+function workspaceBasename(rawPath: string): string {
+  const normalized = normalizeWorkspacePath(rawPath)
+  const parts = normalized.split('/').filter(Boolean)
+  return parts[parts.length - 1] ?? normalized
+}
+
+export function workspaceOptionValue(
+  entry: Pick<SessionDelegationEntry, 'workDir' | 'worktreeMode'>,
+  workspace: SessionDelegationWorkspaceContext | undefined,
+  draft?: WorkspaceDraft,
+): string {
+  const mode = draft?.worktreeMode ?? entry.worktreeMode ?? 'direct'
+  if (mode === 'new') return 'new'
+  const dir = draft ? draft.workDir : (entry.workDir ?? null)
+  if (!dir || sameWorkspacePath(dir, workspace?.workDir)) return 'current'
+  const matched = workspace?.worktrees.find(worktree => sameWorkspacePath(dir, worktree.path))
+  if (matched) return matched.current ? 'current' : `worktree:${matched.path}`
+  return `worktree:${dir}`
+}
+
+export function parseWorkspaceOption(value: string): WorkspaceDraft {
+  if (value === 'new') return { workDir: null, worktreeMode: 'new' }
+  if (value.startsWith('worktree:')) return { workDir: value.slice('worktree:'.length), worktreeMode: 'direct' }
+  return { workDir: null, worktreeMode: 'direct' }
+}
+
+type TranslationFn = ReturnType<typeof useTranslation>
+
+export function buildWorkspaceOptions(
+  workspace: SessionDelegationWorkspaceContext | undefined,
+  entry: Pick<SessionDelegationEntry, 'workDir' | 'worktreeMode'>,
+  t: TranslationFn,
+  draft?: WorkspaceDraft,
+): SelectOption[] {
+  const worktrees = workspace?.worktrees ?? []
+  const currentWorktree = worktrees.find(worktree => worktree.current || sameWorkspacePath(worktree.path, workspace?.workDir))
+  const otherWorktrees = worktrees.filter(worktree => !worktree.current && !sameWorkspacePath(worktree.path, workspace?.workDir))
+  const basenameCounts = new Map<string, number>()
+  for (const worktree of otherWorktrees) {
+    const base = workspaceBasename(worktree.path)
+    basenameCounts.set(base, (basenameCounts.get(base) ?? 0) + 1)
+  }
+
+  const options: SelectOption[] = [{
+    value: 'current',
+    label: currentWorktree?.branch
+      ? t('delegation.workspaceCurrentBranch', { branch: currentWorktree.branch })
+      : t('delegation.workspaceCurrent'),
+  }]
+
+  for (const worktree of otherWorktrees) {
+    const base = workspaceBasename(worktree.path)
+    const dirLabel = (basenameCounts.get(base) ?? 0) > 1 ? worktree.path : base
+    options.push({
+      value: `worktree:${worktree.path}`,
+      label: worktree.branch ? `${worktree.branch} · ${dirLabel}` : dirLabel,
+    })
+  }
+
+  const customCandidates = [
+    workspaceOptionValue(entry, workspace),
+    workspaceOptionValue(entry, workspace, draft),
+  ]
+  for (const candidate of customCandidates) {
+    if (candidate.startsWith('worktree:') && !options.some(option => option.value === candidate)) {
+      const customPath = candidate.slice('worktree:'.length)
+      options.push({ value: candidate, label: customPath })
+    }
+  }
+
+  if (workspace?.isGitRepo || entry.worktreeMode === 'new' || draft?.worktreeMode === 'new') {
+    options.push({
+      value: 'new',
+      label: t('delegation.workspaceNewWorktree'),
+    })
+  }
+
+  return options
+}
+
+/**
+ * Compute the isolated (`worktreeMode: 'new'`) draft for a conflicting row when
+ * using one-click isolation. Preserves a known linked worktree as the base
+ * checkout so temporary worktrees branch from that worktree rather than silently
+ * switching back to the parent branch, and returns `null` for custom paths
+ * outside the current Git repository so one-click isolation never redirects a
+ * task into the wrong repository.
+ */
+export function isolateWorkspaceDraft(
+  entry: Pick<SessionDelegationEntry, 'workDir' | 'worktreeMode'>,
+  workspace: SessionDelegationWorkspaceContext | undefined,
+  draft?: WorkspaceDraft,
+): WorkspaceDraft | null {
+  if (!workspace?.isGitRepo) return null
+  const effectiveDir = draft ? draft.workDir : (entry.workDir ?? null)
+  if (!effectiveDir || sameWorkspacePath(effectiveDir, workspace.workDir)) {
+    return { workDir: null, worktreeMode: 'new' }
+  }
+  const linked = workspace.worktrees.find(worktree => sameWorkspacePath(effectiveDir, worktree.path))
+  if (!linked) return null
+  return { workDir: linked.current ? null : linked.path, worktreeMode: 'new' }
+}
+
+/**
+ * Return the unlaunched task keys in `batch` that run in `direct` mode on a
+ * directory shared with another unlaunched task in the batch or an active child
+ * session. Used for non-blocking concurrency guidance.
+ */
+export function sharedDirectEntryKeys(
+  snapshot: SessionDelegationSnapshot | null | undefined,
+  batch: SessionDelegationBatch,
+  workspaceDrafts?: Record<string, WorkspaceDraft>,
+): string[] {
+  if (!snapshot) return []
+  const activeDirs = new Set<string>()
+  for (const session of snapshot.sessions ?? []) {
+    if (!session.paused && (session.state === 'queued' || session.state === 'running' || session.state === 'blocked') && session.workDir) {
+      activeDirs.add(normalizeWorkspacePath(session.workDir))
+    }
+  }
+  const byDir = new Map<string, string[]>()
+  for (const entry of batch.sessions) {
+    if (entry.launched) continue
+    const key = `${batch.id}:${entry.id}`
+    const draft = workspaceDrafts?.[key]
+    const mode = draft?.worktreeMode ?? entry.worktreeMode ?? 'direct'
+    if (mode === 'new') continue
+    const rawDir = (draft ? draft.workDir : entry.workDir) ?? snapshot.workspace?.workDir ?? null
+    const bucket = rawDir ? normalizeWorkspacePath(rawDir) : '__current__'
+    const list = byDir.get(bucket) ?? []
+    list.push(key)
+    byDir.set(bucket, list)
+  }
+  const conflicting: string[] = []
+  for (const [bucket, keys] of byDir) {
+    if (keys.length > 1 || (bucket !== '__current__' && activeDirs.has(bucket))) {
+      conflicting.push(...keys)
+    }
+  }
+  return conflicting
 }

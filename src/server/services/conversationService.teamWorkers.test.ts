@@ -481,3 +481,160 @@ test('a member that dies while starting fails the launch by name and reason, and
     upstream.stop(true)
   }
 }, 20_000)
+
+test('a worker that times out on set_model records startup diagnostics, resets runtime-control, and retries cleanly after owner change', async () => {
+  const { createHash } = await import('node:crypto')
+  const { readFile, writeFile } = await import('node:fs/promises')
+  const { conversationService: runtimeService } = await import('./conversationService.js')
+  const { diagnosticsService } = await import('./diagnosticsService.js')
+  const { launchTeamPlanRuntime, setTeamRuntimeTimingForTests, stopTeamPlanRuntime } = await import('./teamPlanRuntime.js')
+  const { writeTeamFileAsync, readTeamFile, getTeamDir } = await import('../../utils/swarm/teamHelpers.js')
+  const { ensureTeamRuntimeControl, readTeamRuntimeControl, teamControlIdentity } = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const { beginTaskListLifecycle, withTaskListLifecycleLock, getCanonicalTeamTaskListId, listTasks } = await import('../../utils/tasks.js')
+  let requests = 0
+  const upstream = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch() { requests++; return new Response('done') } })
+  const bridge = Bun.serve<{ id: string }>({ hostname: '127.0.0.1', port: 0,
+    fetch(request, server) {
+      const url = new URL(request.url)
+      const id = url.pathname.split('/').pop()!
+      if (!runtimeService.authorizeSdkConnection(id, url.searchParams.get('token'))) return new Response('denied', { status: 401 })
+      return server.upgrade(request, { data: { id } }) ? undefined : new Response('bad', { status: 400 })
+    },
+    websocket: {
+      open(ws) { runtimeService.attachSdkConnection(ws.data.id, ws) },
+      message(ws, msg) { runtimeService.handleSdkPayload(ws.data.id, String(msg)) },
+      close(ws, code, reason) { runtimeService.detachSdkConnection(ws.data.id, ws, { code, reason }) },
+    },
+  })
+  const oldPort = ProviderService.getServerPort()
+  ProviderService.setServerPort(bridge.port!)
+  const planId = 'timeout-retry-plan'
+  setTeamRuntimeTimingForTests({ workerSetModelTimeoutMs: 250 })
+  try {
+    process.env.CLAUDE_CLI_PATH = join(import.meta.dir, '__fixtures__', 'team-worker-cli.ts')
+    process.env.FIXTURE_HANG_ON_SET_MODEL = 'worker'
+    const provider = await new ProviderService().addProvider({ presetId: 'custom', name: 'local', baseUrl: upstream.url.toString(), apiKey: 'fake', models: { main: 'cheap', sonnet: 'cheap', opus: 'capable', haiku: 'cheap' } })
+    const teamName = 'timeout-retry-team'
+    const createdAt = Date.now()
+    const team = { name: teamName, createdAt, leadAgentId: `team-lead@${teamName}`, leadSessionId: 'timeout-parent', members: [] }
+    await writeTeamFileAsync(teamName, team)
+    const identity = teamControlIdentity(team)
+    const taskListId = getCanonicalTeamTaskListId(teamName)
+    await withTaskListLifecycleLock(taskListId, () => beginTaskListLifecycle(taskListId, { teamName, createdAt, leadSessionId: 'timeout-parent' }))
+    await runtimeService.startSession('timeout-parent', home, `ws://127.0.0.1:${bridge.port}/sdk/timeout-parent?token=parent`, { providerId: provider.id, model: 'cheap', teamWorker: { ...worker, parentSessionId: 'external', name: 'leader' } })
+    const member = { id: 'm1', name: 'worker', agentType: 'research', prompt: 'Work as worker', runtime: { providerId: provider.id, modelId: 'cheap' }, agentSnapshot: { systemPrompt: 'Read only', tools: ['Read'] } }
+    const tasks = [{ id: 't1', subject: 'Inspect', ownerId: 'm1', dependencies: [] }]
+    const plan = { schemaVersion: 1, planId, sessionId: 'timeout-parent', teamName, incarnationId: createHash('sha256').update(JSON.stringify([teamName, 'timeout-parent', createdAt])).digest('hex'), revision: 2, state: 'launching', workDir: home, members: [member], tasks, leaderRuntime: member.runtime, createdAt, updatedAt: createdAt, approvedSnapshot: { revision: 1, members: [member], tasks, leaderRuntime: member.runtime, approvedAt: Date.now(), requestId: 'approve-timeout' } } as any
+    await writeFile(join(getTeamDir(teamName), 'plan.json'), JSON.stringify(plan))
+
+    const failure = await launchTeamPlanRuntime(plan).then(() => { throw new Error('Hung worker launch unexpectedly succeeded') }, (error: Error) => error.message)
+    expect(failure).toContain('worker did not start')
+    expect(failure).toContain('Timed out waiting for set_model response')
+    expect(failure).toContain('fixture worker stalled before set_model reply')
+    expect(requests).toBe(0)
+    expect(readTeamFile(teamName)?.members).toEqual([])
+    expect(await listTasks(taskListId)).toEqual([])
+    // Unstarted launch failure cleans up runtime-control.json instead of trapping retries.
+    expect(await readTeamRuntimeControl(teamName, identity)).toBeNull()
+
+    await diagnosticsService.drainForMigration()
+    const diagLines = (await readFile(diagnosticsService.getDiagnosticsPath(), 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+    const startFailure = diagLines.find(event => event.type === 'team_worker_start_failed')
+    expect(startFailure).toMatchObject({
+      severity: 'error',
+      details: expect.objectContaining({
+        teamName,
+        memberName: 'worker',
+        phase: 'set_model',
+        sdkConnected: true,
+        controlFailure: expect.objectContaining({
+          subtype: 'set_model',
+          phase: 'wait_response',
+        }),
+        capturedOutput: expect.stringContaining('fixture worker stalled before set_model reply'),
+      }),
+    })
+
+    // Simulate a legacy/restarted stuck sidecar left from another server owner before retrying.
+    await ensureTeamRuntimeControl(teamName, identity, 'previous-server-owner', { approvedLaunch: true })
+    delete process.env.FIXTURE_HANG_ON_SET_MODEL
+    plan.revision = 4
+    plan.approvedSnapshot = { ...plan.approvedSnapshot, revision: 3, requestId: 'retry-after-restart' }
+    await writeFile(join(getTeamDir(teamName), 'plan.json'), JSON.stringify(plan))
+
+    const retried = await launchTeamPlanRuntime(plan)
+    expect(retried.memberIds.m1).toBeTruthy()
+    expect(readTeamFile(teamName)?.members).toHaveLength(1)
+  } finally {
+    setTeamRuntimeTimingForTests(null)
+    delete process.env.FIXTURE_HANG_ON_SET_MODEL
+    await stopTeamPlanRuntime(planId)
+    await runtimeService.stopAllSessionsAndWait(1000)
+    ProviderService.setServerPort(oldPort)
+    bridge.stop(true)
+    upstream.stop(true)
+  }
+}, 20_000)
+
+test('an unexpected SDK disconnect during set_model fails launch promptly instead of waiting for full timeout', async () => {
+  const { createHash } = await import('node:crypto')
+  const { writeFile } = await import('node:fs/promises')
+  const { conversationService: runtimeService } = await import('./conversationService.js')
+  const { launchTeamPlanRuntime, setTeamRuntimeTimingForTests, stopTeamPlanRuntime } = await import('./teamPlanRuntime.js')
+  const { writeTeamFileAsync, readTeamFile, getTeamDir } = await import('../../utils/swarm/teamHelpers.js')
+  const { readTeamRuntimeControl, teamControlIdentity } = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const { beginTaskListLifecycle, withTaskListLifecycleLock, getCanonicalTeamTaskListId, listTasks } = await import('../../utils/tasks.js')
+  const upstream = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch() { return new Response('done') } })
+  const bridge = Bun.serve<{ id: string }>({ hostname: '127.0.0.1', port: 0,
+    fetch(request, server) {
+      const url = new URL(request.url)
+      const id = url.pathname.split('/').pop()!
+      if (!runtimeService.authorizeSdkConnection(id, url.searchParams.get('token'))) return new Response('denied', { status: 401 })
+      return server.upgrade(request, { data: { id } }) ? undefined : new Response('bad', { status: 400 })
+    },
+    websocket: {
+      open(ws) { runtimeService.attachSdkConnection(ws.data.id, ws) },
+      message(ws, msg) { runtimeService.handleSdkPayload(ws.data.id, String(msg)) },
+      close(ws, code, reason) { runtimeService.detachSdkConnection(ws.data.id, ws, { code, reason }) },
+    },
+  })
+  const oldPort = ProviderService.getServerPort()
+  ProviderService.setServerPort(bridge.port!)
+  const planId = 'disconnect-plan'
+  setTeamRuntimeTimingForTests({ workerSetModelTimeoutMs: 10_000 })
+  try {
+    process.env.CLAUDE_CLI_PATH = join(import.meta.dir, '__fixtures__', 'team-worker-cli.ts')
+    process.env.FIXTURE_DISCONNECT_ON_SET_MODEL = 'worker'
+    const provider = await new ProviderService().addProvider({ presetId: 'custom', name: 'local', baseUrl: upstream.url.toString(), apiKey: 'fake', models: { main: 'cheap', sonnet: 'cheap', opus: 'capable', haiku: 'cheap' } })
+    const teamName = 'disconnect-team'
+    const createdAt = Date.now()
+    const team = { name: teamName, createdAt, leadAgentId: `team-lead@${teamName}`, leadSessionId: 'disconnect-parent', members: [] }
+    await writeTeamFileAsync(teamName, team)
+    const taskListId = getCanonicalTeamTaskListId(teamName)
+    await withTaskListLifecycleLock(taskListId, () => beginTaskListLifecycle(taskListId, { teamName, createdAt, leadSessionId: 'disconnect-parent' }))
+    await runtimeService.startSession('disconnect-parent', home, `ws://127.0.0.1:${bridge.port}/sdk/disconnect-parent?token=parent`, { providerId: provider.id, model: 'cheap', teamWorker: { ...worker, parentSessionId: 'external', name: 'leader' } })
+    const member = { id: 'm1', name: 'worker', agentType: 'research', prompt: 'Work as worker', runtime: { providerId: provider.id, modelId: 'cheap' }, agentSnapshot: { systemPrompt: 'Read only', tools: ['Read'] } }
+    const tasks = [{ id: 't1', subject: 'Inspect', ownerId: 'm1', dependencies: [] }]
+    const plan = { schemaVersion: 1, planId, sessionId: 'disconnect-parent', teamName, incarnationId: createHash('sha256').update(JSON.stringify([teamName, 'disconnect-parent', createdAt])).digest('hex'), revision: 2, state: 'launching', workDir: home, members: [member], tasks, leaderRuntime: member.runtime, createdAt, updatedAt: createdAt, approvedSnapshot: { revision: 1, members: [member], tasks, leaderRuntime: member.runtime, approvedAt: Date.now(), requestId: 'approve-disconnect' } } as any
+    await writeFile(join(getTeamDir(teamName), 'plan.json'), JSON.stringify(plan))
+
+    const startedAt = Date.now()
+    const failure = await launchTeamPlanRuntime(plan).then(() => { throw new Error('Disconnected worker launch unexpectedly succeeded') }, (error: Error) => error.message)
+    expect(Date.now() - startedAt).toBeLessThan(4_000)
+    expect(failure).toContain('worker did not start')
+    expect(failure).toContain('CLI SDK connection closed')
+    expect(failure).toContain('fixture worker dropped sdk socket during set_model')
+    expect(readTeamFile(teamName)?.members).toEqual([])
+    expect(await listTasks(taskListId)).toEqual([])
+    expect(await readTeamRuntimeControl(teamName, teamControlIdentity(team))).toBeNull()
+    expect(runtimeService.getActiveSessions()).toEqual(['disconnect-parent'])
+  } finally {
+    setTeamRuntimeTimingForTests(null)
+    delete process.env.FIXTURE_DISCONNECT_ON_SET_MODEL
+    await stopTeamPlanRuntime(planId)
+    await runtimeService.stopAllSessionsAndWait(1000)
+    ProviderService.setServerPort(oldPort)
+    bridge.stop(true)
+    upstream.stop(true)
+  }
+}, 20_000)

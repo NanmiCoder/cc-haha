@@ -2,12 +2,21 @@ import { handlePreviewLink, isAbsoluteLocalPath, isRootedLocalPath } from './han
 import { getServerBaseUrl } from './desktopRuntime'
 import { getDesktopHost } from './desktopHost'
 import { isWithinWorkDir } from './assistantOutputTargets'
-import { isWorkspaceDocumentFile } from './fileCapabilities'
+import { isWorkspaceAudioFile, isWorkspaceDocumentFile, isWorkspaceImageFile, isWorkspaceVideoFile } from './fileCapabilities'
 import { useWorkspaceContentStore } from '../stores/workspaceContentStore'
+import { useSessionStore } from '../stores/sessionStore'
+import { useOpenTargetStore } from '../stores/openTargetStore'
+import { DEFAULT_FILE_LINK_OPEN_MODE } from './openTargetPreferences'
 import { sessionsApi } from '../api/sessions'
 import { workspaceOpen } from './workspace/openTarget'
-import { openLocalFileWithSystem, reportOpenFailure, resolveAbsoluteOpenPath } from './systemFileOpen'
+import {
+  openLocalFileWithSystem,
+  reportOpenFailure,
+  resolveAbsoluteOpenPath,
+  revealLocalFileInFileManager,
+} from './systemFileOpen'
 import { isWorkspaceFileMissing } from './workspaceFileStats'
+import { getSideChatWorkDir, resolveWorkspaceSessionId } from './sideChatSessions'
 import type { PreviewLinkTarget } from './previewLinkRouter'
 
 /**
@@ -58,15 +67,34 @@ async function documentReachableOnServer(sessionId: string, path: string): Promi
  * Returns true when the link was handled (the caller should preventDefault).
  */
 export function openPreviewLink(href: PreviewLinkTarget, sessionId: string): boolean {
-  const currentWorkDir = () => useWorkspaceContentStore.getState().statusBySession[sessionId]?.workDir
+  const workspaceSessionId = resolveWorkspaceSessionId(sessionId)
+  const currentWorkDir = () => {
+    const statusBySession = useWorkspaceContentStore.getState().statusBySession
+    const fromStatus = statusBySession[workspaceSessionId]?.workDir
+      ?? statusBySession[sessionId]?.workDir
+    if (fromStatus) return fromStatus
+    const fromSideChat = getSideChatWorkDir(sessionId)
+    if (fromSideChat) return fromSideChat
+    const sessions = useSessionStore.getState?.()?.sessions
+    const session = Array.isArray(sessions)
+      ? sessions.find((item) => item.id === workspaceSessionId || item.id === sessionId)
+      : undefined
+    return session?.workDir ?? session?.projectRoot ?? undefined
+  }
   const openSystemFile = (path: string) => {
     const absolutePath = resolveAbsoluteOpenPath(path, currentWorkDir())
     void openLocalFileWithSystem(absolutePath).catch(() => reportOpenFailure(absolutePath))
   }
+  const revealInFileManager = (path: string) => {
+    const absolutePath = resolveAbsoluteOpenPath(path, currentWorkDir())
+    void revealLocalFileInFileManager(absolutePath).catch(() => reportOpenFailure(absolutePath))
+  }
+  const fileLinkOpenMode = useOpenTargetStore.getState?.()?.fileLinkOpenMode ?? DEFAULT_FILE_LINK_OPEN_MODE
 
   return handlePreviewLink(href, {
-    sessionId,
+    sessionId: workspaceSessionId,
     serverBaseUrl: getServerBaseUrl(),
+    fileLinkOpenMode,
     openBrowser: (id, url) => { workspaceOpen.browser(id, url) },
     openFilePreview: (id, path, reveal) => {
       const openInWorkspace = () => {
@@ -75,7 +103,12 @@ export function openPreviewLink(href: PreviewLinkTarget, sessionId: string): boo
         })
       }
       const route = () => {
-        if (!isWorkspaceDocumentFile(path) || documentReachableInWorkspace(path, currentWorkDir())) {
+        const needsWorkspaceReachabilityCheck =
+          isWorkspaceDocumentFile(path)
+          || isWorkspaceImageFile(path)
+          || isWorkspaceVideoFile(path)
+          || isWorkspaceAudioFile(path)
+        if (!needsWorkspaceReachabilityCheck || documentReachableInWorkspace(path, currentWorkDir())) {
           openInWorkspace()
           return
         }
@@ -99,6 +132,7 @@ export function openPreviewLink(href: PreviewLinkTarget, sessionId: string): boo
       })
     },
     openSystemFile,
+    revealInFileManager,
     openExternal: (url) => {
       void getDesktopHost().shell.open(url)
         .catch(() => window.open(url, '_blank'))

@@ -44,13 +44,21 @@ function useGalleryImageSource(image: GalleryImage) {
 function AuthedZoomableImage({ image, onError, ...props }: Omit<ZoomableImageProps, 'src'> & { image: GalleryImage }) {
   const t = useTranslation()
   const { src, failed: decodeFailed } = useGalleryImageSource(image)
+  const [usePreview, setUsePreview] = useState(false)
   const [failed, setFailed] = useState(false)
-  const authed = useAuthedImageFallback(src, () => {
+  const source = usePreview ? src : (image.fullSrc ?? src)
+  const authed = useAuthedImageFallback(source, () => {
+    // The full-resolution source can be refused (path outside the local server's
+    // allow-list). Fall back to the in-memory preview instead of a blank viewer.
+    if (!usePreview && image.fullSrc && image.src) {
+      setUsePreview(true)
+      return
+    }
     setFailed(true)
     onError?.()
   })
   if (decodeFailed || failed) return <ErrorState title={t('chat.imageLoadFailed')} detail={image.name} />
-  return src ? <ZoomableImage {...props} src={authed.src ?? src} onError={authed.onError} /> : null
+  return source ? <ZoomableImage {...props} src={authed.src ?? source} onError={authed.onError} /> : null
 }
 
 export function ImageGalleryModal(props: Props) {
@@ -201,7 +209,7 @@ function GalleryModal({ open, images, activeIndex, onClose, onSelect }: Props) {
 
         <div className="flex min-h-0 flex-1 flex-col px-12 sm:px-20">
           <AuthedZoomableImage
-            key={`${activeIndex}:${activeImage.src}`}
+            key={`${activeIndex}:${activeImage.fullSrc ?? activeImage.src}`}
             image={activeImage}
             alt={activeImage.name}
             surface="lightbox"

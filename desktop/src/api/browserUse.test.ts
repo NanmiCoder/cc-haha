@@ -2,12 +2,19 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from './client'
 import { browserUseApi, CHROME_CONNECT_TIMEOUT_MS } from './browserUse'
 
+const clientState = vi.hoisted(() => ({
+  baseUrl: 'https://code.example.com',
+  authToken: 'cch_srv_live_admin_token' as string | null,
+}))
+
 vi.mock('./client', () => ({
   api: {
     get: vi.fn(),
     put: vi.fn(),
     post: vi.fn(),
   },
+  getBaseUrl: () => clientState.baseUrl,
+  getAuthToken: () => clientState.authToken,
 }))
 
 const mockApi = api as unknown as {
@@ -83,5 +90,35 @@ describe('browserUseApi', () => {
       takeoverId: 't1',
       reason: 'cancelled',
     })
+  })
+
+  it('builds Live View WS URLs with short-lived tickets and falls back to token when unavailable', async () => {
+    const originalFetch = globalThis.fetch
+    try {
+      clientState.baseUrl = 'https://code.example.com'
+      clientState.authToken = 'cch_srv_live_admin_token'
+
+      expect(browserUseApi.buildLiveViewWsUrl('tab-1', { ticket: 'wst_abc' })).toBe(
+        'wss://code.example.com/ws/browser-use-live/tab-1?ticket=wst_abc',
+      )
+
+      globalThis.fetch = vi.fn().mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ ok: true, ticket: 'wst_live_999' }),
+      }) as unknown as typeof fetch
+      await expect(browserUseApi.resolveLiveViewWsUrl('active')).resolves.toBe(
+        'wss://code.example.com/ws/browser-use-live/active?ticket=wst_live_999',
+      )
+
+      globalThis.fetch = vi.fn().mockResolvedValueOnce({
+        ok: false,
+        status: 404,
+      }) as unknown as typeof fetch
+      await expect(browserUseApi.resolveLiveViewWsUrl('active')).resolves.toBe(
+        'wss://code.example.com/ws/browser-use-live/active?token=cch_srv_live_admin_token',
+      )
+    } finally {
+      globalThis.fetch = originalFetch
+    }
   })
 })

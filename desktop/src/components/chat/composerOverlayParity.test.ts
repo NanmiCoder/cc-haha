@@ -78,6 +78,8 @@ describe('composer overlay chrome', () => {
       expect(code, `${name} must render the shared slash menu`).toContain('<SlashCommandMenu')
       expect(code, `${name} must render the shared capability menu`).toContain('<ComposerCapabilityMenu')
       expect(code, `${name} must build capability sections through the shared hook`).toContain('useCapabilityMenu')
+      expect(code, `${name} must render the shared prompt optimization button`).toContain('<PromptOptimizeButton')
+      expect(code, `${name} must manage prompt optimization through the shared hook`).toContain('usePromptOptimize')
     }
 
     for (const token of [OVERLAY_RADIUS, 'dropdown-glass', 'popover-motion']) {

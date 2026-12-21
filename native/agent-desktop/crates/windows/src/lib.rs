@@ -9,6 +9,10 @@ pub mod tree;
 
 pub use adapter::WindowsAdapter;
 #[cfg(target_os = "windows")]
+pub use system::capture::preview_stream::{
+    WindowsPreviewCapturer, WindowsPreviewFrame, WindowsPreviewTarget,
+};
+#[cfg(target_os = "windows")]
 pub use system::private_file::WindowsPrivateFile;
 #[cfg(target_os = "windows")]
 pub use system::runtime::com_runtime::bootstrap_hosted_library;

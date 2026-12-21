@@ -406,4 +406,19 @@ describe('OfficialProviderModelSettings', () => {
       ))
     })
   })
+
+  it('does not cache a fallback catalog into providerStore when loading settings', async () => {
+    useProviderStore.setState(useProviderStore.getInitialState(), true)
+    vi.mocked(modelsApi.catalog).mockResolvedValueOnce({
+      models: [{ id: 'gpt-6-sol', name: 'GPT-6-Sol', description: '', context: '258400' }],
+      fallback: true,
+    })
+
+    render(<OfficialProviderModelSettings providerId="openai-official" />)
+
+    const main = await screen.findByRole('combobox', { name: /Main Model/ })
+    fireEvent.focus(main)
+    expect(await screen.findByRole('option', { name: 'gpt-6-sol' })).toBeInTheDocument()
+    expect(useProviderStore.getState().officialCatalogs['openai-official']).toBeUndefined()
+  })
 })

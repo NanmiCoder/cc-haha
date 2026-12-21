@@ -95,6 +95,7 @@ async function startTestBridge(options: {
   isRendererVisible?: () => boolean
   emitToRenderer?: (event: BrowserUseRendererEvent) => boolean
   ensureTabTimeoutMs?: number
+  restartAdapters?: (target?: 'wechat') => Promise<void>
 } = {}) {
   const token = options.token ?? randomBytes(32).toString('base64url')
   const workspace = createMockWorkspaceHost()
@@ -108,6 +109,7 @@ async function startTestBridge(options: {
     },
     isRendererVisible: options.isRendererVisible,
     ensureTabTimeoutMs: options.ensureTabTimeoutMs,
+    restartAdapters: options.restartAdapters,
   })
   bridges.push(bridge)
   const url = await bridge.start()
@@ -769,5 +771,37 @@ describe('ElectronBrowserBridge JSON-RPC, WS push events & cursor ceiling', () =
       }),
     })
     expect(JSON.parse(badControl.body).error.message).toMatch(/belongs to another session/)
+  })
+
+  it('forwards authenticated POST /host/adapters/restart to Electron host adapter supervisor', async () => {
+    const restarted: Array<string | undefined> = []
+    const { url, token } = await startTestBridge({
+      restartAdapters: async (target) => {
+        restarted.push(target)
+      },
+    })
+
+    const unauth = await httpRequest(url, '/host/adapters/restart', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    })
+    expect(unauth.status).toBe(401)
+
+    const allRes = await httpRequest(url, '/host/adapters/restart', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    })
+    expect(allRes.status).toBe(200)
+    expect(JSON.parse(allRes.body)).toEqual({ ok: true })
+
+    const wechatRes = await httpRequest(url, '/host/adapters/restart', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target: 'wechat' }),
+    })
+    expect(wechatRes.status).toBe(200)
+    expect(restarted).toEqual([undefined, 'wechat'])
   })
 })

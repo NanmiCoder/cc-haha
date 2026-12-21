@@ -1,8 +1,23 @@
 import { PublicAccessManager, readPublicAccessControlResponse } from './services/publicAccess'
+import { createAttachmentPreviewDataUrl } from './services/attachmentPreview'
+import { HostTunnelManager } from './services/hostTunnel'
 import { createPublicAccessDiagnosticWriter } from './services/publicAccessDiagnostics'
 import { configureP2PSessionPermissions, P2P_PARTITION, p2pEndpointUrl, p2pHostWanted, P2PTerminator } from './services/p2pTerminator'
-import type { DesktopPublicAccessConfiguration, DesktopPublicAccessStatus } from '../src/lib/desktopHost/types'
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, powerSaveBlocker, screen, session, systemPreferences, WebContentsView, webContents } from 'electron'
+import type {
+  DesktopHostTunnelStartInput,
+  DesktopHostTunnelStatus,
+  DesktopLaunchAtLoginOptions,
+  DesktopPublicAccessConfiguration,
+  DesktopPublicAccessStatus,
+  ServerConnectionTestInput,
+  ServerPairingClaimInput,
+  ServerProfileSaveInput,
+  ServerProfilesState,
+  ServerSwitchOptions,
+  ServerSwitchResult,
+} from '../src/lib/desktopHost/types'
+import { LOCAL_SERVER_PROFILE_ID } from '../src/lib/desktopHost/serverProfileConfiguration'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, powerSaveBlocker, safeStorage, screen, session, systemPreferences, WebContentsView, webContents } from 'electron'
 import { autoUpdater } from 'electron-updater'
 import path from 'node:path'
 import { readFileSync } from 'node:fs'
@@ -14,12 +29,23 @@ import {
   validateElectronIpcPayload,
 } from './ipc/capabilities'
 import { ElectronServerRuntime } from './services/serverRuntime'
+import {
+  ServerProfileManager,
+  configureMainRendererCsp,
+  getLocalSwitchConfirmation,
+} from './services/serverProfiles'
+import {
+  readLocalProvidersForSync,
+  readLocalSkillUploadBundle,
+  scanLocalConfigInventory,
+} from './services/localConfigSync'
+import { OAuthLocalRelayManager } from './services/oauthLocalRelay'
 import { DataMigration } from './services/dataMigration'
 import { areStorageWritesFrozen, setStorageWritesFrozen } from './services/storageMaintenance'
 import { resolveRelocatedAttachmentPath } from '../../src/utils/storageRelocations'
 import { appendHostDiagnostic, electronHostDiagnosticsFile, sanitizeHostDiagnostic } from './services/sidecarManager'
 import { openDialog, saveDialog } from './services/dialogs'
-import { openExternalUrl, openSystemPath, openSystemSettingsUrl } from './services/shell'
+import { openExternalUrl, openSystemPath, openSystemSettingsUrl, showSystemItemInFolder } from './services/shell'
 import {
   notificationPermissionState,
   requestNotificationPermission,
@@ -88,6 +114,7 @@ import type { IdlePowerSettings } from '../src/lib/idlePower'
 import { IdlePowerService, readIdlePowerActivity } from './services/idlePower'
 import { createIdlePowerHost, installIdlePowerLifecycle } from './services/idlePowerHost'
 import { installPreventSleepLifecycle, PreventSleepService, readPreventSleepActivity } from './services/preventSleep'
+import { applyLaunchAtLoginSettings, readLaunchAtLoginStatus, relaunchArgsWithoutHidden, shouldStartHiddenAtLogin } from './services/launchAtLogin'
 import { writeWindowSmokeSnapshot } from './services/windowSmoke'
 import { loadAndRevealMainWindow } from './services/windowStartup'
 import {
@@ -134,11 +161,15 @@ import {
 } from './services/windows'
 
 let mainWindow: BrowserWindow | null = null
+let themeDiyWindow: BrowserWindow | null = null
 let setNotificationBadge: ReturnType<typeof createNotificationBadge> | undefined
 let serverRuntime: ElectronServerRuntime | null = null
+let serverProfileManager: ServerProfileManager | null = null
+let appliedMainRendererCspHttpOrigins: Set<string> | null = null
 let dataMigration: DataMigration | null = null
 const hostOperations = new Set<Promise<unknown>>()
 let publicAccessManager: PublicAccessManager | null = null
+let hostTunnelManager: HostTunnelManager | null = null
 /** The WebRTC endpoint phones upgrade to; runs only while remote access is wanted (see p2pHostWanted). */
 let p2pTerminator: P2PTerminator | null = null
 let p2pSessionConfigured = false
@@ -154,7 +185,13 @@ let usageMenuBarTrayController: TrayController | null = null
 let isQuitting = false
 let quitCleanupStarted = false
 let quitCleanupFinished = false
+let initialHiddenLaunchConsumed = false
+let mainWindowRevealed = false
 let trayController: TrayController | null = null
+
+function relaunchApp() {
+  app.relaunch({ args: relaunchArgsWithoutHidden(process.argv) })
+}
 let idlePowerRendererGeneration = 0
 let idlePowerService: IdlePowerService | null = null
 let idlePowerInitialization: Promise<IdlePowerService> | null = null
@@ -309,10 +346,18 @@ async function loadRendererEntry(
 
 function getServerRuntime(): ElectronServerRuntime {
   serverRuntime ??= new ElectronServerRuntime({
-    onServerUnavailable: () => { void publicAccessManager?.serverUnavailable() },
+    onServerUnavailable: () => {
+      void publicAccessManager?.serverUnavailable()
+      broadcastServerProfileChanged()
+    },
     onServerReady: () => {
       void publicAccessManager?.serverChanged()
+      const activePort = parseLoopbackUrlPort(serverRuntime?.getActiveServerUrl())
+      if (activePort && hostTunnelManager?.getStatus().running) {
+        void hostTunnelManager.reattach(activePort).catch(() => {})
+      }
       void p2pTerminator?.refresh()
+      broadcastServerProfileChanged()
     },
     desktopRoot: unpackedRoot(),
     appRoot: appRoot(),
@@ -322,6 +367,117 @@ function getServerRuntime(): ElectronServerRuntime {
     resolveBrowserBridgeUrl: () => getBrowserUseBridge().start(),
   })
   return serverRuntime
+}
+
+function getServerProfileManager(): ServerProfileManager {
+  serverProfileManager ??= new ServerProfileManager({
+    directory: path.join(getAppMode(app).activeConfigDir ?? app.getPath('userData'), 'cc-haha'),
+    cipher: {
+      isAvailable: () => safeStorage.isEncryptionAvailable(),
+      encrypt: (plain) => safeStorage.encryptString(plain),
+      decrypt: (encrypted) => safeStorage.decryptString(encrypted),
+    },
+  })
+  return serverProfileManager
+}
+
+function isLocalSidecarRunning(): boolean {
+  return Boolean(serverRuntime?.getActiveServerUrl())
+}
+
+function currentServerProfilesState(): ServerProfilesState {
+  return getServerProfileManager().getState(isLocalSidecarRunning())
+}
+
+function broadcastServerProfileChanged() {
+  if (isQuitting) return
+  let state: ServerProfilesState
+  try {
+    state = currentServerProfilesState()
+  } catch {
+    return
+  }
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) {
+    return
+  }
+  mainWindow.webContents.send(ELECTRON_EVENT_CHANNELS.serverProfileChanged, state)
+}
+
+async function handleSwitchServerProfile(options: ServerSwitchOptions): Promise<ServerSwitchResult> {
+  const manager = getServerProfileManager()
+  const targetId = options.profileId
+  const policy = options.localSidecarPolicy ?? 'auto'
+
+  if (targetId === LOCAL_SERVER_PROFILE_ID) {
+    // Persist the switch back to Local before awaiting sidecar startup so the
+    // user is never trapped on an unreachable remote profile if they reload or
+    // the local sidecar takes a moment to boot.
+    manager.setActiveProfileId(LOCAL_SERVER_PROFILE_ID)
+    broadcastServerProfileChanged()
+    const serverUrl = await getServerRuntime().getServerUrl()
+    const state = manager.getState(true)
+    broadcastServerProfileChanged()
+    return {
+      status: 'switched',
+      state,
+      serverUrl,
+      authToken: getServerRuntime().getLocalAccessToken(),
+    }
+  }
+
+  const remote = manager.getRemoteConnectionById(targetId)
+  if (!remote) {
+    throw new Error(`Unknown server profile: ${targetId}`)
+  }
+
+  const localUrl = serverRuntime?.getActiveServerUrl() ?? null
+  if (localUrl && policy !== 'keep') {
+    const publicState = publicAccessManager?.getStatus().state ?? 'disabled'
+    const hostTunnelStatus = hostTunnelManager?.getStatus()
+    const publicAccessActive =
+      publicState === 'connecting' ||
+      publicState === 'online' ||
+      publicState === 'reconnecting' ||
+      Boolean(hostTunnelStatus?.running || hostTunnelStatus?.starting)
+    if (policy === 'auto') {
+      const busy = await getLocalSwitchConfirmation(publicAccessActive, () => getServerRuntime().getMigrationPreview())
+      if (busy) return { status: 'confirm_local_busy', busy }
+    }
+
+    await publicAccessManager?.stop().catch(() => {})
+    await hostTunnelManager?.stop().catch(() => {})
+    await serverRuntime?.stopAllAndWait()
+  }
+
+  if (manager.getActiveProfileId() !== targetId) manager.setActiveProfileId(targetId)
+  const state = manager.getState(isLocalSidecarRunning())
+  broadcastServerProfileChanged()
+
+  // If onHeadersReceived applied a tight CSP before this plaintext HTTP remote
+  // profile existed, reload the main window so the refreshed CSP header includes
+  // the newly activated remote server origin immediately.
+  if (appliedMainRendererCspHttpOrigins) {
+    try {
+      const parsed = new URL(remote.serverUrl)
+      const isLoopback = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]'
+      if (parsed.protocol === 'http:' && !isLoopback && !appliedMainRendererCspHttpOrigins.has(parsed.origin)) {
+        setImmediate(() => {
+          if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+            mainWindow.webContents.reload()
+          }
+        })
+      }
+    } catch {
+      // Ignore malformed URLs (already validated on save)
+    }
+  }
+
+  return {
+    status: 'switched',
+    state,
+    serverUrl: remote.serverUrl,
+    authToken: remote.token,
+  }
 }
 
 function parseLoopbackUrlPort(rawUrl: string | null | undefined): number | null {
@@ -362,6 +518,7 @@ function getBrowserUseBridge(): ElectronBrowserBridge {
     isRendererVisible: () => Boolean(
       mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized(),
     ),
+    restartAdapters: (target) => getServerRuntime().restartAdaptersSidecars(target),
   })
   browserService.setCdpEventHandler(event => bridge.pushCdpEvent(event))
   browserUseBridge = bridge
@@ -378,9 +535,13 @@ function getDataMigration() {
       petWindowController = null
       usageWidgetWindowController?.dispose()
       usageWidgetWindowController = null
+      if (themeDiyWindow && !themeDiyWindow.isDestroyed()) themeDiyWindow.destroy()
+      themeDiyWindow = null
       await p2pTerminator?.dispose()
       await publicAccessManager?.dispose()
       publicAccessManager = null
+      await hostTunnelManager?.dispose()
+      hostTunnelManager = null
       setStorageWritesFrozen(true)
       await getServerRuntime().quiesceForMigration()
     },
@@ -391,7 +552,7 @@ function getDataMigration() {
     },
     restart() {
       isQuitting = true
-      app.relaunch()
+      relaunchApp()
       app.quit()
     },
     progress(status) {
@@ -461,7 +622,53 @@ function getPublicAccessManager() {
   return publicAccessManager
 }
 
+function broadcastHostTunnelStatus(status: DesktopHostTunnelStatus) {
+  if (isQuitting) return
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) {
+    return
+  }
+  mainWindow.webContents.send(ELECTRON_EVENT_CHANNELS.hostTunnelStatusChanged, status)
+}
+
+function getHostTunnelManager(): HostTunnelManager {
+  hostTunnelManager ??= new HostTunnelManager({
+    desktopRoot: unpackedRoot(),
+    powerSaveBlocker,
+    onState: broadcastHostTunnelStatus,
+    resolveProxy: async () => {
+      const runtime = getServerRuntime()
+      const serverUrl = runtime.getActiveServerUrl()
+      if (!serverUrl) return null
+      try {
+        const res = await fetch(`${serverUrl}/api/public-access/network`, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${runtime.getLocalAccessToken()}` },
+          signal: AbortSignal.timeout(5_000),
+        })
+        if (!res.ok) return null
+        const body = await res.json().catch(() => null) as { proxyUrl?: unknown } | null
+        return typeof body?.proxyUrl === 'string' && body.proxyUrl.trim() ? body.proxyUrl.trim() : null
+      } catch {
+        return null
+      }
+    },
+  })
+  return hostTunnelManager
+}
+
+function resolveRemoteRendererServerAccess(): PreviewLocalAccess | null {
+  const manager = getServerProfileManager()
+  if (manager.getActiveMode() !== 'remote') return null
+  const remote = manager.getActiveRemoteConnection()
+  return remote && remote.token
+    ? { serverUrl: remote.serverUrl, token: remote.token }
+    : null
+}
+
 function resolvePetServerAccess(): PreviewLocalAccess | null {
+  if (getServerProfileManager().getActiveMode() === 'remote') {
+    return resolveRemoteRendererServerAccess()
+  }
   const runtime = getServerRuntime()
   const serverUrl = runtime.getActiveServerUrl()
   return serverUrl
@@ -470,6 +677,9 @@ function resolvePetServerAccess(): PreviewLocalAccess | null {
 }
 
 function resolveUsageWidgetServerAccess(): PreviewLocalAccess | null {
+  if (getServerProfileManager().getActiveMode() === 'remote') {
+    return resolveRemoteRendererServerAccess()
+  }
   const runtime = getServerRuntime()
   const serverUrl = runtime.getActiveServerUrl()
   return serverUrl
@@ -478,6 +688,9 @@ function resolveUsageWidgetServerAccess(): PreviewLocalAccess | null {
 }
 
 function resolveMainRendererServerAccess(): PreviewLocalAccess | null {
+  if (getServerProfileManager().getActiveMode() === 'remote') {
+    return resolveRemoteRendererServerAccess()
+  }
   const runtime = getServerRuntime()
   const serverUrl = runtime.getActiveServerUrl()
   return serverUrl
@@ -627,6 +840,7 @@ async function applyUsageMenuBarSync(payload: UsageMenuBarSyncPayload) {
           isQuitting = true
           app.quit()
         },
+        locale: currentAppLocale(),
       }).catch((error) => {
         console.error('[desktop] failed to create macOS usage menu bar tray', error)
         return null
@@ -794,11 +1008,23 @@ function registerHandler<T>(
     if ((dataMigration?.running || areStorageWritesFrozen()) && !migrationControl && channel !== ELECTRON_IPC_CHANNELS.shellOpenPath) {
       throw new Error('Data migration is in progress')
     }
+    if (channel.startsWith('desktop:server-profiles:') && (senderWindow !== mainWindow || event.senderFrame !== event.sender.mainFrame)) {
+      throw new Error('Server profile management requires the main desktop window')
+    }
     if (channel.startsWith('desktop:public-access:') && (senderWindow !== mainWindow || event.senderFrame !== event.sender.mainFrame)) {
       throw new Error('Public access management requires the main desktop window')
     }
+    if (channel.startsWith('desktop:host-tunnel:') && (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame)) {
+      throw new Error('Host tunnel control requires the main desktop frame')
+    }
     if (channel.startsWith('desktop:browser-use:') && (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame)) {
       throw new Error('Browser use control requires the main desktop frame')
+    }
+    if (channel.startsWith('desktop:local-sync:') && (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame)) {
+      throw new Error('Local config sync requires the main desktop frame')
+    }
+    if (channel.startsWith('desktop:files:') && (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame)) {
+      throw new Error('File previews require the main desktop frame')
     }
     if (
       petWindowController?.owns(senderWindow) &&
@@ -828,7 +1054,13 @@ function emitNotificationAction(payload: unknown) {
   mainWindow?.webContents.send(ELECTRON_EVENT_CHANNELS.notificationAction, payload)
 }
 
+function currentAppLocale(): Locale {
+  return readLocalePreference(app) ?? resolveSupportedLocale(app.getPreferredSystemLanguages())
+}
+
 function broadcastLocaleChanged(locale: Locale) {
+  trayController?.setLocale(locale)
+  usageMenuBarTrayController?.setLocale(locale)
   for (const window of BrowserWindow.getAllWindows()) {
     if (window.isDestroyed()) continue
     window.webContents.send(ELECTRON_EVENT_CHANNELS.appLocaleChanged, locale)
@@ -870,6 +1102,64 @@ function registerIpcHandlers() {
     if (getWorkspaceBrowserService().handleMessageFromView(event.sender, raw)) return
     void getPreviewService().sendMessageToRenderer(event.sender, raw, mainWindow?.webContents)
   })
+  registerHandler(ELECTRON_IPC_CHANNELS.serverProfilesGetState, () => currentServerProfilesState())
+  registerHandler(ELECTRON_IPC_CHANNELS.serverProfilesSave, (_event, payload) => {
+    const result = getServerProfileManager().saveProfile(
+      payload as ServerProfileSaveInput,
+      isLocalSidecarRunning(),
+    )
+    // The saving renderer applies active edits together with its connection.
+    if (result.profile.id !== result.state.activeProfileId) broadcastServerProfileChanged()
+    return result
+  })
+  registerHandler(ELECTRON_IPC_CHANNELS.serverProfilesDelete, async (_event, payload) => {
+    const { id } = payload as { id: string }
+    const { deletedActive } = getServerProfileManager().deleteProfile(id)
+    if (deletedActive) {
+      const serverUrl = await getServerRuntime().getServerUrl()
+      const state = currentServerProfilesState()
+      broadcastServerProfileChanged()
+      return {
+        state,
+        switchedToLocal: true,
+        serverUrl,
+        authToken: getServerRuntime().getLocalAccessToken(),
+      }
+    }
+    const state = currentServerProfilesState()
+    broadcastServerProfileChanged()
+    return { state, switchedToLocal: false }
+  })
+  registerHandler(ELECTRON_IPC_CHANNELS.serverProfilesTestConnection, (_event, payload) =>
+    getServerProfileManager().testConnection(payload as ServerConnectionTestInput))
+  registerHandler(ELECTRON_IPC_CHANNELS.serverProfilesClaimPairing, (_event, payload) =>
+    getServerProfileManager().claimPairing(payload as ServerPairingClaimInput))
+  registerHandler(ELECTRON_IPC_CHANNELS.serverProfilesSwitch, (_event, payload) =>
+    handleSwitchServerProfile(payload as ServerSwitchOptions))
+  registerHandler(ELECTRON_IPC_CHANNELS.serverProfilesStopLocalSidecar, async () => {
+    await publicAccessManager?.stop().catch(() => {})
+    await hostTunnelManager?.stop().catch(() => {})
+    await serverRuntime?.stopAllAndWait()
+    const state = currentServerProfilesState()
+    broadcastServerProfileChanged()
+    return state
+  })
+  const oauthLocalRelay = new OAuthLocalRelayManager()
+  app.on('will-quit', () => oauthLocalRelay.disposeAll())
+  registerHandler(ELECTRON_IPC_CHANNELS.localSyncScan, () => scanLocalConfigInventory())
+  registerHandler(ELECTRON_IPC_CHANNELS.localSyncReadProviders, (_event, payload) =>
+    readLocalProvidersForSync((payload as { ids: string[] }).ids))
+  registerHandler(ELECTRON_IPC_CHANNELS.localSyncReadSkillBundle, (_event, payload) =>
+    readLocalSkillUploadBundle(payload as { name: string; rootFlavor: 'claude' | 'agents' }))
+  registerHandler(ELECTRON_IPC_CHANNELS.localSyncStartOAuthRelay, (_event, payload) =>
+    oauthLocalRelay.start(payload as { callbackPath: string; preferredPort?: number }))
+  registerHandler(ELECTRON_IPC_CHANNELS.localSyncWaitOAuthRelay, (_event, payload) => {
+    const { relayId, timeoutMs } = payload as { relayId: string; timeoutMs?: number }
+    return oauthLocalRelay.wait(relayId, timeoutMs)
+  })
+  registerHandler(ELECTRON_IPC_CHANNELS.localSyncCancelOAuthRelay, (_event, payload) => {
+    oauthLocalRelay.cancel((payload as { relayId: string }).relayId)
+  })
   registerHandler(ELECTRON_IPC_CHANNELS.publicAccessGetStatus, () => publicAccessStatus(getPublicAccessManager().getStatus()))
   registerHandler(ELECTRON_IPC_CHANNELS.publicAccessConfigure, async (_event, payload) => publicAccessStatus(await getPublicAccessManager().configure(payload as DesktopPublicAccessConfiguration)))
   registerHandler(ELECTRON_IPC_CHANNELS.publicAccessStart, async (_event, payload) => publicAccessStatus(await getPublicAccessManager().start(payload as number)))
@@ -877,7 +1167,28 @@ function registerIpcHandlers() {
   registerHandler(ELECTRON_IPC_CHANNELS.publicAccessSetAutoStart, (_event, payload) => publicAccessStatus(getPublicAccessManager().setAutoStart(payload as boolean)))
   registerHandler(ELECTRON_IPC_CHANNELS.publicAccessSetP2PEnabled, (_event, payload) => publicAccessStatus(getPublicAccessManager().setP2PEnabled(payload as boolean)))
   registerHandler(ELECTRON_IPC_CHANNELS.publicAccessSetKeepAwake, (_event, payload) => publicAccessStatus(getPublicAccessManager().setKeepAwake(payload as boolean)))
+  registerHandler(ELECTRON_IPC_CHANNELS.hostTunnelGetStatus, () => getHostTunnelManager().getStatus())
+  registerHandler(ELECTRON_IPC_CHANNELS.hostTunnelStart, async (_event, payload) => {
+    const input = payload as DesktopHostTunnelStartInput
+    const serverUrl = await getServerRuntime().getServerUrl()
+    const targetPort = parseLoopbackUrlPort(serverUrl)
+    if (!targetPort) {
+      throw new Error('Local server sidecar port is unavailable')
+    }
+    return getHostTunnelManager().start({
+      mode: input.mode,
+      targetPort,
+      tunnelToken: input.tunnelToken,
+      customUrl: input.customUrl,
+      keepAwake: input.keepAwake,
+    })
+  })
+  registerHandler(ELECTRON_IPC_CHANNELS.hostTunnelStop, () => getHostTunnelManager().stop())
+  registerHandler(ELECTRON_IPC_CHANNELS.hostTunnelSetKeepAwake, (_event, payload) =>
+    getHostTunnelManager().setKeepAwake(payload as boolean))
   registerHandler(ELECTRON_IPC_CHANNELS.appGetVersion, () => app.getVersion())
+  registerHandler(ELECTRON_IPC_CHANNELS.filesReadImagePreview, (_event, payload) =>
+    createAttachmentPreviewDataUrl(payload as string))
   registerHandler(ELECTRON_IPC_CHANNELS.powerGetIdleActionState, async () => (await getIdlePowerService()).getState())
   registerHandler(ELECTRON_IPC_CHANNELS.powerConfigureIdleAction, async (_event, payload) => (await getIdlePowerService()).configure(payload as IdlePowerSettings))
   registerHandler(ELECTRON_IPC_CHANNELS.powerCancelIdleAction, async () => { (await getIdlePowerService()).cancel() })
@@ -904,24 +1215,55 @@ function registerIpcHandlers() {
     ELECTRON_IPC_CHANNELS.appGetPreferredSystemLanguages,
     () => app.getPreferredSystemLanguages(),
   )
-  registerHandler(ELECTRON_IPC_CHANNELS.runtimeGetServerUrl, () => getServerRuntime().getServerUrl())
+  registerHandler(
+    ELECTRON_IPC_CHANNELS.appGetLaunchAtLoginStatus,
+    () => readLaunchAtLoginStatus({ app }),
+  )
+  registerHandler(
+    ELECTRON_IPC_CHANNELS.appSetLaunchAtLogin,
+    (event, payload) => {
+      if (currentWindow(event) !== mainWindow || event.senderFrame !== event.sender.mainFrame) {
+        throw new Error('Launch-at-login settings require the main desktop window')
+      }
+      if (isQuitting) throw new Error('Application is quitting')
+      return applyLaunchAtLoginSettings({ app }, payload as DesktopLaunchAtLoginOptions)
+    },
+  )
+  registerHandler(ELECTRON_IPC_CHANNELS.runtimeGetServerUrl, async () => {
+    const remote = getServerProfileManager().getActiveRemoteConnection()
+    if (remote) return remote.serverUrl
+    return getServerRuntime().getServerUrl()
+  })
   registerHandler(
     ELECTRON_IPC_CHANNELS.runtimeGetLocalAccessToken,
-    () => getServerRuntime().getLocalAccessToken(),
+    () => {
+      const remote = getServerProfileManager().getActiveRemoteConnection()
+      if (remote) return remote.token
+      return getServerRuntime().getLocalAccessToken()
+    },
   )
   registerHandler(
     ELECTRON_IPC_CHANNELS.runtimeGetPetAccessToken,
-    () => getServerRuntime().getPetAccessToken(),
+    () => {
+      const remote = getServerProfileManager().getActiveRemoteConnection()
+      if (remote) return remote.token
+      return getServerRuntime().getPetAccessToken()
+    },
   )
   registerHandler(
     ELECTRON_IPC_CHANNELS.runtimeGetUsageWidgetAccessToken,
-    () => getServerRuntime().getUsageWidgetAccessToken(),
+    () => {
+      const remote = getServerProfileManager().getActiveRemoteConnection()
+      if (remote) return remote.token
+      return getServerRuntime().getUsageWidgetAccessToken()
+    },
   )
   registerHandler(ELECTRON_IPC_CHANNELS.commandInvoke, (_event, payload) => handleCommandInvoke(payload))
   registerHandler(ELECTRON_IPC_CHANNELS.clipboardReadText, () => clipboard.readText())
   registerHandler(ELECTRON_IPC_CHANNELS.clipboardWriteText, (_event, payload) => clipboard.writeText(String(payload)))
   registerHandler(ELECTRON_IPC_CHANNELS.shellOpen, (_event, payload) => openExternalUrl(String(payload)))
   registerHandler(ELECTRON_IPC_CHANNELS.shellOpenPath, (_event, payload) => openSystemPath(resolveRelocatedAttachmentPath(String(payload))))
+  registerHandler(ELECTRON_IPC_CHANNELS.shellShowItemInFolder, (_event, payload) => showSystemItemInFolder(resolveRelocatedAttachmentPath(String(payload))))
   registerHandler(ELECTRON_IPC_CHANNELS.petsList, () => listCustomPets())
   registerHandler(ELECTRON_IPC_CHANNELS.petsCreateFromImage, async (event, payload) => {
     const input = payload as {
@@ -1119,6 +1461,9 @@ function registerIpcHandlers() {
   registerHandler(ELECTRON_IPC_CHANNELS.updateInstall, () => getUpdaterService().stageDownloadedUpdate())
   registerHandler(ELECTRON_IPC_CHANNELS.updatePrepareInstall, async () => {
     await publicAccessManager?.stop()
+    if (typeof hostTunnelManager !== 'undefined' && hostTunnelManager) {
+      await hostTunnelManager.stop().catch(() => {})
+    }
     // stopAll() hands the runtime's children off without tracking them, so the
     // before-quit stopAllAndWait() finds nothing left to wait for and the app
     // can quit, and quitAndInstall start the installer, while the sidecar and
@@ -1141,7 +1486,7 @@ function registerIpcHandlers() {
       getUpdaterService().quitAndInstallDownloadedUpdate()
       return
     }
-    app.relaunch()
+    relaunchApp()
     app.quit()
   })
   registerHandler(ELECTRON_IPC_CHANNELS.notificationPermissionState, () => notificationPermissionState(Notification))
@@ -1164,6 +1509,41 @@ function registerIpcHandlers() {
   registerHandler(ELECTRON_IPC_CHANNELS.windowRequestAttention, event => currentWindow(event).flashFrame(true))
   registerHandler(ELECTRON_IPC_CHANNELS.windowFocus, event => currentWindow(event).focus())
   registerHandler(ELECTRON_IPC_CHANNELS.windowIsMaximized, event => currentWindow(event).isMaximized())
+  registerHandler(ELECTRON_IPC_CHANNELS.windowOpenThemeDiy, async (event) => {
+    const senderWindow = BrowserWindow.fromWebContents(event.sender)
+    if (senderWindow !== mainWindow || event.senderFrame !== event.sender.mainFrame) {
+      throw new Error('Opening Theme DIY window requires the main desktop window')
+    }
+    if (themeDiyWindow && !themeDiyWindow.isDestroyed()) {
+      if (themeDiyWindow.isMinimized()) themeDiyWindow.restore()
+      themeDiyWindow.show()
+      themeDiyWindow.focus()
+      return
+    }
+    const win = new BrowserWindow({
+      width: 640,
+      height: 780,
+      minWidth: 460,
+      minHeight: 540,
+      show: false,
+      backgroundColor: resolveStartupWindowBackground(),
+      webPreferences: {
+        preload: preloadPath(),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    })
+    themeDiyWindow = win
+    installMainWindowNavigationGuards(win.webContents, { openExternal: openExternalUrl })
+    win.once('ready-to-show', () => {
+      if (!win.isDestroyed()) win.show()
+    })
+    win.on('closed', () => {
+      if (themeDiyWindow === win) themeDiyWindow = null
+    })
+    await loadRendererEntry(win, { themeDiyWindow: '1' })
+  })
   registerHandler(ELECTRON_IPC_CHANNELS.terminalSpawn, (event, payload) =>
     getTerminalService().spawn((payload ?? {}) as TerminalSpawnInput, event.sender))
   registerHandler(ELECTRON_IPC_CHANNELS.terminalWrite, (event, payload) => {
@@ -1269,7 +1649,7 @@ function registerIpcHandlers() {
   registerHandler(ELECTRON_IPC_CHANNELS.appModePrepareRestart, () => getServerRuntime().stopAll(true))
   registerHandler(ELECTRON_IPC_CHANNELS.appModeRestart, () => {
     isQuitting = true
-    app.relaunch()
+    relaunchApp()
     app.quit()
   })
   registerHandler(ELECTRON_IPC_CHANNELS.adaptersRestartSidecar, (_event, payload) => getServerRuntime().restartAdaptersSidecars((payload as { target?: 'wechat' } | undefined)?.target))
@@ -1290,7 +1670,7 @@ function registerIpcHandlers() {
     applyAppliedAppearance(payload, {
       app,
       // The pet window is deliberately transparent, so it stays out of this.
-      windows: () => mainWindow ? [mainWindow] : [],
+      windows: () => [mainWindow, themeDiyWindow].filter((w): w is BrowserWindow => Boolean(w && !w.isDestroyed())),
     })
     syncUsageWidgetTheme()
   })
@@ -1329,6 +1709,25 @@ async function createMainWindow() {
   // preferences are replaced with the sandboxed set the policy pins.
   workspaceBrowserSession()
   installWorkspaceBrowserGuestPolicy(mainWindow.webContents, { preload: previewPreloadPath() })
+  const isMainAppUrl = createRendererUrlMatcher(rendererEntry())
+  configureMainRendererCsp(
+    mainWindow.webContents.session.webRequest,
+    {
+      resolveAllowedRemoteUrls: () => {
+        const manager = getServerProfileManager()
+        const active = manager.getActiveRemoteConnection()?.serverUrl
+        const allSaved = manager.listRemoteServerUrls()
+        return active ? [active, ...allSaved] : allSaved
+      },
+      isMainRendererDocument: (details) =>
+        details.resourceType === 'mainFrame' &&
+        details.webContentsId === mainWindow?.webContents.id &&
+        isMainAppUrl(details.url),
+      onPolicyApplied: (origins) => {
+        appliedMainRendererCspHttpOrigins = new Set(origins.httpOrigins)
+      },
+    },
+  )
   configureLocalServerRequestAuth(
     mainWindow.webContents.session.webRequest,
     resolveMainRendererServerAccess,
@@ -1405,10 +1804,25 @@ async function createMainWindow() {
   })
   writeWindowSmokeSnapshot(mainWindow, 'after-create')
 
+  const startHidden = !areStorageWritesFrozen() && !initialHiddenLaunchConsumed && shouldStartHiddenAtLogin({ app })
+  initialHiddenLaunchConsumed = true
+  mainWindowRevealed = false
+  let pendingHiddenReveal = startHidden
+  window.once('show', () => {
+    mainWindowRevealed = true
+    if (!pendingHiddenReveal || window.isDestroyed()) return
+    pendingHiddenReveal = false
+    restoreWindowMaximized(window, restoredState)
+    refreshWindowsDragHitTest(window, process.platform)
+  })
   await loadAndRevealMainWindow({
     load: () => loadRendererEntry(mainWindow!),
-    beforeReveal: () => restoreWindowMaximized(mainWindow!, restoredState),
+    beforeReveal: () => {
+      pendingHiddenReveal = false
+      restoreWindowMaximized(mainWindow!, restoredState)
+    },
     reveal: () => showMainWindow(mainWindow, app),
+    startHidden,
     onLoadFailure: (error) => {
       const detail = sanitizeHostDiagnostic(error instanceof Error ? error.message : String(error))
       console.error(`[desktop] failed to load Electron renderer: ${detail}`)
@@ -1419,7 +1833,9 @@ async function createMainWindow() {
       )
     },
   })
-  refreshWindowsDragHitTest(mainWindow, process.platform)
+  if (!pendingHiddenReveal) {
+    refreshWindowsDragHitTest(mainWindow, process.platform)
+  }
   writeWindowSmokeSnapshot(mainWindow, 'after-final-show')
 }
 
@@ -1443,8 +1859,16 @@ app.whenReady().then(async () => {
     return
   }
   if (validation) process.env.CC_HAHA_MIGRATION_VALIDATION = '1'
-  powerMonitor.on('suspend', () => idlePowerService?.stop())
-  powerMonitor.on('resume', () => { if (!isQuitting) idlePowerService?.start() })
+  powerMonitor.on('suspend', () => {
+    idlePowerService?.stop()
+    publicAccessManager?.systemSuspended()
+  })
+  powerMonitor.on('resume', () => {
+    if (isQuitting) return
+    idlePowerService?.start()
+    publicAccessManager?.systemResumed()
+    void p2pTerminator?.refresh()
+  })
   powerMonitor.on('lock-screen', () => { if (idlePowerService?.getState().countdown) idlePowerService.cancel('user-activity') })
   installSystemAppearanceWatch()
   screen.on('display-metrics-changed', (_event, _display, changedMetrics) => {
@@ -1452,32 +1876,40 @@ app.whenReady().then(async () => {
       previewService?.refreshBounds()
     }
   })
-  try {
-    await getServerRuntime().startServer()
-    if (validation) {
-      await getServerRuntime().validateMigrationStartup()
-      await getDataMigration().completeValidation()
-      validation = false
-      await getServerRuntime().activateAfterMigrationValidation()
-      delete process.env.CC_HAHA_MIGRATION_VALIDATION
-    }
-  } catch (error) {
-    if (validation) {
-      try {
-        await getServerRuntime().stopAllAndWait()
-        await getDataMigration().failValidation(error)
+  const startupRemoteConnection =
+    !validation && typeof getServerProfileManager !== 'undefined'
+      ? getServerProfileManager().getActiveRemoteConnection()
+      : null
+  if (startupRemoteConnection) {
+    console.log(`[desktop] starting in remote server mode (${startupRemoteConnection.serverUrl}); skipping local sidecar`)
+  } else {
+    try {
+      await getServerRuntime().startServer()
+      if (validation) {
+        await getServerRuntime().validateMigrationStartup()
+        await getDataMigration().completeValidation()
+        validation = false
+        await getServerRuntime().activateAfterMigrationValidation()
         delete process.env.CC_HAHA_MIGRATION_VALIDATION
-        clearAppManagedPortableEnv()
-        applyStartupPortableMode(app)
-        serverRuntime = null
-        await getServerRuntime().startServer().catch(startError => console.error('[desktop] original directory restart failed', startError))
-      } catch (recoveryError) {
-        setStorageWritesFrozen(true)
-        dialog.showErrorBox('数据目录不可用 / Data directory unavailable', recoveryError instanceof Error ? recoveryError.message : 'Migration recovery failed')
-        await createMainWindow()
-        return
       }
-    } else console.error('[desktop] failed to start Electron server sidecar', error)
+    } catch (error) {
+      if (validation) {
+        try {
+          await getServerRuntime().stopAllAndWait()
+          await getDataMigration().failValidation(error)
+          delete process.env.CC_HAHA_MIGRATION_VALIDATION
+          clearAppManagedPortableEnv()
+          applyStartupPortableMode(app)
+          serverRuntime = null
+          await getServerRuntime().startServer().catch(startError => console.error('[desktop] original directory restart failed', startError))
+        } catch (recoveryError) {
+          setStorageWritesFrozen(true)
+          dialog.showErrorBox('数据目录不可用 / Data directory unavailable', recoveryError instanceof Error ? recoveryError.message : 'Migration recovery failed')
+          await createMainWindow()
+          return
+        }
+      } else console.error('[desktop] failed to start Electron server sidecar', error)
+    }
   }
   await installApplicationMenu(app, () => mainWindow)
   if (shouldInstallTray(process.platform)) {
@@ -1492,6 +1924,7 @@ app.whenReady().then(async () => {
         isQuitting = true
         app.quit()
       },
+      locale: currentAppLocale(),
     }).catch(error => {
       console.error('[desktop] failed to create Electron tray', error)
       return null
@@ -1514,7 +1947,13 @@ app.whenReady().then(async () => {
 
   // A saved tunnel can wait on cloudflared and public network verification.
   // Finish local startup first so its settings and stop controls stay available.
-  if (!isQuitting) void getPublicAccessManager().restore().catch(() => {})
+  if (
+    !isQuitting &&
+    (typeof getServerProfileManager === 'undefined' ||
+      getServerProfileManager().getActiveMode() === 'local')
+  ) {
+    void getPublicAccessManager().restore().catch(() => {})
+  }
 })
 
 app.on('window-all-closed', () => {
@@ -1536,7 +1975,7 @@ app.on('before-quit', event => {
   const cleanupSteps = {
     preventSleep: () => preventSleepService.dispose(),
     idlePower: () => idlePowerService?.dispose(),
-    window: () => { if (mainWindow) saveWindowState(app, mainWindow) },
+    window: () => { if (mainWindow && mainWindowRevealed) saveWindowState(app, mainWindow) },
     tray: () => { trayController?.dispose() },
     usageMenuBarTray: () => { usageMenuBarTrayController?.dispose() },
     terminal: () => { terminalService?.killAll() },
@@ -1544,6 +1983,7 @@ app.on('before-quit', event => {
     workspaceBrowser: () => { workspaceBrowserService?.closeAll() },
     pet: () => { petWindowController?.dispose() },
     usageWidget: () => { usageWidgetWindowController?.dispose() },
+    themeDiy: () => { if (themeDiyWindow && !themeDiyWindow.isDestroyed()) themeDiyWindow.destroy() },
   }
   // A destroyed native view or PTY can throw during cleanup. Keep going so a
   // failed resource cannot leave every later quit blocked by cleanupStarted.
@@ -1558,6 +1998,7 @@ app.on('before-quit', event => {
   usageMenuBarTrayController = null
   petWindowController = null
   usageWidgetWindowController = null
+  themeDiyWindow = null
   // Keep Electron (and the server's stdout/stderr pipes) alive until the server
   // has waited for its CLI children to finish their graceful cleanup. The CLI
   // owns the launchd-reparented Computer Use helper, so exiting the host first
@@ -1579,6 +2020,13 @@ app.on('before-quit', event => {
         // Provider errors may contain credentials. A tunnel cleanup failure
         // must never bypass the sidecar's graceful shutdown.
         console.error('[desktop] public access cleanup failed during quit')
+      }
+      if (typeof hostTunnelManager !== 'undefined' && hostTunnelManager) {
+        try {
+          await hostTunnelManager.dispose()
+        } catch {
+          console.error('[desktop] host tunnel cleanup failed during quit')
+        }
       }
       await directConnectionsClosed
       if (typeof browserUseBridge !== 'undefined' && browserUseBridge) {

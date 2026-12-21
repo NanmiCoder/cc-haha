@@ -1,6 +1,7 @@
 import { SessionToolLinks, SESSION_TOOL_NAMES } from '@/components/chat/SessionToolLinks'
-import { memo, useMemo, useState, type ReactNode } from 'react'
+import { memo, useLayoutEffect, useMemo, useState, type HTMLAttributes, type ReactNode } from 'react'
 import { getDisclosure, setDisclosure } from '../../lib/disclosureMemory'
+import { useScrollEdgeFade } from '@/hooks/useScrollEdgeFade'
 import {
   ChevronRight,
   Circle,
@@ -21,6 +22,7 @@ import {
   countDiffLines,
   countReadLines,
   formatCountLabel,
+  formatDetailedToolTarget,
   hasToolVerb,
   parseSearchResult,
   parseShellExitCode,
@@ -35,6 +37,7 @@ import { toolResultImagesFor } from '@/lib/toolResultContent'
 import { useTranslation } from '../../i18n'
 import type { TranslationKey } from '../../i18n'
 import { InlineImageGallery } from './InlineImageGallery'
+import { MarkdownRenderer } from '../markdown/MarkdownRenderer'
 import { ToolResultImages } from './ToolResultImages'
 import { ImageGenerationBlock } from './ImageGenerationBlock'
 import { isImageGenerationToolName } from './imageGenerationTools'
@@ -92,6 +95,12 @@ type Props = {
    * so a transcript replayed after a crash never spins forever.
    */
   running?: boolean
+  /**
+   * When true (Detailed activity display mode), surfaces fuller tool targets
+   * on the collapsed row (parent paths, Read line ranges, shell commands beside
+   * their descriptions, search scopes, active TodoWrite item).
+   */
+  detailed?: boolean
 }
 
 const WRITER_PREVIEW_MAX_LINES = 120
@@ -115,6 +124,52 @@ const SHELL_ECHOED_INPUT_KEYS = new Set(['command', 'description'])
 const SHELL_OUTPUT_COLLAPSED_LINES = 12
 
 const SEARCH_TOOL_NAMES = new Set(['Grep', 'Glob'])
+
+type AgentMessagePayload = {
+  message: string
+  messageKey: string
+  recipient?: string
+}
+
+function extractAgentMessagePayload(
+  toolName: string,
+  obj: Record<string, unknown>,
+): AgentMessagePayload | null {
+  if (toolName === 'send_message' && typeof obj.Message === 'string' && obj.Message.trim()) {
+    return {
+      message: obj.Message,
+      messageKey: 'Message',
+      recipient: typeof obj.Recipient === 'string' && obj.Recipient.trim() ? obj.Recipient.trim() : undefined,
+    }
+  }
+  if (toolName === 'post_message' && typeof obj.text === 'string' && obj.text.trim()) {
+    return {
+      message: obj.text,
+      messageKey: 'text',
+      recipient: typeof obj.to === 'string' && obj.to.trim() ? obj.to.trim() : undefined,
+    }
+  }
+  if (toolName === 'SendMessage') {
+    const messageKey = typeof obj.message === 'string' && obj.message.trim()
+      ? 'message'
+      : typeof obj.content === 'string' && obj.content.trim()
+        ? 'content'
+        : null
+    if (messageKey) {
+      const recipient = typeof obj.to === 'string' && obj.to.trim()
+        ? obj.to.trim()
+        : typeof obj.recipient === 'string' && obj.recipient.trim()
+          ? obj.recipient.trim()
+          : undefined
+      return {
+        message: obj[messageKey] as string,
+        messageKey,
+        recipient,
+      }
+    }
+  }
+  return null
+}
 
 export function isShellTool(toolName: string): boolean {
   return SHELL_TOOL_NAMES.has(toolName)
@@ -171,7 +226,7 @@ type ContentStats = {
   windowed?: boolean
 }
 
-export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, result, errorSeverity, compact = false, chrome = 'card', isPending = false, status, partialInput, defaultExpanded = false, durationMs, disclosureKey, toolUseId, navigationHighlighted = false, awaitingApproval = false, running }: Props) {
+export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, result, errorSeverity, compact = false, chrome = 'card', isPending = false, status, partialInput, defaultExpanded = false, durationMs, disclosureKey, toolUseId, navigationHighlighted = false, awaitingApproval = false, running, detailed = false }: Props) {
   const isRow = chrome === 'row'
   const isExitPlanTool = isExitPlanModeTool(toolName)
   const isEnterPlanTool = isEnterPlanModeTool(toolName)
@@ -185,7 +240,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
   }
   const t = useTranslation()
   const obj = input && typeof input === 'object' ? (input as Record<string, unknown>) : {}
-  const target = getToolTarget(toolName, obj)
+  const target = detailed ? formatDetailedToolTarget(toolName, obj) : getToolTarget(toolName, obj)
   const outputSummary = getToolResultSummary(
     toolName,
     result?.content,
@@ -254,7 +309,8 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
     typeof obj.prompt === 'string' ||
     typeof obj.subagent_type === 'string'
   )
-  const expandable = hasEditPreview || hasWritePreview || hasShellCommand || hasTodoList || hasResultDetails || hasAgentInputDetails || Boolean(isPending && partialInput)
+  const hasAgentMessagePreview = extractAgentMessagePayload(toolName, obj) !== null
+  const expandable = hasEditPreview || hasWritePreview || hasShellCommand || hasTodoList || hasResultDetails || hasAgentInputDetails || hasAgentMessagePreview || Boolean(isPending && partialInput)
   // A shell call the model described names itself by that description: it
   // already leads with the action ("运行 validators 单测"), so a verb in front of
   // it only stutters, and the pipeline it stands for truncates into noise. The
@@ -344,7 +400,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
             labelKind === 'toolName'
               ? `${target.text ? 'max-w-[40%] shrink-0' : 'min-w-0'} truncate font-mono text-[12px] font-medium text-[var(--color-text-secondary)] transition-colors group-hover/toolhead:text-[var(--color-text-primary)]`
               : labelKind === 'description'
-                ? 'min-w-0 truncate text-[13px] font-medium text-[var(--color-text-secondary)] transition-colors group-hover/toolhead:text-[var(--color-text-primary)]'
+                ? `${target.text ? 'max-w-[50%] shrink-0' : 'min-w-0'} truncate text-[13px] font-medium text-[var(--color-text-secondary)] transition-colors group-hover/toolhead:text-[var(--color-text-primary)]`
                 : 'shrink-0 text-[13px] font-medium text-[var(--color-text-secondary)] transition-colors group-hover/toolhead:text-[var(--color-text-primary)]'
           }
         >
@@ -411,7 +467,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
         data-tool-use-id={toolUseId}
         data-tool-status={rowStatus}
         data-tool-error-severity={effectiveErrorSeverity !== 'none' ? effectiveErrorSeverity : undefined}
-        className={`rounded-[var(--radius-sm)] ${rowRingClass}${navigationHighlighted ? ' chat-tool-navigation-target' : ''}`}
+        className={`min-w-0 rounded-[var(--radius-sm)] ${rowRingClass}${navigationHighlighted ? ' chat-tool-navigation-target' : ''}`}
       >
         <div className="flex min-h-7 items-center gap-1 px-1 py-0.5">
           <ToolNode toolName={toolName} status={rowStatus} />
@@ -436,7 +492,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
           <div
             data-tool-call-details="inline"
             data-tool-output-error={effectiveErrorSeverity === 'blocking' ? 'true' : undefined}
-            className="space-y-2 pb-2 pl-7 pr-1 pt-1"
+            className="min-w-0 space-y-2 pb-2 pl-7 pr-1 pt-1"
           >
             {preview}
             {details}
@@ -452,7 +508,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
       data-tool-use-id={toolUseId}
       data-tool-status={rowStatus}
       data-tool-error-severity={effectiveErrorSeverity !== 'none' ? effectiveErrorSeverity : undefined}
-      className={`overflow-hidden rounded-[var(--radius-lg)] bg-[var(--color-surface-container-lowest)] ${
+      className={`min-w-0 overflow-hidden rounded-[var(--radius-lg)] bg-[var(--color-surface-container-lowest)] ${
         rowRingClass || 'border border-[var(--color-border)]'
       } ${
         compact ? 'mb-0' : 'mb-1.5'
@@ -475,7 +531,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
         <div
           data-tool-call-details="panel"
           data-tool-output-error={effectiveErrorSeverity === 'blocking' ? 'true' : undefined}
-          className="space-y-2 border-t border-[var(--color-border)] px-3 pb-3 pt-2.5"
+          className="min-w-0 space-y-2 border-t border-[var(--color-border)] px-3 pb-3 pt-2.5"
         >
           {preview}
           {details}
@@ -927,6 +983,32 @@ function renderPreview(
     }
   }
 
+  const agentMessage = extractAgentMessagePayload(toolName, obj)
+  if (agentMessage) {
+    const headLabel = agentMessage.recipient
+      ? `${toolName} · ${agentMessage.recipient}`
+      : toolName
+    return (
+      <>
+        <DetailBlock>
+          <DetailHead label={headLabel}>
+            <DetailCopyButton text={agentMessage.message} t={t} />
+          </DetailHead>
+          <ScrollFadeDiv
+            data-agent-message-markdown=""
+            className="scrollbar-autohide scroll-edge-fade max-h-[420px] overflow-y-auto px-3 py-2.5"
+          >
+            <MarkdownRenderer
+              content={agentMessage.message}
+              className="chat-reading-markdown [&>:first-child]:mt-0 [&>:last-child]:mb-0"
+            />
+          </ScrollFadeDiv>
+        </DetailBlock>
+        {resultOutput}
+      </>
+    )
+  }
+
   return resultOutput
 }
 
@@ -991,6 +1073,14 @@ function ShellTerminal({
     () => prepareShellOutput(resolved?.kind === 'text' ? resolved.text : '', expanded || isBlockingError),
     [resolved, expanded, isBlockingError],
   )
+  const {
+    ref: outputScrollFadeRef,
+    fadeProps: outputScrollFadeProps,
+    sync: syncOutputScrollFade,
+  } = useScrollEdgeFade<HTMLPreElement>()
+  useLayoutEffect(() => {
+    syncOutputScrollFade()
+  }, [output.visible, syncOutputScrollFade])
   const showToggle = output.collapsible && !isBlockingError
   const exitCode = result ? parseShellExitCode(extractTextContent(result.content) ?? '', isError) : null
   const exitLabel = exitCode === null ? t('agentStatus.failed') : t('tool.exitCode', { code: exitCode })
@@ -1024,8 +1114,11 @@ function ShellTerminal({
         </>
       )}
     >
-      <div className="px-3.5 pb-3 pt-2.5 font-mono text-[12px] leading-[1.65]">
-        <div className="whitespace-pre-wrap break-words text-[var(--color-code-fg)]">
+      <div className="min-w-0 px-3.5 pb-3 pt-2.5 font-mono text-[12px] leading-[1.65]">
+        <div
+          data-shell-command=""
+          className="min-w-0 whitespace-pre-wrap break-words wrap-anywhere text-[var(--color-code-fg)]"
+        >
           <span aria-hidden="true" className="mr-2 select-none text-[var(--color-brand)]">$</span>
           {command}
         </div>
@@ -1035,11 +1128,13 @@ function ShellTerminal({
           <>
             {/* Commands that emit image paths (screenshots, plots) still get a
                 gallery, as the generic result box used to provide. */}
-            <InlineImageGallery text={output.full} />
+            <InlineImageGallery text={output.full} deduplicateMarkdownImages={false} />
             <pre
+              ref={outputScrollFadeRef}
+              {...outputScrollFadeProps}
               data-shell-output=""
               tabIndex={0}
-              className={`scrollbar-autohide scroll-edge-fade mt-1.5 max-h-[420px] overflow-auto whitespace-pre-wrap break-words font-mono text-[12px] leading-[1.65] focus:outline-none focus-visible:shadow-[var(--shadow-focus-ring)] ${
+              className={`scrollbar-autohide scroll-edge-fade mt-1.5 max-h-[420px] min-w-0 overflow-auto whitespace-pre-wrap break-words wrap-anywhere font-mono text-[12px] leading-[1.65] focus:outline-none focus-visible:shadow-[var(--shadow-focus-ring)] ${
                 isBlockingError ? 'text-[var(--color-error)]' : 'text-[var(--color-code-fg)]'
               }`}
             >
@@ -1091,9 +1186,12 @@ function SearchResultView({
   const matcher = useMemo(() => buildSearchMatcher(pattern, caseInsensitive), [caseInsensitive, pattern])
   const rows = result.rows.slice(0, SEARCH_RESULT_MAX_ROWS)
   const hidden = result.rows.length - rows.length
+  const scrollFade = useScrollEdgeFade<HTMLDivElement>()
 
   return (
     <div
+      ref={scrollFade.ref}
+      {...scrollFade.fadeProps}
       data-search-result=""
       className="scrollbar-autohide scroll-edge-fade max-h-[340px] divide-y divide-[var(--color-border)] overflow-auto rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] font-mono text-[12px] leading-[1.6]"
     >
@@ -1324,11 +1422,29 @@ export function formatDuration(durationMs: number): string {
  * way. The block wraps CodeViewer's borderless `embedded` chrome rather than its
  * card chrome: one edge, one head, one copy action per block (#1177).
  */
+function ScrollFadeDiv({ children, ...props }: HTMLAttributes<HTMLDivElement>) {
+  const scrollFade = useScrollEdgeFade<HTMLDivElement>()
+  return (
+    <div ref={scrollFade.ref} {...scrollFade.fadeProps} {...props}>
+      {children}
+    </div>
+  )
+}
+
+function ScrollFadePre({ children, ...props }: HTMLAttributes<HTMLPreElement>) {
+  const scrollFade = useScrollEdgeFade<HTMLPreElement>()
+  return (
+    <pre ref={scrollFade.ref} {...scrollFade.fadeProps} {...props}>
+      {children}
+    </pre>
+  )
+}
+
 function DetailBlock({ children }: { children: ReactNode }) {
   return (
     <div
       data-tool-detail-surface="block"
-      className="overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)]"
+      className="min-w-0 overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)]"
     >
       {children}
     </div>
@@ -1348,27 +1464,27 @@ function renderResultOutput(
 
   return (
     <>
-      <InlineImageGallery text={text} />
+      <InlineImageGallery text={text} deduplicateMarkdownImages={false} />
       {isBlockingError ? (
         <div
           data-tool-detail-surface="error"
-          className="overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-error-container)]"
+          className="min-w-0 overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-error-container)]"
         >
           <DetailHead label={label} tone="error">
             <DetailCopyButton text={text} t={t} />
           </DetailHead>
-          <pre className="scrollbar-autohide scroll-edge-fade max-h-[420px] overflow-auto whitespace-pre-wrap break-words px-3 py-2 font-mono text-[12px] leading-[1.6] text-[var(--color-on-error-container)]">
+          <ScrollFadePre className="scrollbar-autohide scroll-edge-fade max-h-[420px] min-w-0 overflow-auto whitespace-pre-wrap break-words wrap-anywhere px-3 py-2 font-mono text-[12px] leading-[1.6] text-[var(--color-on-error-container)]">
             {text}
-          </pre>
+          </ScrollFadePre>
         </div>
       ) : result.isError ? (
         <DetailBlock>
           <DetailHead label={label}>
             <DetailCopyButton text={text} t={t} />
           </DetailHead>
-          <pre className="scrollbar-autohide scroll-edge-fade max-h-[300px] overflow-auto whitespace-pre-wrap break-words bg-[var(--color-code-bg)] px-3 py-2 font-mono text-[12px] leading-[1.6] text-[var(--color-text-secondary)]">
+          <ScrollFadePre className="scrollbar-autohide scroll-edge-fade max-h-[300px] min-w-0 overflow-auto whitespace-pre-wrap break-words wrap-anywhere bg-[var(--color-code-bg)] px-3 py-2 font-mono text-[12px] leading-[1.6] text-[var(--color-text-secondary)]">
             {text}
-          </pre>
+          </ScrollFadePre>
         </DetailBlock>
       ) : (
         <DetailBlock>
@@ -1409,7 +1525,12 @@ function renderDetails(
   // the *remaining* keys keeps timeout / run_in_background visible without
   // re-printing the command — an all-or-nothing suppression put the command
   // back on screen for the ~20% of real calls that carry a `timeout`.
-  const displayed = isShellTool(toolName) ? omitKeys(obj, SHELL_ECHOED_INPUT_KEYS) : obj
+  const agentMessage = extractAgentMessagePayload(toolName, obj)
+  const displayed = isShellTool(toolName)
+    ? omitKeys(obj, SHELL_ECHOED_INPUT_KEYS)
+    : agentMessage
+      ? omitKeys(obj, new Set([agentMessage.messageKey]))
+      : obj
   if (Object.keys(displayed).length === 0) {
     return null
   }
@@ -1607,16 +1728,16 @@ function renderWriterPreview(
   return (
     <div
       data-tool-detail-surface="block"
-      className="overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-code-bg)]"
+      className="min-w-0 overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-code-bg)]"
     >
       <div className="bg-[var(--color-surface-container)]">
         <DetailHead label={t?.('tool.writerPreview') ?? 'Writer'}>
           <span className="shrink-0 pr-1.5 font-mono text-[11px] tabular-nums">{statsSummary}</span>
         </DetailHead>
       </div>
-      <pre className="scrollbar-autohide scroll-edge-fade max-h-[420px] overflow-auto whitespace-pre-wrap break-words px-3 py-2 font-mono text-[12px] leading-[1.6] text-[var(--color-code-fg)]">
+      <ScrollFadePre className="scrollbar-autohide scroll-edge-fade max-h-[420px] min-w-0 overflow-auto whitespace-pre-wrap break-words wrap-anywhere px-3 py-2 font-mono text-[12px] leading-[1.6] text-[var(--color-code-fg)]">
         {visibleContent}
-      </pre>
+      </ScrollFadePre>
     </div>
   )
 }

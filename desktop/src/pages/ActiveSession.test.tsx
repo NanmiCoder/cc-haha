@@ -1,5 +1,8 @@
 import { ApiError } from '../api/client'
 import { openSideChat } from '@/lib/workspace/openSideChat'
+import { workspaceOpen } from '@/lib/workspace/openTarget'
+import { registerSideChatSession, unregisterSideChatSession } from '@/lib/sideChatSessions'
+import { useGitPrStatusStore } from '@/stores/gitPrStatusStore'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, createEvent, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
@@ -136,6 +139,7 @@ import { useTeamStore } from '../stores/teamStore'
 import { useTeamPlanStore } from '../stores/teamPlanStore'
 import type { TeamPlanRecord } from '../../../src/shared/teamPlan'
 import { useActivityPanelStore } from '../stores/activityPanelStore'
+import { useUIStore } from '../stores/uiStore'
 import { useSessionDelegationStore } from '../stores/sessionDelegationStore'
 import { sessionCollaborationApi, type SessionDelegationSnapshot } from '../api/sessionCollaboration'
 import { useTrajectoryViewStore } from '../stores/trajectoryViewStore'
@@ -195,6 +199,7 @@ afterEach(() => {
   useActivityPanelStore.setState(useActivityPanelStore.getInitialState(), true)
   useCLITaskStore.setState(useCLITaskStore.getInitialState(), true)
   useTrajectoryViewStore.setState({ modes: {}, opened: {}, nav: null })
+  useUIStore.setState({ sidebarPosition: 'left' })
 })
 
 describe('workspace split sizing', () => {
@@ -343,6 +348,29 @@ describe('workspace split sizing', () => {
     pointer('pointermove', 700)
     expect(useWorkspaceStore.getState().sideWidth).toBe(960)
     expect(document.body.style.userSelect).toBe('')
+  })
+
+  it('mirrors the workspace side panel to the left and reverses resize directions when the primary sidebar is docked right', () => {
+    useUIStore.setState({ sidebarPosition: 'right' })
+    const { handle, pointer } = fixture()
+
+    const row = screen.getByTestId('active-session-content-row')
+    const panel = screen.getByTestId('workbench-panel')
+    expect(row).toHaveAttribute('data-side-panel-side', 'left')
+    expect(row).toHaveClass('flex-row-reverse')
+    expect(panel).toHaveAttribute('data-workspace-side', 'left')
+
+    // Dragging the left-docked panel's right edge rightward grows the panel.
+    pointer('pointerdown', 1000)
+    pointer('pointermove', 1100)
+    act(() => { window.dispatchEvent(new Event('pointerup')) })
+    expect(useWorkspaceStore.getState().sideWidth).toBe(960)
+
+    // Keyboard arrows follow the mirrored edge: ArrowRight widens, ArrowLeft shrinks.
+    act(() => { fireEvent.keyDown(handle(), { key: 'ArrowRight' }) })
+    expect(useWorkspaceStore.getState().sideWidth).toBe(992)
+    act(() => { fireEvent.keyDown(handle(), { key: 'ArrowLeft' }) })
+    expect(useWorkspaceStore.getState().sideWidth).toBe(960)
   })
 })
 
@@ -571,6 +599,34 @@ describe('ActiveSession task polling', () => {
     expect(screen.queryByTestId('workbench-panel')).not.toBeInTheDocument()
     expect(useWorkspaceStore.getState().getTab(id, tabId)).not.toBeNull()
     expect(screen.getByTestId('active-session-chat-column')).not.toHaveClass('hidden')
+  })
+
+  it('keeps the mobile workbench open on file preview when a file is opened from a mobile side chat', () => {
+    viewportMocks.isMobile = true
+    const id = 'mobile-side-file-parent'
+    const sideChatId = 'side-mobile-file'
+    registerSideChatSession(sideChatId, id, '/repo')
+    try {
+      useTabStore.setState({ activeTabId: id, tabs: [{ sessionId: id, title: 'Main', type: 'session', status: 'idle' }] })
+      useSessionStore.setState({ sessions: [{ id, title: 'Main', messageCount: 1, createdAt: '', modifiedAt: '', projectPath: '/repo', workDir: '/repo', workDirExists: true }] })
+      useChatStore.setState({ sessions: { [id]: { ...createDefaultSessionState(), connectionState: 'connected', historyStatus: 'ready', historyHydrated: true } } })
+      useWorkspaceStore.getState().openTarget(id, { kind: 'side-chat', sideChatId })
+      render(<ActiveSession sessionId={id} />)
+      expect(screen.getByTestId('workbench-panel')).toHaveAttribute('data-workspace-layout', 'full')
+
+      act(() => {
+        workspaceOpen.file(sideChatId, 'Step5-三平台发布文案.md')
+      })
+
+      expect(screen.getByTestId('workbench-panel')).toHaveAttribute('data-workspace-layout', 'full')
+      expect(screen.getByRole('button', { name: 'Hide Workspace' })).toBeInTheDocument()
+      expect(useWorkspaceStore.getState().getActiveTab(id, 'side')).toMatchObject({
+        kind: 'file',
+        path: 'Step5-三平台发布文案.md',
+      })
+    } finally {
+      unregisterSideChatSession(sideChatId)
+    }
   })
 
   it('keeps the same message list bound to its session while settings is selected', () => {
@@ -1664,6 +1720,26 @@ describe('ActiveSession task polling', () => {
       expect(useActivityPanelStore.getState().mobileSummaryBySession[sessionId]).toEqual({ visible: true, count: 1 })
     })
     expect(useActivityPanelStore.getState().isOpen(sessionId)).toBe(false)
+
+    // Pending (non-running) rows keep Activity visible without inflating the running spinner count.
+    act(() => {
+      useCLITaskStore.setState({
+        sessionId,
+        tasks: [{
+          id: 'task-1',
+          subject: 'Draft implementation plan',
+          description: 'Create the first activity row',
+          status: 'pending',
+          blocks: [],
+          blockedBy: [],
+          taskListId: sessionId,
+        }],
+        completedAndDismissed: false,
+      })
+    })
+    await waitFor(() => {
+      expect(useActivityPanelStore.getState().mobileSummaryBySession[sessionId]).toEqual({ visible: true, count: 0 })
+    })
 
     act(() => useActivityPanelStore.getState().open(sessionId))
     expect(await screen.findByTestId('session-activity-sheet')).toBeInTheDocument()
@@ -3450,6 +3526,85 @@ describe('ActiveSession header', () => {
     expect(children[0]?.getAttribute('aria-hidden')).not.toBe('true')
     expect(separators.length).toBeGreaterThan(0)
     expect(separators).toHaveLength(children.length - separators.length - 1)
+  })
+
+  it('displays the synced PR/CI status pill in the session header for merged and failing CI states', () => {
+    const sessionId = 'header-pr-status-session'
+    mountSessionWithLongTitle(sessionId)
+
+    useGitPrStatusStore.setState({
+      statusesBySessionId: {
+        [sessionId]: {
+          sessionId,
+          workDir: '/repo/project',
+          isGitRepo: true,
+          branch: 'fix/lan-stall',
+          defaultBranch: 'main',
+          isDefaultBranch: false,
+          isDetachedHead: false,
+          headSha: 'abc123',
+          dirtyFiles: 0,
+          ahead: 0,
+          behind: 0,
+          mergedLocally: false,
+          repoFullName: 'NanmiCoder/cc-haha',
+          state: 'pr_ci_failed',
+          pr: {
+            number: 430,
+            url: 'https://github.com/NanmiCoder/cc-haha/pull/430',
+            title: 'fix: lan stall',
+            state: 'open',
+            isDraft: false,
+            baseBranch: 'main',
+            headBranch: 'fix/lan-stall',
+            headSha: 'abc123',
+            mergeable: 'MERGEABLE',
+            mergeStateStatus: 'UNSTABLE',
+            reviewDecision: 'APPROVED',
+            canMerge: false,
+            ciStatus: 'failing',
+            checks: [],
+            checksSummary: { total: 3, passed: 1, failed: 2, pending: 0, failedNames: ['check:desktop', 'typecheck'] },
+            mergedAt: null,
+          },
+          updatedAt: 1000,
+          ghAvailable: true,
+        },
+      },
+    })
+
+    try {
+      render(<ActiveSession />)
+      const pill = screen.getByTestId('session-header-git-pr-status')
+      expect(pill).toHaveAttribute('data-git-pr-state', 'pr_ci_failed')
+      expect(pill).toHaveTextContent('#430')
+
+      act(() => {
+        useGitPrStatusStore.setState({
+          statusesBySessionId: {
+            [sessionId]: {
+              ...useGitPrStatusStore.getState().statusesBySessionId[sessionId]!,
+              state: 'pr_merged',
+              pr: {
+                ...useGitPrStatusStore.getState().statusesBySessionId[sessionId]!.pr!,
+                number: 419,
+                state: 'merged',
+                ciStatus: 'none',
+                checksSummary: { total: 0, passed: 0, failed: 0, pending: 0, failedNames: [] },
+              },
+            },
+          },
+        })
+      })
+
+      const mergedPill = screen.getByTestId('session-header-git-pr-status')
+      expect(mergedPill).toHaveAttribute('data-git-pr-state', 'pr_merged')
+      expect(mergedPill).toHaveTextContent('#419')
+      expect(mergedPill).not.toHaveTextContent('Clean')
+      expect(mergedPill).not.toHaveTextContent('可归档')
+    } finally {
+      useGitPrStatusStore.getState().clearStatuses()
+    }
   })
 })
 

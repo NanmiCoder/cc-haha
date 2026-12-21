@@ -10,7 +10,15 @@
 import * as os from 'os'
 import * as path from 'path'
 import * as fs from 'fs/promises'
+import type { H5RequestKind } from '../h5AccessPolicy.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
+import {
+  SERVER_PROTOCOL_VERSION,
+  getActiveServerMode,
+  getDiscoverableWorkspaceRoots,
+  getServerCapabilities,
+  getServerHostInfo,
+} from '../services/serverRuntimeMode.js'
 
 // 服务器启动时间（用于计算 uptime）
 const startedAt = Date.now()
@@ -42,6 +50,7 @@ export async function handleStatusApi(
   req: Request,
   _url: URL,
   segments: string[],
+  requestKind: H5RequestKind = 'local-trusted',
 ): Promise<Response> {
   try {
     if (req.method !== 'GET') {
@@ -52,7 +61,7 @@ export async function handleStatusApi(
 
     switch (sub) {
       case undefined:
-        return handleHealthCheck()
+        return handleHealthCheck(requestKind)
 
       case 'diagnostics':
         return handleDiagnostics()
@@ -73,11 +82,18 @@ export async function handleStatusApi(
 
 // ─── Handlers ─────────────────────────────────────────────────────────────────
 
-function handleHealthCheck(): Response {
+function handleHealthCheck(requestKind: H5RequestKind = 'local-trusted'): Response {
+  const serverMode = getActiveServerMode()
   return Response.json({
     status: 'ok',
     version: getVersion(),
     uptime: Date.now() - startedAt,
+    protocolVersion: SERVER_PROTOCOL_VERSION,
+    serverMode,
+    authKind: requestKind,
+    hostInfo: getServerHostInfo(),
+    capabilities: getServerCapabilities({ serverMode }),
+    workspaceRoots: getDiscoverableWorkspaceRoots(),
   })
 }
 

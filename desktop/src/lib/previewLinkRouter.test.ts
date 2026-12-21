@@ -25,10 +25,17 @@ describe('classifyPreviewLink for a document the workspace can draw', () => {
   })
 
   it('still sends formats the workspace cannot draw to the system application', () => {
-    for (const path of ['reports/launch.pptx', 'reports/legacy.doc', 'exports/archive.zip', 'media/clip.mp4']) {
+    for (const path of ['reports/launch.pptx', 'reports/legacy.doc', 'exports/archive.zip', 'media/clip.mkv']) {
       expect(classifyPreviewLink(path).kind).toBe('system-file')
     }
   })
+
+  it.each(['media/clip.mp4', 'media/clip.webm', 'media/clip.mov', 'media/clip.m4v'])(
+    'opens supported video %s in the workspace file preview',
+    (path) => {
+      expect(classifyPreviewLink(path)).toMatchObject({ kind: 'file-preview', path })
+    },
+  )
 })
 
 describe('classifyPreviewLink', () => {

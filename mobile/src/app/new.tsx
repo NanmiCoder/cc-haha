@@ -6,7 +6,11 @@ import { useBrowserUse } from '../core/useBrowserUse'
 import { useComputerUse } from '../core/useComputerUse'
 import { isComputerUseReference } from '../core/computerUse'
 import { WherePage } from '../ui/newtask/WherePage'
-import { serializeComposer, type ComposerReference } from '../core/composerReferences'
+import {
+  serializeComposer,
+  sessionReferencesFromComposer,
+  type ComposerReference,
+} from '../core/composerReferences'
 import { KeyboardViewport } from '../ui/KeyboardViewport'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
@@ -28,6 +32,7 @@ import {
   type RepositoryContext,
 } from '../core/newTask'
 import { putPendingTask } from '../core/pendingTask'
+import { randomRequestId } from '../core/requestId'
 import {
   buildComposerMessage,
   validateMessageSize,
@@ -38,6 +43,7 @@ import {
   ANTIGRAVITY_LOGIN_GUIDANCE,
   ANTIGRAVITY_PERMISSION_MODES,
   ANTIGRAVITY_PROVIDER_ID,
+  antigravityAccountLabel,
   antigravityNeedsDiscovery,
   antigravityStatusLabel,
   defaultAntigravitySelection,
@@ -52,13 +58,25 @@ import {
 import { Button, Callout, InlineError, Segmented, TextButton, goBack, useColors } from '../ui/kit'
 import { errorText } from '../ui/theme'
 import { TargetCard } from '../ui/newtask/TargetCard'
-import { toggleWorktree } from '../ui/newtask/whereModel'
 import { simulatedPhoneChrome } from '../ui/webChrome'
 
 const EXCLUDE_ANTIGRAVITY = [ANTIGRAVITY_PROVIDER_ID] as const
 
 const repositoryUrl = (path: string) =>
   `/api/sessions/repository-context?workDir=${encodeURIComponent(path)}`
+
+function nextDraftRequestId(): string {
+  if (Platform.OS === 'web' || typeof globalThis.crypto?.getRandomValues === 'function') {
+    return randomRequestId(globalThis.crypto)
+  }
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { getRandomValues } = require('expo-crypto') as typeof import('expo-crypto')
+    return randomRequestId({ getRandomValues })
+  } catch {
+    return randomRequestId(globalThis.crypto)
+  }
+}
 
 export default function NewSession() {
   const { host: hostId, dir } = useLocalSearchParams<{
@@ -213,16 +231,16 @@ function NewTask({ hostId, initialDir }: { hostId: string; initialDir: string })
   const browserDisallowed = browser.available === false || (browser.available === true && !browser.enabled)
   const browserOn = browserUse && !lean && !browserDisallowed
   if (browserUse && browserDisallowed) setBrowserUse(false)
-  const effectiveWorktree = !isAntigravity && worktree
+  const effectiveWorktree = worktree
   const antigravityBlocked =
     isAntigravity &&
     (antigravity?.status === 'login_required' || antigravity?.status === 'error')
-  async function refreshAntigravityStatus() {
+  async function refreshAntigravityStatus(options?: { force?: boolean }) {
     if (!client || refreshingAntigravity) return
     setRefreshingAntigravity(true)
     setError('')
     try {
-      const fresh = await discoverAntigravity(client)
+      const fresh = await discoverAntigravity(client, undefined, options)
       setAntigravity(fresh)
       if (!fresh || fresh.status === 'not_installed') {
         antigravityRuntime.current = undefined
@@ -264,11 +282,6 @@ function NewTask({ hostId, initialDir }: { hostId: string; initialDir: string })
       antigravityRuntime.current = chosen
       setRuntime(chosen)
       setReferences((previous) => previous.filter(isComputerUseReference))
-      if (worktree) {
-        const reset = toggleWorktree(repo, branch, false)
-        setBranch(reset.branch)
-        setWorktree(false)
-      }
       if (!ANTIGRAVITY_PERMISSION_MODES.includes(mode)) changeMode('default')
       if (antigravityNeedsDiscovery(antigravity, { includeError: true }))
         void refreshAntigravityStatus()
@@ -320,11 +333,16 @@ function NewTask({ hostId, initialDir }: { hostId: string; initialDir: string })
     setBusy(true)
     setError('')
     try {
+      const sessionRefs = sessionReferencesFromComposer(references)
       const message = buildComposerMessage(
         serializeComposer(content, isAntigravity ? [] : references),
         attachments,
         teamOn,
-        { antigravity: isAntigravity, browserUse: browserOn ? browser.preferredTarget : false }
+        {
+          antigravity: isAntigravity,
+          browserUse: browserOn ? browser.preferredTarget : false,
+          ...(sessionRefs.length ? { sessionReferences: sessionRefs } : {}),
+        }
       )
       validateMessageSize(message, client.host.auth)
       // Refresh at submission: a checkout may have changed while this draft was open.
@@ -375,6 +393,7 @@ function NewTask({ hostId, initialDir }: { hostId: string; initialDir: string })
       if (request.isCurrent()) setBusy(false)
     }
   }
+  const antigravityAccount = antigravityAccountLabel(antigravity)
   const target = targetSummary({ path, projects, repo, branch, worktree: effectiveWorktree })
   const failure =
     connectionError ||
@@ -477,7 +496,7 @@ function NewTask({ hostId, initialDir }: { hostId: string; initialDir: string })
                       ? (antigravity.error || '无法读取 Antigravity 状态，请点击刷新重试。')
                       : antigravity.status === 'unchecked' || refreshingAntigravity
                         ? '正在检测电脑端 Antigravity 状态与可用模型…'
-                        : `Antigravity ${antigravityStatusLabel(antigravity)}${antigravity.tier?.name ? ` · ${antigravity.tier.name}` : ''}${antigravity.version ? ` · v${antigravity.version}` : ''}（不支持新开工作树）`}
+                        : `Antigravity ${antigravityStatusLabel(antigravity)}${antigravityAccount ? ` · ${antigravityAccount}` : ''}${antigravity.tier?.name ? ` · ${antigravity.tier.name}` : ''}${antigravity.version ? ` · v${antigravity.version}` : ''}`}
                 </Text>
                 <Button
                   title={refreshingAntigravity ? '刷新中' : '刷新'}
@@ -486,7 +505,7 @@ function NewTask({ hostId, initialDir }: { hostId: string; initialDir: string })
                   pill
                   disabled={busy || refreshingAntigravity}
                   onPress={() => {
-                    void refreshAntigravityStatus()
+                    void refreshAntigravityStatus({ force: true })
                   }}
                 />
               </View>
@@ -518,6 +537,7 @@ function NewTask({ hostId, initialDir }: { hostId: string; initialDir: string })
           onOpenRun={() => setRunOpen(true)}
           onSend={() => void create()}
           onError={setError}
+          newRequestId={nextDraftRequestId}
         />
       </KeyboardViewport>
 
@@ -569,7 +589,6 @@ function NewTask({ hostId, initialDir }: { hostId: string; initialDir: string })
         hostName={host?.name}
         busy={busy}
         onRetry={() => setRepoEpoch((value) => value + 1)}
-        worktreeSupported={!isAntigravity}
       />
     </SafeAreaView>
   )

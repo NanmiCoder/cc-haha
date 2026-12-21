@@ -37,15 +37,17 @@ test('retains structured launch, persisted terminal and XML terminal evidence', 
   expect((await readWorkflowTranscriptProjection(file)).messages).toEqual([])
 })
 
-test('oversized records and excessive lifecycle evidence explicitly report incomplete', async () => {
+test('oversized records and excessive lifecycle evidence explicitly report incomplete and keep newest entries', async () => {
   const file = join(dir, 'session.jsonl')
   await writeFile(file, JSON.stringify({ toolUseResult: { taskType: 'local_workflow', body: 'x'.repeat(2 * 1024 * 1024) } }) + '\n')
   expect((await readWorkflowTranscriptProjection(file)).complete).toBe(false)
   expect((await readWorkflowTranscriptProjection(file)).readBytes).toBe(0)
-  await writeFile(file, launch.repeat(10_001))
+  const newestLaunch = JSON.stringify({ toolUseResult: { runId: 'wf_newest', taskId: 'task-newest', taskType: 'local_workflow', status: 'async_launched' } }) + '\n'
+  await writeFile(file, launch.repeat(10_000) + newestLaunch)
   const projection = await readWorkflowTranscriptProjection(file)
   expect(projection.complete).toBe(false)
   expect(projection.messages).toHaveLength(10_000)
+  expect((projection.messages.at(-1) as { toolUseResult?: { runId?: string } })?.toolUseResult?.runId).toBe('wf_newest')
 })
 
 

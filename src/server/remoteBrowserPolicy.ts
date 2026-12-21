@@ -1,17 +1,24 @@
 import type { RequestCompatibility, SavedProvider } from './types/provider.js'
+import type { H5RequestKind } from './h5AccessPolicy.js'
 import { AUTO_QUESTION_TIMEOUT_OPTIONS, normalizeAutoQuestionSettings } from '../shared/autoQuestionSettings.js'
 import { ANTIGRAVITY_PROVIDER_ID } from './services/antigravityAcp.js'
 
-export type ApiRequestContext = { remoteBrowser?: boolean; remoteDeviceId?: string; remoteDeviceExpiresAt?: number }
+export type ApiRequestContext = {
+  remoteBrowser?: boolean
+  requestKind?: H5RequestKind
+  remoteDeviceId?: string
+  remoteDeviceExpiresAt?: number
+  serverPort?: number
+}
 // `nextPromptSuggestionsEnabled` is readable so a remote desktop-class browser,
 // which asks for suggestions on its session socket, also renders them; turning
 // on the extra per-turn request stays a desktop-only decision.
-const READ_SETTINGS = ['agentTeamsEnabled', 'alwaysThinkingEnabled', 'workflowKeywordTriggerEnabled', 'nextPromptSuggestionsEnabled', 'autoDreamEnabled', 'skipAutoPermissionPrompt', 'chatSendBehavior', 'outputStyle', 'skipWebFetchPreflight', 'language', 'maxOutputTokensEscalationMode']
+const READ_SETTINGS = ['agentTeamsEnabled', 'agentTeamsDefaultForNewSessions', 'alwaysThinkingEnabled', 'workflowKeywordTriggerEnabled', 'nextPromptSuggestionsEnabled', 'autoDreamEnabled', 'skipAutoPermissionPrompt', 'chatSendBehavior', 'outputStyle', 'skipWebFetchPreflight', 'language', 'maxOutputTokensEscalationMode']
 const WRITE_SETTINGS = new Set(['language', 'chatSendBehavior', 'alwaysThinkingEnabled', 'workflowKeywordTriggerEnabled', 'outputStyle', 'autoQuestion'])
 const REMOTE_BROWSER_USE_WRITE_KEYS = new Set(['enabled', 'preferredTarget', 'consentAcceptedAt'])
 const REMOTE_BROWSER_USE_TARGETS = new Set(['auto', 'workspace', 'chrome'])
 const REMOTE_BROWSER_USE_PUBLIC_KEYS = ['enabled', 'preferredTarget', 'consentAcceptedAt', 'updatedAt'] as const
-const RESERVED_PROVIDER_PATHS = new Set(['settings', 'cc-switch', 'test', 'models', 'presets', 'auth-status', 'official', 'reorder'])
+const RESERVED_PROVIDER_PATHS = new Set(['settings', 'cc-switch', 'test', 'models', 'presets', 'auth-status', 'official', 'reorder', 'import'])
 const REMOTE_COMPATIBILITY_KEYS = new Set(['maxOutputTokens', 'outputTokenLimit', 'outputTokenField', 'serviceTier', 'sampling', 'reasoning', 'parallelTools', 'structuredOutput'])
 
 /** The browser replaces the fields it can edit, while hidden extensions stay on the desktop. */
@@ -25,7 +32,12 @@ export function replaceRemoteCompatibility(current: RequestCompatibility | undef
 export function remoteProviderRouteAllowed(parts: string[], method: string): boolean {
   const id = parts[2]
   if (!id) return method === 'GET' || method === 'POST'
-  if (id === ANTIGRAVITY_PROVIDER_ID) return parts.length === 4 && parts[3] === 'discover' && method === 'POST'
+  if (id === ANTIGRAVITY_PROVIDER_ID) {
+    if (parts.length !== 4) return false
+    if (parts[3] === 'discover') return method === 'POST'
+    if (parts[3] === 'update-check') return method === 'GET'
+    return false
+  }
   if (parts.length === 3) {
     if (['presets', 'auth-status'].includes(id)) return method === 'GET'
     if (id === 'official') return method === 'POST'
@@ -88,7 +100,7 @@ export function validateRemoteSettingsPatch(input: Record<string, unknown>): boo
 export function projectRemoteProvider(provider: SavedProvider) {
   const publicKeys = [
     'id', 'presetId', 'name', 'authStrategy', 'baseUrl', 'apiFormat', 'runtimeKind', 'models',
-    'model1mSupport', 'autoCompactWindow', 'modelContextWindows', 'toolSearchEnabled',
+    'model1mSupport', 'autoCompactWindow', 'autoCompactPercent', 'modelContextWindows', 'toolSearchEnabled',
     'disableExperimentalBetas', 'supportsNestedToolResultMedia', 'notes',
   ] as const
   return {
@@ -123,23 +135,30 @@ function pickScalars(source: Record<string, unknown>, keys: readonly string[]) {
 const CONNECTOR_PUBLIC_KEYS = [
   'id', 'displayName', 'description', 'category', 'transport', 'status', 'connection',
   'supported', 'installed', 'enabled', 'accountLabel', 'collection', 'pluginId',
+  'source', 'trustState',
 ] as const
+
+function projectSingleRemoteConnector(connector: Record<string, unknown>) {
+  const operation = connector.operation && typeof connector.operation === 'object' && !Array.isArray(connector.operation)
+    ? pickScalars(connector.operation as Record<string, unknown>, ['kind', 'phase'])
+    : undefined
+  return { ...pickScalars(connector, CONNECTOR_PUBLIC_KEYS), ...(operation ? { operation } : {}) }
+}
 
 /**
  * `GET /api/connectors` for a paired phone. The phone only shows which services
  * are connected or need attention, so OAuth links (`operation.authUrl`), error
- * text (can carry paths or command output), setup fields and package metadata
- * stay on the desktop. `operation` shrinks to its kind and phase, which is
- * enough to tell that a setup is in progress.
+ * text (can carry paths or command output), setup fields, custom connector
+ * secrets/env/headers/headersHelper/commands/endpoints/httpApi/skillMarkdown
+ * and package metadata stay on the desktop. `operation` shrinks to its kind
+ * and phase, which is enough to tell that a setup is in progress.
  */
 export function projectRemoteConnectors(body: Record<string, unknown>) {
+  if (body.connector && typeof body.connector === 'object' && !Array.isArray(body.connector)) {
+    return { connector: projectSingleRemoteConnector(body.connector as Record<string, unknown>) }
+  }
   return {
-    items: asRecords(body.items).map(connector => {
-      const operation = connector.operation && typeof connector.operation === 'object' && !Array.isArray(connector.operation)
-        ? pickScalars(connector.operation as Record<string, unknown>, ['kind', 'phase'])
-        : undefined
-      return { ...pickScalars(connector, CONNECTOR_PUBLIC_KEYS), ...(operation ? { operation } : {}) }
-    }),
+    items: asRecords(body.items).map(projectSingleRemoteConnector),
   }
 }
 

@@ -4,6 +4,7 @@ import { create } from 'zustand'
 import { modelsApi } from '../api/models'
 import { providersApi } from '../api/providers'
 import { useChatStore } from './chatStore'
+import { isMagpieProvider, useMagpieStore } from './magpieStore'
 import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSettingsStore } from './settingsStore'
 import {
@@ -18,6 +19,10 @@ import {
   DEEPSEEK_ACCOUNT_MODEL_MAPPING,
   DEEPSEEK_ACCOUNT_PROVIDER_ID,
 } from '../constants/deepseekAccountProvider'
+import {
+  ANTIGRAVITY_CLI_CHANGELOG_URL,
+  compareAntigravitySemver,
+} from '../constants/antigravityAcp'
 import { BUNDLED_PROVIDER_PRESETS } from '../config/providerPresets'
 import {
   clearAntigravityCachedCatalog,
@@ -29,6 +34,8 @@ import {
 import { resolveProviderRuntimeModelId, resolveProviderSlotModelId } from '../lib/runtimeSelection'
 import type {
   AntigravityStatus,
+  AntigravityUpdateCheckResult,
+  AntigravityUpdateResult,
   SavedProvider,
   ModelMapping,
   CreateProviderInput,
@@ -56,6 +63,12 @@ type ProviderStore = {
   antigravity: AntigravityStatus | undefined
   /** Whether a live Antigravity ACP model discovery request is currently in flight. */
   antigravityDiscovering: boolean
+  /** Latest Antigravity CLI version probe result from the server. */
+  antigravityUpdateCheck: AntigravityUpdateCheckResult | null
+  /** Whether `agy update` is currently running on the server. */
+  antigravityUpdating: boolean
+  /** Whether Antigravity ACP logout is currently running. */
+  antigravityLoggingOut: boolean
   /** User toggle to show/hide Antigravity in the new-session engine switcher. */
   antigravityEnabled: boolean
   hasLoadedProviders: boolean
@@ -64,10 +77,15 @@ type ProviderStore = {
   error: string | null
 
   fetchProviders: () => Promise<void>
+  syncExternalChanges: () => Promise<boolean>
   setOfficialCatalog: (providerId: string, models: ModelInfo[]) => void
   fetchOfficialCatalog: (providerId: string, options?: { forceRefresh?: boolean }) => Promise<ModelInfo[]>
   clearOfficialCatalog: (providerId: string) => void
-  discoverAntigravity: () => Promise<AntigravityStatus | undefined>
+  discoverAntigravity: (options?: { force?: boolean }) => Promise<AntigravityStatus | undefined>
+  checkAntigravityUpdate: (options?: { force?: boolean }) => Promise<AntigravityUpdateCheckResult | null>
+  updateAntigravityCli: () => Promise<AntigravityUpdateResult>
+  logoutAntigravity: () => Promise<AntigravityStatus>
+  applyAntigravityStatus: (status: AntigravityStatus) => void
   setAntigravityEnabled: (enabled: boolean) => void
   createProvider: (input: CreateProviderInput) => Promise<SavedProvider>
   updateProvider: (id: string, input: UpdateProviderInput) => Promise<SavedProvider>
@@ -140,11 +158,28 @@ function mergeSavedOrderIntoProviderOrder(providerOrder: string[], savedOrder: s
 }
 
 function providerModelIds(provider: SavedProvider): Set<string> {
-  return new Set(
+  const ids = new Set(
     (Object.keys(provider.models) as Array<keyof SavedProvider['models']>)
       .map((slot) => resolveProviderSlotModelId(provider, slot))
       .filter(Boolean),
   )
+  if (isMagpieProvider(provider)) {
+    for (const [rawId, contextWindow] of Object.entries(provider.modelContextWindows ?? {})) {
+      if (!rawId) continue
+      ids.add(rawId)
+      if (/claude/i.test(rawId) && contextWindow >= 1_000_000) {
+        ids.add(`${rawId}[1m]`)
+      }
+    }
+    for (const rawId of Object.keys(provider.modelMaxOutputTokens ?? {})) {
+      if (rawId) ids.add(rawId)
+    }
+    for (const model of useMagpieStore.getState().state?.models ?? []) {
+      if (model.id) ids.add(model.id)
+      if (model.runtimeId) ids.add(model.runtimeId)
+    }
+  }
+  return ids
 }
 
 function resolveRuntimeRefreshSelection(
@@ -155,9 +190,16 @@ function resolveRuntimeRefreshSelection(
   if (currentSelection?.providerId === provider.id) {
     const modelIds = providerModelIds(provider)
     const modelId = resolveProviderRuntimeModelId(provider, currentSelection.modelId)
+    // Magpie serves a dynamic /v1/models catalog beyond the four slot mappings.
+    // While the live catalog has not been fetched yet (e.g. cold start), keep
+    // any non-empty Magpie modelId rather than resetting it back to `main`.
+    const preserveUnloadedMagpieModel =
+      isMagpieProvider(provider) &&
+      Boolean(modelId) &&
+      !useMagpieStore.getState().state?.models
     return {
       providerId: provider.id,
-      modelId: modelIds.has(modelId)
+      modelId: modelIds.has(modelId) || preserveUnloadedMagpieModel
         ? modelId
         : resolveProviderSlotModelId(provider, 'main'),
       ...(currentSelection.effortLevel ? { effortLevel: currentSelection.effortLevel } : {}),
@@ -203,6 +245,9 @@ function refreshSessionsForProvider(provider: SavedProvider, activeId: string | 
 }
 
 let inFlightAntigravityDiscovery: Promise<AntigravityStatus | undefined> | null = null
+let antigravityDiscoverySeq = 0
+let inFlightAntigravityUpdateCheck: Promise<AntigravityUpdateCheckResult | null> | null = null
+let inFlightExternalSync: Promise<boolean> | null = null
 const inFlightOfficialCatalogs = new Map<string, Promise<ModelInfo[]>>()
 const officialCatalogVersions = new Map<string, number>()
 
@@ -250,6 +295,9 @@ export const useProviderStore = create<ProviderStore>((set, get) => ({
   officialCatalogs: {},
   antigravity: undefined,
   antigravityDiscovering: false,
+  antigravityUpdateCheck: null,
+  antigravityUpdating: false,
+  antigravityLoggingOut: false,
   antigravityEnabled: readAntigravityEnabled(),
   hasLoadedProviders: false,
   presets: BUNDLED_PROVIDER_PRESETS,
@@ -295,6 +343,69 @@ export const useProviderStore = create<ProviderStore>((set, get) => ({
     }
   },
 
+  syncExternalChanges: async () => {
+    if (inFlightExternalSync) return inFlightExternalSync
+    inFlightExternalSync = (async () => {
+      try {
+        if (typeof providersApi.list !== 'function') return false
+        const prev = get()
+        const response = await providersApi.list()
+        if (!response || !Array.isArray(response.providers)) return false
+        const { providers, activeId, providerOrder, deepSeekAccountModels, antigravity } = response
+        const nextOrder = normalizeProviderOrder(providerOrder, providers)
+        const prevActive = prev.providers.find((provider) => provider.id === prev.activeId)
+        const nextActive = providers.find((provider) => provider.id === activeId)
+        const changed =
+          prev.activeId !== activeId ||
+          prevActive?.models.main !== nextActive?.models.main ||
+          prevActive?.baseUrl !== nextActive?.baseUrl ||
+          prev.providers.length !== providers.length ||
+          prev.providers.some((provider, index) => {
+            const other = providers[index]
+            return (
+              !other ||
+              other.id !== provider.id ||
+              other.models.main !== provider.models.main ||
+              other.baseUrl !== provider.baseUrl
+            )
+          })
+        const hydratedAntigravity = hydrateAntigravityWithCache(antigravity)
+        const shouldUpdateAntigravity = get().antigravity === prev.antigravity && hydratedAntigravity !== undefined
+        set({
+          providers,
+          providerOrder: nextOrder,
+          activeId,
+          ...(deepSeekAccountModels && { deepSeekAccountModels }),
+          ...(shouldUpdateAntigravity ? { antigravity: hydratedAntigravity } : {}),
+          hasLoadedProviders: true,
+        })
+        if (
+          shouldUpdateAntigravity &&
+          hydratedAntigravity?.status === 'unchecked' &&
+          get().antigravityEnabled &&
+          typeof providersApi.discoverAntigravity === 'function'
+        ) {
+          void get().discoverAntigravity().catch(() => {})
+        }
+        if (changed) {
+          const settingsStore = useSettingsStore.getState()
+          if (typeof settingsStore.refreshModelState === 'function') {
+            await settingsStore.refreshModelState()
+          }
+          if (providers.some(isMagpieProvider)) {
+            void useMagpieStore.getState().refresh()
+          }
+        }
+        return changed
+      } catch {
+        return false
+      } finally {
+        inFlightExternalSync = null
+      }
+    })()
+    return inFlightExternalSync
+  },
+
   setOfficialCatalog: (providerId, models) => {
     if (!models.length) return
     bumpOfficialCatalogVersion(providerId)
@@ -323,10 +434,10 @@ export const useProviderStore = create<ProviderStore>((set, get) => ({
     }
     const version = officialCatalogVersions.get(providerId) ?? 0
     const promise = (async () => {
-      const { models } = options
+      const { models, fallback } = options
         ? await modelsApi.catalog(providerId, options)
         : await modelsApi.catalog(providerId)
-      if (models.length > 0 && (officialCatalogVersions.get(providerId) ?? 0) === version) {
+      if (models.length > 0 && !fallback && (officialCatalogVersions.get(providerId) ?? 0) === version) {
         set((state) => ({
           officialCatalogs: {
             ...state.officialCatalogs,
@@ -346,17 +457,24 @@ export const useProviderStore = create<ProviderStore>((set, get) => ({
     return promise
   },
 
-  discoverAntigravity: async () => {
-    if (inFlightAntigravityDiscovery) return inFlightAntigravityDiscovery
+  discoverAntigravity: async (options) => {
+    if (!options?.force && inFlightAntigravityDiscovery) return inFlightAntigravityDiscovery
+    const seq = ++antigravityDiscoverySeq
     set({ antigravityDiscovering: true })
     const promise = (async () => {
       try {
-        const response = await providersApi.discoverAntigravity()
+        const response = options?.force
+          ? await providersApi.discoverAntigravity({ force: true })
+          : await providersApi.discoverAntigravity()
         const antigravity = hydrateAntigravityWithCache(response.antigravity)
-        set({ antigravity, antigravityDiscovering: false })
+        if (seq === antigravityDiscoverySeq) {
+          set({ antigravity, antigravityDiscovering: false })
+        }
         return antigravity
       } catch (error) {
-        set({ antigravityDiscovering: false })
+        if (seq === antigravityDiscoverySeq) {
+          set({ antigravityDiscovering: false })
+        }
         throw error
       }
     })()
@@ -368,6 +486,93 @@ export const useProviderStore = create<ProviderStore>((set, get) => ({
     }
     promise.then(clearInFlight, clearInFlight)
     return promise
+  },
+
+  checkAntigravityUpdate: async (options) => {
+    if (typeof providersApi.checkAntigravityUpdate !== 'function') return null
+    if (!options?.force && inFlightAntigravityUpdateCheck) return inFlightAntigravityUpdateCheck
+    const promise = (async () => {
+      try {
+        const response = await providersApi.checkAntigravityUpdate(options)
+        const updateCheck = response.updateCheck
+        set((state) => {
+          const shouldSyncVersion = Boolean(
+            updateCheck.currentVersion &&
+            state.antigravity &&
+            (!state.antigravity.version || compareAntigravitySemver(updateCheck.currentVersion, state.antigravity.version) > 0),
+          )
+          return {
+            antigravityUpdateCheck: updateCheck,
+            ...(shouldSyncVersion && state.antigravity
+              ? { antigravity: { ...state.antigravity, version: updateCheck.currentVersion } }
+              : {}),
+          }
+        })
+        return updateCheck
+      } catch {
+        return null
+      }
+    })()
+    if (!options?.force) {
+      inFlightAntigravityUpdateCheck = promise
+      const clearInFlight = () => {
+        if (inFlightAntigravityUpdateCheck === promise) {
+          inFlightAntigravityUpdateCheck = null
+        }
+      }
+      promise.then(clearInFlight, clearInFlight)
+    }
+    return promise
+  },
+
+  updateAntigravityCli: async () => {
+    set({ antigravityUpdating: true })
+    try {
+      const result = await providersApi.updateAntigravityCli()
+      const antigravity = hydrateAntigravityWithCache(result.antigravity)
+      set((state) => {
+        const knownLatest = state.antigravityUpdateCheck?.latestVersion
+        const version = result.currentVersion ?? antigravity?.version
+        const nextUpdateCheck = version
+          ? {
+            status: (knownLatest && compareAntigravitySemver(version, knownLatest) < 0
+              ? 'update_available'
+              : 'up_to_date') as 'update_available' | 'up_to_date',
+            currentVersion: version,
+            latestVersion: knownLatest ?? version,
+            checkedAt: new Date().toISOString(),
+            changelogUrl: state.antigravityUpdateCheck?.changelogUrl ?? ANTIGRAVITY_CLI_CHANGELOG_URL,
+          }
+          : state.antigravityUpdateCheck
+        return {
+          antigravityUpdating: false,
+          ...(antigravity ? { antigravity } : {}),
+          ...(result.ok || (version && knownLatest) ? { antigravityUpdateCheck: nextUpdateCheck } : {}),
+        }
+      })
+      return result
+    } catch (error) {
+      set({ antigravityUpdating: false })
+      throw error
+    }
+  },
+
+  logoutAntigravity: async () => {
+    set({ antigravityLoggingOut: true })
+    try {
+      const response = await providersApi.logoutAntigravity()
+      const antigravity = hydrateAntigravityWithCache(response.antigravity) ?? response.antigravity
+      set({ antigravity, antigravityLoggingOut: false })
+      return antigravity
+    } catch (error) {
+      set({ antigravityLoggingOut: false })
+      throw error
+    }
+  },
+
+  applyAntigravityStatus: (status) => {
+    const antigravity = hydrateAntigravityWithCache(status) ?? status
+    set({ antigravity })
   },
 
   setAntigravityEnabled: (enabled) => {

@@ -8,9 +8,13 @@ import { workflowsApi } from '@/api/workflows'
 import { useTranslation } from '@/i18n'
 import { COMPUTER_USE_ENABLE_REQUEST, needsComputerUsePermissionCard } from '@/lib/computerUseEnable'
 import { dismissAgentTeamsNotice, isAgentTeamsNoticeDismissed } from '@/lib/agentTeamsNotice'
+import { isDesktopRuntime } from '@/lib/desktopRuntime'
 import { readRecentSkills } from '@/lib/recentSkills'
+import { isTouchH5Document } from '@/lib/touchH5'
+import { useMobileShellLayout } from '@/components/mobile/mobileShellLayout'
 import { useBrowserUseStore } from '@/stores/browserUseStore'
 import { useMarketStore } from '@/stores/marketStore'
+import { useServerConnectionStore } from '@/stores/serverConnectionStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useSkillStore } from '@/stores/skillStore'
 import { MARKET_TAB_ID, SETTINGS_TAB_ID, useTabStore } from '@/stores/tabStore'
@@ -60,7 +64,8 @@ export type CapabilityMenuComposerHandlers = {
 export type ComputerUseConsent = {
   open: boolean
   loading: boolean
-  platform: 'darwin' | 'win32'
+  platform: 'darwin' | 'win32' | 'linux'
+  remoteHostName?: string
   onClose(): void
   onConfirm(): Promise<void>
 }
@@ -78,6 +83,10 @@ export type BrowserUseComposerState = {
   /** Browser Use is armed for the next message (shows the pill in the composer). */
   armed: boolean
   preferredTarget: BrowserPreferredTarget
+  /** True when connected to a remote server where Browser Use runs on the remote host's Chrome. */
+  remoteOnly?: boolean
+  /** Display name of the connected remote host (e.g. Mac mini hostname). */
+  remoteHostName?: string
   setPreferredTarget(target: BrowserPreferredTarget): void
   disarm(): void
 }
@@ -104,6 +113,8 @@ const EMPTY_DATA: CapabilityMenuData = {
 }
 
 const SAFE_SECURITY = new Set(['verified', 'benign'])
+const AGENT_TEAM_SCOPE_HISTORY_LIMIT = 64
+const DEFAULT_AGENT_TEAM_SCOPE_KEY = '__default__'
 
 function isPermanentBrowserUseError(error: unknown): boolean {
   const status =
@@ -150,6 +161,31 @@ export function useCapabilityMenu(options: {
   lean?: boolean
   antigravity?: boolean
   /**
+   * Default Agent Team to armed for fresh new-session drafts (EmptySession or
+   * 0-message ActiveSession) when `agentTeamDefaultEligible && agentTeamsEnabled && !lean`.
+   * Ignored once the user manually toggles or disarms Agent Team within the current scope.
+   */
+  defaultAgentTeamArmed?: boolean
+  /**
+   * Whether the current surface/session is eligible for default auto-arming
+   * (e.g. `true` on EmptySession or 0-message ActiveSession, `false` once messages
+   * exist or before session metadata loads). Kept separate from `defaultAgentTeamArmed`
+   * so async session hydration never resets an explicit prefill override on a blank draft.
+   */
+  agentTeamDefaultEligible?: boolean
+  /**
+   * Identifies which draft/session owns the current Agent Team choice so reused
+   * composers (tab switches in ChatInput, project switches on blank EmptySession)
+   * keep per-scope manual overrides isolated.
+   */
+  agentTeamScopeKey?: string
+  /**
+   * Whether the current composer has no unsent user content. When true, a
+   * global change to `defaultAgentTeamArmed` clears any stale manual override
+   * on the blank draft so the new Settings choice takes effect immediately.
+   */
+  agentTeamDraftEmpty?: boolean
+  /**
    * Shows the Agent mode row. Without `onChange` the row is the read-only
    * record of a session's fixed mode.
    */
@@ -162,18 +198,46 @@ export function useCapabilityMenu(options: {
   onAction: (action: CapabilityAction) => void
   /** Agent Team is armed for the next message. */
   agentTeamArmed: boolean
-  disarmAgentTeam(): void
+  disarmAgentTeam(scopeKey?: string): void
+  /** Explicitly apply a transferred armed/disarmed choice to the current (or specified) scope. */
+  setAgentTeamArmed(armed: boolean, scopeKey?: string): void
+  /** Move any manual Agent Team override when an empty session is replaced by a new ID. */
+  transferAgentTeamScope(fromKey: string, toKey: string): void
   agentTeamsNotice: AgentTeamsNotice
   computerUseConsent: ComputerUseConsent
   browserUseConsent: BrowserUseConsent
   browserUse: BrowserUseComposerState
 } {
-  const { open, cwd, references, handlers, lean = false, antigravity = false, agentProfile } = options
+  const {
+    open,
+    cwd,
+    references,
+    handlers,
+    lean = false,
+    antigravity = false,
+    defaultAgentTeamArmed = false,
+    agentTeamDefaultEligible = true,
+    agentTeamScopeKey = DEFAULT_AGENT_TEAM_SCOPE_KEY,
+    agentTeamDraftEmpty = false,
+    agentProfile,
+  } = options
   const t = useTranslation()
+  const mobileShell = useMobileShellLayout(isDesktopRuntime()) !== 'desktop'
   const [data, setData] = useState<CapabilityMenuData>(EMPTY_DATA)
   const [popularSkills, setPopularSkills] = useState<NormalizedSkill[]>([])
   const [recentSkillIds, setRecentSkillIds] = useState<string[]>([])
-  const [armed, setArmed] = useState(false)
+  const agentTeamsEnabled = useSettingsStore(state => state.agentTeamsEnabled)
+  // Antigravity runs multi-agent swarms natively via `/swarm` without relying
+  // on Claude Code's experimental Agent Teams flag for manual arming.
+  const agentTeamAvailable = antigravity || agentTeamsEnabled
+  // Auto-arming requires `agentTeamsEnabled` as well so runtime behavior stays
+  // strictly aligned with Settings hiding the sub-toggle when Agent Teams is off.
+  const effectiveDefaultArmed = Boolean(defaultAgentTeamArmed) && Boolean(agentTeamDefaultEligible) && agentTeamsEnabled && agentTeamAvailable && !lean
+  const [armed, setArmed] = useState(() => effectiveDefaultArmed)
+  const userOverrodeAgentTeamRef = useRef(false)
+  const scopeStateByKeyRef = useRef(new Map<string, { armed: boolean, overridden: boolean }>())
+  const currentScopeKeyRef = useRef(agentTeamScopeKey)
+  const prevDefaultArmedPropRef = useRef(Boolean(defaultAgentTeamArmed))
   const [browserArmed, setBrowserArmed] = useState(false)
   const [consent, setConsent] = useState<{ open: boolean, loading: boolean }>({ open: false, loading: false })
   const [browserConsent, setBrowserConsent] = useState<{ open: boolean, loading: boolean }>({ open: false, loading: false })
@@ -183,12 +247,76 @@ export function useCapabilityMenu(options: {
   const [agentTeamsNoticeOpen, setAgentTeamsNoticeOpen] = useState(false)
   const browserUseConfig = useBrowserUseStore(state => state.config)
   const browserUseLoaded = useBrowserUseStore(state => state.loaded)
-  const agentTeamsEnabled = useSettingsStore(state => state.agentTeamsEnabled)
+  const activeMode = useServerConnectionStore(state => state.activeMode)
+  const serverCapabilities = useServerConnectionStore(state => state.capabilities)
+  const serverHostInfo = useServerConnectionStore(state => state.hostInfo)
+  const isRemoteMode = activeMode === 'remote'
+  const computerUseBlockedByRemote = isRemoteMode && (!serverCapabilities.computerUse || serverCapabilities.localOpenWith)
+  const remoteHostName = isRemoteMode
+    ? (serverHostInfo?.hostname || t('serverConnection.remoteHostFallback'))
+    : undefined
   const installingSkillIds = useMarketStore(state => state.installingIds)
-  // Antigravity runs multi-agent swarms natively via `/swarm` without relying
-  // on Claude Code's experimental Agent Teams flag in Settings.
-  const agentTeamAvailable = antigravity || agentTeamsEnabled
   const agentTeamArmed = armed && agentTeamAvailable && !lean
+
+  const saveAgentTeamScopeOverride = (key: string, nextArmed: boolean) => {
+    const map = scopeStateByKeyRef.current
+    map.delete(key)
+    map.set(key, { armed: nextArmed, overridden: true })
+    while (map.size > AGENT_TEAM_SCOPE_HISTORY_LIMIT) {
+      const oldest = map.keys().next()
+      if (oldest.done) break
+      map.delete(oldest.value)
+    }
+  }
+
+  const applyManualAgentTeamChoice = (nextArmed: boolean, scopeKey?: string) => {
+    const targetKey = typeof scopeKey === 'string' ? scopeKey : currentScopeKeyRef.current
+    saveAgentTeamScopeOverride(targetKey, nextArmed)
+    if (targetKey === currentScopeKeyRef.current) {
+      userOverrodeAgentTeamRef.current = true
+      setArmed(nextArmed)
+    }
+  }
+
+  const transferAgentTeamScope = (fromKey: string, toKey: string) => {
+    if (!fromKey || !toKey || fromKey === toKey) return
+    const saved = scopeStateByKeyRef.current.get(fromKey)
+    scopeStateByKeyRef.current.delete(fromKey)
+    if (saved?.overridden) {
+      saveAgentTeamScopeOverride(toKey, saved.armed)
+    }
+  }
+
+  useEffect(() => {
+    const scopeChanged = currentScopeKeyRef.current !== agentTeamScopeKey
+    const defaultProp = Boolean(defaultAgentTeamArmed)
+    const defaultPropChanged = prevDefaultArmedPropRef.current !== defaultProp
+    currentScopeKeyRef.current = agentTeamScopeKey
+    prevDefaultArmedPropRef.current = defaultProp
+
+    if (scopeChanged) {
+      const saved = scopeStateByKeyRef.current.get(agentTeamScopeKey)
+      if (saved?.overridden) {
+        userOverrodeAgentTeamRef.current = true
+        setArmed(saved.armed)
+      } else {
+        userOverrodeAgentTeamRef.current = false
+        setArmed(effectiveDefaultArmed)
+      }
+      return
+    }
+
+    if (defaultPropChanged && agentTeamDraftEmpty && agentTeamDefaultEligible) {
+      userOverrodeAgentTeamRef.current = false
+      scopeStateByKeyRef.current.delete(agentTeamScopeKey)
+      setArmed(effectiveDefaultArmed)
+      return
+    }
+
+    if (!userOverrodeAgentTeamRef.current) {
+      setArmed(effectiveDefaultArmed)
+    }
+  }, [agentTeamScopeKey, defaultAgentTeamArmed, agentTeamDefaultEligible, effectiveDefaultArmed, agentTeamDraftEmpty])
   const browserUseAvailable = !browserUseUnavailable && Boolean(browserUseConfig?.enabled) && !lean
   const browserUseArmed = browserArmed && browserUseAvailable
   const profileValue = agentProfile?.value
@@ -250,25 +378,29 @@ export function useCapabilityMenu(options: {
         browserUseFetchInFlightRef.current = false
       })
     }
-    void (async () => {
-      try {
-        const status = await computerUseApi.getStatus()
-        const config = await computerUseApi.getAuthorizedApps()
-        if (active) {
-          setData(previous => ({
-            ...previous,
-            computerUse: { supported: status.supported, enabled: config.enabled, status },
-          }))
+    if (computerUseBlockedByRemote) {
+      setData(previous => ({ ...previous, computerUse: { supported: false, enabled: false, status: null } }))
+    } else {
+      void (async () => {
+        try {
+          const status = await computerUseApi.getStatus()
+          const config = await computerUseApi.getAuthorizedApps()
+          if (active) {
+            setData(previous => ({
+              ...previous,
+              computerUse: { supported: status.supported, enabled: config.enabled, status },
+            }))
+          }
+        } catch {
+          if (active) {
+            setData(previous => ({ ...previous, computerUse: { supported: false, enabled: false, status: null } }))
+          }
         }
-      } catch {
-        if (active) {
-          setData(previous => ({ ...previous, computerUse: { supported: false, enabled: false, status: null } }))
-        }
-      }
-    })()
+      })()
+    }
 
     return () => { active = false }
-  }, [open, cwd, lean, antigravity])
+  }, [open, cwd, lean, antigravity, computerUseBlockedByRemote])
 
   const sections = useMemo(() => buildCapabilitySections({
     antigravity,
@@ -344,6 +476,14 @@ export function useCapabilityMenu(options: {
         handlers.onClose()
         return
       case 'market':
+        if (isTouchH5Document() || mobileShell) {
+          handlers.onClose()
+          useUIStore.getState().addToast({
+            type: 'info',
+            message: t('chat.capabilities.marketDesktopOnly'),
+          })
+          return
+        }
         useUIStore.getState().setPendingMarketTarget({ section: action.section, connectorId: action.connectorId })
         useTabStore.getState().openTab(MARKET_TAB_ID, t('sidebar.extensions'), 'market')
         handlers.onClose()
@@ -361,14 +501,14 @@ export function useCapabilityMenu(options: {
           handlers.onClose()
           return
         }
-        setArmed(previous => !previous)
+        applyManualAgentTeamChoice(!armed)
         return
       case 'setAgentProfile':
         if (!agentProfile?.onChange || action.profile === agentProfile.value) return
         // Lean has no Agent Teams: the draft drops the arming now, so
         // switching back to Standard does not bring it back unannounced.
-        if (action.profile === 'lean' && armed) {
-          setArmed(false)
+        if (action.profile === 'lean' && agentTeamArmed) {
+          applyManualAgentTeamChoice(false)
           useUIStore.getState().addToast({ type: 'info', message: t('agentProfile.teamReset') })
         }
         if (action.profile === 'lean' && browserArmed) {
@@ -426,14 +566,20 @@ export function useCapabilityMenu(options: {
     onConfirm: ({ dontRemind }) => {
       if (dontRemind) dismissAgentTeamsNotice()
       setAgentTeamsNoticeOpen(false)
-      setArmed(true)
+      applyManualAgentTeamChoice(true)
     },
   }
 
   const computerUseConsent: ComputerUseConsent = {
     open: consent.open,
     loading: consent.loading,
-    platform: data.computerUse?.status?.platform === 'win32' ? 'win32' : 'darwin',
+    platform:
+      data.computerUse?.status?.platform === 'win32'
+        ? 'win32'
+        : data.computerUse?.status?.platform === 'linux'
+          ? 'linux'
+          : 'darwin',
+    remoteHostName,
     onClose: () => setConsent({ open: false, loading: false }),
     onConfirm: async () => {
       setConsent({ open: true, loading: true })
@@ -446,7 +592,7 @@ export function useCapabilityMenu(options: {
       }
       setComputerUseEnabled(true)
       setConsent({ open: false, loading: false })
-      if (needsComputerUsePermissionCard(data.computerUse?.status)) {
+      if (!isRemoteMode && needsComputerUsePermissionCard(data.computerUse?.status)) {
         try {
           const result = await computerUseApi.openPermissionCard()
           if (!result.ok) throw new Error(result.reason ?? 'permission card failed')
@@ -477,11 +623,19 @@ export function useCapabilityMenu(options: {
     },
   }
 
+  const browserUseRemoteOnly = isRemoteMode && !serverCapabilities.workspaceBrowserBridge
+  const effectiveBrowserPreferredTarget: BrowserPreferredTarget = browserUseRemoteOnly
+    ? 'chrome'
+    : (browserUseConfig?.preferredTarget ?? 'auto')
+
   const browserUse: BrowserUseComposerState = {
     enabled: browserUseAvailable,
     armed: browserUseArmed,
-    preferredTarget: browserUseConfig?.preferredTarget ?? 'auto',
+    preferredTarget: effectiveBrowserPreferredTarget,
+    remoteOnly: browserUseRemoteOnly,
+    remoteHostName,
     setPreferredTarget: (target) => {
+      if (browserUseRemoteOnly) return
       void useBrowserUseStore.getState().updateConfig({ preferredTarget: target }).then(saved => {
         if (!saved) {
           useUIStore.getState().addToast({ type: 'error', message: t('settings.browserUse.configSaveFailed') })
@@ -499,7 +653,10 @@ export function useCapabilityMenu(options: {
     })).filter(section => section.items.length > 0) : sections,
     onAction,
     agentTeamArmed,
-    disarmAgentTeam: () => setArmed(false),
+    disarmAgentTeam: (scopeKey?: string) => applyManualAgentTeamChoice(false, typeof scopeKey === 'string' ? scopeKey : undefined),
+    setAgentTeamArmed: (nextArmed: boolean, scopeKey?: string) =>
+      applyManualAgentTeamChoice(nextArmed, typeof scopeKey === 'string' ? scopeKey : undefined),
+    transferAgentTeamScope,
     agentTeamsNotice,
     computerUseConsent,
     browserUseConsent,

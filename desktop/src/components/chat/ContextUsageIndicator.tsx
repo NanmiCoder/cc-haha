@@ -10,7 +10,7 @@ import type { ChatState } from '../../types/chat'
 import { useMobileViewport } from '../../hooks/useMobileViewport'
 import { useDismissable } from '../../hooks/useDismissable'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
-import { deriveSessionUsageMetrics } from '../../lib/sessionUsageMetrics'
+import { deriveSessionUsageMetrics, formatTtftMs } from '../../lib/sessionUsageMetrics'
 import { useContextUsageStore, type ContextUsageRevision } from '@/stores/contextUsageStore'
 import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
 import {
@@ -72,9 +72,16 @@ type PopoverPosition = {
   maxHeight: number
 }
 
-function formatPercent(value: number | undefined) {
-  const percent = Math.max(0, Math.min(100, value ?? 0))
-  return `${percent.toFixed(percent >= 10 || Number.isInteger(percent) ? 0 : 1)}%`
+function formatPercentPair(value: number | undefined): { used: string; remaining: string } {
+  const raw = Number.isFinite(value) ? (value as number) : 0
+  const clamped = Math.max(0, Math.min(100, raw))
+  const decimals = clamped >= 10 || Number.isInteger(clamped) ? 0 : 1
+  const used = Number(clamped.toFixed(decimals)) || 0
+  const remaining = Number((100 - used).toFixed(decimals)) || 0
+  return {
+    used: `${used}%`,
+    remaining: `${remaining}%`,
+  }
 }
 
 function formatUpdatedAt(timestamp: number | null, t: ReturnType<typeof useTranslation>) {
@@ -365,9 +372,10 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
     draft || (!loading && messageCount === 0 && (!error || isCliNotRunningError(error)))
   )
   const isPendingContext = hasPlaceholderContext && !displayContext
-  const percentage = displayContext ? Math.max(0, Math.min(100, displayContext.percentage)) : 0
   const usedTokens = displayContext?.totalTokens ?? 0
   const maxTokens = displayContext?.rawMaxTokens ?? 0
+  const hasKnownWindow = Boolean(displayContext) && maxTokens > 0
+  const percentage = hasKnownWindow && displayContext ? Math.max(0, Math.min(100, displayContext.percentage)) : 0
   // Neutral ink until the window is genuinely tight; only then does the ring
   // borrow a status color (warning near the limit, error at it).
   const strokeColor = percentage >= 90
@@ -375,16 +383,23 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
     : percentage >= 75
       ? 'var(--color-warning)'
       : 'var(--color-text-tertiary)'
-  const displayPercent = displayContext ? formatPercent(percentage) : '--'
+  const percentPair = hasKnownWindow ? formatPercentPair(percentage) : null
+  const displayPercent = percentPair ? percentPair.used : '--'
+  const remainingPercent = percentPair ? percentPair.remaining : '--'
   const displayModel = firstNonEmpty(displayContext?.model, inspectionModel, fallbackModelLabel)
   const modelLabel = displayModel ?? t('contextIndicator.modelUnknown')
-  const ariaLabel = displayContext
-    ? t('contextIndicator.ariaLabel', { percent: formatPercent(percentage) })
+  const ariaLabel = hasKnownWindow
+    ? t('contextIndicator.ariaLabel', { percent: displayPercent })
+    : displayContext
+      ? t('contextIndicator.title')
     : isPendingContext
       ? t('contextIndicator.pendingAria')
     : loading
       ? t('contextIndicator.loadingAria')
       : t('contextIndicator.unavailableAria')
+  const triggerTitle = hasKnownWindow
+    ? t('contextIndicator.tooltip', { used: displayPercent, remaining: remainingPercent })
+    : ariaLabel
 
   const detailsStatus: ContextUsageDetailsStatus = displayContext
     ? 'ready'
@@ -406,6 +421,7 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
     breakdown: t('contextIndicator.breakdown'),
     sessionCacheHit: t('contextIndicator.sessionCacheHit'),
     sessionSpeed: t('contextIndicator.sessionSpeed'),
+    sessionTtft: t('contextIndicator.sessionTtft'),
     sessionCost: t('contextIndicator.sessionCost'),
     sessionSpeedUnit: t('contextIndicator.sessionSpeedUnit'),
   }), [t])
@@ -418,19 +434,40 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
     const metrics = deriveSessionUsageMetrics(displayUsage)
     // A session with nothing produced yet has no honest answer for any of these rows; showing an
     // empty block (or a 0 tok/s) would read as a measurement rather than an absence.
-    if (metrics.totalTokens === 0) return null
+    if (metrics.totalTokens === 0 && metrics.avgTtftMs === null) return null
+    let ttftTooltip: string | undefined
+    if (metrics.avgTtftMs !== null) {
+      const avg = formatTtftMs(metrics.avgTtftMs)
+      if (metrics.ttftCount > 1 && metrics.lastTtftMs !== null) {
+        ttftTooltip = t('contextIndicator.sessionTtftTooltipMulti', {
+          avg,
+          latest: formatTtftMs(metrics.lastTtftMs),
+          count: metrics.ttftCount,
+        })
+      } else if (metrics.ttftCount > 1) {
+        ttftTooltip = t('contextIndicator.sessionTtftTooltipAvg', {
+          avg,
+          count: metrics.ttftCount,
+        })
+      } else {
+        ttftTooltip = t('contextIndicator.sessionTtftTooltipSingle', { avg })
+      }
+    }
     return {
       cacheHitRate: metrics.cacheHitRate,
       tokensPerSecond: metrics.tokensPerSecond,
+      avgTtftMs: metrics.avgTtftMs,
+      ttftTooltip,
       costDisplay: displayUsage.costDisplay,
     }
-  }, [displayUsage])
+  }, [displayUsage, t])
 
   const detailsBody = (
     <ContextUsageDetails
       variant={preferSheet ? 'sheet' : 'popover'}
       modelLabel={modelLabel}
-      remainingLabel={displayContext ? formatPercent(100 - percentage) : '--'}
+      remainingLabel={remainingPercent}
+      usedPercentLabel={percentPair?.used}
       usedTokens={usedTokens}
       maxTokens={maxTokens}
       categories={details}
@@ -534,7 +571,7 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
         aria-expanded={detailsOpen}
         aria-haspopup="dialog"
         onClick={handleTriggerClick}
-        title={t('contextIndicator.title')}
+        title={triggerTitle}
         data-testid="context-usage-indicator"
         // Desktop: a 28px toolbar control showing the ring and the percentage
         // side by side. The phone shell keeps a 44px square touch target and
@@ -547,7 +584,7 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
         <ContextRing
           size={isMobileBrowser ? 18 : 16}
           loading={loading && !displayContext}
-          percentage={displayContext ? percentage : null}
+          percentage={hasKnownWindow ? percentage : null}
           color={strokeColor}
         />
         <span

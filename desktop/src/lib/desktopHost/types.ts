@@ -504,8 +504,11 @@ export type DesktopPublicAccessConfiguration = {
 export type DesktopPublicAccessStatus = Omit<DesktopPublicAccessConfiguration, 'tunnelToken'> & {
   state: 'unconfigured' | 'disabled' | 'connecting' | 'online' | 'reconnecting' | 'failed'
   publicUrl: string | null
-  /** `token`: Cloudflare refused the saved credential. `route`: while waiting, the tunnel's pushed routes send no hostname to the local gateway. */
-  error: 'network' | 'configuration' | 'stop' | 'runtime' | 'proxy' | 'token' | 'route' | null
+  /**
+   * `token`: Cloudflare refused the saved credential. `route`: while waiting, the tunnel's pushed routes send no hostname to the local gateway.
+   * `proxy_tls`: CONNECT succeeded but the edge TLS handshake failed, which a proxy's TLS sniffing / domain rewrite causes.
+   */
+  error: 'network' | 'configuration' | 'stop' | 'runtime' | 'proxy' | 'proxy_tls' | 'token' | 'route' | null
   tokenSet: boolean
   /** The tunnel UUID inside the saved token, which is also visible in the Cloudflare dashboard. */
   tunnelId: string | null
@@ -530,7 +533,264 @@ export type DesktopPublicAccessStatus = Omit<DesktopPublicAccessConfiguration, '
   p2pState?: 'off' | 'starting' | 'ready' | 'failed'
 }
 
+export type ServerProfileMode = 'local' | 'remote'
+
+export type ServerProfileSummary = {
+  id: string
+  name: string
+  mode: ServerProfileMode
+  baseUrl: string
+  defaultWorkDir: string | null
+  tokenSet: boolean
+  tokenPreview: string | null
+  lastConnectedAt: string | null
+  lastKnownHost: string | null
+  lastKnownOs: string | null
+  lastKnownVersion: string | null
+}
+
+export type ServerProfileSaveInput = {
+  id?: string
+  name: string
+  baseUrl: string
+  /** Write-only: empty or omitted when editing retains the saved token. */
+  token?: string
+  defaultWorkDir?: string | null
+}
+
+export type ServerConnectionTestInput = {
+  profileId?: string
+  baseUrl: string
+  token?: string
+}
+
+export type ServerConnectionTestResult = {
+  ok: boolean
+  latencyMs: number
+  serverUrl: string
+  serverVersion?: string
+  protocolVersion?: number
+  protocolCompatible?: boolean
+  serverMode?: 'local' | 'remote'
+  authKind?: string
+  hostInfo?: {
+    hostname: string
+    platform: string
+    arch: string
+    osRelease?: string
+  }
+  capabilities?: Record<string, boolean>
+  workspaceRoots?: string[]
+  insecurePublicHttp?: boolean
+  error?: string
+}
+
+export type ServerPairingClaimInput = {
+  baseUrl: string
+  code: string
+  deviceName?: string
+}
+
+export type ServerPairingClaimResult = {
+  ok: boolean
+  latencyMs: number
+  serverUrl: string
+  token?: string
+  tokenId?: string
+  tokenName?: string
+  serverVersion?: string
+  protocolVersion?: number
+  protocolCompatible?: boolean
+  serverMode?: ServerProfileMode
+  hostInfo?: {
+    hostname: string
+    platform: string
+    arch: string
+    osRelease?: string
+  }
+  capabilities?: Record<string, boolean>
+  workspaceRoots?: string[]
+  insecurePublicHttp?: boolean
+  code?: string
+  error?: string
+}
+
+export type ParsedServerConnectInput = {
+  baseUrl: string
+  name?: string
+  defaultWorkDir?: string
+  token?: string
+  pairCode?: string
+}
+
+export type LocalProviderSyncCandidate = {
+  id: string
+  name: string
+  presetId: string
+  baseUrl: string
+  apiFormat: string
+  hasLocalProxy: boolean
+  hasPrivateLanBaseUrl?: boolean
+  portability: 'ready' | 'local-only'
+  reason?: string
+}
+
+export type LocalSkillSyncCandidate = {
+  name: string
+  description: string
+  rootFlavor: 'claude' | 'agents'
+  lane: 'market' | 'pure-markdown' | 'script-review'
+  marketId?: string
+  marketSource?: string
+  marketOwner?: string
+  incompatibleReason?: string
+  fileCount: number
+  warnings: string[]
+}
+
+export type LocalMcpSyncCandidate = {
+  name: string
+  transport: 'http' | 'sse' | 'stdio'
+  command?: string
+  portability: 'ready' | 'needs-preflight' | 'script-review' | 'local-only'
+  reason?: string
+  config: Record<string, unknown>
+}
+
+export type LocalConfigSyncInventory = {
+  providers: LocalProviderSyncCandidate[]
+  localOAuth: {
+    claude: boolean
+    openai: boolean
+    grok: boolean
+    deepseek: boolean
+  }
+  skills: LocalSkillSyncCandidate[]
+  mcpServers: LocalMcpSyncCandidate[]
+  portableSettings: Record<string, unknown>
+}
+
+export type LocalSkillUploadBundle = {
+  name: string
+  files: Array<{
+    path: string
+    contentBase64: string
+    executable?: boolean
+  }>
+  totalBytes: number
+}
+
+export type OAuthLoopbackStartInput = {
+  callbackPath: string
+  preferredPort?: number
+}
+
+export type OAuthLoopbackStartResult = {
+  relayId: string
+  port: number
+  redirectUri: string
+}
+
+export type OAuthLoopbackWaitResult =
+  | { ok: true; code: string; state: string; rawUrl: string }
+  | { ok: false; error: string }
+
+export type LocalRuntimeBusyState = {
+  localRunning: boolean
+  /** null means the task inventory could not be verified. */
+  activeTasks: number | null
+  publicAccessActive: boolean
+}
+
+export type ServerSwitchOptions = {
+  profileId: string
+  localSidecarPolicy?: 'auto' | 'stop' | 'keep'
+}
+
+export type ServerProfilesState = {
+  activeProfileId: string
+  activeMode: ServerProfileMode
+  localSidecarRunning: boolean
+  profiles: ServerProfileSummary[]
+}
+
+export type ServerSwitchResult =
+  | {
+      status: 'switched'
+      state: ServerProfilesState
+      serverUrl: string
+      authToken: string | null
+    }
+  | {
+      status: 'confirm_local_busy'
+      busy: LocalRuntimeBusyState
+    }
+
+export type DesktopLaunchAtLoginStatus = {
+  /** Whether the current OS and build can manage login items. */
+  supported: boolean
+  /** Whether the app is registered to open automatically at OS login. */
+  openAtLogin: boolean
+  /** Whether the app is configured to stay hidden when launched at OS login. */
+  openAsHidden: boolean
+  /** Whether starting hidden at login is reliably supported on this OS version. */
+  openAsHiddenSupported: boolean
+  /** macOS 13+ requires approval in System Settings -> General -> Login Items. */
+  requiresApproval: boolean
+  /** Explains why `supported` is false on this runtime. */
+  reason?: 'unsupported-platform' | 'unpackaged'
+}
+
+export type DesktopLaunchAtLoginOptions = {
+  openAtLogin: boolean
+  openAsHidden?: boolean
+}
+export type DesktopHostTunnelMode = 'quick' | 'named'
+
+export type DesktopHostTunnelStartInput = {
+  mode: DesktopHostTunnelMode
+  tunnelToken?: string
+  customUrl?: string
+  keepAwake?: boolean
+}
+
+export type DesktopHostTunnelStatus = {
+  running: boolean
+  starting: boolean
+  mode: DesktopHostTunnelMode
+  publicUrl: string | null
+  targetPort: number | null
+  keepAwake: boolean
+  error: string | null
+  errorCode: 'runtime' | 'network' | 'configuration' | 'proxy' | 'proxy_tls' | 'token' | 'route' | null
+}
+
 export type DesktopHost = {
+  serverProfiles: {
+    getState(): Promise<ServerProfilesState>
+    save(input: ServerProfileSaveInput): Promise<{ profile: ServerProfileSummary; state: ServerProfilesState }>
+    delete(id: string): Promise<{ state: ServerProfilesState; switchedToLocal: boolean; serverUrl?: string; authToken?: string | null }>
+    testConnection(input: ServerConnectionTestInput): Promise<ServerConnectionTestResult>
+    claimPairing(input: ServerPairingClaimInput): Promise<ServerPairingClaimResult>
+    switchProfile(options: ServerSwitchOptions): Promise<ServerSwitchResult>
+    stopLocalSidecar(): Promise<ServerProfilesState>
+    onProfileChanged(handler: (state: ServerProfilesState) => void): Promise<DesktopHostUnlisten>
+  }
+  hostTunnel?: {
+    getStatus(): Promise<DesktopHostTunnelStatus>
+    start(input: DesktopHostTunnelStartInput): Promise<DesktopHostTunnelStatus>
+    stop(): Promise<DesktopHostTunnelStatus>
+    setKeepAwake(enabled: boolean): Promise<DesktopHostTunnelStatus>
+    onStatusChanged?(handler: (status: DesktopHostTunnelStatus) => void): Promise<DesktopHostUnlisten>
+  }
+  localSync?: {
+    scan(): Promise<LocalConfigSyncInventory>
+    readProviders(ids: string[]): Promise<Array<Record<string, unknown>>>
+    readSkillBundle(input: { name: string; rootFlavor: 'claude' | 'agents' }): Promise<LocalSkillUploadBundle>
+    startOAuthRelay(input: OAuthLoopbackStartInput): Promise<OAuthLoopbackStartResult>
+    waitOAuthRelay(input: { relayId: string; timeoutMs?: number }): Promise<OAuthLoopbackWaitResult>
+    cancelOAuthRelay(relayId: string): Promise<void>
+  }
   publicAccess: {
     getStatus(): Promise<DesktopPublicAccessStatus>
     configure(configuration: DesktopPublicAccessConfiguration): Promise<DesktopPublicAccessStatus>
@@ -553,6 +813,8 @@ export type DesktopHost = {
     setLocalePreference(locale: Locale): Promise<void>
     getPreferredSystemLanguages(): Promise<string[]>
     onLocaleChanged(handler: (locale: Locale) => void): Promise<DesktopHostUnlisten>
+    getLaunchAtLoginStatus(): Promise<DesktopLaunchAtLoginStatus>
+    setLaunchAtLogin(options: DesktopLaunchAtLoginOptions): Promise<DesktopLaunchAtLoginStatus>
   }
   commands: {
     invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>
@@ -570,6 +832,8 @@ export type DesktopHost = {
   }
   files: {
     getPathForFile(file: File): string
+    /** Reads a local image and returns a small data-URL thumbnail, or null. */
+    readImagePreview(filePath: string): Promise<string | null>
   }
   events: {
     listen<T>(eventName: string, handler: (payload: T) => void): Promise<DesktopHostUnlisten>
@@ -580,6 +844,7 @@ export type DesktopHost = {
   shell: {
     open(target: string): Promise<void>
     openPath(path: string): Promise<void>
+    showItemInFolder(path: string): Promise<void>
   }
   pets: {
     list(): Promise<DesktopPetListResult>
@@ -648,6 +913,7 @@ export type DesktopHost = {
     requestAttention(): Promise<void>
     focus(): Promise<void>
     isMaximized(): Promise<boolean>
+    openThemeDiyWindow(): Promise<void>
     onResized(handler: () => void): Promise<DesktopHostUnlisten>
     onNativeMenuNavigate(handler: (destination: string) => void): Promise<DesktopHostUnlisten>
   }

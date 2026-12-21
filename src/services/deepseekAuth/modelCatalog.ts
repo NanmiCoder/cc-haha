@@ -9,7 +9,7 @@
  */
 import { createHash } from 'node:crypto'
 import semver from 'semver'
-import { createModelCatalogCache } from '../modelCatalogCache.js'
+import { createModelCatalogCache, type CatalogResolution } from '../modelCatalogCache.js'
 import {
   DEEPSEEK_AUTH_HEADER,
   DEEPSEEK_CLIENT_VERSION,
@@ -148,20 +148,21 @@ export async function fetchDeepSeekAccountModelCatalog(
  * bundled catalog while signed out or before a listing succeeds. Answers
  * without waiting for the network unless `forceRefresh` is set.
  */
-export function getDeepSeekAccountModelCatalog(options: {
+export function resolveDeepSeekAccountModelCatalog(options: {
   token: string | null
   fetchOverride?: typeof fetch
   forceRefresh?: boolean
+  waitForInitial?: boolean
   throwOnError?: boolean
   /** Resolved per listing request, so a proxy failure only fails that request. */
   resolveProxyUrl?: () => Promise<string | null | undefined>
-}): Promise<readonly DeepSeekAccountModel[]> {
+}): Promise<CatalogResolution<readonly DeepSeekAccountModel[]>> {
   const { token } = options
   if (!token) {
     if (options.forceRefresh && options.throwOnError) return Promise.reject(new Error('DeepSeek account token is unavailable'))
-    return Promise.resolve(DEEPSEEK_ACCOUNT_MODEL_CATALOG)
+    return Promise.resolve({ models: DEEPSEEK_ACCOUNT_MODEL_CATALOG, isFallback: true })
   }
-  return catalogCache.resolve({
+  return catalogCache.resolveDetailed({
     // Keyed by a digest so a different account never reuses the listing.
     accountKey: createHash('sha256').update(token).digest('hex'),
     fetchCatalog: async () => fetchDeepSeekAccountModelCatalog(
@@ -171,8 +172,15 @@ export function getDeepSeekAccountModelCatalog(options: {
     ),
     fallback: DEEPSEEK_ACCOUNT_MODEL_CATALOG,
     ...(options.forceRefresh && { forceRefresh: true }),
+    ...(options.waitForInitial && { waitForInitial: true }),
     ...(options.throwOnError && { throwOnError: true }),
   })
+}
+
+export async function getDeepSeekAccountModelCatalog(
+  options: Parameters<typeof resolveDeepSeekAccountModelCatalog>[0],
+): Promise<readonly DeepSeekAccountModel[]> {
+  return (await resolveDeepSeekAccountModelCatalog(options)).models
 }
 
 export function clearDeepSeekAccountModelCatalogCache(): void {

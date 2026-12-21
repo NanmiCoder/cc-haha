@@ -37,6 +37,7 @@ import { getOauthProfileFromOauthToken } from '../../services/oauth/getOauthProf
 import type { Utilization } from '../../services/api/usage.js'
 import { getAxiosProxyOptions } from '../../utils/proxy.js'
 import { getClaudeCodeUserAgent } from '../../utils/userAgent.js'
+import { ApiError } from '../middleware/errorHandler.js'
 import { getNetworkProxyUrl, loadNetworkSettings } from './networkSettings.js'
 
 export type StoredOAuthTokens = {
@@ -52,6 +53,7 @@ export type OAuthSession = {
   codeVerifier: string
   authorizeUrl: string
   serverPort: number
+  isManual: boolean
   createdAt: number
 }
 
@@ -135,8 +137,27 @@ async function fetchAccountUuid(
   return profile?.account?.uuid ?? null
 }
 
+function isOAuthUpstreamNetworkError(err: unknown): boolean {
+  if (axios.isAxiosError(err)) {
+    return !err.response
+  }
+  if (!err || typeof err !== 'object') return false
+  const rec = err as { name?: unknown; code?: unknown; message?: unknown; status?: unknown; cause?: unknown }
+  if (typeof rec.status === 'number') return false
+  const causeCode = rec.cause && typeof rec.cause === 'object' ? String((rec.cause as { code?: unknown }).code ?? '') : ''
+  const code = String(rec.code ?? '') || causeCode
+  if (/^(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|EPIPE|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|ERR_NETWORK)$/i.test(code)) {
+    return true
+  }
+  const name = String(rec.name ?? '')
+  const message = String(rec.message ?? '')
+  if (name === 'TimeoutError' || name === 'AbortError') return true
+  return /fetch failed|network|socket hang up|timed out|timeout|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|TLS|certificate/i.test(message)
+}
+
 export class HahaOAuthService {
   private sessions = new Map<string, OAuthSession>()
+  private inFlightStates = new Set<string>()
   private tokenRefreshes = new Map<string, Promise<StoredOAuthTokens | null>>()
   private accountUuid: string | null = null
   private accountUuidRetryAt = 0
@@ -241,18 +262,19 @@ export class HahaOAuthService {
     }
   }
 
-  startSession({ serverPort }: { serverPort: number }): OAuthSession {
+  startSession({ serverPort, manual = false }: { serverPort?: number; manual?: boolean }): OAuthSession {
     this.pruneExpiredSessions()
 
     const codeVerifier = generateCodeVerifier()
     const codeChallenge = generateCodeChallenge(codeVerifier)
     const state = generateState()
+    const effectivePort = serverPort ?? 0
 
     const authorizeUrl = buildAuthUrl({
       codeChallenge,
       state,
-      port: serverPort,
-      isManual: false,
+      port: effectivePort,
+      isManual: manual,
       loginWithClaudeAi: true,
     })
 
@@ -260,7 +282,8 @@ export class HahaOAuthService {
       state,
       codeVerifier,
       authorizeUrl,
-      serverPort,
+      serverPort: effectivePort,
+      isManual: manual,
       createdAt: Date.now(),
     }
     this.sessions.set(state, session)
@@ -294,33 +317,58 @@ export class HahaOAuthService {
     authorizationCode: string,
     state: string,
   ): Promise<StoredOAuthTokens> {
-    const session = this.consumeSession(state)
+    const session = this.getSession(state)
     if (!session) {
       throw new Error('OAuth session not found or expired')
     }
-
-    const response = await this.exchangeWithCustomCallback(
-      authorizationCode,
-      state,
-      session.codeVerifier,
-      session.serverPort,
-    )
-    const networkSettings = await loadNetworkSettings()
-    const profile = await this.fetchProfileFn(response.access_token, {
-      proxyUrl: getNetworkProxyUrl(networkSettings),
-    })
-
-    const tokens: StoredOAuthTokens = {
-      accessToken: response.access_token,
-      refreshToken: response.refresh_token ?? null,
-      expiresAt: Date.now() + response.expires_in * 1000,
-      scopes: parseScopes(response.scope),
-      subscriptionType: profile.subscriptionType,
+    if (this.inFlightStates.has(state)) {
+      throw new Error('OAuth session completion is already in progress')
     }
-    // A new login may be a different account.
-    this.forgetAccountUuid()
-    await this.saveTokens(tokens)
-    return tokens
+    this.inFlightStates.add(state)
+
+    try {
+      let response: OAuthTokenExchangeResponse
+      try {
+        response = await this.exchangeWithCustomCallback(
+          authorizationCode,
+          state,
+          session.codeVerifier,
+          session.serverPort,
+          session.isManual,
+        )
+      } catch (err) {
+        if (isOAuthUpstreamNetworkError(err)) {
+          const detail = err instanceof Error ? err.message : String(err)
+          throw new ApiError(
+            502,
+            `Unable to reach Anthropic authentication server from this host (${detail}). Check outbound network access or configure a server proxy in Settings -> Network, then retry.`,
+            'OAUTH_UPSTREAM_NETWORK_ERROR',
+          )
+        }
+        this.sessions.delete(state)
+        throw err
+      }
+
+      this.sessions.delete(state)
+      const networkSettings = await loadNetworkSettings()
+      const profile = await this.fetchProfileFn(response.access_token, {
+        proxyUrl: getNetworkProxyUrl(networkSettings),
+      })
+
+      const tokens: StoredOAuthTokens = {
+        accessToken: response.access_token,
+        refreshToken: response.refresh_token ?? null,
+        expiresAt: Date.now() + response.expires_in * 1000,
+        scopes: parseScopes(response.scope),
+        subscriptionType: profile.subscriptionType,
+      }
+      // A new login may be a different account.
+      this.forgetAccountUuid()
+      await this.saveTokens(tokens)
+      return tokens
+    } finally {
+      this.inFlightStates.delete(state)
+    }
   }
 
   /**
@@ -333,10 +381,11 @@ export class HahaOAuthService {
     state: string,
     verifier: string,
     port: number,
+    isManual: boolean,
   ): Promise<OAuthTokenExchangeResponse> {
     const networkSettings = await loadNetworkSettings()
     try {
-      return await this.exchangeFn(code, state, verifier, port, false, undefined, {
+      return await this.exchangeFn(code, state, verifier, port, isManual, undefined, {
         proxyUrl: getNetworkProxyUrl(networkSettings),
       })
     } catch (err) {

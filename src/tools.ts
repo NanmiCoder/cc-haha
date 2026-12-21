@@ -1,9 +1,11 @@
 import { filterAgentProfileTools, getAgentProfile } from './utils/agentProfile.js'
+import { filterMcpToolsByDisabledConnectors } from './services/mcp/config.js'
 // biome-ignore-all assist/source/organizeImports: ANT-ONLY import markers must not be reordered
 import { toolMatchesName, type Tool, type Tools } from './Tool.js'
 import { sessionCollaborationTools } from './tools/SessionCollaborationTool/SessionCollaborationTool.js'
 import { browserUseTools } from './tools/BrowserUseTool/index.js'
 import { ScheduledTaskTool } from './tools/ScheduledTaskTool/ScheduledTaskTool.js'
+import { ThemeDiyTool } from './tools/ThemeDiyTool/ThemeDiyTool.js'
 import { isDesktopScheduleAvailable } from './tools/ScheduledTaskTool/gate.js'
 import { AgentTool } from './tools/AgentTool/AgentTool.js'
 import { SkillTool } from './tools/SkillTool/SkillTool.js'
@@ -242,6 +244,7 @@ export function getAllBaseTools(): Tools {
     ...sessionCollaborationTools,
     ...browserUseTools,
     ScheduledTaskTool,
+    ThemeDiyTool,
     ...(ListPeersTool ? [ListPeersTool] : []),
     ...(isAgentSwarmsEnabled()
       ? [getTeamCreateTool(), getTeamPlanTool(), getTeamDeleteTool()]
@@ -373,8 +376,10 @@ export function assembleToolPool(
 ): Tools {
   const builtInTools = getTools(permissionContext)
 
-  // Filter out MCP tools that are in the deny list
-  const allowedMcpTools = filterToolsByDenyRules(mcpTools, permissionContext)
+  // Filter out MCP tools that are in the deny list or disabled per-tool in connector settings
+  const allowedMcpTools = filterMcpToolsByDisabledConnectors(
+    filterToolsByDenyRules(mcpTools, permissionContext),
+  )
 
   // Sort each partition for prompt-cache stability, keeping built-ins as a
   // contiguous prefix. The server's claude_code_system_cache_policy places a

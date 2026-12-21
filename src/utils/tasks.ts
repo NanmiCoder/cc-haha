@@ -1,6 +1,7 @@
 import { mkdir, readdir, readFile, rename, unlink, writeFile } from 'fs/promises'
 import { dirname, join } from 'path'
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { randomUUID } from 'node:crypto'
 import { z } from 'zod/v4'
 import { getIsNonInteractiveSession, getSessionId } from '../bootstrap/state.js'
 import { uniq } from './array.js'
@@ -18,7 +19,7 @@ import { getTeammateContext } from './teammateContext.js'
 // Listeners for task list updates (used for immediate UI refresh in same process)
 const tasksUpdated = createSignal()
 type TaskListLifecycleContext = {
-  held: ReadonlySet<string>
+  held: ReadonlyMap<string, lockfile.GuardedLock>
   lease: { active: boolean }
 }
 const taskListLifecycleContext = new AsyncLocalStorage<TaskListLifecycleContext>()
@@ -170,12 +171,28 @@ async function readTaskListRevisionLocked(taskListId: string): Promise<number> {
   }
 }
 
-async function bumpTaskListRevisionLocked(taskListId: string): Promise<number> {
+function assertTaskWrite(taskListId: string, ...locks: lockfile.GuardedLock[]): void {
+  const context = taskListLifecycleContext.getStore()
+  if (context?.lease.active) context.held.get(sanitizePathComponent(taskListId))?.assertHeld()
+  for (const lock of locks) lock.assertHeld()
+}
+
+async function bumpTaskListRevisionLocked(
+  taskListId: string,
+  assertHeld: () => void,
+): Promise<number> {
   const revision = await readTaskListRevisionLocked(taskListId) + 1
   const revisionPath = getTaskListRevisionPath(taskListId)
-  const temporaryPath = `${revisionPath}.${process.pid}.tmp`
+  const temporaryPath = `${revisionPath}.${randomUUID()}.tmp`
+  assertHeld()
   await writeFile(temporaryPath, String(revision))
-  await rename(temporaryPath, revisionPath)
+  try {
+    assertHeld()
+    await rename(temporaryPath, revisionPath)
+  } catch (error) {
+    await unlink(temporaryPath).catch(() => {})
+    throw error
+  }
   return revision
 }
 
@@ -220,16 +237,18 @@ export async function resetTaskList(taskListId: string): Promise<void> {
   const dir = getTasksDir(taskListId)
   const lockPath = await ensureTaskListLockFile(taskListId)
 
-  let release: (() => Promise<void>) | undefined
+  let release: lockfile.GuardedLock | undefined
   try {
     // Acquire exclusive lock on the task list
-    release = await lockfile.lock(lockPath, LOCK_OPTIONS)
+    release = await lockfile.lockGuarded(lockPath, LOCK_OPTIONS)
 
+    const assertHeld = () => assertTaskWrite(taskListId, release!)
     // Find the current highest ID and save it to the high water mark file
     const currentHighest = await findHighestTaskIdFromFiles(taskListId)
     if (currentHighest > 0) {
       const existingMark = await readHighWaterMark(taskListId)
       if (currentHighest > existingMark) {
+        assertHeld()
         await writeHighWaterMark(taskListId, currentHighest)
       }
     }
@@ -244,9 +263,10 @@ export async function resetTaskList(taskListId: string): Promise<void> {
     const taskFiles = files.filter(
       file => file.endsWith('.json') && !file.startsWith('.'),
     )
-    if (taskFiles.length > 0) await bumpTaskListRevisionLocked(taskListId)
+    if (taskFiles.length > 0) await bumpTaskListRevisionLocked(taskListId, assertHeld)
     for (const file of taskFiles) {
       const filePath = join(dir, file)
+      assertHeld()
       try {
         await unlink(filePath)
       } catch {
@@ -408,18 +428,21 @@ export async function createTaskWithCommit(
   await assertTaskListLifecycleActive(taskListId)
   const lockPath = await ensureTaskListLockFile(taskListId)
 
-  let release: (() => Promise<void>) | undefined
+  let release: lockfile.GuardedLock | undefined
   try {
     // Acquire exclusive lock on the task list
-    release = await lockfile.lock(lockPath, LOCK_OPTIONS)
+    release = await lockfile.lockGuarded(lockPath, LOCK_OPTIONS)
 
+    const assertHeld = () => assertTaskWrite(taskListId, release!)
     // Read highest ID from disk while holding the lock
     const highestId = await findHighestTaskId(taskListId)
     const id = String(highestId + 1)
     const task: Task = { id, ...taskData }
     const path = getTaskPath(taskListId, id)
-    const revision = await bumpTaskListRevisionLocked(taskListId)
+    const revision = await bumpTaskListRevisionLocked(taskListId, assertHeld)
+    assertHeld()
     await writeFile(path, jsonStringify(task, null, 2))
+    assertHeld()
     notifyTasksUpdated()
     return { taskId: id, committedAt: new Date().toISOString(), revision }
   } finally {
@@ -439,6 +462,7 @@ export async function createTask(
 export async function getTask(
   taskListId: string,
   taskId: string,
+  { strict = false } = {},
 ): Promise<Task | null> {
   const path = getTaskPath(taskListId, taskId)
   try {
@@ -461,6 +485,7 @@ export async function getTask(
     }
     const parsed = TaskSchema().safeParse(data)
     if (!parsed.success) {
+      if (strict) throw parsed.error
       logForDebugging(
         `[Tasks] Task ${taskId} failed schema validation: ${parsed.error.message}`,
       )
@@ -468,6 +493,7 @@ export async function getTask(
     }
     return parsed.data
   } catch (e) {
+    if (strict) throw e
     const code = getErrnoCode(e)
     if (code === 'ENOENT') {
       return null
@@ -484,6 +510,7 @@ async function updateTaskUnsafe(
   taskListId: string,
   taskId: string,
   updates: Partial<Omit<Task, 'id'>>,
+  assertHeld: () => void,
 ): Promise<Task | null> {
   const existing = await getTask(taskListId, taskId)
   if (!existing) {
@@ -491,7 +518,9 @@ async function updateTaskUnsafe(
   }
   const updated: Task = { ...existing, ...updates, id: taskId }
   const path = getTaskPath(taskListId, taskId)
+  assertHeld()
   await writeFile(path, jsonStringify(updated, null, 2))
+  assertHeld()
   notifyTasksUpdated()
   return updated
 }
@@ -505,14 +534,18 @@ async function updateTaskWhileTaskListLocked(
   taskListId: string,
   taskId: string,
   updates: Partial<Omit<Task, 'id'>>,
+  assertListHeld: () => void,
 ): Promise<Task | null> {
   const taskPath = getTaskPath(taskListId, taskId)
   if (!await getTask(taskListId, taskId)) return null
 
-  let releaseTask: (() => Promise<void>) | undefined
+  let releaseTask: lockfile.GuardedLock | undefined
   try {
-    releaseTask = await lockfile.lock(taskPath, LOCK_OPTIONS)
-    return await updateTaskUnsafe(taskListId, taskId, updates)
+    releaseTask = await lockfile.lockGuarded(taskPath, LOCK_OPTIONS)
+    return await updateTaskUnsafe(taskListId, taskId, updates, () => {
+      assertListHeld()
+      releaseTask!.assertHeld()
+    })
   } finally {
     await releaseTask?.()
   }
@@ -552,12 +585,14 @@ export async function updateTaskAtomically(
   await assertTaskListLifecycleActive(taskListId)
   const lockPath = await ensureTaskListLockFile(taskListId)
   const taskPath = getTaskPath(taskListId, taskId)
-  let releaseList: (() => Promise<void>) | undefined
-  let releaseTask: (() => Promise<void>) | undefined
+  let releaseList: lockfile.GuardedLock | undefined
+  let releaseTask: lockfile.GuardedLock | undefined
   try {
-    releaseList = await lockfile.lock(lockPath, LOCK_OPTIONS)
+    releaseList = await lockfile.lockGuarded(lockPath, LOCK_OPTIONS)
     if (!await getTask(taskListId, taskId)) return null
-    releaseTask = await lockfile.lock(taskPath, LOCK_OPTIONS)
+    releaseTask = await lockfile.lockGuarded(taskPath, LOCK_OPTIONS)
+    const assertListHeld = () => assertTaskWrite(taskListId, releaseList!)
+    const assertHeld = () => assertTaskWrite(taskListId, releaseList!, releaseTask!)
     const current = await getTask(taskListId, taskId)
     if (!current) return null
     const previous: Task = {
@@ -624,18 +659,20 @@ export async function updateTaskAtomically(
     const targetChanged = Object.keys(updates).length > 0
     const changed = targetChanged || relatedUpdates.size > 0
     const revision = changed
-      ? await bumpTaskListRevisionLocked(taskListId)
+      ? await bumpTaskListRevisionLocked(taskListId, assertHeld)
       : await readTaskListRevisionLocked(taskListId)
     const updated = targetChanged
-      ? await updateTaskUnsafe(taskListId, taskId, updates)
+      ? await updateTaskUnsafe(taskListId, taskId, updates, assertHeld)
       : current
     if (!updated) return null
 
     // The list lock is the transaction boundary. Release the target file lock
     // before touching reciprocal edge files, while still excluding every
     // other list writer and watcher snapshot.
-    await releaseTask()
+    assertHeld()
+    const unlockTask = releaseTask
     releaseTask = undefined
+    await unlockTask()
     for (const [relatedTaskId, related] of relatedUpdates) {
       const relatedTask = await getTask(taskListId, relatedTaskId)
       if (!relatedTask) continue
@@ -649,7 +686,7 @@ export async function updateTaskAtomically(
         JSON.stringify(related.blockedBy) !== JSON.stringify(relatedTask.blockedBy)
       ) actualUpdates.blockedBy = related.blockedBy
       if (Object.keys(actualUpdates).length === 0) continue
-      await updateTaskWhileTaskListLocked(taskListId, relatedTaskId, actualUpdates)
+      await updateTaskWhileTaskListLocked(taskListId, relatedTaskId, actualUpdates, assertListHeld)
     }
     return {
       previous,
@@ -659,8 +696,11 @@ export async function updateTaskAtomically(
       revision,
     }
   } finally {
-    await releaseTask?.()
-    await releaseList?.()
+    try {
+      await releaseTask?.()
+    } finally {
+      await releaseList?.()
+    }
   }
 }
 
@@ -690,22 +730,25 @@ export async function deleteTaskWithCommit(
   await assertTaskListLifecycleActive(taskListId)
   const path = getTaskPath(taskListId, taskId)
   const lockPath = await ensureTaskListLockFile(taskListId)
-  let releaseList: (() => Promise<void>) | undefined
+  let releaseList: lockfile.GuardedLock | undefined
 
   try {
-    releaseList = await lockfile.lock(lockPath, LOCK_OPTIONS)
+    releaseList = await lockfile.lockGuarded(lockPath, LOCK_OPTIONS)
+    const assertHeld = () => assertTaskWrite(taskListId, releaseList!)
     if (!await getTask(taskListId, taskId)) return { deleted: false }
-    const revision = await bumpTaskListRevisionLocked(taskListId)
+    const revision = await bumpTaskListRevisionLocked(taskListId, assertHeld)
     // Update high water mark before deleting to prevent ID reuse
     const numericId = parseInt(taskId, 10)
     if (!isNaN(numericId)) {
       const currentMark = await readHighWaterMark(taskListId)
       if (numericId > currentMark) {
+        assertHeld()
         await writeHighWaterMark(taskListId, numericId)
       }
     }
 
     // Delete the task file
+    assertHeld()
     await unlink(path)
 
     // Remove references to this task from other tasks
@@ -720,7 +763,7 @@ export async function deleteTaskWithCommit(
         await updateTaskWhileTaskListLocked(taskListId, task.id, {
           blocks: newBlocks,
           blockedBy: newBlockedBy,
-        })
+        }, assertHeld)
       }
     }
 
@@ -742,18 +785,19 @@ export async function deleteTask(
   return (await deleteTaskWithCommit(taskListId, taskId)).deleted
 }
 
-export async function listTasks(taskListId: string): Promise<Task[]> {
+export async function listTasks(taskListId: string, { strict = false } = {}): Promise<Task[]> {
   const dir = getTasksDir(taskListId)
   let files: string[]
   try {
     files = await readdir(dir)
-  } catch {
+  } catch (error) {
+    if (strict && getErrnoCode(error) !== 'ENOENT') throw error
     return []
   }
   const taskIds = files
     .filter(f => f.endsWith('.json'))
     .map(f => f.replace('.json', ''))
-  const results = await Promise.all(taskIds.map(id => getTask(taskListId, id)))
+  const results = await Promise.all(taskIds.map(id => getTask(taskListId, id, { strict })))
   return results.filter((t): t is Task => t !== null)
 }
 
@@ -801,11 +845,12 @@ export async function readTaskListSnapshot(
     }
   }
   const lockPath = await ensureTaskListLockFile(taskListId)
-  let releaseList: (() => Promise<void>) | undefined
+  let releaseList: lockfile.GuardedLock | undefined
   try {
-    releaseList = await lockfile.lock(lockPath, LOCK_OPTIONS)
+    releaseList = await lockfile.lockGuarded(lockPath, LOCK_OPTIONS)
     const tasks = await listTasks(taskListId)
     const revision = await readTaskListRevisionLocked(taskListId)
+    releaseList.assertHeld()
     return {
       tasks,
       capturedAt: new Date().toISOString(),
@@ -828,9 +873,10 @@ export async function blockTask(
   }
   await assertTaskListLifecycleActive(taskListId)
   const lockPath = await ensureTaskListLockFile(taskListId)
-  let releaseList: (() => Promise<void>) | undefined
+  let releaseList: lockfile.GuardedLock | undefined
   try {
-    releaseList = await lockfile.lock(lockPath, LOCK_OPTIONS)
+    releaseList = await lockfile.lockGuarded(lockPath, LOCK_OPTIONS)
+    const assertHeld = () => assertTaskWrite(taskListId, releaseList!)
     const [fromTask, toTask] = await Promise.all([
       getTask(taskListId, fromTaskId),
       getTask(taskListId, toTaskId),
@@ -839,7 +885,7 @@ export async function blockTask(
     const addForward = !fromTask.blocks.includes(toTaskId)
     const addReverse = !toTask.blockedBy.includes(fromTaskId)
     if (addForward || addReverse) {
-      await bumpTaskListRevisionLocked(taskListId)
+      await bumpTaskListRevisionLocked(taskListId, assertHeld)
     }
 
     // Both sides of the edge are one list transaction. Concurrent calls that
@@ -848,12 +894,12 @@ export async function blockTask(
     if (addForward) {
       await updateTaskWhileTaskListLocked(taskListId, fromTaskId, {
         blocks: [...fromTask.blocks, toTaskId],
-      })
+      }, assertHeld)
     }
     if (addReverse) {
       await updateTaskWhileTaskListLocked(taskListId, toTaskId, {
         blockedBy: [...toTask.blockedBy, fromTaskId],
-      })
+      }, assertHeld)
     }
     return true
   } finally {
@@ -966,9 +1012,10 @@ async function writeTaskListLifecycleStateLocked(
 ): Promise<void> {
   const statePath = getTaskListLifecycleStatePath(taskListId)
   await mkdir(dirname(statePath), { recursive: true })
-  const temporaryPath = `${statePath}.${process.pid}.tmp`
+  const temporaryPath = `${statePath}.${randomUUID()}.tmp`
   try {
     await writeFile(temporaryPath, jsonStringify(state, null, 2))
+    assertTaskWrite(taskListId)
     await rename(temporaryPath, statePath)
   } catch (error) {
     await unlink(temporaryPath).catch(() => {})
@@ -1112,27 +1159,32 @@ async function ensureTaskListLifecycleLockFile(
  * Serializes a joined Team snapshot with whole-directory cleanup. The normal
  * task-list lock lives inside the directory it protects, so it cannot guard
  * against TeamDelete removing that directory and recreating an unrelated lock
- * inode while a watcher is reading it.
+ * inode while a watcher is reading it. Check the callback's lease guard
+ * immediately before publishing a write.
  */
 export async function withTaskListLifecycleLock<T>(
   taskListId: string,
-  run: () => Promise<T>,
+  run: (assertHeld: () => void) => Promise<T>,
 ): Promise<T> {
   const identity = sanitizePathComponent(taskListId)
   const held = taskListLifecycleContext.getStore()
-  if (held?.lease.active && held.held.has(identity)) return run()
-  const lockPath = await ensureTaskListLifecycleLockFile(taskListId)
-  let release: (() => Promise<void>) | undefined
-  const context: TaskListLifecycleContext = {
-    held: new Set([...(held?.held ?? []), identity]),
-    lease: { active: true },
+  const existing = held?.lease.active ? held.held.get(identity) : undefined
+  if (existing) {
+    existing.assertHeld()
+    return run(existing.assertHeld)
   }
+  const lockPath = await ensureTaskListLifecycleLockFile(taskListId)
+  const release = await lockfile.lockGuarded(lockPath, LOCK_OPTIONS)
+  const locks = new Map(held?.lease.active ? held.held : undefined)
+  locks.set(identity, release)
+  const context: TaskListLifecycleContext = { held: locks, lease: { active: true } }
   try {
-    release = await lockfile.lock(lockPath, LOCK_OPTIONS)
-    return await taskListLifecycleContext.run(context, run)
+    const result = await taskListLifecycleContext.run(context, run, release.assertHeld)
+    release.assertHeld()
+    return result
   } finally {
     context.lease.active = false
-    await release?.()
+    await release()
   }
 }
 
@@ -1189,13 +1241,14 @@ export async function claimTask(
   // All task mutations share the list lock; the nested task lock preserves
   // compatibility with readers/writers that still coordinate per file.
   const lockPath = await ensureTaskListLockFile(taskListId)
-  let releaseList: (() => Promise<void>) | undefined
-  let releaseTask: (() => Promise<void>) | undefined
+  let releaseList: lockfile.GuardedLock | undefined
+  let releaseTask: lockfile.GuardedLock | undefined
   try {
-    releaseList = await lockfile.lock(lockPath, LOCK_OPTIONS)
+    releaseList = await lockfile.lockGuarded(lockPath, LOCK_OPTIONS)
     // Acquire exclusive lock on the task file
-    releaseTask = await lockfile.lock(taskPath, LOCK_OPTIONS)
+    releaseTask = await lockfile.lockGuarded(taskPath, LOCK_OPTIONS)
 
+    const assertHeld = () => assertTaskWrite(taskListId, releaseList!, releaseTask!)
     // Read current task state
     const task = await getTask(taskListId, taskId)
     if (!task) {
@@ -1231,20 +1284,24 @@ export async function claimTask(
     }
     const needsClaimMutation = task.owner !== claimantAgentId ||
       (options.markInProgress && task.status !== 'in_progress')
-    if (needsClaimMutation) await bumpTaskListRevisionLocked(taskListId)
+    if (needsClaimMutation) await bumpTaskListRevisionLocked(taskListId, assertHeld)
     const updated = needsClaimMutation
-      ? await updateTaskUnsafe(taskListId, taskId, claimUpdates)
+      ? await updateTaskUnsafe(taskListId, taskId, claimUpdates, assertHeld)
       : task
     return { success: true, task: updated! }
   } catch (error) {
+    if (getErrnoCode(error) === 'ECOMPROMISED') throw error
     logForDebugging(
       `[Tasks] Failed to claim task ${taskId}: ${errorMessage(error)}`,
     )
     logError(error)
     return { success: false, reason: 'task_not_found' }
   } finally {
-    await releaseTask?.()
-    await releaseList?.()
+    try {
+      await releaseTask?.()
+    } finally {
+      await releaseList?.()
+    }
   }
 }
 
@@ -1260,11 +1317,12 @@ async function claimTaskWithBusyCheck(
 ): Promise<ClaimTaskResult> {
   const lockPath = await ensureTaskListLockFile(taskListId)
 
-  let release: (() => Promise<void>) | undefined
+  let release: lockfile.GuardedLock | undefined
   try {
     // Acquire exclusive lock on the task list
-    release = await lockfile.lock(lockPath, LOCK_OPTIONS)
+    release = await lockfile.lockGuarded(lockPath, LOCK_OPTIONS)
 
+    const assertHeld = () => assertTaskWrite(taskListId, release!)
     // Read all tasks to check agent status and task state atomically
     const allTasks = await listTasks(taskListId)
 
@@ -1318,14 +1376,15 @@ async function claimTaskWithBusyCheck(
     }
     const needsClaimMutation = task.owner !== claimantAgentId ||
       (options.markInProgress && task.status !== 'in_progress')
-    if (needsClaimMutation) await bumpTaskListRevisionLocked(taskListId)
+    if (needsClaimMutation) await bumpTaskListRevisionLocked(taskListId, assertHeld)
     const updated = needsClaimMutation
-      ? await updateTaskWhileTaskListLocked(taskListId, taskId, claimUpdates)
+      ? await updateTaskWhileTaskListLocked(taskListId, taskId, claimUpdates, assertHeld)
       : task
     return updated
       ? { success: true, task: updated }
       : { success: false, reason: 'task_not_found' }
   } catch (error) {
+    if (getErrnoCode(error) === 'ECOMPROMISED') throw error
     logForDebugging(
       `[Tasks] Failed to claim task ${taskId} with busy check: ${errorMessage(error)}`,
     )

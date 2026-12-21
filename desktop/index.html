@@ -3,16 +3,17 @@
   <head>
     <meta charset="UTF-8" />
     <!--
-      Conservative CSP: hardens default/object/base-uri without breaking the app.
+      Baseline CSP: hardens default/object/base-uri without breaking the app.
       script/style keep 'unsafe-inline' + 'unsafe-eval' on purpose - Emotion CSS-in-JS
       injects runtime <style> tags, the startup watchdog below is inline, and shiki/
-      mermaid/Vite rely on eval. connect-src stays permissive (localhost sidecar + ws +
-      https) so renderer fetches and dev HMR keep working. Tighten only after verifying
-      on a packaged build.
+      mermaid/Vite rely on eval. connect-src/img-src/media-src include https:/wss: and
+      http:/ws: here so Chromium's CSP intersection does not veto dynamic LAN/Tailscale
+      remote server origins while Electron Main tightens the effective policy via
+      webRequest.onHeadersReceived to the exact active/configured remote server origin(s).
     -->
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: https: http://127.0.0.1:* http://localhost:*; connect-src 'self' https: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*; worker-src 'self' blob:; media-src 'self' data: blob: http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'self'"
+      content="default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: https: http:; connect-src 'self' https: wss: http: ws:; worker-src 'self' blob:; media-src 'self' data: blob: https: http:; object-src 'none'; base-uri 'self'"
     />
     <!--
       `viewport-fit=cover` MUST live here, in the markup. iOS WebKit reads the
@@ -30,7 +31,7 @@
       guesses from the page otherwise, and guesses gray here.
     -->
     <meta name="theme-color" content="#FFFFFF" />
-    <title>Claude Code Haha</title>
+    <title>cc-haha</title>
     <!--
       The Electron window draws its own chrome, but this same document is what
       the H5 remote client loads in a phone browser, where a missing favicon
@@ -115,7 +116,9 @@
           if (window.location.pathname !== '/' || window.location.search || window.location.hash) return
           var narrow = window.matchMedia('(max-width: 767px)').matches
           var coarse = window.matchMedia('(pointer: coarse)').matches
-          if (!narrow && !coarse) return
+          var fine = window.matchMedia('(pointer: fine)').matches
+          var touchFallback = !coarse && !fine && (navigator.maxTouchPoints || 0) > 0
+          if (!narrow && !coarse && !touchFallback) return
           var server = window.localStorage.getItem('cc-haha-h5-server-url')
           var token = window.localStorage.getItem('cc-haha-h5-token')
           if (!server || !token || new URL(server).origin !== window.location.origin) return
@@ -204,6 +207,31 @@
           document.documentElement.setAttribute('data-theme', theme)
           document.documentElement.style.colorScheme = isDark(theme) ? 'dark' : 'light'
           paintBrowserChrome(theme)
+
+          // Pre-hydrate cached custom theme background to eliminate first-paint flash.
+          var overlayRaw = read('cc-haha-custom-theme-overlay')
+          if (overlayRaw) {
+            try {
+              var overlay = JSON.parse(overlayRaw)
+              if (
+                overlay &&
+                typeof overlay === 'object' &&
+                (overlay.baseGround === 'light' || overlay.baseGround === 'dark') &&
+                typeof overlay.windowBackground === 'string' &&
+                /^#[0-9a-fA-F]{6}$/.test(overlay.windowBackground)
+              ) {
+                var resolvedGround = isDark(theme) ? 'dark' : 'light'
+                if (!follow || overlay.baseGround === resolvedGround) {
+                  var overlayTheme = overlay.baseGround === 'dark' ? 'dark' : 'white'
+                  document.documentElement.setAttribute('data-theme', overlayTheme)
+                  document.documentElement.style.colorScheme = overlay.baseGround
+                  document.documentElement.style.background = overlay.windowBackground
+                  var overlayMeta = document.querySelector('meta[name="theme-color"]')
+                  if (overlayMeta) overlayMeta.setAttribute('content', overlay.windowBackground)
+                }
+              }
+            } catch (_) { /* ignore malformed custom overlay cache */ }
+          }
         } catch (_) {
           // `theme` is function-scoped, so a failure after it was resolved
           // still applies the user's stored choice rather than flashing white.

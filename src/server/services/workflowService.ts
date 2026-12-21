@@ -100,6 +100,14 @@ export type ReconstructedRun = {
   endedAt?: number
   result?: string
   error?: string
+  /** True when reconstruction hit a bounded history or per-run resource limit. */
+  incomplete?: boolean
+  /**
+   * True when `status === 'running'` only because terminal lifecycle evidence
+   * may have been truncated out of the bounded reconstruction window.
+   * Explicitly `false` when `incomplete` is solely from per-run journal/sidecar bounds.
+   */
+  statusUncertain?: boolean
   /** Latest durable task snapshot; authoritative when present. */
   progress?: WorkflowProgressEvent[]
   agents: Array<{
@@ -117,6 +125,11 @@ export type ReconstructedRun = {
 export type WorkflowSaveScope = 'user' | 'project'
 
 const RUN_SCRIPT_PATTERN = /^(.+)\.(wf_[a-z0-9-]{6,})\.js$/
+const MAX_RECONSTRUCTED_RUNS = 50
+const MAX_LIFECYCLE_BYTES = 3 * 1024 * 1024
+const MAX_LIFECYCLE_RECORDS = 10_000
+const MAX_JOURNAL_READ_BYTES = 1024 * 1024
+const MAX_SIDECAR_BYTES = 256 * 1024
 
 type PersistedWorkflowLaunch = {
   runId: string
@@ -141,11 +154,13 @@ type PersistedWorkflowTerminal = {
 type PersistedWorkflowLifecycle = {
   launchesByRunId: Map<string, PersistedWorkflowLaunch>
   terminals: PersistedWorkflowTerminal[]
+  truncated: boolean
 }
 
 type WorkflowJournalState = {
   resultAgentIds: Set<string>
   startedAgentIds: Set<string>
+  incomplete: boolean
 }
 
 function isObjectRecord(value: unknown): value is Record<string, unknown> {
@@ -160,6 +175,19 @@ function parseTimestamp(value: string | undefined): number | undefined {
   if (!value) return undefined
   const parsed = Date.parse(value)
   return Number.isFinite(parsed) ? parsed : undefined
+}
+
+function lifecycleEntryTimestamp(entry: Record<string, unknown>): number | undefined {
+  const direct = parseTimestamp(nonEmptyString(entry.timestamp))
+  if (direct !== undefined) return direct
+  if (
+    entry.type === 'cc-haha-task-notification' &&
+    isObjectRecord(entry.taskNotification)
+  ) {
+    const nested = parseTimestamp(nonEmptyString(entry.taskNotification.timestamp))
+    if (nested !== undefined) return nested
+  }
+  return undefined
 }
 
 function stringifyResult(value: unknown): string | undefined {
@@ -410,22 +438,34 @@ class WorkflowService {
    * Runs from before that field existed still list their agents, ungrouped.
    */
   async reconstructSessionRuns(sessionId: string): Promise<ReconstructedRun[]> {
+    const { runs } = await this.reconstructSessionRunsSnapshot(sessionId)
+    return runs
+  }
+
+  async reconstructSessionRunsSnapshot(sessionId: string): Promise<{
+    runs: ReconstructedRun[]
+    truncated: boolean
+  }> {
     this.assertEnabled()
-    const [runs, sessionDirs] = await Promise.all([
-      this.listRuns({ sessionId }),
-      this.findSessionDirs(sessionId),
+    const sessionDirs = await this.findSessionDirs(sessionId)
+    const [scriptRuns, lifecycle] = await Promise.all([
+      this.listSessionRunScripts(sessionDirs),
+      this.readSessionWorkflowLifecycle(sessionId, sessionDirs),
     ])
-    const lifecycle = await this.readSessionWorkflowLifecycle(sessionId, sessionDirs)
+    let truncated = lifecycle.truncated
 
     const byRunId = new Map<string, ReconstructedRun>()
-    for (const run of runs) {
+    for (const run of scriptRuns) {
+      const launch = lifecycle.launchesByRunId.get(run.runId)
+      const startedAt = parseTimestamp(launch?.timestamp) ?? run.startedAt
       byRunId.set(run.runId, {
         runId: run.runId,
-        taskId: run.runId,
+        taskId: launch?.taskId ?? run.runId,
+        ...(launch?.ownerAgentId ? { ownerAgentId: launch.ownerAgentId } : {}),
         workflowName: run.workflowName,
-        status: run.status === 'unknown' ? 'running' : run.status,
-        startedAt: run.startedAt,
-        updatedAt: run.startedAt,
+        status: 'running',
+        startedAt,
+        updatedAt: startedAt,
         agents: [],
       })
     }
@@ -443,15 +483,27 @@ class WorkflowService {
         agents: [],
       })
     }
-    if (byRunId.size === 0) return []
+    if (byRunId.size === 0) return { runs: [], truncated }
+
+    if (byRunId.size > MAX_RECONSTRUCTED_RUNS) {
+      truncated = true
+      const kept = [...byRunId.entries()]
+        .sort(([, left], [, right]) => right.startedAt - left.startedAt)
+        .slice(0, MAX_RECONSTRUCTED_RUNS)
+      byRunId.clear()
+      for (const [runId, run] of kept) byRunId.set(runId, run)
+    }
 
     const sidecarModifiedAtByAgent = new Map<string, number>()
+    const sidecarState = { incompleteRunIds: new Set<string>(), truncated: false }
     for (const { dir } of sessionDirs) {
       const subagentsDir = path.join(dir, 'subagents')
       await this.collectRunAgents(
         subagentsDir,
         byRunId,
         sidecarModifiedAtByAgent,
+        undefined,
+        sidecarState,
       )
 
       // Runs from before agents recorded their phase wrote their sidecars
@@ -472,9 +524,11 @@ class WorkflowService {
           byRunId,
           sidecarModifiedAtByAgent,
           legacyRunId,
+          sidecarState,
         )
       }
     }
+    if (sidecarState.truncated) truncated = true
 
     // Resume reuses the run id and leaves old sidecars on disk. Once the new
     // attempt writes its first changed index, everything at or after that
@@ -543,9 +597,18 @@ class WorkflowService {
         if (terminal.status === 'failed' || terminal.status === 'stopped') {
           run.error = terminal.summary
         }
+      } else if (lifecycle.truncated) {
+        run.incomplete = true
+        run.statusUncertain = true
       }
 
-      const journal = await this.readJournalState(sessionId, run.runId)
+      const journal = await this.readJournalState(sessionDirs, run.runId)
+      if (journal.incomplete || sidecarState.incompleteRunIds.has(run.runId)) {
+        run.incomplete = true
+        if (!terminal && !lifecycle.truncated) {
+          run.statusUncertain = false
+        }
+      }
       for (const agent of run.agents) {
         if (journal.resultAgentIds.has(agent.agentId)) {
           agent.state = 'done'
@@ -572,8 +635,10 @@ class WorkflowService {
     }
     // A workflow can fail before its first agent is spawned. Its persisted
     // launch and terminal transition are still a real run, not a phantom.
-    return [...byRunId.values()]
-      .sort((a, b) => b.startedAt - a.startedAt)
+    return {
+      runs: [...byRunId.values()].sort((a, b) => b.startedAt - a.startedAt),
+      truncated,
+    }
   }
 
   async getAgentRunState(
@@ -688,11 +753,33 @@ class WorkflowService {
    * directory rather than the metadata; those agents land in phase 0 because
    * their phase was never recorded anywhere.
    */
+  private async readRunIdFromSidecarPrefix(filePath: string): Promise<string | undefined> {
+    let handle: fs.FileHandle
+    try {
+      handle = await fs.open(filePath, 'r')
+    } catch {
+      return undefined
+    }
+    try {
+      const buf = Buffer.allocUnsafe(16 * 1024)
+      const { bytesRead } = await handle.read(buf, 0, buf.length, 0)
+      if (!bytesRead) return undefined
+      const prefix = buf.subarray(0, bytesRead).toString('utf8')
+      const match = /"runId"\s*:\s*"([^"]+)"/.exec(prefix)
+      return match?.[1]
+    } catch {
+      return undefined
+    } finally {
+      await handle.close()
+    }
+  }
+
   private async collectRunAgents(
     dir: string,
     byRunId: Map<string, ReconstructedRun>,
     sidecarModifiedAtByAgent: Map<string, number>,
     fallbackRunId?: string,
+    sidecarState?: { incompleteRunIds: Set<string>; truncated: boolean },
   ): Promise<void> {
     let entries: string[]
     try {
@@ -718,10 +805,18 @@ class WorkflowService {
       let modifiedAt: number
       try {
         const filePath = path.join(dir, entry)
-        const [raw, stats] = await Promise.all([
-          fs.readFile(filePath, 'utf8'),
-          fs.stat(filePath),
-        ])
+        const stats = await fs.stat(filePath)
+        if (stats.size > MAX_SIDECAR_BYTES) {
+          const attributedRunId =
+            fallbackRunId ?? (await this.readRunIdFromSidecarPrefix(filePath))
+          if (attributedRunId && byRunId.has(attributedRunId)) {
+            sidecarState?.incompleteRunIds.add(attributedRunId)
+          } else if (sidecarState) {
+            sidecarState.truncated = true
+          }
+          continue
+        }
+        const raw = await fs.readFile(filePath, 'utf8')
         meta = JSON.parse(raw)
         modifiedAt = stats.mtimeMs
       } catch {
@@ -823,11 +918,40 @@ class WorkflowService {
               lifecycle.launchesByRunId.values(),
             )
           : undefined
-        run.status = terminal?.status ?? 'running'
+        run.status = terminal?.status ?? (lifecycle.truncated ? 'unknown' : 'running')
       }
     }
     runs.sort((a, b) => b.startedAt - a.startedAt)
     return options?.limit ? runs.slice(0, options.limit) : runs
+  }
+
+  private async listSessionRunScripts(
+    sessionDirs: Array<{ sessionId: string; dir: string }>,
+  ): Promise<Array<{ runId: string; workflowName: string; startedAt: number }>> {
+    const found: Array<{ runId: string; workflowName: string; startedAt: number }> = []
+    for (const session of sessionDirs) {
+      const dir = path.join(session.dir, 'workflows')
+      let entries: string[]
+      try {
+        entries = await fs.readdir(dir)
+      } catch {
+        continue
+      }
+      for (const entry of entries) {
+        const match = RUN_SCRIPT_PATTERN.exec(entry)
+        if (!match) continue
+        const [, workflowName, runId] = match
+        const scriptPath = path.join(dir, entry)
+        let startedAt = 0
+        try {
+          startedAt = (await fs.stat(scriptPath)).mtimeMs
+        } catch {
+          continue
+        }
+        found.push({ runId: runId!, workflowName: workflowName!, startedAt })
+      }
+    }
+    return found
   }
 
   async getRun(sessionId: string, runId: string): Promise<WorkflowRunDetail> {
@@ -914,6 +1038,7 @@ class WorkflowService {
     const lifecycle: PersistedWorkflowLifecycle = {
       launchesByRunId: new Map(),
       terminals: [],
+      truncated: false,
     }
     const files: Array<{ filePath: string; ownerAgentId?: string; modifiedAt: number }> = []
 
@@ -942,8 +1067,36 @@ class WorkflowService {
     }
 
     const seenPaths = new Set<string>()
-    let evidenceBytes = 0
-    let evidenceRecords = 0
+    type CollectedEntry = {
+      entry: Record<string, unknown>
+      ownerAgentId?: string
+      bytes: number
+      ts: number
+      order: number
+    }
+    let collected: CollectedEntry[] = []
+    let keptBytes = 0
+    let order = 0
+
+    const trimCollectedToBudget = () => {
+      if (collected.length <= MAX_LIFECYCLE_RECORDS && keptBytes <= MAX_LIFECYCLE_BYTES) {
+        return
+      }
+      lifecycle.truncated = true
+      // Keep the newest lifecycle evidence across all transcripts regardless of file mtime.
+      const byNewest = [...collected].sort((a, b) => (b.ts - a.ts) || (b.order - a.order))
+      const selected: CollectedEntry[] = []
+      let nextBytes = 0
+      for (const item of byNewest) {
+        if (selected.length >= MAX_LIFECYCLE_RECORDS) break
+        if (nextBytes + item.bytes > MAX_LIFECYCLE_BYTES && selected.length > 0) break
+        nextBytes += item.bytes
+        selected.push(item)
+      }
+      collected = selected
+      keptBytes = nextBytes
+    }
+
     for (const file of files.sort((left, right) => left.modifiedAt - right.modifiedAt)) {
       if (seenPaths.has(file.filePath)) continue
       seenPaths.add(file.filePath)
@@ -955,15 +1108,31 @@ class WorkflowService {
         throw error
       }
       if (!projection.complete) {
-        throw new ApiError(503, 'Workflow history exceeds the bounded reconstruction budget', 'WORKFLOW_HISTORY_INCOMPLETE')
+        lifecycle.truncated = true
       }
+      let lastTs = file.modifiedAt > 0 ? file.modifiedAt : 0
       for (const entry of projection.messages) {
-        evidenceBytes += Buffer.byteLength(JSON.stringify(entry))
-        if (++evidenceRecords > 10_000 || evidenceBytes > 3 * 1024 * 1024) {
-          throw new ApiError(503, 'Workflow history exceeds the bounded reconstruction budget', 'WORKFLOW_HISTORY_INCOMPLETE')
-        }
-        this.collectWorkflowLifecycleEntry(entry, file.ownerAgentId, lifecycle)
+        const bytes = Buffer.byteLength(JSON.stringify(entry))
+        const parsedTs = lifecycleEntryTimestamp(entry)
+        if (parsedTs !== undefined) lastTs = parsedTs
+        keptBytes += bytes
+        collected.push({
+          entry,
+          ownerAgentId: file.ownerAgentId,
+          bytes,
+          ts: parsedTs ?? lastTs,
+          order: order++,
+        })
       }
+      trimCollectedToBudget()
+    }
+
+    const chronological = lifecycle.truncated
+      ? [...collected].sort((a, b) => (a.ts - b.ts) || (a.order - b.order))
+      : collected
+
+    for (const item of chronological) {
+      this.collectWorkflowLifecycleEntry(item.entry, item.ownerAgentId, lifecycle)
     }
     return lifecycle
   }
@@ -1084,15 +1253,57 @@ class WorkflowService {
       ))[0]
   }
 
+  private async readBoundedJournalLines(
+    journalPath: string,
+  ): Promise<{ lines: string[]; incomplete: boolean } | null> {
+    let handle: fs.FileHandle
+    try {
+      handle = await fs.open(journalPath, 'r')
+    } catch {
+      return null
+    }
+    try {
+      const stats = await handle.stat()
+      if (!stats.isFile()) return null
+      const size = stats.size
+      const incomplete = size > MAX_JOURNAL_READ_BYTES
+      const length = Math.min(size, MAX_JOURNAL_READ_BYTES)
+      const offset = size - length
+      const buffer = Buffer.allocUnsafe(length)
+      let totalRead = 0
+      while (totalRead < length) {
+        const { bytesRead } = await handle.read(
+          buffer,
+          totalRead,
+          length - totalRead,
+          offset + totalRead,
+        )
+        if (!bytesRead) break
+        totalRead += bytesRead
+      }
+      let text = buffer.subarray(0, totalRead).toString('utf8')
+      if (incomplete) {
+        const firstNewline = text.indexOf('\n')
+        text = firstNewline >= 0 ? text.slice(firstNewline + 1) : ''
+      }
+      return { lines: text.split('\n'), incomplete }
+    } catch {
+      return null
+    } finally {
+      await handle.close()
+    }
+  }
+
   private async readJournalState(
-    sessionId: string,
+    sessionDirs: Array<{ sessionId: string; dir: string }>,
     runId: string,
   ): Promise<WorkflowJournalState> {
     const state: WorkflowJournalState = {
       resultAgentIds: new Set(),
       startedAgentIds: new Set(),
+      incomplete: false,
     }
-    for (const session of await this.findSessionDirs(sessionId)) {
+    for (const session of sessionDirs) {
       const journalPath = path.join(
         session.dir,
         'subagents',
@@ -1100,13 +1311,10 @@ class WorkflowService {
         runId,
         'journal.jsonl',
       )
-      let raw: string
-      try {
-        raw = await fs.readFile(journalPath, 'utf8')
-      } catch {
-        continue
-      }
-      for (const line of raw.split('\n')) {
+      const bounded = await this.readBoundedJournalLines(journalPath)
+      if (!bounded) continue
+      if (bounded.incomplete) state.incomplete = true
+      for (const line of bounded.lines) {
         try {
           const entry = JSON.parse(line) as { type?: string; agentId?: string }
           if (!entry.agentId) continue
@@ -1133,14 +1341,10 @@ class WorkflowService {
         runId,
         'journal.jsonl',
       )
-      let raw: string
-      try {
-        raw = await fs.readFile(journalPath, 'utf8')
-      } catch {
-        continue
-      }
+      const bounded = await this.readBoundedJournalLines(journalPath)
+      if (!bounded) continue
       const results: Array<{ key: string; agentId: string; result: unknown }> = []
-      for (const line of raw.split('\n')) {
+      for (const line of bounded.lines) {
         if (line.trim() === '') continue
         try {
           const entry = JSON.parse(line) as {

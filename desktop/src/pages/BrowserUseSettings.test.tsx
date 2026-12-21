@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom'
 import type { BrowserUseConfig, BrowserUseStatus } from '@/api/browserUse'
 import { useBrowserUseStore } from '@/stores/browserUseStore'
+import { useServerConnectionStore } from '@/stores/serverConnectionStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { BrowserUseSettings } from './BrowserUseSettings'
 
@@ -11,10 +12,13 @@ const apiMock = vi.hoisted(() => ({
   getConfig: vi.fn(),
   updateConfig: vi.fn(),
   connectChrome: vi.fn(),
+  connectRemoteCdp: vi.fn(),
   launchManagedChrome: vi.fn(),
   disconnectChrome: vi.fn(),
   resumeTakeover: vi.fn(),
   abortTakeover: vi.fn(),
+  requestTakeover: vi.fn(),
+  buildLiveViewWsUrl: vi.fn(() => 'ws://127.0.0.1:3456/ws/browser-use-live'),
 }))
 
 vi.mock('@/api/browserUse', () => ({
@@ -306,5 +310,99 @@ describe('BrowserUseSettings', () => {
     expect(copyBtn.className).toContain('v6c-raised')
     expect(copyBtn.className).toContain('v6c-pressable')
     expect(copyBtn.className).toContain('rounded-[var(--radius-control)]')
+  })
+
+  it('connects to an external/sidecar CDP endpoint and persists headless/auto-launch switches', async () => {
+    const connectedStatus: BrowserUseStatus = {
+      ...baseStatus,
+      chrome: {
+        ...baseStatus.chrome,
+        mode: 'managed',
+        browserName: 'Chromium',
+        port: 9222,
+      },
+    }
+    apiMock.connectRemoteCdp.mockResolvedValueOnce({
+      ok: true,
+      chrome: connectedStatus.chrome,
+      status: connectedStatus,
+    })
+
+    render(<BrowserUseSettings />)
+    await screen.findByText('Google Chrome')
+
+    const headlessToggle = screen.getByLabelText('Run Managed Chrome headless')
+    fireEvent.click(headlessToggle)
+    await waitFor(() => {
+      expect(apiMock.updateConfig).toHaveBeenCalledWith({ managedChromeHeadless: true })
+    })
+
+    const autoLaunchToggle = screen.getByLabelText('Auto-launch Managed Chrome on demand')
+    fireEvent.click(autoLaunchToggle)
+    await waitFor(() => {
+      expect(apiMock.updateConfig).toHaveBeenCalledWith({ autoLaunchManagedChrome: true })
+    })
+
+    const cdpInput = screen.getByLabelText('External / Sidecar CDP Endpoint')
+    fireEvent.change(cdpInput, { target: { value: 'http://browser:9222' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Connect CDP' }))
+
+    await waitFor(() => {
+      expect(apiMock.connectRemoteCdp).toHaveBeenCalledWith('http://browser:9222')
+    })
+    await waitFor(() => {
+      expect(apiMock.updateConfig).toHaveBeenCalledWith({ chromeCdpUrl: 'http://browser:9222' })
+    })
+  })
+
+  it('hides local Workspace controls and chrome://inspect Live Attach wizard on headless remote servers', async () => {
+    const prevState = useServerConnectionStore.getState()
+    useServerConnectionStore.setState({
+      activeMode: 'remote',
+      hostInfo: { hostname: 'tencent-vps', platform: 'linux', arch: 'x64' },
+      capabilities: {
+        ...prevState.capabilities,
+        workspaceBrowserBridge: false,
+      },
+    })
+    try {
+      render(<BrowserUseSettings />)
+      expect(await screen.findByTestId('browser-use-remote-host-notice')).toBeInTheDocument()
+      expect(screen.getByTestId('browser-use-headless-workspace-notice')).toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: '2-step setup guide' })).not.toBeInTheDocument()
+      expect(screen.queryByLabelText('Show virtual cursor and action effects')).not.toBeInTheDocument()
+      expect(screen.getByLabelText('External / Sidecar CDP Endpoint')).toBeInTheDocument()
+    } finally {
+      useServerConnectionStore.setState(prevState)
+    }
+  })
+
+  it('shows remote install command guidance in Browser Use settings when a remote host has no browser detected', async () => {
+    const prevState = useServerConnectionStore.getState()
+    useServerConnectionStore.setState({
+      activeMode: 'remote',
+      hostInfo: { hostname: '2g2c-vps', platform: 'linux', arch: 'x64' },
+      capabilities: {
+        ...prevState.capabilities,
+        workspaceBrowserBridge: false,
+      },
+    })
+    apiMock.getStatus.mockResolvedValueOnce({
+      ...baseStatus,
+      chrome: {
+        ...baseStatus.chrome,
+        detectedBrowsers: [],
+      },
+    })
+
+    try {
+      render(<BrowserUseSettings />)
+      const guidance = await screen.findByTestId('settings-remote-browser-install-guidance')
+      expect(guidance).toHaveTextContent('No Chrome or Chromium browser is installed on remote host "2g2c-vps".')
+      expect(guidance).toHaveTextContent('deploy/server/install.sh')
+      expect(screen.getByRole('button', { name: 'Copy command' })).toBeInTheDocument()
+    } finally {
+      useServerConnectionStore.setState(prevState)
+    }
   })
 })

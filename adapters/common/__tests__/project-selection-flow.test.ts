@@ -75,7 +75,7 @@ describe('IM project selection flow', () => {
   it('keeps both adapter entrypoints wired to the tested controller', () => {
     for (const platform of ['dingtalk', 'feishu']) {
       const source = fs.readFileSync(path.join(ADAPTERS_DIR, platform, 'index.ts'), 'utf8')
-      expect(source).toContain('projectSelectionController.listProjects(chatId)')
+      expect(source).toContain('projectSelectionController.listProjectsWithScope(chatId)')
       expect(source).toContain('projectSelectionController.handleInput(chatId,')
     }
   })
@@ -98,9 +98,9 @@ describe('IM project selection flow', () => {
     const project = recentProject('express', '/allowed/express')
     const controller = new ProjectSelectionController({
       httpClient: {
-        listRecentProjects: async () => {
+        listRecentProjectsWithScope: async () => {
           events.push('list')
-          return [project]
+          return { projects: [project], outOfScopeCount: 0 }
         },
         matchProject: async (query) => {
           events.push(`match:${query}`)
@@ -132,7 +132,7 @@ describe('IM project selection flow', () => {
     const createdWorkDirs: string[] = []
     const controller = new ProjectSelectionController({
       httpClient: {
-        listRecentProjects: async () => [],
+        listRecentProjectsWithScope: async () => ({ projects: [], outOfScopeCount: 0 }),
         matchProject: async () => {
           throw new Error('project lookup failed')
         },
@@ -160,7 +160,7 @@ describe('IM project selection flow', () => {
 
     const failingController = new ProjectSelectionController({
       httpClient: {
-        listRecentProjects: async () => [],
+        listRecentProjectsWithScope: async () => ({ projects: [], outOfScopeCount: 0 }),
         matchProject: async () => ({ project: recentProject('express', '/allowed/express') }),
       },
       defaultWorkDir: '/allowed/default',
@@ -276,8 +276,17 @@ describe('IM project selection flow', () => {
             chatId,
             transport.extractText(`/new ${query}`),
           )
-          expect(outcome).toEqual({ kind: 'not_found', query })
-          expect(formatProjectSelectionOutcome(outcome!)).toContain(`未找到匹配 "${query}"`)
+          // A name that matches nothing stays "not found"; a real directory the
+          // boundary refuses must surface as out-of-scope, with the hint (#IM-SCOPE).
+          if (query === 'outside') {
+            expect(outcome).toEqual({ kind: 'not_found', query })
+            expect(formatProjectSelectionOutcome(outcome!)).toContain(`未找到匹配 "${query}"`)
+          } else {
+            expect(outcome).toEqual({ kind: 'not_found', query, outOfScopePath: canonicalOutsideRoot })
+            const reply = formatProjectSelectionOutcome(outcome!) ?? ''
+            expect(reply).toContain('路径存在，但不在 IM 允许的项目范围内')
+            expect(reply).toContain('allowedProjectRoots')
+          }
         }
       }
 

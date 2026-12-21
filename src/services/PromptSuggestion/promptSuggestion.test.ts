@@ -4,12 +4,18 @@ import {
   countSuggestionWords,
   isUserStartedCommand,
   shouldFilterSuggestion,
+  SUGGESTION_PROMPT,
 } from './promptSuggestion.js'
 
 const filtered = (suggestion: string) =>
   shouldFilterSuggestion(suggestion, 'user_intent', 'sdk')
 
 describe('countSuggestionWords', () => {
+  test('exports SUGGESTION_PROMPT for shared prompt-suggestion consumers', () => {
+    expect(SUGGESTION_PROMPT).toContain('SUGGESTION MODE')
+    expect(SUGGESTION_PROMPT).toContain('Reply with ONLY the suggestion')
+  })
+
   test('counts Han characters as half a word and keeps whitespace words whole', () => {
     expect(countSuggestionWords('运行测试')).toBe(2)
     expect(countSuggestionWords('提交')).toBe(1)

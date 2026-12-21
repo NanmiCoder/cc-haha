@@ -1,6 +1,22 @@
-import { useEffect, useRef, type ReactNode } from 'react'
+import { createContext, useContext, useEffect, useRef, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { X } from 'lucide-react'
+
+const ModalDepthContext = createContext(0)
+
+function isTopmostModal(dialog: HTMLElement): boolean {
+  const openDialogs = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]'))
+  let topmost: HTMLElement | null = null
+  let maxDepth = -1
+  for (const candidate of openDialogs) {
+    const depth = Number(candidate.dataset.modalDepth ?? '0')
+    if (depth >= maxDepth) {
+      maxDepth = depth
+      topmost = candidate
+    }
+  }
+  return topmost === dialog
+}
 
 const FOCUSABLE_SELECTOR = [
   'a[href]',
@@ -35,6 +51,7 @@ export function Modal({
   typography = 'editorial',
 }: ModalProps) {
   const dialogRef = useRef<HTMLDivElement>(null)
+  const depth = useContext(ModalDepthContext)
 
   useEffect(() => {
     if (!open) return
@@ -53,14 +70,20 @@ export function Modal({
   useEffect(() => {
     if (!open) return
     const handleKeyDown = (event: KeyboardEvent) => {
+      const dialog = dialogRef.current
+      if (!dialog) return
+      // Only the topmost open modal owns Escape and Tab focus trapping so a
+      // nested modal (e.g. a lightbox opened from a preview dialog) closes and
+      // traps focus independently without dismissing or stealing focus to the
+      // dialog underneath.
+      if (!isTopmostModal(dialog)) return
+
       if (event.key === 'Escape') {
         onClose()
         return
       }
       if (event.key !== 'Tab') return
 
-      const dialog = dialogRef.current
-      if (!dialog) return
       const focusable = Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR))
       if (focusable.length === 0) {
         event.preventDefault()
@@ -110,6 +133,7 @@ export function Modal({
         role="dialog"
         aria-modal="true"
         aria-label={title}
+        data-modal-depth={depth}
         tabIndex={-1}
       >
         {title && variant === 'dialog' && (
@@ -133,17 +157,19 @@ export function Modal({
           </div>
         )}
 
-        <div className={variant !== 'dialog'
-          ? 'min-h-0 flex-1 overflow-hidden'
-          : 'scrollbar-autohide flex-1 overflow-y-auto px-6 py-4'}>
-          {children}
-        </div>
-
-        {footer && (
-          <div className="px-6 pb-6 pt-0 flex justify-end gap-2">
-            {footer}
+        <ModalDepthContext.Provider value={depth + 1}>
+          <div className={variant !== 'dialog'
+            ? 'min-h-0 flex-1 overflow-hidden'
+            : 'scrollbar-autohide flex-1 overflow-y-auto px-6 py-4'}>
+            {children}
           </div>
-        )}
+
+          {footer && (
+            <div className="px-6 pb-6 pt-0 flex justify-end gap-2">
+              {footer}
+            </div>
+          )}
+        </ModalDepthContext.Provider>
       </div>
     </div>,
     document.body,

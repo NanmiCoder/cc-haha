@@ -60,6 +60,31 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
   })
 
   return {
+    serverProfiles: {
+      getState: () => invoke(ELECTRON_IPC_CHANNELS.serverProfilesGetState),
+      save: input => invoke(ELECTRON_IPC_CHANNELS.serverProfilesSave, input),
+      delete: id => invoke(ELECTRON_IPC_CHANNELS.serverProfilesDelete, { id }),
+      testConnection: input => invoke(ELECTRON_IPC_CHANNELS.serverProfilesTestConnection, input),
+      claimPairing: input => invoke(ELECTRON_IPC_CHANNELS.serverProfilesClaimPairing, input),
+      switchProfile: options => invoke(ELECTRON_IPC_CHANNELS.serverProfilesSwitch, options),
+      stopLocalSidecar: () => invoke(ELECTRON_IPC_CHANNELS.serverProfilesStopLocalSidecar),
+      onProfileChanged: handler => subscribe(ELECTRON_EVENT_CHANNELS.serverProfileChanged, handler),
+    },
+    hostTunnel: {
+      getStatus: () => invoke(ELECTRON_IPC_CHANNELS.hostTunnelGetStatus),
+      start: input => invoke(ELECTRON_IPC_CHANNELS.hostTunnelStart, input),
+      stop: () => invoke(ELECTRON_IPC_CHANNELS.hostTunnelStop),
+      setKeepAwake: enabled => invoke(ELECTRON_IPC_CHANNELS.hostTunnelSetKeepAwake, enabled),
+      onStatusChanged: handler => subscribe(ELECTRON_EVENT_CHANNELS.hostTunnelStatusChanged, handler),
+    },
+    localSync: {
+      scan: () => invoke(ELECTRON_IPC_CHANNELS.localSyncScan),
+      readProviders: ids => invoke(ELECTRON_IPC_CHANNELS.localSyncReadProviders, { ids }),
+      readSkillBundle: input => invoke(ELECTRON_IPC_CHANNELS.localSyncReadSkillBundle, input),
+      startOAuthRelay: input => invoke(ELECTRON_IPC_CHANNELS.localSyncStartOAuthRelay, input),
+      waitOAuthRelay: input => invoke(ELECTRON_IPC_CHANNELS.localSyncWaitOAuthRelay, input),
+      cancelOAuthRelay: relayId => invoke(ELECTRON_IPC_CHANNELS.localSyncCancelOAuthRelay, { relayId }),
+    },
     publicAccess: {
       getStatus: () => invoke(ELECTRON_IPC_CHANNELS.publicAccessGetStatus),
       configure: configuration => invoke(ELECTRON_IPC_CHANNELS.publicAccessConfigure, configuration),
@@ -94,6 +119,8 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
       setLocalePreference: locale => invoke(ELECTRON_IPC_CHANNELS.appSetLocalePreference, locale),
       getPreferredSystemLanguages: () => invoke(ELECTRON_IPC_CHANNELS.appGetPreferredSystemLanguages),
       onLocaleChanged: handler => subscribe(ELECTRON_EVENT_CHANNELS.appLocaleChanged, handler),
+      getLaunchAtLoginStatus: () => invoke(ELECTRON_IPC_CHANNELS.appGetLaunchAtLoginStatus),
+      setLaunchAtLogin: options => invoke(ELECTRON_IPC_CHANNELS.appSetLaunchAtLogin, options),
     },
     commands: {
       invoke: (command, args) => invoke(ELECTRON_IPC_CHANNELS.commandInvoke, { command, args }),
@@ -116,6 +143,7 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
         const legacyPath = (file as File & { path?: unknown }).path
         return typeof legacyPath === 'string' ? legacyPath : ''
       },
+      readImagePreview: filePath => invoke(ELECTRON_IPC_CHANNELS.filesReadImagePreview, filePath),
     },
     events: {
       listen: (_eventName, handler) => subscribe(ELECTRON_EVENT_CHANNELS.event, handler),
@@ -126,6 +154,7 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
     shell: {
       open: target => invoke(ELECTRON_IPC_CHANNELS.shellOpen, target),
       openPath: path => invoke(ELECTRON_IPC_CHANNELS.shellOpenPath, path),
+      showItemInFolder: path => invoke(ELECTRON_IPC_CHANNELS.shellShowItemInFolder, path),
     },
     pets: {
       list: () => invoke(ELECTRON_IPC_CHANNELS.petsList),
@@ -199,6 +228,7 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
       requestAttention: () => invoke(ELECTRON_IPC_CHANNELS.windowRequestAttention),
       focus: () => invoke(ELECTRON_IPC_CHANNELS.windowFocus),
       isMaximized: () => invoke(ELECTRON_IPC_CHANNELS.windowIsMaximized),
+      openThemeDiyWindow: () => invoke(ELECTRON_IPC_CHANNELS.windowOpenThemeDiy),
       onResized: handler => subscribe(ELECTRON_EVENT_CHANNELS.windowResized, handler),
       onNativeMenuNavigate: handler => subscribe(ELECTRON_EVENT_CHANNELS.nativeMenuNavigate, handler),
     },

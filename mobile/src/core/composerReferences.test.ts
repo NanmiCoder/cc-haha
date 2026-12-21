@@ -1,11 +1,11 @@
 import { parseUserMessageSegments } from '../../../src/shared/userMessageCapabilities'
 import { describe, expect, test } from 'bun:test'
 import type { ApiClient } from './client'
-import { candidateTypeLabel, composerTrigger, filterComposerCandidates, insertComposerCandidate, loadComposerCandidates, mergeComposerReferences, serializeComposer, type ComposerReference } from './composerReferences'
+import { candidateTypeLabel, composerTrigger, filterComposerCandidates, insertComposerCandidate, loadComposerCandidates, mergeComposerReferences, serializeComposer, sessionReferencesFromComposer, type ComposerReference, type SkillOrPluginReference } from './composerReferences'
 import { buildComposerMessage } from './chatComposer'
 import { clearPendingTask, peekPendingTask, pendingTaskDraft, putPendingTask } from './pendingTask'
 
-const skill: ComposerReference = { kind: 'skill', id: 'project:review', name: 'review', displayName: '代码审查', description: '检查代码', modelText: 'Use the Skill tool with skill: "review" for this request.' }
+const skill: SkillOrPluginReference = { kind: 'skill', id: 'project:review', name: 'review', displayName: '代码审查', description: '检查代码', modelText: 'Use the Skill tool with skill: "review" for this request.' }
 
 describe('native composer references', () => {
   test('triggers at the caret without treating email addresses, paths or ranges as commands', () => {
@@ -52,7 +52,8 @@ describe('native composer references', () => {
     expect(url.searchParams.get('cwd')).toBe('/tmp/hello world')
     expect(url.searchParams.get('providerId')).toBe('claude-official')
     expect(url.searchParams.get('agentProfile')).toBe('lean')
-    expect(result.find((value) => value.name === 'review')?.reference?.modelText).toBe(skill.modelText)
+    const reviewRef = result.find((value) => value.name === 'review')?.reference
+    expect(reviewRef?.kind !== 'session' ? reviewRef?.modelText : undefined).toBe(skill.modelText)
     expect(result.some((value) => value.name === 'model')).toBe(true)
     expect(result.some((value) => value.name === 'permissions')).toBe(true)
     expect(result.some((value) => value.name === 'draft-command')).toBe(true)
@@ -186,5 +187,27 @@ describe('inline candidate card', () => {
     expect(list.map(candidateTypeLabel)).toEqual(['技能', '插件', '命令', '技能'])
     expect(candidateTypeLabel({ name: 'x', description: '', kind: 'agent' })).toBe('Agent')
     expect(candidateTypeLabel({ name: 'x', description: '' })).toBe('命令')
+  })
+
+  test('supports session references without injecting prompt text and extracts structured sessionIds', () => {
+    const sessionRef: ComposerReference = {
+      kind: 'session',
+      id: 'sess-prev',
+      label: '登录重构',
+      project: 'cc-haha',
+    }
+    const candidate = {
+      name: sessionRef.label,
+      description: 'cc-haha',
+      reference: sessionRef,
+    }
+    expect(candidateTypeLabel(candidate)).toBe('会话')
+    expect(filterComposerCandidates([candidate], composerTrigger('@登录', 3))).toEqual([candidate])
+    expect(serializeComposer('对比上次实现', [skill, sessionRef])).toBe(
+      `${skill.modelText}\n\n对比上次实现`
+    )
+    expect(sessionReferencesFromComposer([skill, sessionRef, { ...sessionRef }])).toEqual([
+      { sessionId: 'sess-prev' },
+    ])
   })
 })

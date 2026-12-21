@@ -8,10 +8,12 @@ import {
 import { conversationService } from './conversationService.js'
 import {
   ANTIGRAVITY_PROVIDER_ID,
+  hasAntigravityTruncationMarker,
   isSafeAntigravityId,
   readAntigravityParentSubagentSpawns,
   readAntigravitySubagentRegistry,
   readAntigravityTranscript,
+  repairTruncatedAntigravityJsonString,
   type AntigravitySubagentRecord,
 } from './antigravityTranscriptAdapter.js'
 import { workflowService } from './workflowService.js'
@@ -948,7 +950,15 @@ async function buildAntigravitySubagentResponse(params: {
   const description = resolution?.description
     ?? registryRecord?.role
     ?? registryRecord?.typeName
-  const result = notification?.result
+  const rawNotificationResult = notification?.result
+  const notificationResult = rawNotificationResult
+    ? (repairTruncatedAntigravityJsonString(rawNotificationResult) ?? rawNotificationResult)
+    : undefined
+  const notificationWasTruncated = Boolean(
+    notificationResult && hasAntigravityTruncationMarker(notificationResult),
+  )
+  const result = (notificationWasTruncated ? transcript?.finalResult : undefined)
+    ?? notificationResult
     ?? (resolution?.isAsyncLaunch ? undefined : resolution?.result)
     ?? transcript?.finalResult
 
@@ -1048,6 +1058,9 @@ export async function getSubagentRunByAgentId(
   const workflowState = await workflowService
     .getAgentRunState(sessionId, transcript.agentId)
     .catch(() => null)
+  const workflowRunStatusUncertain =
+    workflowState?.run.status === 'running' &&
+    (workflowState.run.statusUncertain ?? workflowState.run.incomplete === true)
   const status: SubagentRunStatus = workflowState
     ? workflowState.agent.state === 'done'
       ? 'completed'
@@ -1055,7 +1068,9 @@ export async function getSubagentRunByAgentId(
         ? 'stopped'
         : workflowState.agent.state === 'error' || workflowState.run.status === 'failed'
           ? 'failed'
-          : 'running'
+          : workflowRunStatusUncertain
+            ? 'unknown'
+            : 'running'
     : transcript.historyComplete === false ? 'unknown' : 'completed'
 
   return {

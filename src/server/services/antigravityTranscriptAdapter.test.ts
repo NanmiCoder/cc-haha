@@ -3,13 +3,17 @@ import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import {
+  antigravityFullTranscriptPath,
   antigravityTranscriptPath,
   decodeAntigravityToolArgs,
   isSafeAntigravityId,
   parseAntigravityTranscriptContent,
+  parseAntigravityTranscriptUsageSummary,
   readAntigravityParentSubagentSpawns,
   readAntigravitySubagentRegistry,
   readAntigravityTranscript,
+  readAntigravityTranscriptUsageSummary,
+  repairTruncatedAntigravityJsonString,
   resolveAntigravityAppDataDir,
 } from './antigravityTranscriptAdapter.js'
 
@@ -460,5 +464,267 @@ describe('antigravityTranscriptAdapter', () => {
     expect(done.toolUses).toBe(2)
     expect(done.lastToolName).toBe('send_message')
     expect(done.finalResult).toBe('Detailed review findings')
+  })
+
+  it('prefers transcript_full.jsonl over truncated compact transcript.jsonl without double-decoding native args', async () => {
+    const appDataDir = await makeTempAppDataDir()
+    const childId = '23d88c57-4816-4cb7-9a91-b94fa918222d'
+    const fullMarkdown = [
+      '# Read-Only PR Audit Report (`main @ c57af4e`)',
+      '',
+      '## Summary Table',
+      '',
+      '| PR | Verdict |',
+      '| --- | --- |',
+      '| **#369** | RECOMMEND_REBASE_OR_PICK |',
+      '',
+      '- Complete untruncated details.',
+    ].join('\n')
+
+    const compactLines = [
+      {
+        step_index: 0,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-01T06:53:23Z',
+        model: 'gemini-4-neon-high',
+        truncated_fields: ['tool_calls'],
+        tool_calls: [{
+          name: 'send_message',
+          args: {
+            Message: '"# Read-Only PR Audit Report (`main @ c57af4e`)\\n\\n## Summary Table\\n\\n| PR | Verd\n<truncated 9115 bytes>',
+            Recipient: '"ef9e2143-77a4-4a6a-81d4-3d7689e2eca5"',
+          },
+        }],
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-01T06:54:33Z',
+        content: 'Message sent to ef9e2143-77a4-4a6a-81d4-3d7689e2eca5.',
+      },
+    ]
+
+    const fullLines = [
+      {
+        step_index: 0,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-01T06:53:23Z',
+        model: 'gemini-4-neon-high',
+        tool_calls: [{
+          name: 'send_message',
+          args: {
+            Message: fullMarkdown,
+            Recipient: 'ef9e2143-77a4-4a6a-81d4-3d7689e2eca5',
+            // Native string values that look like JSON primitives must stay strings
+            NumericString: '123',
+            BoolString: 'true',
+          },
+        }],
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-01T06:54:33Z',
+        content: 'Message sent to ef9e2143-77a4-4a6a-81d4-3d7689e2eca5.',
+      },
+    ]
+
+    await writeBrainFile(
+      appDataDir,
+      childId,
+      '.system_generated/logs/transcript.jsonl',
+      `${compactLines.map((l) => JSON.stringify(l)).join('\n')}\n`,
+    )
+    await writeBrainFile(
+      appDataDir,
+      childId,
+      '.system_generated/logs/transcript_full.jsonl',
+      `${fullLines.map((l) => JSON.stringify(l)).join('\n')}\n`,
+    )
+
+    expect(antigravityFullTranscriptPath(childId, appDataDir)).toContain('transcript_full.jsonl')
+
+    const result = await readAntigravityTranscript(childId, { appDataDir })
+    expect(result).not.toBeNull()
+    expect(result!.exists).toBe(true)
+    expect(result!.filePath).toContain('transcript_full.jsonl')
+    expect(result!.status).toBe('completed')
+    expect(result!.finalResult).toBe(fullMarkdown)
+    const toolBlock = (result!.messages[0]!.content as Array<Record<string, unknown>>)[0]!
+    expect(toolBlock.input).toEqual({
+      Message: fullMarkdown,
+      Recipient: 'ef9e2143-77a4-4a6a-81d4-3d7689e2eca5',
+      NumericString: '123',
+      BoolString: 'true',
+    })
+  })
+
+  it('recovers readable Markdown from compact truncated JSON-encoded tool args when transcript_full.jsonl is absent', async () => {
+    const appDataDir = await makeTempAppDataDir()
+    const childId = 'compact-only-truncated-01'
+    const truncatedCompactArg =
+      '"# Read-Only PR Audit Report (`main`)\\n\\n## Summary Table\\n\\n| PR | Title |\\n| --- | --- |\\n| **#369** | Fix \\"quote\\"\\\n<truncated 9115 bytes>'
+
+    // Mid-escape truncation (trailing single backslash or incomplete \uXXXX) must not throw
+    expect(repairTruncatedAntigravityJsonString('"# Title\\n\\n- item \\u4e\n<truncated 42 bytes>')).toBe(
+      '# Title\n\n- item\n\n<truncated 42 bytes>',
+    )
+    expect(repairTruncatedAntigravityJsonString('not a truncated json string')).toBeNull()
+
+    await writeBrainFile(
+      appDataDir,
+      childId,
+      '.system_generated/logs/transcript.jsonl',
+      [
+        {
+          step_index: 0,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-01T06:53:23Z',
+          model: 'gemini-4-neon-high',
+          truncated_fields: ['tool_calls'],
+          tool_calls: [{
+            name: 'send_message',
+            args: {
+              Message: truncatedCompactArg,
+              Recipient: '"parent-1"',
+            },
+          }],
+        },
+        {
+          step_index: 1,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          created_at: '2026-12-01T06:54:33Z',
+          content: 'Message sent to parent-1.',
+        },
+      ].map((l) => JSON.stringify(l)).join('\n') + '\n',
+    )
+
+    const result = await readAntigravityTranscript(childId, { appDataDir })
+    expect(result!.finalResult).toBe(
+      '# Read-Only PR Audit Report (`main`)\n\n## Summary Table\n\n| PR | Title |\n| --- | --- |\n| **#369** | Fix "quote"\n\n<truncated 9115 bytes>',
+    )
+    expect(result!.finalResult?.startsWith('"')).toBe(false)
+    expect(result!.finalResult).not.toContain('\\n')
+  })
+
+  it('tracks a trailing CHECKPOINT compaction step and clears it once a subsequent PLANNER_RESPONSE completes', async () => {
+    const appDataDir = await makeTempAppDataDir()
+    const convId = 'checkpoint-usage-summary-01'
+    const lines = [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-09T06:00:00Z',
+        content: 'Start working on the plugin.',
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-09T06:00:05Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 26_008,
+        cache_read_tokens: 0,
+        output_tokens: 600,
+      },
+      {
+        step_index: 998,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-09T07:07:40Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 2_406,
+        cache_read_tokens: 505_181,
+        output_tokens: 927,
+      },
+      {
+        step_index: 1000,
+        source: 'SYSTEM',
+        type: 'CHECKPOINT',
+        status: 'DONE',
+        created_at: '2026-12-09T07:11:58Z',
+        input_tokens: 3_132,
+        cache_read_tokens: 506_292,
+        output_tokens: 3_543,
+        content: 'Compacted summary body',
+      },
+    ]
+
+    const afterCompact = parseAntigravityTranscriptUsageSummary(
+      lines.map((l) => JSON.stringify(l)).join('\n') + '\n',
+    )
+    expect(afterCompact).not.toBeNull()
+    expect(afterCompact!.firstTurnBaselineTokens).toBe(26_000)
+    expect(afterCompact!.trailingCheckpoint).toEqual({
+      stepIndex: 1000,
+      summaryTokens: 3_543,
+      requestTotalTokens: 512_967,
+      inputTokens: 3_132,
+      outputTokens: 3_543,
+      cacheReadInputTokens: 506_292,
+      cacheCreationInputTokens: 0,
+    })
+
+    // Once a subsequent PLANNER_RESPONSE finishes after CHECKPOINT, trailingCheckpoint clears.
+    const withPostCompactPlanner = parseAntigravityTranscriptUsageSummary(
+      [
+        ...lines,
+        {
+          step_index: 1002,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-09T07:16:34Z',
+          model: 'gemini-4-neon-xhigh',
+          input_tokens: 32_548,
+          cache_read_tokens: 0,
+          output_tokens: 751,
+        },
+      ].map((l) => JSON.stringify(l)).join('\n') + '\n',
+    )
+    expect(withPostCompactPlanner!.trailingCheckpoint).toBeUndefined()
+    expect(withPostCompactPlanner!.latestStep.inputTokens).toBe(32_548)
+
+    // When readBoundedTextFile truncates a large transcript, readAntigravityTranscriptUsageSummary
+    // still recovers firstTurnBaselineTokens from the file head for a trailing CHECKPOINT.
+    const padded = [
+      lines[0],
+      lines[1],
+      {
+        step_index: 2,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'x'.repeat(3_000),
+      },
+      lines[2],
+      lines[3],
+    ].map((l) => JSON.stringify(l)).join('\n') + '\n'
+    await writeBrainFile(appDataDir, convId, '.system_generated/logs/transcript.jsonl', padded)
+
+    const truncatedRead = await readAntigravityTranscriptUsageSummary(convId, {
+      appDataDir,
+      maxBytes: 1_200,
+    })
+    expect(truncatedRead).not.toBeNull()
+    expect(truncatedRead!.truncated).toBe(true)
+    expect(truncatedRead!.trailingCheckpoint?.stepIndex).toBe(1000)
+    expect(truncatedRead!.firstTurnBaselineTokens).toBe(26_000)
   })
 })

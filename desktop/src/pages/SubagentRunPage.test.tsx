@@ -2854,4 +2854,67 @@ describe('SubagentRunPage', () => {
       vi.useRealTimers()
     }
   })
+
+  it('renders agent prompt as Markdown and surfaces Antigravity send_message report in the run conversation', async () => {
+    const auditReport = '# Read-Only PR Audit Report\n\n| PR | Verdict |\n| --- | --- |\n| **#369** | `RECOMMEND_REBASE_OR_PICK` |'
+    vi.mocked(subagentsApi.getRunByTool).mockResolvedValue(subagentRun({
+      toolUseId: 'call_agy_audit',
+      agentId: '23d88c57-4816-4cb7-9a91-b94fa918222d',
+      description: 'Recent Bugfix PR Auditor',
+      prompt: 'For EACH PR:\n\n1. Run `gh pr view <N>`\n2. Classify as `RECOMMEND_MERGE`',
+      result: auditReport,
+      canSendMessage: false,
+      messages: [
+        {
+          id: 'ag-step-0',
+          type: 'user',
+          content: 'For EACH PR:\n\n1. Run `gh pr view <N>`\n2. Classify as `RECOMMEND_MERGE`',
+          timestamp: TRANSCRIPT_TIMESTAMP,
+        },
+        {
+          id: 'ag-step-1',
+          type: 'assistant',
+          content: [{
+            type: 'tool_use',
+            id: 'ag-t1',
+            name: 'send_message',
+            input: { Message: auditReport, Recipient: 'parent-1' },
+          }],
+          timestamp: TRANSCRIPT_TIMESTAMP,
+        },
+        {
+          id: 'ag-step-2',
+          type: 'tool_result',
+          content: [{ type: 'tool_result', tool_use_id: 'ag-t1', content: 'Message sent to parent-1.' }],
+          timestamp: TRANSCRIPT_TIMESTAMP,
+        },
+        {
+          id: 'ag-step-3',
+          type: 'assistant',
+          content: [{ type: 'text', text: 'Audit complete and reported via `send_message`.' }],
+          timestamp: TRANSCRIPT_TIMESTAMP,
+        },
+      ],
+    }))
+
+    render(
+      <SubagentRunPage
+        sourceSessionId="session-1"
+        toolUseId="call_agy_audit"
+        title="Recent Bugfix PR Auditor"
+      />,
+    )
+
+    const conversation = await screen.findByTestId('subagent-conversation')
+    await waitFor(() => {
+      const userBody = conversation.querySelector<HTMLElement>('[data-message-body="user"]')
+      expect(userBody?.querySelector('code')?.textContent).toBe('gh pr view <N>')
+    })
+    // The full send_message report is surfaced as rendered Markdown (heading + table)
+    await waitFor(() => {
+      expect(within(conversation).getByRole('heading', { name: 'Read-Only PR Audit Report' })).toBeInTheDocument()
+      expect(conversation.querySelector('table')).not.toBeNull()
+      expect(within(conversation).getByText('RECOMMEND_REBASE_OR_PICK')).toBeInTheDocument()
+    })
+  })
 })

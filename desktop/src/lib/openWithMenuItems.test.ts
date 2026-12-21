@@ -13,6 +13,8 @@ vi.mock('./desktopRuntime', async (orig) => ({
 }))
 
 import { buildOpenWithMenuItemsForHref } from './openWithMenuItems'
+import { registerSideChatSession, unregisterSideChatSession } from './sideChatSessions'
+import { workspaceOpen } from './workspace/openTarget'
 import { useUIStore } from '../stores/uiStore'
 
 const t = (key: string, vars?: Record<string, string>) => (
@@ -76,5 +78,39 @@ describe('buildOpenWithMenuItemsForHref', () => {
     expect(items.map((item) => item.id)).toEqual(['in-app', 'system'])
     expect(getTargetsForPath).not.toHaveBeenCalled()
     expect(useUIStore.getState().toasts).toEqual([])
+  })
+
+  it('resolves side chat links against the parent workspace session and registered workDir', async () => {
+    const sideChatId = 'side-open-with'
+    registerSideChatSession(sideChatId, 's1', '/w')
+    const fileSpy = vi.spyOn(workspaceOpen, 'file').mockReturnValue('wt-1')
+    const browserSpy = vi.spyOn(workspaceOpen, 'browser').mockReturnValue('wt-2')
+    getTargetsForPath.mockResolvedValue([
+      { id: 'system-default', kind: 'system_default', label: 'System default', icon: 'system', platform: 'darwin' },
+    ])
+    try {
+      const mdItems = await buildOpenWithMenuItemsForHref('Step5-三平台发布文案.md', {
+        sessionId: sideChatId,
+        t,
+      })
+      expect(getTargetsForPath).toHaveBeenCalledWith('/w/Step5-三平台发布文案.md')
+      const previewItem = mdItems.find((item) => item.id === 'preview')
+      expect(previewItem).toBeDefined()
+      previewItem!.onSelect()
+      expect(fileSpy).toHaveBeenCalledWith('s1', 'Step5-三平台发布文案.md')
+
+      const htmlItems = await buildOpenWithMenuItemsForHref('report.html', {
+        sessionId: sideChatId,
+        t,
+      })
+      const inAppItem = htmlItems.find((item) => item.id === 'in-app')
+      expect(inAppItem).toBeDefined()
+      inAppItem!.onSelect()
+      expect(browserSpy).toHaveBeenCalledWith('s1', 'http://127.0.0.1:4321/preview-fs/s1/report.html')
+    } finally {
+      fileSpy.mockRestore()
+      browserSpy.mockRestore()
+      unregisterSideChatSession(sideChatId)
+    }
   })
 })

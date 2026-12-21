@@ -4,6 +4,7 @@ import '@testing-library/jest-dom'
 import { WorkspaceTabStrip } from './WorkspaceTabStrip'
 import type { WorkspaceTab } from '../../lib/workspace/types'
 import { resolveAppRegion } from '../../test/appRegion'
+import { useBrowserUseStore } from '@/stores/browserUseStore'
 
 const FILE_TAB: WorkspaceTab = {
   id: 'tab-file',
@@ -527,6 +528,43 @@ describe('WorkspaceTabStrip', () => {
       useBrowserUseStore.getState().reset()
     }
   })
+
+  it('scrolls horizontally on vertical mouse wheel and pans on middle-button drag without closing the tab', () => {
+    const onClose = vi.fn()
+    renderStrip({ tabs: [FILE_TAB, BROWSER_TAB, TERMINAL_TAB], activeTabId: FILE_TAB.id, onClose })
+    const tabList = screen.getByRole('tablist')
+    let scrollLeft = 0
+    Object.defineProperty(tabList, 'clientWidth', { configurable: true, get: () => 240 })
+    Object.defineProperty(tabList, 'scrollWidth', { configurable: true, get: () => 720 })
+    Object.defineProperty(tabList, 'scrollLeft', {
+      configurable: true,
+      get: () => scrollLeft,
+      set: (value: number) => { scrollLeft = value },
+    })
+
+    const wheelDown = new WheelEvent('wheel', { deltaY: 90, bubbles: true, cancelable: true })
+    act(() => { tabList.dispatchEvent(wheelDown) })
+    expect(wheelDown.defaultPrevented).toBe(true)
+    expect(scrollLeft).toBe(90)
+
+    const browserTab = screen.getByTestId('workspace-tab-tab-web')
+    act(() => {
+      browserTab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 1, clientX: 160 }))
+      window.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 100 }))
+      browserTab.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 1, clientX: 100 }))
+      browserTab.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 }))
+    })
+
+    expect(scrollLeft).toBe(150)
+    expect(onClose).not.toHaveBeenCalled()
+
+    act(() => {
+      browserTab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 1, clientX: 160 }))
+      browserTab.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 1, clientX: 160 }))
+      browserTab.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 }))
+    })
+    expect(onClose).toHaveBeenCalledWith('tab-web')
+  })
 })
 
 describe('terminal tab chrome', () => {
@@ -582,5 +620,68 @@ describe('terminal tab chrome', () => {
     expect(screen.getByRole('menuitem', { name: t('settings.terminal.restart') })).toBeDisabled()
     unmount()
     destroyTerminalRuntime('rt-1')
+  })
+})
+
+describe('remote-browser tab status dot', () => {
+  const makeRemoteTab = (overrides: Partial<Extract<WorkspaceTab, { kind: 'remote-browser' }>> = {}): Extract<WorkspaceTab, { kind: 'remote-browser' }> => ({
+    id: 'tab-remote',
+    kind: 'remote-browser',
+    dock: 'side',
+    preview: false,
+    createdAt: 0,
+    remoteTabId: 'chrome-1',
+    url: 'https://example.com',
+    title: 'Example',
+    hostLabel: 'Mac-mini',
+    ...overrides,
+  })
+
+  it('scopes takeover status strictly to sessionId and reflects live connected/disconnected state honestly', () => {
+    useBrowserUseStore.getState().reset()
+    try {
+      // Pending takeover in sess-a must NOT bleed onto sess-b's remote-browser tab,
+      // and an unconnected tab (connected: undefined) must NOT render a fake green connected dot.
+      useBrowserUseStore.setState({
+        takeoverBySession: {
+          'sess-a': {
+            takeoverId: 'tk-a',
+            tabId: 'chrome-1',
+            target: 'chrome',
+            sessionId: 'sess-a',
+            reason: 'login',
+            message: 'Sign in',
+            status: 'pending',
+            createdAt: Date.now(),
+          },
+        },
+      })
+
+      const { props, rerender } = renderStrip({
+        sessionId: 'sess-b',
+        tabs: [makeRemoteTab()],
+        activeTabId: 'tab-remote',
+      })
+      const tabEl = screen.getByTestId('workspace-tab-tab-remote')
+      expect(within(tabEl).queryByRole('status')).not.toBeInTheDocument()
+
+      // Disconnected renders danger dot
+      rerender(<WorkspaceTabStrip {...props} tabs={[makeRemoteTab({ connected: false })]} />)
+      expect(within(screen.getByTestId('workspace-tab-tab-remote')).getByRole('status')).toHaveClass('bg-[var(--color-error)]')
+
+      // Connected renders success dot
+      rerender(<WorkspaceTabStrip {...props} tabs={[makeRemoteTab({ connected: true })]} />)
+      expect(within(screen.getByTestId('workspace-tab-tab-remote')).getByRole('status')).toHaveClass('bg-[var(--color-success)]')
+
+      // Active agent control renders info dot
+      rerender(<WorkspaceTabStrip {...props} tabs={[makeRemoteTab({ connected: true, controlState: 'active' })]} />)
+      expect(within(screen.getByTestId('workspace-tab-tab-remote')).getByRole('status')).toHaveClass('bg-[var(--color-info)]')
+
+      // Switching strip to sess-a (which actually owns the pending takeover) renders warning dot
+      rerender(<WorkspaceTabStrip {...props} sessionId="sess-a" tabs={[makeRemoteTab({ connected: true })]} />)
+      expect(within(screen.getByTestId('workspace-tab-tab-remote')).getByRole('status')).toHaveClass('bg-[var(--color-warning)]')
+    } finally {
+      useBrowserUseStore.getState().reset()
+    }
   })
 })

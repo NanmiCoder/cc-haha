@@ -37,13 +37,14 @@ function quitFixture(failingStep?: string, rejectServer = false, rejectPublicAcc
     dataMigration,
     preventSleepService: { dispose: cleanup('preventSleep') },
     idlePowerService: { dispose: cleanup('idlePower') },
-    mainWindow: {}, saveWindowState: cleanup('window'),
+    mainWindow: {}, mainWindowRevealed: true, saveWindowState: cleanup('window'),
     trayController: { dispose: cleanup('tray') },
     usageMenuBarTrayController: { dispose: cleanup('usageMenuBarTray') },
     terminalService: { killAll: cleanup('terminal') },
     previewService: { close: cleanup('preview') },
     petWindowController: { dispose: cleanup('pet') },
     usageWidgetWindowController: { dispose: cleanup('usageWidget') },
+    themeDiyWindow: null,
     p2pTerminator: { dispose: () => { cleanup('p2p')(); return p2pClosed } },
     workspaceBrowserService: null,
     publicAccessManager: {
@@ -159,6 +160,17 @@ describe('Electron quit lifecycle', () => {
     await settle()
     expect(fixture.context.console.error).toHaveBeenCalled()
     expect(fixture.app.quit).toHaveBeenCalledOnce()
+    expect(fixture.exit).toHaveBeenCalledOnce()
+  })
+
+  it('does not overwrite saved window state when quitting before a hidden login window was ever shown', async () => {
+    const fixture = quitFixture()
+    fixture.context.mainWindowRevealed = false
+    fixture.requestQuit()
+    await settle()
+    expect(fixture.calls).not.toContain('window')
+    fixture.finishServer()
+    await settle()
     expect(fixture.exit).toHaveBeenCalledOnce()
   })
 })

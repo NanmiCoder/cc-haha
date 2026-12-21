@@ -72,6 +72,7 @@ describe('desktop theme tokens', () => {
     '--cc-wn', '--cc-wn-soft', '--cc-wn-ink',
     '--cc-er', '--cc-er-soft', '--cc-er-soft-hover', '--cc-er-ink',
     '--cc-info', '--cc-info-soft', '--cc-info-ink',
+    '--cc-mg', '--cc-mg-soft', '--cc-mg-ink',
     '--cc-teal', '--cc-teal-soft', '--cc-teal-border', '--cc-teal-icon',
     '--cc-diff-add', '--cc-diff-add-gutter', '--cc-diff-add-word',
     '--cc-diff-del', '--cc-diff-del-gutter', '--cc-diff-del-word',
@@ -107,6 +108,9 @@ describe('desktop theme tokens', () => {
     '--color-info',
     '--color-info-container',
     '--color-warning-container',
+    '--color-merged',
+    '--color-merged-container',
+    '--color-on-merged-container',
     '--color-goal-accent',
     '--color-goal-surface',
     '--color-goal-border',
@@ -523,6 +527,31 @@ describe('desktop window drag', () => {
     const shellCss = getCssBetween('.sidebar-shell {', '.sidebar-shell[data-state="closed"] {')
     expect(shellCss).not.toMatch(/will-change\s*:/)
   })
+
+  it('keeps the sidebar panel tracking the shell width and locks dual layers to fixed widths', () => {
+    // Regression: `.sidebar-panel[data-state="closed"]` previously snapped
+    // immediately to `--sidebar-rail-width` without transitioning, leaving a
+    // blank 208px gap while `.sidebar-shell` slowly collapsed around it.
+    const panelCss = getCssBetween('.sidebar-panel {', '.sidebar-layer {')
+    expect(panelCss).toContain('width: 100%;')
+    expect(normalizedCss).not.toContain('.sidebar-panel[data-state="closed"]')
+    expect(normalizedCss).toContain('.sidebar-layer--expanded {\n  width: var(--sidebar-width);')
+    expect(normalizedCss).toContain('.sidebar-layer--rail {\n  width: var(--sidebar-rail-width);')
+    for (const keyframe of [
+      '@keyframes sidebar-expanded-exit',
+      '@keyframes sidebar-expanded-band-enter',
+      '@keyframes sidebar-rail-enter',
+      '@keyframes sidebar-rail-exit',
+      '@keyframes sidebar-expanded-exit-right',
+      '@keyframes sidebar-expanded-band-enter-right',
+      '@keyframes sidebar-rail-enter-right',
+      '@keyframes sidebar-rail-exit-right',
+    ]) {
+      expect(normalizedCss).toContain(keyframe)
+    }
+    expect(normalizedCss).toContain('.sidebar-shell[data-position="right"] .sidebar-resize-handle {\n  left: 0;\n  right: auto;\n}')
+    expect(normalizedCss).toContain('.sidebar-shell[data-position="right"] .sidebar-layer {\n  left: auto;\n  right: 0;\n}')
+  })
 })
 
 describe('layering scale', () => {
@@ -806,6 +835,22 @@ describe('V6C Calm Liquid Glass contract', () => {
     expect(normalizedCss).toContain('.codex-work-row {')
     expect(normalizedCss).toContain('.thinking-cursor {')
     expect(normalizedCss).toContain('.turn-status-shimmer {')
+    expect(normalizedCss).toContain('@keyframes activity-rail-drop-a')
+    expect(normalizedCss).toContain('@keyframes activity-cascade-curr-a')
+    expect(normalizedCss).toContain('.activity-live-rail {')
+    expect(normalizedCss).toContain('.activity-live-rail-drop {')
+    // Non-overflowing / un-scrolled edge-fade containers must drop the mask
+    // completely so short output text keeps crisp rendering without washing out (#2084).
+    const scrollEdgeNone = getThemeBlock('.scroll-edge-fade[data-fade-top="false"][data-fade-bottom="false"]')
+    expect(scrollEdgeNone).toContain('-webkit-mask-image: none;')
+    expect(scrollEdgeNone).toContain('mask-image: none;')
+    const codexEdgeNone = getThemeBlock('.codex-edge-fade[data-fade-top="false"][data-fade-bottom="false"]')
+    expect(codexEdgeNone).toContain('-webkit-mask-image: none;')
+    expect(codexEdgeNone).toContain('mask-image: none;')
+    expect(getThemeBlock('.scroll-edge-fade[data-fade-top="false"]')).toContain('--scroll-edge-fade-top-color: #000000;')
+    expect(getThemeBlock('.scroll-edge-fade[data-fade-bottom="false"]')).toContain('--scroll-edge-fade-bottom-color: #000000;')
+    expect(getThemeBlock('.codex-edge-fade[data-fade-top="false"]')).toContain('--edge-fade-top-color: #000000;')
+    expect(getThemeBlock('.codex-edge-fade[data-fade-bottom="false"]')).toContain('--edge-fade-bottom-color: #000000;')
   })
 
   it('reads on cool paper while <html> keeps the pre-paint ground', () => {
@@ -860,13 +905,41 @@ describe('V6C Calm Liquid Glass contract', () => {
     expect(layerStart).toBeGreaterThanOrEqual(0)
     for (const selector of [
       '.v6c-ambient-shell {', '.v6c-main-canvas {', '.v6c-sidebar-glass {', '.v6c-glass-card {',
-      '.v6c-raised {', '.v6c-field {', '.v6c-track {', '.v6c-row-highlight {', '.v6c-active-bar::before {',
+      '.v6c-raised {', '.v6c-field {', '.v6c-track {', '.v6c-row-highlight {',
       '.v6c-ring-running {', '.v6c-ring-waiting {', '.v6c-ring-success {', '.v6c-ring-error {',
       '.v6c-pressable {', '.v6c-send-btn {', '.v6c-send-btn:disabled {',
     ]) {
       expect(layered, `missing utility ${selector}`).toContain(selector)
     }
+    expect(normalizedCss).not.toContain('.v6c-active-bar')
     expect(getThemeBlock('.v6c-send-btn')).toContain('box-shadow: var(--v6c-send-shadow);')
+  })
+
+  it('clears the compact chat column surface background outside @layer components when a custom wallpaper is active', () => {
+    const selector = 'html[data-custom-wallpaper="true"] #content-area .v6c-main-canvas .session-chat-column-compact'
+    const rule = getThemeBlock(selector)
+    expect(rule).toContain('background: transparent;')
+
+    // Must sit outside `@layer components` so it overrides Tailwind v4's
+    // `@layer utilities` `bg-[var(--color-surface)]` on compact chat columns.
+    const ruleIndex = normalizedCss.indexOf(`${selector} {`)
+    const lastLayerStart = normalizedCss.lastIndexOf('@layer components {', ruleIndex)
+    if (lastLayerStart >= 0) {
+      const layerBodyStart = normalizedCss.indexOf('{', lastLayerStart)
+      let depth = 0
+      let layerEnd = -1
+      for (let index = layerBodyStart; index < normalizedCss.length; index += 1) {
+        if (normalizedCss[index] === '{') depth += 1
+        if (normalizedCss[index] === '}') {
+          depth -= 1
+          if (depth === 0) {
+            layerEnd = index
+            break
+          }
+        }
+      }
+      expect(ruleIndex).toBeGreaterThan(layerEnd)
+    }
   })
 
   it('drops every glass surface to an opaque fill under reduced transparency', () => {

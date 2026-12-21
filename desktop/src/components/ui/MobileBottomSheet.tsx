@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, type ReactNode, type Ref } from 'react'
+import { useCallback, useEffect, useRef, type KeyboardEventHandler, type ReactNode, type Ref } from 'react'
 import { createPortal } from 'react-dom'
 import { X } from 'lucide-react'
 import { isTouchH5Document } from '@/lib/touchH5'
@@ -31,6 +31,7 @@ type Props = {
   contentClassName?: string
   panelClassName?: string
   panelRef?: Ref<HTMLDivElement>
+  onKeyDown?: KeyboardEventHandler<HTMLDivElement>
   testId?: string
   /**
    * Nearly the full screen, for content read in full before acting on it (a
@@ -54,6 +55,7 @@ export function MobileBottomSheet({
   contentClassName = '',
   panelClassName = '',
   panelRef,
+  onKeyDown,
   testId,
   tall = false,
 }: Props) {
@@ -98,6 +100,7 @@ export function MobileBottomSheet({
         aria-modal={role === 'dialog' ? true : undefined}
         aria-label={ariaLabel ?? (typeof title === 'string' ? title : undefined)}
         data-testid={testId}
+        onKeyDown={onKeyDown}
         tabIndex={-1}
         className={`dialog-glass animate-sheet-rise absolute inset-x-0 bottom-0 flex ${tall ? 'max-h-[92dvh]' : 'max-h-[min(78dvh,640px)]'} min-h-0 flex-col overflow-hidden rounded-t-[var(--radius-3xl)] border-x-0 border-b-0 border-t border-[var(--color-surface-glass-border)] focus:outline-none ${panelClassName}`}
         onClick={(event) => event.stopPropagation()}

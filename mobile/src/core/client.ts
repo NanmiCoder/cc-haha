@@ -77,7 +77,15 @@ export type ApiClientOptions = {
  */
 const BODY_TIMEOUT_MS = 60_000
 export type ToolImageVariant = 'thumb' | 'full'
+export type CollaborationSessionCandidate = {
+  sessionId: string
+  title: string
+  cwd: string
+  status: string
+  updatedAt: string
+}
 const TOOL_IMAGE_PATH = /^\/api\/sessions\/[^/?#]+\/tool-images\/[^/?#]+\/\d+$/
+const SESSION_MEDIA_IMAGE_PATH = /^\/api\/sessions\/[^/?#]+\/media-image\?path=[^&#]+$/
 
 /** Native callers must inject expo/fetch, whose iOS/Android transports honor redirect:'error'. */
 export class ApiClient {
@@ -121,15 +129,18 @@ export class ApiClient {
     })
   }
 
-  /** A referenced tool image as a data URI, ready for <Image source={{ uri }} />. */
+  /** A referenced tool or session media image as a data URI, ready for <Image source={{ uri }} />. */
   image(
     path: string,
     variant: ToolImageVariant,
     options?: RequestControlOptions
   ): Promise<string> {
-    if (!TOOL_IMAGE_PATH.test(path))
+    const isToolImage = TOOL_IMAGE_PATH.test(path)
+    const isMediaImage = !isToolImage && SESSION_MEDIA_IMAGE_PATH.test(path)
+    if (!isToolImage && !isMediaImage)
       return Promise.reject(new ApiError('图片地址无效', 0, 'INVALID_PATH'))
-    return this.#send(`${path}?variant=${variant}`, options ?? {}, 'image/*', async (response) => {
+    const requestPath = isToolImage ? `${path}?variant=${variant}` : `${path}&variant=${variant}`
+    return this.#send(requestPath, options ?? {}, 'image/*', async (response) => {
       if (!response.ok) {
         let value: unknown
         try {
@@ -292,6 +303,12 @@ export class ApiClient {
   }
   listSessions() {
     return this.get<{ sessions: Session[]; total: number }>('/api/sessions')
+  }
+  listCollaborationSessions(query = '', options?: RequestControlOptions) {
+    return this.get<{ sessions: CollaborationSessionCandidate[] }>(
+      `/api/session-collaboration?query=${encodeURIComponent(query)}`,
+      options
+    )
   }
   createSession(input: CreateSessionInput) {
     return this.post<{ sessionId: string; workDir?: string }>(
