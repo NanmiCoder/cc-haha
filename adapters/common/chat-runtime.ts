@@ -27,7 +27,7 @@ import {
 import { formatImHelp, formatImStatus, formatPermissionRequest } from './format.js'
 import type { AdapterHttpClient } from './http-client.js'
 import { MessageBuffer } from './message-buffer.js'
-import { formatEmptyProjectListReply, formatOutOfScopePathReply } from './project-scope.js'
+import { formatEmptyProjectListReply, formatOutOfScopePathReply, formatProjectListScopeFooter } from './project-scope.js'
 import type { MessageDedup } from './message-dedup.js'
 import { isAllowedUser, tryPair, type ImPlatform } from './pairing.js'
 import {
@@ -600,7 +600,7 @@ export class ImChatRuntime {
       this.pendingProjectSelection.add(chatId)
       await this.port.sendNotice(
         chatId,
-        `选择项目（回复编号）：\n\n${lines.join('\n\n')}\n\n下次可直接 /new <编号、名称或绝对路径> 快速新建会话`,
+        `选择项目（回复编号）：\n\n${lines.join('\n\n')}\n\n下次可直接 /new <编号、名称或绝对路径> 快速新建会话${formatProjectListScopeFooter(outOfScopeCount) ?? ''}`,
       )
     } catch (err) {
       await this.port.sendNotice(

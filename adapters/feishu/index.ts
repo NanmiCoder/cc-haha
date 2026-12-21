@@ -367,7 +367,7 @@ function prettyPath(realPath: string, maxLen = 64): string {
  *  Only 2 columns with one weighted + one auto means the weight distribution
  *  is trivial (auto takes its natural width, weighted takes the rest). This
  *  avoids the layout issues seen in 3-column attempts. */
-function buildProjectPickerCard(projects: RecentProject[]): Record<string, unknown> {
+function buildProjectPickerCard(projects: RecentProject[], outOfScopeCount = 0): Record<string, unknown> {
   const items = projects.slice(0, 10)
   const total = projects.length
   const subtitleText =
@@ -442,7 +442,7 @@ function buildProjectPickerCard(projects: RecentProject[]): Record<string, unkno
         { tag: 'hr', margin: '14px 0 0 0' },
         {
           tag: 'markdown',
-          content: '💡 点击右侧 **选择** 按钮，或发送 `/new <项目名>`',
+          content: `💡 点击右侧 **选择** 按钮，或发送 \`/new <项目名>\`${formatProjectListScopeFooter(outOfScopeCount) ?? ''}`,
           text_size: 'notation',
           margin: '6px 0 0 0',
         },
@@ -714,7 +714,7 @@ async function showProjectPicker(chatId: string): Promise<void> {
         formatEmptyProjectListReply(defaultWorkDir, outOfScopeCount))
       return
     }
-    const cardId = await sendCard(chatId, buildProjectPickerCard(projects))
+    const cardId = await sendCard(chatId, buildProjectPickerCard(projects, outOfScopeCount))
     if (!cardId) {
       // Fallback to text picker if card delivery failed (permissions, etc.)
       const lines = projects.slice(0, 10).map((p, i) =>

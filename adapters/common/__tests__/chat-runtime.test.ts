@@ -97,6 +97,8 @@ class FakeHttpClient {
   createdSessions: string[] = []
   existingSessions = new Set<string>()
   projects: Array<{ projectName: string; realPath: string; branch?: string }> = []
+  outOfScopeCount = 0
+  outOfScopePath?: string
   nextSessionId = 'session-1'
 
   async acquirePowerActivityLease(leaseId: string): Promise<boolean> {
@@ -125,7 +127,7 @@ class FakeHttpClient {
   }
 
   async listRecentProjectsWithScope() {
-    return { projects: this.projects, outOfScopeCount: 0 }
+    return { projects: this.projects, outOfScopeCount: this.outOfScopeCount }
   }
 
   async listSessions() {
@@ -134,7 +136,8 @@ class FakeHttpClient {
 
   async matchProject(query: string) {
     const project = this.projects.find((item) => item.projectName === query)
-    return project ? { project } : {}
+    if (project) return { project }
+    return this.outOfScopePath === query ? { outOfScope: query } : {}
   }
 
   async getGitInfo() {
@@ -1019,5 +1022,23 @@ describe('ImChatRuntime historical sessions', () => {
     expect(notices.at(-1)).toContain('未授权')
     await inbound(runtime, '/sessions demo', { hasAttachments: true, loadAttachments: async () => [] })
     expect(bridge.sent.at(-1)?.content).toBe('/sessions demo')
+  })
+
+  it('surfaces out-of-scope projects in /projects empty reply, partial footer, and /new', async () => {
+    const { runtime, httpClient, notices } = createRuntime()
+    httpClient.projects = []
+    httpClient.outOfScopeCount = 2
+    await inbound(runtime, '/projects')
+    expect(notices.at(-1)).toContain('找到 2 个项目，但都在 IM 允许的项目范围之外')
+
+    httpClient.projects = [{ projectName: 'allowed', realPath: '/tmp/allowed', branch: 'main' }]
+    httpClient.outOfScopeCount = 1
+    await inbound(runtime, '/projects')
+    expect(notices.at(-1)).toContain('allowed')
+    expect(notices.at(-1)).toContain('另有 1 个项目在 IM 允许的项目范围之外，未显示。')
+
+    httpClient.outOfScopePath = '/outside/project'
+    await inbound(runtime, '/new /outside/project')
+    expect(notices.at(-1)).toContain('路径存在，但不在 IM 允许的项目范围内：/outside/project')
   })
 })
