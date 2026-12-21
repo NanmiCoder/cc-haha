@@ -106,6 +106,7 @@ import {
 
   resolveProviderNetworkSettings,
 } from './networkSettings.js'
+import { getClaudeCodeModelCapabilities } from '../../shared/modelReasoning.js'
 import { normalizeModelStringForAPI } from '../../utils/model/model.js'
 import type {
   SavedProvider,
@@ -1562,6 +1563,15 @@ async function buildDirectTestRequest(
     return { url, headers, body, serializedBody }
   }
   // anthropic
+  // "Always-reason" models (e.g. GLM-5.3, GLM-5.3-Flash, Kimi K3) reject requests
+  // that omit or disable thinking. Include an explicit enabled thinking block so
+  // the probe mirrors what the chat path sends and the upstream API does not
+  // treat it as a disabled-thinking request.
+  const requiresThinking = getClaudeCodeModelCapabilities(modelId, 'anthropic')
+    .toLowerCase()
+    .split(',')
+    .map(capability => capability.trim())
+    .includes('required_thinking')
   return {
     url: `${normalizeAnthropicBaseUrl(base)}/v1/messages`,
     headers: {
@@ -1569,7 +1579,12 @@ async function buildDirectTestRequest(
       'anthropic-version': '2023-06-01',
       ...buildAnthropicAuthHeaders(apiKey, authStrategy),
     },
-    body: { model: modelId, max_tokens: 16, messages: [{ role: 'user', content: prompt }] },
+    body: {
+      model: modelId,
+      max_tokens: requiresThinking ? 64 : 16,
+      ...(requiresThinking ? { thinking: { type: 'enabled', budget_tokens: 32 } } : {}),
+      messages: [{ role: 'user', content: prompt }],
+    },
   }
 }
 
