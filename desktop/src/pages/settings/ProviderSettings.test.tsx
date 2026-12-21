@@ -313,7 +313,7 @@ describe('active sponsor providers', () => {
     const dialog = within(screen.getByRole('dialog'))
     const sponsor = dialog.getByRole('button', { name: 'ModelGo' })
     expect(sponsor.previousElementSibling).toBe(dialog.getByRole('button', { name: 'Modelflare' }))
-    expect(sponsor.nextElementSibling).toBeNull()
+    expect(sponsor.nextElementSibling).toBe(dialog.getByRole('button', { name: 'Code Duo' }))
     expect(within(sponsor).getByText('New')).toBeInTheDocument()
     expect(within(sponsor).getByLabelText('Sponsor')).toBeInTheDocument()
     expect(sponsor.querySelector('img')?.getAttribute('src')).toContain('modelgo-logo')
@@ -353,6 +353,69 @@ describe('active sponsor providers', () => {
         'claude-opus-5.5': 1000000,
         'claude-fable-5.2': 1000000,
         'claude-sonnet-5.5': 1000000,
+      },
+    })))
+  })
+
+  it('adds Code Duo from the fourth sponsor pill with badges, logo, model discovery and Claude defaults', async () => {
+    const create = vi.spyOn(providersApi, 'create').mockImplementation(async (input) => ({
+      provider: { ...input, id: 'saved-codeduo', apiFormat: input.apiFormat ?? 'anthropic' },
+    }))
+    const fetchModels = vi.spyOn(providersApi, 'fetchModels').mockResolvedValue({
+      ok: true,
+      endpoint: 'https://api.codeduo.ai/v1/models',
+      models: [
+        { id: 'claude-fable-5-2' },
+        { id: 'claude-opus-5-5' },
+        { id: 'claude-sonnet-5-5' },
+      ],
+    })
+    const open = vi.spyOn(getDesktopHost().shell, 'open').mockResolvedValue()
+    render(<ProviderSettings />)
+    fireEvent.click(await screen.findByRole('button', { name: /Add Model/ }))
+    const dialog = within(screen.getByRole('dialog'))
+    const sponsor = dialog.getByRole('button', { name: 'Code Duo' })
+    expect(sponsor.previousElementSibling).toBe(dialog.getByRole('button', { name: 'ModelGo' }))
+    expect(sponsor.nextElementSibling).toBeNull()
+    expect(within(sponsor).getByText('New')).toBeInTheDocument()
+    expect(within(sponsor).getByLabelText('Sponsor')).toBeInTheDocument()
+    expect(sponsor.querySelector('img')?.getAttribute('src')).toMatch(/codeduo-logo|%23f47a45/)
+
+    fireEvent.click(sponsor)
+    expect(dialog.getByDisplayValue('https://api.codeduo.ai')).toBeInTheDocument()
+    expect(dialog.getAllByDisplayValue('claude-opus-5-5')).toHaveLength(2)
+    expect(dialog.getAllByDisplayValue('claude-sonnet-5-5')).toHaveLength(2)
+    expect(dialog.getByDisplayValue('claude-fable-5-2')).toBeInTheDocument()
+    expect(dialog.getByRole('button', { name: 'Fetch models' })).toBeDisabled()
+    fireEvent.click(dialog.getByRole('button', { name: /添加客服即可领取 5 额度体验金/ }))
+    expect(open).toHaveBeenCalledWith('https://codeduo.ai/?utm_source=github&utm_medium=sponsor&utm_campaign=cc_haha_202612&utm_content=app')
+    fireEvent.click(dialog.getByRole('button', { name: /Get API Key/ }))
+    expect(open).toHaveBeenCalledTimes(2)
+
+    fireEvent.change(dialog.getAllByPlaceholderText('sk-...')[0]!, { target: { value: 'fake-codeduo-key' } })
+    fireEvent.click(dialog.getByRole('button', { name: 'Fetch models' }))
+    await waitFor(() => expect(fetchModels).toHaveBeenCalledWith({
+      baseUrl: 'https://api.codeduo.ai', apiKey: 'fake-codeduo-key',
+    }))
+    await dialog.findByText(/Model list loaded \(3\)/)
+    fireEvent.click(dialog.getByRole('button', { name: 'Add' }))
+    await waitFor(() => expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      presetId: 'codeduo',
+      baseUrl: 'https://api.codeduo.ai',
+      apiFormat: 'anthropic',
+      authStrategy: 'auth_token',
+      apiKey: 'fake-codeduo-key',
+      models: {
+        main: 'claude-opus-5-5',
+        fable: 'claude-fable-5-2',
+        haiku: 'claude-sonnet-5-5',
+        sonnet: 'claude-sonnet-5-5',
+        opus: 'claude-opus-5-5',
+      },
+      modelContextWindows: {
+        'claude-opus-5-5': 1000000,
+        'claude-fable-5-2': 1000000,
+        'claude-sonnet-5-5': 1000000,
       },
     })))
   })

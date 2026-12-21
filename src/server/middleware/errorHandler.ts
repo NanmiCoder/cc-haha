@@ -18,6 +18,10 @@ export class ApiError extends Error {
     return new ApiError(400, message, 'BAD_REQUEST')
   }
 
+  static forbidden(message: string, code = 'FORBIDDEN') {
+    return new ApiError(403, message, code)
+  }
+
   static notFound(message: string) {
     return new ApiError(404, message, 'NOT_FOUND')
   }

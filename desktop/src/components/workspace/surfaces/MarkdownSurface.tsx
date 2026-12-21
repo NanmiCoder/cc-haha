@@ -47,6 +47,7 @@ function resolveRelativeLinkPath(documentPath: string, linkPath: string): string
   const baseSegments = lastSlash >= 0 ? normalizedDoc.slice(0, lastSlash).split('/').filter(Boolean) : []
   const leadingSlash = normalizedDoc.startsWith('/')
   const drivePrefix = !leadingSlash && /^[A-Za-z]:/.test(baseSegments[0] ?? '') ? baseSegments.shift()! : null
+  const homePrefix = !leadingSlash && !drivePrefix && baseSegments[0] === '~' ? baseSegments.shift()! : null
   const combined = [...baseSegments]
   for (const segment of normalizedLink.split('/')) {
     if (!segment || segment === '.') continue
@@ -61,6 +62,7 @@ function resolveRelativeLinkPath(documentPath: string, linkPath: string): string
     combined.push(segment)
   }
   if (drivePrefix) return `${drivePrefix}/${combined.join('/')}`
+  if (homePrefix) return combined.length > 0 ? `${homePrefix}/${combined.join('/')}` : homePrefix
   return leadingSlash ? `/${combined.join('/')}` : combined.join('/')
 }
 
@@ -75,11 +77,11 @@ function candidatesForDocumentPath(documentPath: string, linkPath: string): stri
     return [cleaned]
   }
   const docRelative = resolveRelativeLinkPath(documentPath, cleaned)
-  if (isExplicitRelativePath(cleaned) || docRelative === cleaned) {
+  if (isExplicitRelativePath(cleaned) || isRootedLocalPath(documentPath) || docRelative === cleaned) {
     return [docRelative]
   }
-  // Unprefixed relative paths in nested docs may refer either to a sibling
-  // asset (`img/hero.png`) or to a workspace-root path (`src/server/index.ts`).
+  // Unprefixed relative paths in nested in-workspace docs may refer either to a
+  // sibling asset (`img/hero.png`) or to a workspace-root path (`src/server/index.ts`).
   return [docRelative, cleaned]
 }
 

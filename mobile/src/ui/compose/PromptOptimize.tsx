@@ -70,9 +70,11 @@ export function PromptOptimizeButton({
 export function PromptOptimizeFeedback({
   optimize,
   blocked,
+  hasContext = true,
 }: {
   optimize: ComposerPromptOptimize
   blocked: boolean
+  hasContext?: boolean
 }) {
   const colors = useColors()
   const { optimizing, restoreSnapshot, notice, issue } = optimize
@@ -87,7 +89,7 @@ export function PromptOptimizeFeedback({
             accessibilityLiveRegion="polite"
             style={{ flex: 1, fontSize: 13, lineHeight: 18, color: colors.run }}
           >
-            正在结合上下文优化提示词…
+            {hasContext ? '正在结合上下文优化提示词…' : '正在优化提示词…'}
           </Text>
           <Pressable
             accessibilityRole="button"

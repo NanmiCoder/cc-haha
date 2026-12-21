@@ -697,7 +697,8 @@ export type OAuthLoopbackWaitResult =
 
 export type LocalRuntimeBusyState = {
   localRunning: boolean
-  activeTasks: number
+  /** null means the task inventory could not be verified. */
+  activeTasks: number | null
   publicAccessActive: boolean
 }
 

@@ -368,7 +368,7 @@ export function WorkspaceFileTab({ sessionId, tab }: WorkspaceFileTabProps) {
           ) : isMarkdown(path) ? (
             <MarkdownSurface
               value={entry.content ?? ''}
-              path={path}
+              path={relativePath || path}
               sessionId={sessionId}
               workDir={workDir}
               onAddSelection={addSelectionToChat}

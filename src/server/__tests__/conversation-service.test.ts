@@ -2242,6 +2242,305 @@ describe('ConversationService', () => {
     })
     expect(ineligibleWrites).toHaveLength(0)
   })
+
+  test('requestControl keeps full response timeout budget after slow SDK channel attach', async () => {
+    const service = new ConversationService() as any
+    const sessionId = 'slow-attach-control'
+    const session: any = {
+      outputCallbacks: [],
+      sdkMessages: [],
+      sdkMessageBytes: 0,
+      seenSdkMessageUuids: new Set<string>(),
+      sdkSocket: null,
+      pendingOutbound: [],
+      initMessage: null,
+      pendingPermissionRequests: new Map(),
+      pendingControlRequests: new Map(),
+      stdoutLines: [],
+      stderrLines: [],
+    }
+    service.sessions.set(sessionId, session)
+
+    const socket = {
+      send(raw: string) {
+        const msg = JSON.parse(raw)
+        if (msg.type === 'control_request') {
+          setTimeout(() => {
+            for (const cb of [...session.outputCallbacks]) {
+              cb({
+                type: 'control_response',
+                response: {
+                  subtype: 'success',
+                  request_id: msg.request_id,
+                  response: { model: 'deepseek-v4.1-flash' },
+                },
+              })
+            }
+          }, 90)
+        }
+      },
+    }
+
+    // Consume ~160ms of a 200ms timeout waiting for the SDK socket to attach,
+    // then take 90ms to reply. Decoupled budgets succeed; shared budget starves to ~40ms and times out.
+    setTimeout(() => {
+      service.attachSdkConnection(sessionId, socket)
+    }, 160)
+
+    const result = await service.requestControl(
+      sessionId,
+      { subtype: 'set_model', model: 'deepseek-v4.1-flash' },
+      200,
+    )
+    expect(result).toEqual({ model: 'deepseek-v4.1-flash' })
+  })
+
+  test('requestControl records wait_channel_ready phase when SDK socket never attaches', async () => {
+    const service = new ConversationService() as any
+    const sessionId = 'never-attached-control'
+    const session: any = {
+      outputCallbacks: [],
+      sdkMessages: [],
+      sdkMessageBytes: 0,
+      seenSdkMessageUuids: new Set<string>(),
+      sdkSocket: null,
+      pendingOutbound: [],
+      initMessage: null,
+      pendingPermissionRequests: new Map(),
+      pendingControlRequests: new Map(),
+      stdoutLines: [],
+      stderrLines: [],
+    }
+    service.sessions.set(sessionId, session)
+
+    await expect(service.requestControl(
+      sessionId,
+      { subtype: 'set_model', model: 'deepseek-v4.1-flash' },
+      30,
+    )).rejects.toThrow('Timed out waiting for CLI control channel to become ready')
+
+    expect(session.lastControlFailure).toMatchObject({
+      subtype: 'set_model',
+      phase: 'wait_channel_ready',
+      sdkConnected: false,
+    })
+  })
+
+  test('detachSdkConnection rejects in-flight control requests promptly on unexpected SDK disconnect', async () => {
+    const service = new ConversationService() as any
+    const sessionId = 'unexpected-ws-disconnect'
+    const sent: string[] = []
+    const session: any = {
+      proc: { kill() {}, exited: new Promise<number>(() => {}) },
+      outputCallbacks: [],
+      sdkMessages: [],
+      sdkMessageBytes: 0,
+      seenSdkMessageUuids: new Set<string>(),
+      sdkSocket: { send: (raw: string) => sent.push(raw) },
+      pendingOutbound: [],
+      initMessage: null,
+      pendingPermissionRequests: new Map(),
+      pendingControlRequests: new Map(),
+      stdoutLines: [],
+      stderrLines: ['worker stalled before disconnect'],
+    }
+    service.sessions.set(sessionId, session)
+
+    const startedAt = Date.now()
+    const pending = service.requestControl(
+      sessionId,
+      { subtype: 'set_model', model: 'deepseek-v4.1-flash' },
+      4_000,
+    )
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(sent).toHaveLength(1)
+
+    service.detachSdkConnection(sessionId, session.sdkSocket, { code: 1006, reason: '' })
+
+    await expect(pending).rejects.toThrow(/CLI SDK connection closed.*1006/)
+    expect(Date.now() - startedAt).toBeLessThan(1_500)
+    expect(session.pendingControlRequests.size).toBe(0)
+    expect(session.outputCallbacks).toHaveLength(0)
+  })
+
+  test('detachSdkConnection ignores a stale socket and keeps in-flight control requests on the replacement socket', async () => {
+    const service = new ConversationService() as any
+    const sessionId = 'stale-socket-control'
+    const firstSocket = { send() {} }
+    const replacementSocket = {
+      send(raw: string) {
+        const msg = JSON.parse(raw)
+        if (msg.type === 'control_request') {
+          setTimeout(() => {
+            for (const cb of [...session.outputCallbacks]) {
+              cb({
+                type: 'control_response',
+                response: { subtype: 'success', request_id: msg.request_id, response: { ok: true } },
+              })
+            }
+          }, 30)
+        }
+      },
+    }
+    const session: any = {
+      outputCallbacks: [],
+      sdkMessages: [],
+      sdkMessageBytes: 0,
+      seenSdkMessageUuids: new Set<string>(),
+      sdkSocket: null,
+      pendingOutbound: [],
+      initMessage: null,
+      pendingPermissionRequests: new Map(),
+      pendingControlRequests: new Map(),
+      stdoutLines: [],
+      stderrLines: [],
+    }
+    service.sessions.set(sessionId, session)
+    service.attachSdkConnection(sessionId, firstSocket)
+    service.attachSdkConnection(sessionId, replacementSocket)
+
+    const pending = service.requestControl(sessionId, { subtype: 'set_model', model: 'm' }, 1_000)
+    service.detachSdkConnection(sessionId, firstSocket, { code: 1006, reason: '' })
+    await expect(pending).resolves.toEqual({ ok: true })
+  })
+
+  test('requestControl rejects immediately if the SDK socket drops during beforeSend', async () => {
+    const service = new ConversationService() as any
+    const sessionId = 'disconnect-during-before-send'
+    const socket = { send() {} }
+    const session: any = {
+      outputCallbacks: [],
+      sdkMessages: [],
+      sdkMessageBytes: 0,
+      seenSdkMessageUuids: new Set<string>(),
+      sdkSocket: null,
+      pendingOutbound: [],
+      initMessage: null,
+      pendingPermissionRequests: new Map(),
+      pendingControlRequests: new Map(),
+      stdoutLines: [],
+      stderrLines: [],
+    }
+    service.sessions.set(sessionId, session)
+    service.attachSdkConnection(sessionId, socket)
+
+    await expect(service.requestControl(
+      sessionId,
+      { subtype: 'set_model', model: 'm' },
+      1_000,
+      undefined,
+      () => true,
+      async () => {
+        service.detachSdkConnection(sessionId, socket, { code: 1006, reason: '' })
+        return true
+      },
+    )).rejects.toThrow(/CLI SDK connection closed.*1006/)
+
+    expect(session.lastControlFailure).toMatchObject({
+      subtype: 'set_model',
+      phase: 'send',
+      sdkConnected: false,
+    })
+  })
+
+  test('stopSessionAndWait records captured output and control phase diagnostics even when controlRevoked suppresses handleProcessExit', async () => {
+    const record = spyOn(diagnosticsService, 'recordEvent').mockResolvedValue({ ok: true } as never)
+    const errorLog = spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const service = new ConversationService() as any
+      const sessionId = 'timed-out-worker-stop'
+      let resolveExit!: (code: number) => void
+      const exited = new Promise<number>((resolve) => { resolveExit = resolve })
+      const outputs: unknown[] = []
+      const proc = {
+        pid: 42424,
+        exitCode: null as number | null,
+        exited,
+        kill: () => {
+          proc.exitCode = 1
+          resolveExit(1)
+          void service.handleProcessExit(sessionId, proc, 1)
+        },
+      }
+      const session: any = {
+        proc,
+        startedAt: Date.now() - 500,
+        sdkConnectedAt: Date.now() - 350,
+        lastSdkDisconnect: { at: Date.now() - 10, code: 1006 },
+        lastControlFailure: {
+          subtype: 'set_model',
+          phase: 'wait_response',
+          channelWaitMs: 120,
+          responseWaitMs: 30_000,
+          sdkConnected: true,
+          sdkConnectedAt: Date.now() - 350,
+          lastSdkDisconnect: null,
+        },
+        workDir: tmpDir,
+        permissionMode: 'default',
+        outputCallbacks: [(msg: unknown) => outputs.push(msg)],
+        sdkMessages: [{ type: 'system', subtype: 'init' }],
+        sdkMessageBytes: 0,
+        seenSdkMessageUuids: new Set<string>(),
+        sdkSocket: { send() {} },
+        pendingOutbound: [],
+        initMessage: null,
+        pendingPermissionRequests: new Map(),
+        pendingControlRequests: new Map(),
+        stdoutLines: ['worker booted'],
+        stderrLines: ['slow SessionStart hook warning'],
+        outputDrain: Promise.resolve(),
+      }
+      service.sessions.set(sessionId, session)
+
+      let capturedSnapshot: any
+      await service.stopSessionAndWait(sessionId, 1_000, {
+        requireExit: true,
+        failureDiagnostic: {
+          eventType: 'team_worker_start_failed',
+          summary: 'Team worker worker failed during set_model: Timed out waiting for set_model response',
+          details: { teamName: 'repro-2163', memberName: 'worker', phase: 'set_model' },
+          onCaptured: (snapshot: unknown) => { capturedSnapshot = snapshot },
+        },
+      })
+
+      expect(service.hasSession(sessionId)).toBe(false)
+      // handleProcessExit still suppressed spurious runtime error turn under controlRevoked = true.
+      expect(outputs).toEqual([])
+      expect(capturedSnapshot).toMatchObject({
+        exitCode: 1,
+        pid: 42424,
+        sdkConnected: true,
+        stdoutLineCount: 1,
+        stderrLineCount: 1,
+      })
+      expect(capturedSnapshot.capturedOutput).toContain('slow SessionStart hook warning')
+      expect(capturedSnapshot.capturedOutput).toContain('worker booted')
+      expect(record).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'team_worker_start_failed',
+        severity: 'error',
+        sessionId,
+        details: expect.objectContaining({
+          teamName: 'repro-2163',
+          memberName: 'worker',
+          phase: 'set_model',
+          exitCode: 1,
+          sdkConnected: true,
+          controlFailure: expect.objectContaining({
+            subtype: 'set_model',
+            phase: 'wait_response',
+            channelWaitMs: 120,
+            responseWaitMs: 30_000,
+          }),
+          capturedOutput: expect.stringContaining('slow SessionStart hook warning'),
+        }),
+      }))
+      expect(errorLog).toHaveBeenCalledWith(expect.stringContaining('controlPhase=wait_response'))
+    } finally {
+      record.mockRestore()
+      errorLog.mockRestore()
+    }
+  })
 })
 
 function sanitizeMemoryPath(value: string): string {

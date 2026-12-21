@@ -1,9 +1,13 @@
 import { parseUserMessageSegments, type UserMessageSegment } from '../../../src/shared/userMessageCapabilities'
 import { browserUsePillLabel, type BrowserPreferredTarget } from './browserUse'
-import { stripComposerRequestEnvelopes } from './chatComposer'
+import {
+  normalizeSessionReferences,
+  stripComposerRequestEnvelopes,
+  type SessionReference,
+} from './chatComposer'
 
 export type UserMessageCapability = {
-  kind: 'team' | 'browser' | 'computer' | 'skill' | 'plugin' | 'command'
+  kind: 'team' | 'browser' | 'computer' | 'skill' | 'plugin' | 'command' | 'session'
   id: string
   label: string
 }
@@ -12,7 +16,8 @@ export type UserMessageCapability = {
 export function userMessageDisplay(
   text: string,
   teamRequested = false,
-  browserTarget?: BrowserPreferredTarget
+  browserTarget?: BrowserPreferredTarget,
+  sessionReferences?: readonly SessionReference[]
 ) {
   const envelopes = stripComposerRequestEnvelopes(text)
   const unwrapped = envelopes.content
@@ -26,6 +31,17 @@ export function userMessageDisplay(
       kind: 'browser',
       id: 'browser-use',
       label: browserUsePillLabel(effectiveBrowserTarget),
+    })
+  }
+  const mergedSessions = normalizeSessionReferences([
+    ...(sessionReferences ?? []),
+    ...(envelopes.sessionReferences ?? []),
+  ])
+  for (const ref of mergedSessions) {
+    capabilities.push({
+      kind: 'session',
+      id: ref.sessionId,
+      label: ref.title?.trim() ? `@${ref.title.trim()}` : `会话 ${ref.sessionId.slice(0, 8)}`,
     })
   }
   const addCapability = (segment: Exclude<UserMessageSegment, { type: 'text' }>) => {

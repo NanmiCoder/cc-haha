@@ -54,8 +54,9 @@ import { MagpieConnectionHint, isCliApiErrorText } from './MagpieConnectionHint'
 import { AskUserQuestion } from './AskUserQuestion'
 import { RenderItemBoundary } from './RenderItemBoundary'
 import { StreamingIndicator } from './StreamingIndicator'
-import { BackgroundTasksIndicator } from './BackgroundTasksIndicator'
+import { BackgroundTasksIndicator, RunningSubagentsIndicator } from './BackgroundTasksIndicator'
 import { InlineTaskSummary } from './InlineTaskSummary'
+import { useIsLiveAutomationPipVisible } from './LiveAutomationPip'
 import { CurrentTurnChangeCard } from './CurrentTurnChangeCard'
 import { describeRewindResult, getApiErrorMessage, rewindToTurnCheckpoint } from './turnRewind'
 import { useUserMessageEditResend, type EditableTurnCard } from './useUserMessageEditResend'
@@ -78,8 +79,13 @@ import {
 import type { AgentTaskNotification, BackgroundAgentTask, UIMessage } from '../../types/chat'
 import type { TeamDetail, TeamWorkbenchSnapshot } from '../../types/team'
 import { formatTokenCount } from '../../lib/formatTokenCount'
-import { hasRunningBackgroundTasks as hasAnyRunningBackgroundTasks } from '../../lib/backgroundTasks'
-import { buildTurnCompletionByMessageId, type TurnCompletion } from '../../lib/turnCompletion'
+import {
+  hasRunningBackgroundTasks as hasAnyRunningBackgroundTasks,
+  listRunningNonSubagentBackgroundTasks,
+  listRunningSubagentTasks,
+} from '../../lib/backgroundTasks'
+import { useActivityPanelStore } from '../../stores/activityPanelStore'
+import { buildTurnCompletionByMessageId, buildTurnReplyTextByMessageId, type TurnCompletion } from '../../lib/turnCompletion'
 import type { TurnOutputEvidence } from '../../lib/assistantOutputTargets'
 import { isTouchH5Document } from '../../lib/touchH5'
 import { findChatRenderTarget } from '../../lib/trajectory/chatTarget'
@@ -2462,6 +2468,7 @@ export function MessageList({
 }: MessageListProps = {}) {
   const activeTabId = useTabStore((s) => s.activeTabId)
   const resolvedSessionId = sessionId ?? activeTabId
+  const isLivePipVisible = useIsLiveAutomationPipVisible(resolvedSessionId)
   const isWorkspacePanelOpen = useWorkspaceStore((state) =>
     resolvedSessionId ? (state.bySession[resolvedSessionId]?.layout ?? 'hidden') !== 'hidden' : false,
   )
@@ -2482,6 +2489,12 @@ export function MessageList({
     resolvedSessionId ? s.getTeamByMemberSessionId(resolvedSessionId) : null
   ))
   const isMemberSession = Boolean(memberSessionTeam)
+  const refreshMemberSession = useTeamStore((s) => s.refreshMemberSession)
+  const loadEarlierMessages = () => {
+    if (!resolvedSessionId) return
+    if (isMemberSession) void refreshMemberSession(resolvedSessionId, 'older')
+    else void loadOlderHistory(resolvedSessionId)
+  }
   const isAgentRunTab = useTabStore((s) => s.tabs.some((tab) => (
     tab.sessionId === resolvedSessionId &&
     (tab.type === 'subagent' || tab.type === 'team-member')
@@ -2530,6 +2543,7 @@ export function MessageList({
   const hasApiRetry = Boolean(sessionState?.apiRetry)
   const hasStreamingFallback = Boolean(sessionState?.streamingFallback)
   const agentTaskNotifications = sessionState?.agentTaskNotifications ?? EMPTY_AGENT_TASK_NOTIFICATIONS
+  const agentTaskNotificationsEvicted = Boolean(sessionState?.agentTaskNotificationsEvicted)
   const backgroundAgentTasks = sessionState?.backgroundAgentTasks
   const agentTaskStatuses = useMemo<Record<string, BackgroundAgentTask['status']>>(() => {
     const statuses: Record<string, BackgroundAgentTask['status']> = {}
@@ -2539,6 +2553,22 @@ export function MessageList({
     return statuses
   }, [backgroundAgentTasks])
   const hasRunningBackgroundTasks = hasAnyRunningBackgroundTasks(backgroundAgentTasks)
+  const hasRunningNonSubagentTasks = useMemo(
+    () => listRunningNonSubagentBackgroundTasks(backgroundAgentTasks).length > 0,
+    [backgroundAgentTasks],
+  )
+  const hasRunningSubagents = useMemo(
+    () => listRunningSubagentTasks(backgroundAgentTasks).length > 0,
+    [backgroundAgentTasks],
+  )
+  const isActivityPanelOpen = useActivityPanelStore((state) => (
+    resolvedSessionId ? state.isOpen(resolvedSessionId) : false
+  ))
+  // Right-side workspace forces the Activity panel closed (`compact` mirrors
+  // `showRightPanel` on desktop), so fall back to the quiet inline SubAgent
+  // indicator whenever the Activity panel is not visibly tracking SubAgents.
+  const isActivityPanelVisible = isActivityPanelOpen && !compact
+  const showRunningSubagentsIndicator = hasRunningSubagents && !isActivityPanelVisible
   const pendingPermissions = listPendingPermissions(sessionState)
   const activeAskUserQuestionToolUseId =
     pendingPermissions
@@ -3108,6 +3138,10 @@ export function MessageList({
   const turnCompletionByMessageId = useMemo(
     () => buildTurnCompletionByMessageId(deferredMessages, { turnActive: chatState !== 'idle' }),
     [deferredMessages, chatState],
+  )
+  const turnReplyTextByMessageId = useMemo(
+    () => buildTurnReplyTextByMessageId(deferredMessages),
+    [deferredMessages],
   )
   const latestTurnCompletionMessageId = useMemo(() => {
     for (let i = renderItems.length - 1; i >= 0; i -= 1) {
@@ -4123,6 +4157,7 @@ export function MessageList({
               childToolCallsByParent={childToolCallsByParent}
               errorSeverityByToolUseId={toolErrorSeverityMap}
               agentTaskNotifications={agentTaskNotifications}
+              agentTaskNotificationsEvicted={agentTaskNotificationsEvicted}
               agentTaskStatuses={agentTaskStatuses}
               activeThinkingId={activeThinkingId}
               isStreaming={
@@ -4188,6 +4223,7 @@ export function MessageList({
               turnOutputEvidence={changedFilesByRenderIndex.get(index) ?? (turnEvidenceUnavailable ? UNKNOWN_TURN_OUTPUT_EVIDENCE : undefined)}
               isTurnOutputOwner={turnOutputOwnerIndexes.has(index)}
               turnCompletion={turnCompletionByMessageId.get(item.message.id)}
+              turnReplyText={turnReplyTextByMessageId.get(item.message.id)}
               isLatestTurn={item.message.id === latestTurnCompletionMessageId}
               consecutiveUserBefore={
                 item.message.type === 'user_text' && !item.message.teammateFrom && !item.message.scheduledTask
@@ -4315,10 +4351,10 @@ export function MessageList({
               ) : sessionState.historyError ? (
                 <>
                   <span role="alert" className="text-[var(--color-text-secondary)]">{t('chat.history.loadFailed')}</span>
-                  <Button variant="ghost" size="xs" onClick={() => resolvedSessionId && void loadOlderHistory(resolvedSessionId)}>{t('chat.history.retry')}</Button>
+                  <Button variant="ghost" size="xs" onClick={loadEarlierMessages}>{t('chat.history.retry')}</Button>
                 </>
               ) : (
-                <Button variant="ghost" size="xs" onClick={() => resolvedSessionId && void loadOlderHistory(resolvedSessionId)}>{t('chat.history.loadMore')}</Button>
+                <Button variant="ghost" size="xs" onClick={loadEarlierMessages}>{t('chat.history.loadMore')}</Button>
               )}
             </div>
           ) : null}
@@ -4390,13 +4426,27 @@ export function MessageList({
             </div>
           )}
 
-          {resolvedSessionId && hasRunningBackgroundTasks && (
-            <BackgroundTasksIndicator
-              sessionId={resolvedSessionId}
-              backgroundTasks={backgroundAgentTasks}
-              messages={messages}
-              onOpenAgentRun={onOpenAgentRun}
-            />
+          {resolvedSessionId && (hasRunningNonSubagentTasks || showRunningSubagentsIndicator) && (
+            <div
+              className="mt-2 mb-1 flex flex-wrap items-center gap-x-4 gap-y-1"
+              data-testid="session-running-indicators"
+            >
+              {hasRunningNonSubagentTasks && (
+                <BackgroundTasksIndicator
+                  sessionId={resolvedSessionId}
+                  backgroundTasks={backgroundAgentTasks}
+                  messages={messages}
+                />
+              )}
+              {showRunningSubagentsIndicator && (
+                <RunningSubagentsIndicator
+                  sessionId={resolvedSessionId}
+                  backgroundTasks={backgroundAgentTasks}
+                  messages={messages}
+                  onOpenAgentRun={onOpenAgentRun}
+                />
+              )}
+            </div>
           )}
 
           {turnChangeLoadError && (
@@ -4439,7 +4489,7 @@ export function MessageList({
           // `dropdown-glass` sits after `.v6c-raised` in `@layer components`,
           // so its frosted rest surface wins while `@layer utilities` hover and
           // `focus-visible:ring-2` stay active on keyboard focus.
-          className="dropdown-glass popover-motion absolute bottom-4 right-5 z-[var(--z-sticky)] rounded-[var(--radius-control)] text-[13px] font-medium hover:-translate-y-px motion-reduce:hover:translate-y-0"
+          className={`dropdown-glass popover-motion absolute bottom-4 z-[var(--z-sticky)] rounded-[var(--radius-control)] text-[13px] font-medium hover:-translate-y-px motion-reduce:hover:translate-y-0 ${isLivePipVisible ? 'left-5' : 'right-5'}`}
           icon={<ArrowDown size={15} strokeWidth={1.75} aria-hidden="true" />}
         >
           {t('chat.jumpToLatest')}
@@ -4500,6 +4550,7 @@ export const MessageBlock = memo(function MessageBlock({
   turnOutputEvidence,
   isTurnOutputOwner,
   turnCompletion,
+  turnReplyText,
   isLatestTurn = true,
   consecutiveUserBefore = false,
   consecutiveUserAfter = false,
@@ -4525,6 +4576,8 @@ export const MessageBlock = memo(function MessageBlock({
   turnOutputEvidence?: TurnOutputEvidence
   isTurnOutputOwner?: boolean
   turnCompletion?: TurnCompletion
+  /** Full reply text of this turn: every prose segment joined, for copy. */
+  turnReplyText?: string
   isLatestTurn?: boolean
   consecutiveUserBefore?: boolean
   consecutiveUserAfter?: boolean
@@ -4588,6 +4641,7 @@ export const MessageBlock = memo(function MessageBlock({
         >
           <AssistantMessage
             content={message.content}
+            turnReplyText={turnReplyText}
             branchAction={branchAction}
             sessionId={sessionId ?? undefined}
             turnChangedFiles={turnChangedFiles}
@@ -4604,7 +4658,14 @@ export const MessageBlock = memo(function MessageBlock({
     case 'thinking':
       // No wrapper padding: the row's own `-mx-2 … px-2` already lands its text
       // on the column's left edge, the same as one inside a run.
-      return <ThinkingBlock content={message.content} isActive={message.id === activeThinkingId} disclosureKey={message.id} />
+      return (
+        <ThinkingBlock
+          content={message.content}
+          isActive={message.id === activeThinkingId}
+          disclosureKey={message.id}
+          sessionId={sessionId}
+        />
+      )
     case 'tool_use': {
       const scheduledResult = toolResult && parseScheduledTaskResult(message.toolName, toolResult.content, toolResult.isError)
       if (scheduledResult) return <ScheduledTaskCard result={scheduledResult} />

@@ -53,12 +53,39 @@ export function getServerDocsUrl(key: ServerDocsKey, locale?: string): string {
   return getDocsUrl(SERVER_DOCS_PATHS[key], locale)
 }
 
-export async function openExternalDocsUrl(url: string): Promise<void> {
+export function sanitizeExternalHttpUrl(url: string | null | undefined): string | null {
+  if (!url) return null
+  const trimmed = url.trim()
+  if (!trimmed) return null
   try {
-    await getDesktopHost().shell.open(url)
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null
+    return parsed.toString()
+  } catch {
+    return null
+  }
+}
+
+export async function openExternalHttpUrl(url: string): Promise<void> {
+  const safeUrl = sanitizeExternalHttpUrl(url)
+  if (!safeUrl) return
+  try {
+    await getDesktopHost().shell.open(safeUrl)
   } catch {
     if (typeof window !== 'undefined' && typeof window.open === 'function') {
-      window.open(url, '_blank', 'noopener,noreferrer')
+      window.open(safeUrl, '_blank', 'noopener,noreferrer')
+    }
+  }
+}
+
+export async function openExternalDocsUrl(url: string): Promise<void> {
+  const safeUrl = sanitizeExternalHttpUrl(url)
+  if (!safeUrl) return
+  try {
+    await getDesktopHost().shell.open(safeUrl)
+  } catch {
+    if (typeof window !== 'undefined' && typeof window.open === 'function') {
+      window.open(safeUrl, '_blank', 'noopener,noreferrer')
     }
   }
 }

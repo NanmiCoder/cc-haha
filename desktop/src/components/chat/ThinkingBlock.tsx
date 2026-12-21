@@ -2,10 +2,12 @@ import { useState, useCallback, useLayoutEffect, useMemo, useRef } from 'react'
 import { getDisclosure, setDisclosure } from '../../lib/disclosureMemory'
 import { ChevronRight } from 'lucide-react'
 import { useTranslation } from '../../i18n'
+import { useMobileViewport } from '@/hooks/useMobileViewport'
 import { useScrollEdgeFade } from '@/hooks/useScrollEdgeFade'
 import { useActivityDisplayModeStore } from '@/stores/activityDisplayModeStore'
 import { MarkdownRenderer } from '../markdown/MarkdownRenderer'
-import { thinkingPreview } from './thinkingPreview'
+import { ThinkingLiveFeed } from './ActivityLiveFeed'
+import { thinkingPreview, thinkingTailLines } from './thinkingPreview'
 import {
   EMPTY_STREAMING_MARKDOWN_SEGMENTS,
   splitStreamingMarkdown,
@@ -25,6 +27,8 @@ export function ThinkingBlock({
   isActive = false,
   durationLabel,
   disclosureKey,
+  sessionId,
+  showLiveFeed = true,
 }: {
   content: string
   isActive?: boolean
@@ -32,8 +36,13 @@ export function ThinkingBlock({
   durationLabel?: string
   /** Stable key that survives virtualized row unmount/remount. */
   disclosureKey?: string
+  /** Optional session id for live token readout while streaming collapsed. */
+  sessionId?: string | null
+  /** Show the V1-A live tail cascade under standalone active thinking in compact mode. */
+  showLiveFeed?: boolean
 }) {
   const t = useTranslation()
+  const isMobileViewport = useMobileViewport()
   const isDetailed = useActivityDisplayModeStore((state) => state.mode === 'detailed')
   const [pinnedExpanded, setPinnedExpanded] = useState<boolean | null>(null)
   const defaultExpanded = isDetailed && isActive
@@ -53,6 +62,17 @@ export function ThinkingBlock({
       : ''),
     [displayContent, expanded, hasDisplayContent, isActive, isDetailed],
   )
+  const shouldShowLiveFeed = isActive && !expanded && !isDetailed && hasDisplayContent && showLiveFeed
+  const liveFeedLines = useMemo(
+    () => (shouldShowLiveFeed ? thinkingTailLines(displayContent, 2) : []),
+    [displayContent, shouldShowLiveFeed],
+  )
+  const toggleExpanded = useCallback(() => {
+    if (!hasDisplayContent) return
+    const next = !expanded
+    setPinnedExpanded(next)
+    if (disclosureKey) setDisclosure(disclosureKey, next)
+  }, [disclosureKey, expanded, hasDisplayContent])
 
   useLayoutEffect(() => {
     if (!expanded || !hasDisplayContent) return
@@ -74,12 +94,7 @@ export function ThinkingBlock({
         type="button"
         data-chat-disclosure="true"
         data-thinking-row="true"
-        onClick={() => {
-          if (!hasDisplayContent) return
-          const next = !expanded
-          setPinnedExpanded(next)
-          if (disclosureKey) setDisclosure(disclosureKey, next)
-        }}
+        onClick={toggleExpanded}
         aria-expanded={hasDisplayContent ? expanded : undefined}
         className="codex-work-row group/thinking inline-flex min-h-6 max-w-full items-center gap-1.5 rounded-[var(--radius-sm)] py-0.5 text-left text-[13px] text-[var(--color-text-tertiary)] transition-colors hover:text-[var(--color-text-primary)] focus:outline-none focus-visible:shadow-[var(--shadow-focus-ring)]"
       >
@@ -103,6 +118,14 @@ export function ThinkingBlock({
           />
         ) : null}
       </button>
+      {shouldShowLiveFeed && liveFeedLines.length > 0 ? (
+        <ThinkingLiveFeed
+          lines={liveFeedLines}
+          sessionId={sessionId}
+          singleRow={isMobileViewport}
+          onExpand={toggleExpanded}
+        />
+      ) : null}
       {expanded && hasDisplayContent && (
         <div
           ref={setContentNode}

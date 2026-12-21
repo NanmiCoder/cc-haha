@@ -1,4 +1,4 @@
-import { filesystemImageUrl, isAbsoluteLocalPath, localFileUrl, previewFsUrl } from './handlePreviewLink'
+import { filesystemImageUrl, isRootedLocalPath, localFileUrl, previewFsUrl } from './handlePreviewLink'
 
 /**
  * In-memory image sources are origin-bound or inline, so they are safe to keep
@@ -26,7 +26,7 @@ export type WorkspaceMarkdownImageContext = {
   /** Base URL of the local server (see `getServerBaseUrl`). */
   baseUrl: string
   sessionId: string
-  /** Workspace-relative path of the Markdown file being previewed. */
+  /** Path of the Markdown file being previewed (workspace-relative, absolute, or home-relative). */
   filePath: string
   /** Absolute session workspace root, when known. */
   workDir?: string | null
@@ -100,7 +100,10 @@ type LocalImagePath =
  * the server authorizes the resulting canonical path. Above an absolute root,
  * `..` stays at the root, as it does on disk.
  */
-function parseLocalImagePath(value: string): LocalImagePath | null {
+function parseLocalPath(
+  value: string,
+  options?: { allowEmptySegments?: boolean },
+): LocalImagePath | null {
   const slashed = value.replace(/\\/g, '/')
   // The renderer writes `file:///C:/x` and `C:\x` as `/C:/x` (see
   // `normalizeMarkdownImageDestination`); a bare `C:/x` means the same.
@@ -122,9 +125,13 @@ function parseLocalImagePath(value: string): LocalImagePath | null {
     }
     segments.push(segment)
   }
-  if (segments.length === 0) return null
+  if (segments.length === 0 && !options?.allowEmptySegments) return null
 
   return root === 'drive' ? { root, drive: drive![1]!, segments } : { root, segments }
+}
+
+function parseLocalImagePath(value: string): LocalImagePath | null {
+  return parseLocalPath(value)
 }
 
 function localImagePathString(path: LocalImagePath): string {
@@ -139,14 +146,120 @@ function localImagePathString(path: LocalImagePath): string {
 
 /** Whether `path` is `workDir` or below it. Windows paths compare without regard to case. */
 function isInsideWorkDir(path: LocalImagePath, workDir: string): boolean {
-  const root = parseLocalImagePath(workDir)
-  if (!root || root.root !== path.root || root.segments.length > path.segments.length) return false
+  const root = parseLocalPath(workDir, { allowEmptySegments: true })
+  if (!root || root.root === 'relative' || root.root === 'home' || root.root !== path.root || root.segments.length > path.segments.length) return false
   const windows = root.root === 'drive' && path.root === 'drive'
   const same = windows
     ? (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
     : (a: string, b: string) => a === b
   if (root.root === 'drive' && path.root === 'drive' && !same(root.drive, path.drive)) return false
   return root.segments.every((segment, index) => same(segment, path.segments[index]!))
+}
+
+/**
+ * Workspace-relative path when `path` sits strictly inside `workDir`, or `null`
+ * otherwise. Windows paths compare without regard to case.
+ */
+function relativePathInsideWorkDir(path: LocalImagePath, workDir: string): string | null {
+  const root = parseLocalPath(workDir, { allowEmptySegments: true })
+  if (!root || root.root === 'relative' || root.root === 'home' || root.root !== path.root) return null
+  if (root.segments.length >= path.segments.length) return null
+  const windows = root.root === 'drive' && path.root === 'drive'
+  const same = windows
+    ? (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
+    : (a: string, b: string) => a === b
+  if (root.root === 'drive' && path.root === 'drive' && !same(root.drive, path.drive)) return null
+  if (!root.segments.every((segment, index) => same(segment, path.segments[index]!))) return null
+  return path.segments.slice(root.segments.length).join('/')
+}
+
+type ResolvedWorkspaceDocumentAsset =
+  | { scope: 'workspace'; path: string }
+  | { scope: 'outside'; path: string }
+
+/**
+ * Resolve a document-relative asset path (`./assets/hero.png`, `../img.png`)
+ * against the previewed Markdown file's own path.
+ *
+ * `filePath` is usually workspace-relative (`docs/guide.md`), but chat `file://`
+ * links and external-file tabs can open a document by its absolute (`/...`,
+ * `C:\...`) or home-relative (`~/...`) path. Keep in-workspace targets on
+ * `/preview-fs` and route outside-workspace targets (and `../` escapes) to the
+ * outside-workspace local route instead of dropping the root prefix and
+ * doubling `workDir`.
+ */
+function resolveRelativeWorkspaceDocumentAsset(
+  filePath: string,
+  localPath: string,
+  workDir?: string | null,
+): ResolvedWorkspaceDocumentAsset | null {
+  const slashedFile = filePath.replace(/\\/g, '/')
+  const drive = /^\/?([A-Za-z]:)(?:\/|$)/.exec(slashedFile)
+  const home = slashedFile === '~' || slashedFile.startsWith('~/')
+  const fileRoot = drive ? 'drive' : home ? 'home' : slashedFile.startsWith('/') ? 'posix' : 'relative'
+  const fileBody = drive ? slashedFile.slice(drive[0].length) : home ? slashedFile.slice(2) : slashedFile
+  const mdDir = fileBody.split('/').slice(0, -1)
+
+  if (fileRoot === 'relative') {
+    const stack: string[] = []
+    let escapes = 0
+    for (const segment of [...mdDir, ...splitPathSegments(localPath)]) {
+      if (!segment || segment === '.') continue
+      if (segment === '..') {
+        if (stack.length > 0) stack.pop()
+        else escapes += 1
+        continue
+      }
+      stack.push(segment)
+    }
+
+    if (escapes === 0) {
+      return stack.length > 0 ? { scope: 'workspace', path: stack.join('/') } : null
+    }
+
+    if (!workDir) return null
+    const parsedWorkDir = parseLocalPath(workDir, { allowEmptySegments: true })
+    if (!parsedWorkDir || parsedWorkDir.root === 'relative') return null
+    if (parsedWorkDir.root === 'home') {
+      const homeStack = [...parsedWorkDir.segments]
+      for (let i = 0; i < escapes; i++) {
+        if (homeStack.length > 0 && homeStack.at(-1) !== '..') homeStack.pop()
+        else homeStack.push('..')
+      }
+      homeStack.push(...stack)
+      return homeStack.length > 0 ? { scope: 'outside', path: `~/${homeStack.join('/')}` } : null
+    }
+    const absoluteSegments = parsedWorkDir.segments.slice(0, Math.max(0, parsedWorkDir.segments.length - escapes))
+    absoluteSegments.push(...stack)
+    if (absoluteSegments.length === 0) return null
+    const escapedPath = parsedWorkDir.root === 'drive'
+      ? `${parsedWorkDir.drive}/${absoluteSegments.join('/')}`
+      : `/${absoluteSegments.join('/')}`
+    return { scope: 'outside', path: escapedPath }
+  }
+
+  const stack: string[] = []
+  for (const segment of [...mdDir, ...splitPathSegments(localPath)]) {
+    if (!segment || segment === '.') continue
+    if (segment === '..') {
+      if (stack.length > 0 && stack.at(-1) !== '..') stack.pop()
+      else if (fileRoot === 'home') stack.push('..')
+      continue
+    }
+    stack.push(segment)
+  }
+  if (stack.length === 0) return null
+
+  const resolved: LocalImagePath = fileRoot === 'drive'
+    ? { root: 'drive', drive: drive![1]!, segments: stack }
+    : { root: fileRoot, segments: stack }
+
+  if (workDir) {
+    const inside = relativePathInsideWorkDir(resolved, workDir)
+    if (inside) return { scope: 'workspace', path: inside }
+  }
+
+  return { scope: 'outside', path: localImagePathString(resolved) }
 }
 
 /** What the Markdown parser takes out of `\x`: a backslash before punctuation or a symbol. */
@@ -362,15 +475,31 @@ function localPathBehindUrl(
  *   1. `http(s)://` URLs pass through untouched (CSP `img-src` decides what
  *      actually loads: `https:` plus loopback `http:`).
  *   2. Safe inline sources (`blob:`, base64 `data:image/...`) pass through.
- *   3. Any other scheme (`javascript:`, `file:`, ...) is rejected, and bare
- *      fragments (`#...`) have no image to load.
- *   4. Absolute local paths (`/Users/x.png`, `C:/x.png`) go through the
- *      `$HOME`-sandboxed `/local-file/` route.
- *   5. Relative paths resolve against the Markdown file's directory and are
- *      served workspace-scoped via `/preview-fs/<sessionId>/...`. Paths that
- *      escape the workspace root (`../..`) fall back to `/local-file/` against
- *      the session `workDir` when it is known; without it they are rejected.
+ *   3. Any other scheme (`javascript:`, `file:`, ...) and protocol-relative
+ *      `//` URLs are rejected, and bare fragments (`#...`) have no image to load.
+ *   4. Rooted local paths inside `workDir` route through `/preview-fs/<sessionId>/...`
+ *      so non-`$HOME` workspaces need no registered root. Outside `workDir`,
+ *      absolute paths (`/Users/x.png`, `C:/x.png`) go through `/local-file/`
+ *      and home-relative paths (`~/...`, including `~/../...`) go through
+ *      `/api/filesystem/file?path=...` so WHATWG URL normalization cannot
+ *      collapse `..` past `~`.
+ *   5. Relative paths resolve against the Markdown file's directory (whether
+ *      workspace-relative, absolute, or home-relative), routing in-workspace
+ *      targets through `/preview-fs/<sessionId>/...` and outside-workspace
+ *      targets (or `../` escapes when `workDir` is known) through `/local-file/`
+ *      or `/api/filesystem/file?path=...`.
  */
+function workspaceOutsideImageUrl(baseUrl: string, path: string): string | null {
+  if (path === '~' || path.startsWith('~/')) {
+    // Home-relative paths (especially `~/../...`) cannot travel as PATH segments
+    // under `/local-file/` because WHATWG URL parsing collapses `..` and pops `~`
+    // (or even `/local-file/`). Passing them via `/api/filesystem/file?path=...`
+    // preserves `~` until the server expands it.
+    return isLocalImageName(path) ? filesystemImageUrl(baseUrl, path) : null
+  }
+  return localFileUrl(baseUrl, path)
+}
+
 export function createWorkspaceMarkdownImageResolver(
   context: WorkspaceMarkdownImageContext,
 ): (src: string) => string | null {
@@ -381,8 +510,8 @@ export function createWorkspaceMarkdownImageResolver(
     if (isSafeMarkdownImageSource(trimmed)) return trimmed
     // Fragments-only refs and any remaining scheme (DOMPurify already strips
     // the dangerous ones; this is defense in depth) cannot be local files.
-    if (trimmed.startsWith('#')) return null
-    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return null
+    if (trimmed.startsWith('#') || trimmed.startsWith('//')) return null
+    if (!/^[A-Za-z]:[\\/]/.test(trimmed) && /^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return null
 
     // A query string or fragment on a local path is meaningless to the file
     // server — and would otherwise land inside the last encoded path segment.
@@ -394,33 +523,21 @@ export function createWorkspaceMarkdownImageResolver(
       // Keep the raw path; a malformed escape simply 404s on the server.
     }
 
-    if (isAbsoluteLocalPath(localPath)) {
-      return localFileUrl(context.baseUrl, localPath)
-    }
-
-    const mdDir = splitPathSegments(context.filePath).slice(0, -1)
-    const stack: string[] = []
-    let escapes = 0
-    for (const segment of [...mdDir, ...splitPathSegments(localPath)]) {
-      if (!segment || segment === '.') continue
-      if (segment === '..') {
-        if (stack.length > 0) stack.pop()
-        else escapes += 1
-        continue
+    if (isRootedLocalPath(localPath)) {
+      const parsed = parseLocalImagePath(localPath)
+      if (!parsed) return null
+      if (context.workDir) {
+        const inside = relativePathInsideWorkDir(parsed, context.workDir)
+        if (inside) return previewFsUrl(context.baseUrl, context.sessionId, inside)
       }
-      stack.push(segment)
+      return workspaceOutsideImageUrl(context.baseUrl, localImagePathString(parsed))
     }
 
-    if (escapes === 0) {
-      return previewFsUrl(context.baseUrl, context.sessionId, stack.join('/'))
-    }
-
-    if (!context.workDir) return null
-    const workDirSegments = splitPathSegments(context.workDir).filter(Boolean)
-    const absolute = workDirSegments.slice(0, Math.max(0, workDirSegments.length - escapes))
-    absolute.push(...stack)
-    const isWindowsDrive = /^[a-zA-Z]:$/.test(absolute[0] ?? '')
-    return localFileUrl(context.baseUrl, isWindowsDrive ? absolute.join('/') : `/${absolute.join('/')}`)
+    const resolved = resolveRelativeWorkspaceDocumentAsset(context.filePath, localPath, context.workDir)
+    if (!resolved) return null
+    return resolved.scope === 'workspace'
+      ? previewFsUrl(context.baseUrl, context.sessionId, resolved.path)
+      : workspaceOutsideImageUrl(context.baseUrl, resolved.path)
   }
 }
 
@@ -469,9 +586,7 @@ export function createWorkspaceMarkdownAudioResolver(
       return null
     }
 
-    const slashed = localPath.replace(/\\/g, '/')
-    const isRooted = slashed.startsWith('/') || slashed === '~' || slashed.startsWith('~/') || /^[A-Za-z]:(?:\/|$)/.test(slashed)
-    if (isRooted) {
+    if (isRootedLocalPath(localPath)) {
       const parsed = parseLocalImagePath(localPath)
       if (!parsed) return null
       const local = localImagePathString(parsed)
@@ -482,30 +597,10 @@ export function createWorkspaceMarkdownAudioResolver(
       return filesystemImageUrl(context.baseUrl, local)
     }
 
-    const mdDir = splitPathSegments(context.filePath).slice(0, -1)
-    const stack: string[] = []
-    let escapes = 0
-    for (const segment of [...mdDir, ...splitPathSegments(localPath)]) {
-      if (!segment || segment === '.') continue
-      if (segment === '..') {
-        if (stack.length > 0) stack.pop()
-        else escapes += 1
-        continue
-      }
-      stack.push(segment)
-    }
-
-    if (escapes === 0) {
-      const rel = stack.join('/')
-      return rel && isLocalAudioName(rel) ? previewFsUrl(context.baseUrl, context.sessionId, rel) : null
-    }
-
-    if (!context.workDir) return null
-    const workDirSegments = splitPathSegments(context.workDir).filter(Boolean)
-    const absolute = workDirSegments.slice(0, Math.max(0, workDirSegments.length - escapes))
-    absolute.push(...stack)
-    const isWindowsDrive = /^[a-zA-Z]:$/.test(absolute[0] ?? '')
-    const escapedPath = isWindowsDrive ? absolute.join('/') : `/${absolute.join('/')}`
-    return isLocalAudioName(escapedPath) ? filesystemImageUrl(context.baseUrl, escapedPath) : null
+    const resolved = resolveRelativeWorkspaceDocumentAsset(context.filePath, localPath, context.workDir)
+    if (!resolved || !isLocalAudioName(resolved.path)) return null
+    return resolved.scope === 'workspace'
+      ? previewFsUrl(context.baseUrl, context.sessionId, resolved.path)
+      : filesystemImageUrl(context.baseUrl, resolved.path)
   }
 }

@@ -10,7 +10,7 @@ import type { ChatState } from '../../types/chat'
 import { useMobileViewport } from '../../hooks/useMobileViewport'
 import { useDismissable } from '../../hooks/useDismissable'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
-import { deriveSessionUsageMetrics } from '../../lib/sessionUsageMetrics'
+import { deriveSessionUsageMetrics, formatTtftMs } from '../../lib/sessionUsageMetrics'
 import { useContextUsageStore, type ContextUsageRevision } from '@/stores/contextUsageStore'
 import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
 import {
@@ -421,6 +421,7 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
     breakdown: t('contextIndicator.breakdown'),
     sessionCacheHit: t('contextIndicator.sessionCacheHit'),
     sessionSpeed: t('contextIndicator.sessionSpeed'),
+    sessionTtft: t('contextIndicator.sessionTtft'),
     sessionCost: t('contextIndicator.sessionCost'),
     sessionSpeedUnit: t('contextIndicator.sessionSpeedUnit'),
   }), [t])
@@ -433,13 +434,33 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
     const metrics = deriveSessionUsageMetrics(displayUsage)
     // A session with nothing produced yet has no honest answer for any of these rows; showing an
     // empty block (or a 0 tok/s) would read as a measurement rather than an absence.
-    if (metrics.totalTokens === 0) return null
+    if (metrics.totalTokens === 0 && metrics.avgTtftMs === null) return null
+    let ttftTooltip: string | undefined
+    if (metrics.avgTtftMs !== null) {
+      const avg = formatTtftMs(metrics.avgTtftMs)
+      if (metrics.ttftCount > 1 && metrics.lastTtftMs !== null) {
+        ttftTooltip = t('contextIndicator.sessionTtftTooltipMulti', {
+          avg,
+          latest: formatTtftMs(metrics.lastTtftMs),
+          count: metrics.ttftCount,
+        })
+      } else if (metrics.ttftCount > 1) {
+        ttftTooltip = t('contextIndicator.sessionTtftTooltipAvg', {
+          avg,
+          count: metrics.ttftCount,
+        })
+      } else {
+        ttftTooltip = t('contextIndicator.sessionTtftTooltipSingle', { avg })
+      }
+    }
     return {
       cacheHitRate: metrics.cacheHitRate,
       tokensPerSecond: metrics.tokensPerSecond,
+      avgTtftMs: metrics.avgTtftMs,
+      ttftTooltip,
       costDisplay: displayUsage.costDisplay,
     }
-  }, [displayUsage])
+  }, [displayUsage, t])
 
   const detailsBody = (
     <ContextUsageDetails

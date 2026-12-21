@@ -1,7 +1,8 @@
 import { expect, test } from 'bun:test'
+import { existsSync } from 'node:fs'
 import { mkdtemp, mkdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createSandboxedTestEnvironment } from '../../../../scripts/pr/test-environment.js'
 
@@ -192,7 +193,12 @@ test('prompt optimize HTTP controls work on empty, running, and idle sessions wi
 test('draft prompt optimize route works without creating sessions for saved providers and ephemeral Claude Official', async () => {
   const home = await mkdtemp(join(tmpdir(), 'draft-prompt-optimize-e2e-'))
   const original = { ...process.env }
+  const pathWithoutAgy = (original.PATH ?? '')
+    .split(delimiter)
+    .filter(dir => dir && !existsSync(join(dir, 'agy')) && !existsSync(join(dir, 'agy.exe')))
+    .join(delimiter)
   const env = createSandboxedTestEnvironment(home, {
+    PATH: pathWithoutAgy,
     CLAUDE_CLI_PATH: fileURLToPath(
       new URL('../fixtures/mock-sdk-cli.ts', import.meta.url),
     ),
@@ -322,7 +328,7 @@ test('draft prompt optimize route works without creating sessions for saved prov
     })
     expect((await pending).status).toBe(499)
 
-    // 4. Antigravity providerId is rejected with 409.
+    // 4. Antigravity providerId without `agy` installed in sandboxed PATH/HOME returns 409 ANTIGRAVITY_NOT_INSTALLED.
     const agyResp = await fetch(`${base}/api/prompt-optimize`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -333,6 +339,7 @@ test('draft prompt optimize route works without creating sessions for saved prov
       }),
     })
     expect(agyResp.status).toBe(409)
+    expect(await agyResp.json()).toMatchObject({ error: 'ANTIGRAVITY_NOT_INSTALLED' })
 
     // 5. Explicit providerId: null runs ephemeral Claude Official CLI without persisting a session.
     const claudeReqId = crypto.randomUUID()

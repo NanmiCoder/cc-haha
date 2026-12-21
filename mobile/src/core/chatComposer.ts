@@ -4,7 +4,8 @@ import {
   withBrowserUseRequest,
   type BrowserPreferredTarget,
 } from './browserUse'
-import type { ChatItem, ClientMessage, Host } from './types'
+import type { ChatItem, ClientMessage, Host, SessionReference } from './types'
+export type { SessionReference } from './types'
 
 export type ComposerAttachment = AttachmentRef & {
   id: string
@@ -33,12 +34,56 @@ export function stripAgentTeamRequest(text: string): {
   const next = text.replace(TEAM_REQUEST_BLOCK, '')
   return { content: next, requested: next !== text }
 }
+export function normalizeSessionReferences(value: unknown): SessionReference[] {
+  if (!Array.isArray(value)) return []
+  const byId = new Map<string, SessionReference>()
+  for (const item of value.slice(0, 20)) {
+    if (
+      item &&
+      typeof item === 'object' &&
+      typeof (item as { sessionId?: unknown }).sessionId === 'string' &&
+      (item as { sessionId: string }).sessionId.length > 0 &&
+      (item as { sessionId: string }).sessionId.length <= 200
+    ) {
+      const sessionId = (item as { sessionId: string }).sessionId
+      const rawTitle = (item as { title?: unknown }).title
+      const title = typeof rawTitle === 'string' && rawTitle.trim() ? rawTitle.trim() : undefined
+      if (!byId.has(sessionId) || (!byId.get(sessionId)?.title && title)) {
+        byId.set(sessionId, title ? { sessionId, title } : { sessionId })
+      }
+    }
+  }
+  return [...byId.values()]
+}
+
+/** Restore the server's trailing envelope, leaving literal/invalid tags untouched. */
+export function splitSessionReferenceContext(text: string): {
+  content: string
+  sessionReferences: SessionReference[]
+} {
+  const match =
+    /(?:^|\n\n)<session_references>\n[^\n]*\n([^\n]+)\n<\/session_references>\s*$/.exec(text)
+  if (!match) return { content: text, sessionReferences: [] }
+  try {
+    const value: unknown = JSON.parse(match[1]!)
+    const references = normalizeSessionReferences(value)
+    if (!Array.isArray(value) || !references.length || references.length !== value.length) {
+      return { content: text, sessionReferences: [] }
+    }
+    return { content: text.slice(0, match.index).trimEnd(), sessionReferences: references }
+  } catch {
+    return { content: text, sessionReferences: [] }
+  }
+}
+
 export function stripComposerRequestEnvelopes(text: string): {
   content: string
   team: boolean
   browserTarget?: BrowserPreferredTarget
+  sessionReferences?: SessionReference[]
 } {
-  let content = text
+  const sessionResult = splitSessionReferenceContext(text)
+  let content = sessionResult.content
   let team = false
   let browserTarget: BrowserPreferredTarget | undefined
   // Strip each envelope at most once in either order so quoted tags inside user text survive.
@@ -62,6 +107,9 @@ export function stripComposerRequestEnvelopes(text: string): {
     content,
     team,
     ...(browserTarget ? { browserTarget } : {}),
+    ...(sessionResult.sessionReferences.length
+      ? { sessionReferences: sessionResult.sessionReferences }
+      : {}),
   }
 }
 export function visibleMessageText(text: string) {
@@ -158,7 +206,11 @@ export function buildComposerMessage(
   text: string,
   attachments: ComposerAttachment[],
   team: boolean,
-  options?: { antigravity?: boolean; browserUse?: BrowserPreferredTarget | false }
+  options?: {
+    antigravity?: boolean
+    browserUse?: BrowserPreferredTarget | false
+    sessionReferences?: { sessionId: string }[]
+  }
 ): Extract<ClientMessage, { type: 'user_message' }> {
   const content = text.trim()
   if (!content && !attachments.length)
@@ -171,6 +223,9 @@ export function buildComposerMessage(
   const withBrowser = options?.browserUse
     ? withBrowserUseRequest(body, options.browserUse)
     : body
+  const sessionReferences = normalizeSessionReferences(options?.sessionReferences).map(
+    ({ sessionId }) => ({ sessionId })
+  )
   return {
     type: 'user_message',
     content: team
@@ -191,6 +246,7 @@ export function buildComposerMessage(
           ),
         }
       : {}),
+    ...(sessionReferences.length ? { sessionReferences } : {}),
   }
 }
 /** 一条消息（含附件）的上限：局域网 8 MB，公网中继 1 MB。 */

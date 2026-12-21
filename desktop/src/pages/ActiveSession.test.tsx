@@ -2,6 +2,7 @@ import { ApiError } from '../api/client'
 import { openSideChat } from '@/lib/workspace/openSideChat'
 import { workspaceOpen } from '@/lib/workspace/openTarget'
 import { registerSideChatSession, unregisterSideChatSession } from '@/lib/sideChatSessions'
+import { useGitPrStatusStore } from '@/stores/gitPrStatusStore'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, createEvent, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
@@ -1719,6 +1720,26 @@ describe('ActiveSession task polling', () => {
       expect(useActivityPanelStore.getState().mobileSummaryBySession[sessionId]).toEqual({ visible: true, count: 1 })
     })
     expect(useActivityPanelStore.getState().isOpen(sessionId)).toBe(false)
+
+    // Pending (non-running) rows keep Activity visible without inflating the running spinner count.
+    act(() => {
+      useCLITaskStore.setState({
+        sessionId,
+        tasks: [{
+          id: 'task-1',
+          subject: 'Draft implementation plan',
+          description: 'Create the first activity row',
+          status: 'pending',
+          blocks: [],
+          blockedBy: [],
+          taskListId: sessionId,
+        }],
+        completedAndDismissed: false,
+      })
+    })
+    await waitFor(() => {
+      expect(useActivityPanelStore.getState().mobileSummaryBySession[sessionId]).toEqual({ visible: true, count: 0 })
+    })
 
     act(() => useActivityPanelStore.getState().open(sessionId))
     expect(await screen.findByTestId('session-activity-sheet')).toBeInTheDocument()
@@ -3505,6 +3526,85 @@ describe('ActiveSession header', () => {
     expect(children[0]?.getAttribute('aria-hidden')).not.toBe('true')
     expect(separators.length).toBeGreaterThan(0)
     expect(separators).toHaveLength(children.length - separators.length - 1)
+  })
+
+  it('displays the synced PR/CI status pill in the session header for merged and failing CI states', () => {
+    const sessionId = 'header-pr-status-session'
+    mountSessionWithLongTitle(sessionId)
+
+    useGitPrStatusStore.setState({
+      statusesBySessionId: {
+        [sessionId]: {
+          sessionId,
+          workDir: '/repo/project',
+          isGitRepo: true,
+          branch: 'fix/lan-stall',
+          defaultBranch: 'main',
+          isDefaultBranch: false,
+          isDetachedHead: false,
+          headSha: 'abc123',
+          dirtyFiles: 0,
+          ahead: 0,
+          behind: 0,
+          mergedLocally: false,
+          repoFullName: 'NanmiCoder/cc-haha',
+          state: 'pr_ci_failed',
+          pr: {
+            number: 430,
+            url: 'https://github.com/NanmiCoder/cc-haha/pull/430',
+            title: 'fix: lan stall',
+            state: 'open',
+            isDraft: false,
+            baseBranch: 'main',
+            headBranch: 'fix/lan-stall',
+            headSha: 'abc123',
+            mergeable: 'MERGEABLE',
+            mergeStateStatus: 'UNSTABLE',
+            reviewDecision: 'APPROVED',
+            canMerge: false,
+            ciStatus: 'failing',
+            checks: [],
+            checksSummary: { total: 3, passed: 1, failed: 2, pending: 0, failedNames: ['check:desktop', 'typecheck'] },
+            mergedAt: null,
+          },
+          updatedAt: 1000,
+          ghAvailable: true,
+        },
+      },
+    })
+
+    try {
+      render(<ActiveSession />)
+      const pill = screen.getByTestId('session-header-git-pr-status')
+      expect(pill).toHaveAttribute('data-git-pr-state', 'pr_ci_failed')
+      expect(pill).toHaveTextContent('#430')
+
+      act(() => {
+        useGitPrStatusStore.setState({
+          statusesBySessionId: {
+            [sessionId]: {
+              ...useGitPrStatusStore.getState().statusesBySessionId[sessionId]!,
+              state: 'pr_merged',
+              pr: {
+                ...useGitPrStatusStore.getState().statusesBySessionId[sessionId]!.pr!,
+                number: 419,
+                state: 'merged',
+                ciStatus: 'none',
+                checksSummary: { total: 0, passed: 0, failed: 0, pending: 0, failedNames: [] },
+              },
+            },
+          },
+        })
+      })
+
+      const mergedPill = screen.getByTestId('session-header-git-pr-status')
+      expect(mergedPill).toHaveAttribute('data-git-pr-state', 'pr_merged')
+      expect(mergedPill).toHaveTextContent('#419')
+      expect(mergedPill).not.toHaveTextContent('Clean')
+      expect(mergedPill).not.toHaveTextContent('可归档')
+    } finally {
+      useGitPrStatusStore.getState().clearStatuses()
+    }
   })
 })
 

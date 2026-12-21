@@ -1407,6 +1407,8 @@ describe('ContextUsageIndicator session usage', () => {
     totalAPIDuration: 42_000,
     totalDecodeDuration: 12_000,
     totalTtftDuration: 3_000,
+    totalTtftCount: 2,
+    lastTtftDuration: 1_200,
     totalDuration: 300,
     totalLinesAdded: 0,
     totalLinesRemoved: 0,
@@ -1460,8 +1462,76 @@ describe('ContextUsageIndicator session usage', () => {
     // 2400 output / 42s API time, including prefill — not the 12s decode span (200 tok/s).
     expect(screen.getByTestId('session-speed')).toHaveTextContent('57')
     expect(screen.getByTestId('session-speed')).toHaveTextContent('tok/s')
+    // 3000ms TTFT summed across 2 requests -> 1.5s average, with tooltip surfacing avg + latest + count.
+    expect(screen.getByTestId('session-ttft')).toHaveTextContent('1.5s')
+    expect(screen.getByTestId('session-ttft')).toHaveAttribute('title', 'Avg TTFT 1.5s · Latest 1.2s (2 requests)')
+    expect(screen.queryByTestId('session-ttft-detail')).not.toBeInTheDocument()
     expect(screen.getByTestId('session-cost')).toHaveTextContent('$1.23')
     expect(sessionsApiMock.getSessionUsage).toHaveBeenCalledWith('session-1', expect.anything())
+  })
+
+  it('renders TTFT detail subline inside the mobile sheet so touch users see latest TTFT without hover', async () => {
+    runtimeMocks.isMobileViewport = true
+    try {
+      render(
+        <ContextUsageIndicator sessionId="session-1" chatState="idle" messageCount={1} />,
+      )
+      await waitFor(() => {
+        expect(screen.getByTestId('context-usage-indicator')).toHaveTextContent('21%')
+      })
+      fireEvent.click(screen.getByTestId('context-usage-indicator'))
+
+      expect(await screen.findByTestId('session-ttft')).toHaveTextContent('1.5s')
+      expect(screen.getByTestId('session-ttft-detail')).toHaveTextContent('Avg TTFT 1.5s · Latest 1.2s (2 requests)')
+    } finally {
+      runtimeMocks.isMobileViewport = false
+    }
+  })
+
+  it('withholds the TTFT reading when totalTtftCount is zero or absent', async () => {
+    sessionsApiMock.getSessionUsage.mockResolvedValue(usageInspection({
+      ...baseUsage,
+      totalTtftDuration: 3_000,
+      totalTtftCount: 0,
+      lastTtftDuration: null,
+    }))
+
+    render(
+      <ContextUsageIndicator sessionId="session-1" chatState="idle" messageCount={1} />,
+    )
+    await waitFor(() => {
+      expect(screen.getByTestId('context-usage-indicator')).toHaveTextContent('21%')
+    })
+    fireEvent.click(screen.getByTestId('context-usage-indicator'))
+
+    expect(await screen.findByTestId('session-ttft')).toHaveTextContent('--')
+    expect(screen.getByTestId('session-ttft')).not.toHaveAttribute('title')
+  })
+
+  it('renders live TTFT mid-turn even before final turn tokens settle', async () => {
+    sessionsApiMock.getSessionUsage.mockResolvedValue(usageInspection({
+      ...baseUsage,
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      totalCacheReadInputTokens: 0,
+      totalAPIDuration: 0,
+      totalDecodeDuration: 0,
+      totalTtftDuration: 640,
+      totalTtftCount: 1,
+      lastTtftDuration: 640,
+    }))
+
+    render(
+      <ContextUsageIndicator sessionId="session-1" chatState="thinking" messageCount={1} />,
+    )
+    await waitFor(() => {
+      expect(screen.getByTestId('context-usage-indicator')).toHaveTextContent('21%')
+    })
+    fireEvent.click(screen.getByTestId('context-usage-indicator'))
+
+    expect(await screen.findByTestId('session-ttft')).toHaveTextContent('640ms')
+    expect(screen.getByTestId('session-ttft')).toHaveAttribute('title', 'Time to first token 640ms (1 request)')
+    expect(screen.getByTestId('session-speed')).toHaveTextContent('--')
   })
 
   it('never reports a partial cache as a perfect one', async () => {
@@ -1511,6 +1581,9 @@ describe('ContextUsageIndicator session usage', () => {
       totalOutputTokens: 0,
       totalCacheReadInputTokens: 0,
       totalDecodeDuration: 0,
+      totalTtftDuration: 0,
+      totalTtftCount: 0,
+      lastTtftDuration: null,
     }))
 
     render(
@@ -1524,6 +1597,7 @@ describe('ContextUsageIndicator session usage', () => {
     await screen.findByTestId('context-usage-popover')
     // An all-zero row would read as a measurement rather than an absence.
     expect(screen.queryByTestId('session-speed')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('session-ttft')).not.toBeInTheDocument()
     expect(screen.queryByTestId('session-cache-hit')).not.toBeInTheDocument()
     expect(screen.queryByTestId('session-cost')).not.toBeInTheDocument()
   })

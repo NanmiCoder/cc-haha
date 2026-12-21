@@ -24,6 +24,7 @@ import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSessionStore } from './sessionStore'
 import { useSettingsStore } from './settingsStore'
 import { useTabStore } from './tabStore'
+import { useUIStore } from './uiStore'
 
 const SESSION_ID = 'session-ag-preserve'
 
@@ -724,5 +725,28 @@ describe('chatStore collaboration history refresh error preservation', () => {
       transcriptMessageId: 'err-persisted-1',
       message: 'API Error: quota exceeded',
     })
+  })
+
+  it('shows a localized toast and syncs provider state when an Antigravity session reconnects to a new account', () => {
+    useSettingsStore.setState({ locale: 'en' })
+    const addToast = vi.fn()
+    const syncExternalChanges = vi.fn().mockResolvedValue(false)
+    useUIStore.setState({ addToast })
+    useProviderStore.setState({ syncExternalChanges })
+
+    useChatStore.getState().handleServerMessage(SESSION_ID, {
+      type: 'system_notification',
+      subtype: 'antigravity_account_switched',
+      data: {
+        previousAccount: 'alice@example.com',
+        currentAccount: 'bob@example.com',
+      },
+    })
+
+    expect(addToast).toHaveBeenCalledWith({
+      type: 'info',
+      message: 'Antigravity account switched (alice@example.com → bob@example.com). Reconnected this session.',
+    })
+    expect(syncExternalChanges).toHaveBeenCalledTimes(1)
   })
 })

@@ -1,6 +1,7 @@
 import type { ClientMessage, ServerMessage } from '../types/chat'
 import { getAuthToken, getBaseUrl } from './client'
 import { isTouchH5Document } from '../lib/touchH5'
+import { canUseLivePreviewPip } from '../lib/livePreviewPipCapability'
 
 type MessageHandler = (msg: ServerMessage) => void
 export type WebSocketConnectionState = 'connecting' | 'connected' | 'reconnecting' | 'disconnected'
@@ -346,6 +347,13 @@ export function buildSessionWebSocketUrl(
     url.searchParams.delete('suggestions')
   } else {
     url.searchParams.set('suggestions', '1')
+  }
+  // Tells the server this runtime supports the desktop Live Automation PiP so
+  // preview frames are only streamed to eligible desktop runtimes.
+  if (canUseLivePreviewPip()) {
+    url.searchParams.set('livePreview', '1')
+  } else {
+    url.searchParams.delete('livePreview')
   }
 
   return url.toString()

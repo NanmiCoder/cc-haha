@@ -927,3 +927,47 @@ describe('checkCuHelperPermissions failure reporting', () => {
     expect(r3.permissions.accessibility).toBe(true)
   })
 })
+
+describe('POST /api/computer-use/focus-app', () => {
+  it('rejects malformed payloads and invalid bundle ids before launching any app', async () => {
+    const malformed = await callComputerUseAction('focus-app', 'POST', '{')
+    expect(malformed.status).toBe(400)
+
+    for (const invalid of ['', '   ', '../bad', 'com.apple.Finder;rm -rf /']) {
+      const response = await callComputerUseAction(
+        'focus-app',
+        'POST',
+        JSON.stringify({ bundleId: invalid }),
+      )
+      expect(response.status).toBe(400)
+    }
+  })
+
+  it('requires Computer Use to be enabled before focusing an app on macOS', async () => {
+    const response = await callComputerUseAction(
+      'focus-app',
+      'POST',
+      JSON.stringify({ bundleId: 'com.apple.TextEdit' }),
+    )
+    if (process.platform === 'darwin') {
+      expect(response.status).toBe(403)
+      await expect(response.json()).resolves.toMatchObject({
+        error: 'COMPUTER_USE_DISABLED',
+      })
+    } else {
+      expect(response.status).toBe(400)
+      await expect(response.json()).resolves.toMatchObject({
+        error: 'UNSUPPORTED_PLATFORM',
+      })
+    }
+  })
+
+  it('formats agent-desktop focus-window arguments with --window-id flag', async () => {
+    const mod = await importComputerUseApi()
+    expect(mod.buildFocusWindowArgs('w-0x1234')).toEqual([
+      'focus-window',
+      '--window-id',
+      'w-0x1234',
+    ])
+  })
+})

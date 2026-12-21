@@ -32,7 +32,7 @@ enum HelperClientPolicy {
         "set_value", "select_text", "perform_secondary_action", "scroll",
         "drag", "press_key", "type_text", "paste",
         // Private lifecycle / visible-overlay / permission and input diagnostics.
-        "ping", "shutdown", "overlay_show", "overlay_hide", "turn_end",
+        "ping", "shutdown", "overlay_show", "overlay_hide", "turn_end", "preview_configure",
         "check_permissions", "input_monitor_state", "focus_monitor_state", "held_input_state",
         "last_injection_state",
     ]

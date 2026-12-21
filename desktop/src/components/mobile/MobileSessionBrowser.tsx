@@ -8,7 +8,9 @@ import { SearchField } from '@/components/ui/SearchField'
 import { SkeletonRows } from '@/components/ui/Skeleton'
 import type { DesktopUiPreferencesResponse } from '../../api/desktopUiPreferences'
 import { useSessionListAutoRefresh } from '../../hooks/useSessionListAutoRefresh'
+import { useSidebarGitPrStatuses } from '../../hooks/useSidebarGitPrStatuses'
 import { useChatStore } from '../../stores/chatStore'
+import { useGitPrStatusStore } from '../../stores/gitPrStatusStore'
 import {
   resolveProjectDisplayName,
   useProjectDisplayNameRevision,
@@ -22,7 +24,11 @@ import {
   readCachedSidebarProjectPreferences,
   writeStoredProjectHidden,
 } from '../layout/sidebarProjectPreferenceStorage'
-import { getSessionProjectKey, getSessionWorkspaceLabel } from '../layout/sidebarTaskGroups'
+import {
+  getSessionProjectCompareKey,
+  getSessionWorkspaceLabel,
+  normalizePathKey,
+} from '../layout/sidebarTaskGroups'
 import { MobileSessionList } from './MobileSessionList'
 import { openMobileSession } from './mobileNavigation'
 import { resolveNewTaskWorkDir } from './mobileNewTask'
@@ -67,11 +73,19 @@ export function MobileSessionBrowser({
   const error = useSessionStore((state) => state.error)
   const indexStatus = useSessionStore((state) => state.indexStatus)
   const fetchSessions = useSessionStore((state) => state.fetchSessions)
+  const recentHistory = useSessionStore((state) => state.recentHistory)
+  const projectHistory = useSessionStore((state) => state.projectHistory)
+  const projectSessionTotals = useSessionStore((state) => state.projectSessionTotals)
+  const gitPrStatuses = useGitPrStatusStore((state) => state.statusesBySessionId)
   const tabs = useTabStore((state) => state.tabs)
   const chatSessions = useChatStore((state) => state.sessions)
   const projectDisplayNameRevision = useProjectDisplayNameRevision()
+  const refreshSessionList = useCallback(async () => {
+    await fetchSessions()
+    return (useSessionStore.getState().consecutiveRefreshFailures ?? 0) === 0
+  }, [fetchSessions])
   const refresh = useSessionListAutoRefresh(
-    fetchSessions,
+    refreshSessionList,
     indexStatus?.mode === 'on' && indexStatus.state === 'building',
   )
   const {
@@ -94,17 +108,23 @@ export function MobileSessionBrowser({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [projectDisplayNameRevision],
   )
+  const hiddenProjectCompareKeys = useMemo(
+    () => new Set([...hiddenProjectKeys].map(normalizePathKey)),
+    [hiddenProjectKeys],
+  )
   const visibleSessions = useMemo(
-    () => sessions.filter((session) => !session.archived && !hiddenProjectKeys.has(getSessionProjectKey(session))),
-    [hiddenProjectKeys, sessions],
+    () => sessions.filter((session) => !session.archived && !hiddenProjectCompareKeys.has(getSessionProjectCompareKey(session))),
+    [hiddenProjectCompareKeys, sessions],
   )
   const projectFilters = useMemo(
     () => listMobileProjectFilters(visibleSessions, workspaceLabelFor),
     [visibleSessions, workspaceLabelFor],
   )
-  const effectiveProjectKey = projectKey && projectFilters.some((filter) => filter.key === projectKey)
-    ? projectKey
+  const projectCompareKey = projectKey ? normalizePathKey(projectKey) : null
+  const effectiveProjectKey = projectCompareKey
+    ? projectFilters.find((filter) => normalizePathKey(filter.key) === projectCompareKey)?.key ?? null
     : null
+  const effectiveProjectCompareKey = effectiveProjectKey ? normalizePathKey(effectiveProjectKey) : null
   const filteredSessions = useMemo(
     () => filterMobileSessions(visibleSessions, { projectKey: effectiveProjectKey, query }),
     [effectiveProjectKey, query, visibleSessions],
@@ -113,6 +133,49 @@ export function MobileSessionBrowser({
     () => buildMobileSessionGroups(filteredSessions, runningIds, attentionIds, Date.now(), pinnedSessionIds),
     [attentionIds, filteredSessions, pinnedSessionIds, runningIds],
   )
+  const renderedSessionIds = useMemo(
+    () => groups.flatMap((group) => group.sessions.map((session) => session.id)),
+    [groups],
+  )
+  const sessionsById = useMemo(
+    () => new Map(sessions.map((session) => [session.id, session])),
+    [sessions],
+  )
+
+  useSidebarGitPrStatuses({
+    sessionIds: renderedSessionIds,
+    activeSessionId: selectedSessionId,
+    runningSessionIds: runningIds,
+  })
+
+  const lastMissingLiveFetchKeyRef = useRef('')
+  useEffect(() => {
+    if (live.size === 0) {
+      lastMissingLiveFetchKeyRef.current = ''
+      return
+    }
+    if (isLoading) return
+    const missingIds = [...live.keys()].filter((id) => !sessionsById.has(id)).sort()
+    if (missingIds.length === 0) {
+      lastMissingLiveFetchKeyRef.current = ''
+      return
+    }
+    const missingKey = missingIds.join(',')
+    if (lastMissingLiveFetchKeyRef.current === missingKey) return
+    lastMissingLiveFetchKeyRef.current = missingKey
+    void fetchSessions()
+  }, [fetchSessions, isLoading, live, sessionsById])
+
+  useEffect(() => {
+    if (effectiveProjectKey !== null) return
+    if (!recentHistory.initialized && !recentHistory.isLoading && !recentHistory.error) {
+      void useSessionStore.getState().loadMoreRecentSessions()
+    }
+  }, [effectiveProjectKey, recentHistory.error, recentHistory.initialized, recentHistory.isLoading])
+
+  useEffect(() => () => {
+    useSessionStore.getState().releaseRecentHistory()
+  }, [])
 
   useEffect(() => {
     if (searchOpen) searchRef.current?.focus()
@@ -129,6 +192,43 @@ export function MobileSessionBrowser({
 
   const filtering = Boolean(query.trim()) || effectiveProjectKey !== null
   const showInitialLoading = isLoading && sessions.length === 0
+  const projectSessionTotalsByCompareKey = useMemo(() => {
+    const totals = new Map<string, number>()
+    for (const [key, count] of Object.entries(projectSessionTotals)) {
+      const compareKey = normalizePathKey(key)
+      totals.set(compareKey, (totals.get(compareKey) ?? 0) + count)
+    }
+    return totals
+  }, [projectSessionTotals])
+  const activeProjectHistory = effectiveProjectKey ? projectHistory[effectiveProjectKey] : undefined
+  const activeProjectTotal = effectiveProjectCompareKey
+    ? projectSessionTotalsByCompareKey.get(effectiveProjectCompareKey)
+    : undefined
+  const loadedProjectCount = useMemo(
+    () => (effectiveProjectCompareKey
+      ? visibleSessions.filter((session) => getSessionProjectCompareKey(session) === effectiveProjectCompareKey).length
+      : 0),
+    [effectiveProjectCompareKey, visibleSessions],
+  )
+  const hasUnloadedProjectSessions = activeProjectTotal !== undefined && activeProjectTotal > loadedProjectCount
+  const hasMore = effectiveProjectKey === null
+    ? recentHistory.initialized && recentHistory.hasMore
+    : activeProjectHistory
+      ? activeProjectHistory.hasMore
+      : hasUnloadedProjectSessions
+  const isLoadingMore = effectiveProjectKey === null
+    ? recentHistory.isLoading && !showInitialLoading
+    : Boolean(activeProjectHistory?.isLoading) && !showInitialLoading
+  const loadMoreError = effectiveProjectKey === null
+    ? recentHistory.error
+    : activeProjectHistory?.error ?? null
+  const handleLoadMore = useCallback(() => {
+    if (effectiveProjectKey === null) {
+      void useSessionStore.getState().loadMoreRecentSessions()
+      return
+    }
+    void useSessionStore.getState().loadMoreProjectSessions(effectiveProjectKey)
+  }, [effectiveProjectKey])
 
   return (
     <div
@@ -223,12 +323,17 @@ export function MobileSessionBrowser({
             runningIds={runningIds}
             attentionIds={attentionIds}
             pinnedIds={pinnedSessionIdSet}
+            gitPrStatuses={gitPrStatuses}
             surface={variant}
             selectedSessionId={variant === 'pane' ? selectedSessionId : null}
             workspaceLabelFor={workspaceLabelFor}
             onOpen={(session) => openMobileSession(session.id)}
             onTogglePin={togglePinnedSession}
             onSessionDeleted={prunePinnedSession}
+            hasMore={hasMore}
+            isLoadingMore={isLoadingMore}
+            loadMoreError={loadMoreError}
+            onLoadMore={handleLoadMore}
           />
         )}
       </div>

@@ -49,6 +49,7 @@ import { useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useSideChatStore } from '../../stores/sideChatStore'
 import { useTabStore } from '../../stores/tabStore'
+import { useActivityPanelStore } from '../../stores/activityPanelStore'
 import { useTrajectoryViewStore } from '../../stores/trajectoryViewStore'
 import { useUIStore } from '../../stores/uiStore'
 import { useTeamStore } from '../../stores/teamStore'
@@ -409,6 +410,52 @@ describe('MessageList nested tool calls', () => {
     expect(useChatStore.getState().sessions[ACTIVE_TAB]?.messages.map((message) => message.id)).toEqual(['old', 'live'])
   })
 
+
+  it('loads earlier team member messages without losing a concurrent tail update', async () => {
+    const member = { agentId: 'worker@history-team', name: 'worker', role: 'worker', status: 'idle' as const }
+    const team = { name: 'history-team', leadSessionId: 'history-lead', members: [member] }
+    const id = `team-member:${member.agentId}`
+    useTeamStore.setState({ memberTeamBySession: { [id]: team } })
+    const row = (messageId: string, content: string) => ({
+      id: messageId, type: 'assistant', content, timestamp: '2026-01-01T00:00:00Z',
+    })
+    const page = { nextCursor: 'before-1', hasMore: true, historyComplete: false, sourceVersion: 'v1', scannedBytes: 1024, omittedOversizedEntries: 0 }
+    let finishPoll!: () => void
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('Unexpected fetch'))
+      .mockResolvedValueOnce(Response.json({ messages: [row('initial', 'Recent member message')], signature: 'v1', cursor: 'tail-1', afterOrdinal: -1, historyPage: page }))
+      .mockImplementationOnce(() => new Promise(resolve => {
+        finishPoll = () => resolve(Response.json({ messages: [row('new', 'New member reply')], signature: 'v2', cursor: 'tail-2', afterOrdinal: -1 }))
+      }))
+      .mockResolvedValueOnce(Response.json({ messages: [row('old', 'Earlier member message')], signature: 'v2', cursor: 'tail-2', afterOrdinal: -1, historyPage: { ...page, nextCursor: 'before-2' } }))
+      .mockResolvedValueOnce(Response.json({ messages: [], signature: 'v2', cursor: 'tail-2', afterOrdinal: -1 }))
+
+    const { refreshMemberSession } = useTeamStore.getState()
+    await refreshMemberSession(id)
+    render(<MessageList sessionId={id} />)
+    expect(screen.getByText('Recent member message')).toBeTruthy()
+    const poll = refreshMemberSession(id)
+    fireEvent.click(screen.getByRole('button', { name: 'Load earlier messages' }))
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    await act(async () => { finishPoll(); await poll })
+    expect(await screen.findByText('Earlier member message')).toBeTruthy()
+    expect(useChatStore.getState().sessions[id]?.messages.map(message => message.id)).toEqual(['old', 'initial', 'new'])
+
+    await act(async () => { await refreshMemberSession(id) })
+    const path = '/api/teams/history-team/members/worker%40history-team/transcript'
+    const incremental = { incremental: 'true', leadSessionId: team.leadSessionId }
+    const latest = { ...incremental, signature: 'v2', cursor: 'tail-2', afterOrdinal: '-1' }
+    expect(fetchMock.mock.calls.map(([input, init]) => {
+      const url = new URL(String(input))
+      return [init?.method, url.pathname, Object.fromEntries(url.searchParams)]
+    })).toEqual([
+      ['GET', path, incremental],
+      ['GET', path, { ...incremental, signature: 'v1', cursor: 'tail-1', afterOrdinal: '-1' }],
+      ['GET', path, { ...latest, before: 'before-1' }],
+      ['GET', path, latest],
+    ])
+    expect(useChatStore.getState().sessions[id]?.historyPage?.nextCursor).toBe('before-2')
+  })
 
   it('does not render internal recovery state as a history banner', () => {
     useChatStore.setState({ sessions: { [ACTIVE_TAB]: makeSessionState({ historyWindowed: true, historyRecoveryStatus: 'incomplete' }) } })
@@ -3892,7 +3939,7 @@ describe('MessageList nested tool calls', () => {
     expect(within(dialog).queryByText(/\{"results"/)).toBeNull()
   })
 
-  it('renders copy controls for user messages and scopes assistant copy to a single reply', async () => {
+  it('renders copy controls for user messages and copies the whole turn reply', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     Object.assign(navigator, {
       clipboard: {
@@ -3939,13 +3986,12 @@ describe('MessageList nested tool calls', () => {
 
     fireEvent.click(replyCopies[0]!)
 
+    // A turn's prose is split into segments by the tool runs between them, and
+    // the reader copying "the reply" wants the whole answer — not just the
+    // paragraph that happened to land after the last tool call.
     await waitFor(() => {
-      expect(writeText).toHaveBeenCalledWith('再看 desktop 前后端边界。')
+      expect(writeText).toHaveBeenCalledWith('先看 CLI 和服务端入口。\n\n再看 desktop 前后端边界。')
     })
-    // Still that reply alone, never the turn's replies glued together.
-    expect(writeText).not.toHaveBeenCalledWith(
-      '先看 CLI 和服务端入口。\n再看 desktop 前后端边界。'
-    )
   })
 
   it('leaves a mid-turn reply with no action bar to reserve space for', () => {
@@ -11796,5 +11842,96 @@ describe('MessageList edit and resend', () => {
 
     expect(screen.getByTestId('activity-group').getAttribute('data-expanded')).toBe('false')
     expect(container.querySelector('[data-thinking-content="expanded"]')).toBeNull()
+  })
+
+  it('separates SubAgents from Background Tasks and hides the inline SubAgent indicator when Activity is open', () => {
+    useActivityPanelStore.getState().close(ACTIVE_TAB)
+    useChatStore.setState({
+      sessions: {
+        [ACTIVE_TAB]: makeSessionState({
+          chatState: 'idle',
+          messages: [
+            { id: 'user-1', type: 'user_text', content: 'Implement plan A', timestamp: 1_000 },
+          ],
+          backgroundAgentTasks: {
+            'agent-1': {
+              taskId: 'agent-1',
+              toolUseId: 'tu-agent-1',
+              taskType: 'local_agent',
+              status: 'running',
+              description: 'CC-Haha Codebase Researcher',
+              startedAt: 1_100,
+              updatedAt: 1_200,
+            },
+          },
+        }),
+      },
+    })
+
+    const { rerender } = render(<MessageList />)
+
+    // Activity panel is closed: show the dedicated SubAgent indicator, never "Background Tasks".
+    expect(screen.queryByTestId('background-tasks-indicator')).toBeNull()
+    expect(screen.getByTestId('running-subagents-indicator')).toBeTruthy()
+
+    // Activity panel opens on the right: SubAgent is already tracked there, so hide the inline duplicate.
+    act(() => {
+      useActivityPanelStore.getState().open(ACTIVE_TAB)
+    })
+    expect(screen.queryByTestId('running-subagents-indicator')).toBeNull()
+    expect(screen.queryByTestId('session-running-indicators')).toBeNull()
+
+    // Right workspace opens (`compact={true}`): Activity rail is unavailable, so restore the SubAgent indicator.
+    rerender(<MessageList compact />)
+    expect(screen.getByTestId('running-subagents-indicator')).toBeTruthy()
+    expect(screen.queryByTestId('background-tasks-indicator')).toBeNull()
+
+    // Add a real shell background task: both indicators coexist with separate semantics.
+    act(() => {
+      useActivityPanelStore.getState().close(ACTIVE_TAB)
+      useChatStore.setState({
+        sessions: {
+          [ACTIVE_TAB]: makeSessionState({
+            chatState: 'idle',
+            messages: [
+              { id: 'user-1', type: 'user_text', content: 'Implement plan A', timestamp: 1_000 },
+            ],
+            backgroundAgentTasks: {
+              'agent-1': {
+                taskId: 'agent-1',
+                toolUseId: 'tu-agent-1',
+                taskType: 'local_agent',
+                status: 'running',
+                description: 'CC-Haha Codebase Researcher',
+                startedAt: 1_100,
+                updatedAt: 1_200,
+              },
+              'shell-1': {
+                taskId: 'shell-1',
+                toolUseId: 'tu-bash-1',
+                taskType: 'local_bash',
+                status: 'running',
+                description: 'Watch GitHub CI',
+                startedAt: 1_300,
+                updatedAt: 1_400,
+              },
+            },
+          }),
+        },
+      })
+    })
+    rerender(<MessageList />)
+    expect(screen.getByTestId('background-tasks-indicator')).toBeTruthy()
+    expect(screen.getByTestId('running-subagents-indicator')).toBeTruthy()
+
+    // Reopening Activity hides only the SubAgent duplicate, keeping the shell background task shortcut.
+    act(() => {
+      useActivityPanelStore.getState().open(ACTIVE_TAB)
+    })
+    expect(screen.getByTestId('background-tasks-indicator')).toBeTruthy()
+    expect(screen.queryByTestId('running-subagents-indicator')).toBeNull()
+    act(() => {
+      useActivityPanelStore.getState().close(ACTIVE_TAB)
+    })
   })
 })

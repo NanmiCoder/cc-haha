@@ -8,7 +8,10 @@ import { workflowsApi } from '@/api/workflows'
 import { useTranslation } from '@/i18n'
 import { COMPUTER_USE_ENABLE_REQUEST, needsComputerUsePermissionCard } from '@/lib/computerUseEnable'
 import { dismissAgentTeamsNotice, isAgentTeamsNoticeDismissed } from '@/lib/agentTeamsNotice'
+import { isDesktopRuntime } from '@/lib/desktopRuntime'
 import { readRecentSkills } from '@/lib/recentSkills'
+import { isTouchH5Document } from '@/lib/touchH5'
+import { useMobileShellLayout } from '@/components/mobile/mobileShellLayout'
 import { useBrowserUseStore } from '@/stores/browserUseStore'
 import { useMarketStore } from '@/stores/marketStore'
 import { useServerConnectionStore } from '@/stores/serverConnectionStore'
@@ -219,6 +222,7 @@ export function useCapabilityMenu(options: {
     agentProfile,
   } = options
   const t = useTranslation()
+  const mobileShell = useMobileShellLayout(isDesktopRuntime()) !== 'desktop'
   const [data, setData] = useState<CapabilityMenuData>(EMPTY_DATA)
   const [popularSkills, setPopularSkills] = useState<NormalizedSkill[]>([])
   const [recentSkillIds, setRecentSkillIds] = useState<string[]>([])
@@ -472,6 +476,14 @@ export function useCapabilityMenu(options: {
         handlers.onClose()
         return
       case 'market':
+        if (isTouchH5Document() || mobileShell) {
+          handlers.onClose()
+          useUIStore.getState().addToast({
+            type: 'info',
+            message: t('chat.capabilities.marketDesktopOnly'),
+          })
+          return
+        }
         useUIStore.getState().setPendingMarketTarget({ section: action.section, connectorId: action.connectorId })
         useTabStore.getState().openTab(MARKET_TAB_ID, t('sidebar.extensions'), 'market')
         handlers.onClose()

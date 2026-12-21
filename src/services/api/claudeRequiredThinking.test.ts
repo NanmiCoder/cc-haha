@@ -564,6 +564,35 @@ for (const slot of ['opus', 'sonnet', 'fable'] as const) {
   }, 10_000)
 }
 
+for (const slot of ['opus', 'sonnet', 'fable'] as const) {
+  test(`Code Duo ${slot} preserves its model ID and required thinking when thinking is disabled`, async () => {
+    const preset = PROVIDER_PRESETS.find(candidate => candidate.id === 'codeduo')!
+    const model = preset.defaultModels[slot]!
+    const { content, requests, requestHeaders } = await captureQueryRequest({
+      model,
+      provider: {
+        id: 'codeduo-request-fixture', presetId: preset.id, name: preset.name,
+        baseUrl: preset.baseUrl, apiFormat: preset.apiFormat, authStrategy: preset.authStrategy,
+        apiKey: 'fake-codeduo-key', models: preset.defaultModels,
+      },
+      configureCapabilityOverrides: false,
+      globalThinkingEnabled: false,
+    })
+
+    expect(content).toEqual([{ type: 'text', text: 'OK' }])
+    expect(requests).toHaveLength(1)
+    expect(requests[0]?.model).toBe(model)
+    expect(requests[0]?.thinking).toEqual(
+      slot === 'fable'
+        ? { type: 'adaptive', block_binding: { prefix_mismatch_behavior: 'drop_block' } }
+        : { type: 'adaptive' },
+    )
+    expect(requests[0]?.max_tokens).toBe(128_000)
+    expect(requestHeaders[0]?.get('authorization')).toBe('Bearer fake-codeduo-key')
+    expect(requestHeaders[0]?.get('x-api-key')).toBeNull()
+  }, 10_000)
+}
+
 for (const effortValue of ['xhigh', 'max'] as const) {
   test(`OpenRouter Haiku caps ${effortValue} effort when thinking is disabled`, async () => {
     const preset = PROVIDER_PRESETS.find(candidate => candidate.id === 'openrouter')!

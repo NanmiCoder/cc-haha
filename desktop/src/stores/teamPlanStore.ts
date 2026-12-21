@@ -10,6 +10,7 @@ export type TeamPlanEntry = {
   loading: boolean
   busy: boolean
   error: string | null
+  recoveryError?: 'unavailable' | 'retry'
   conflict: boolean
 }
 const EMPTY: TeamPlanEntry = { plan: null, loading: false, busy: false, error: null, conflict: false }
@@ -32,6 +33,7 @@ function reconcile(entry: TeamPlanEntry, plan: TeamPlanRecord | null): TeamPlanE
   const changed = !!draft && (!plan || plan.planId !== draft.planId || plan.revision !== draft.revision)
   return {
     ...entry, plan, loading: false,
+    recoveryError: plan?.planId === entry.plan?.planId && plan?.revision === entry.plan?.revision ? entry.recoveryError : undefined,
     draft: changed && !draft.dirty ? (plan ? draftFor(plan) : undefined) : draft,
     conflict: changed && !!draft?.dirty,
   }
@@ -51,8 +53,7 @@ type TeamPlanState = {
 }
 
 /**
- * The team of a session whose launch was interrupted. Its tasks still read as
- * work in progress, but nothing resumes it: it waits for the user to end it.
+ * The team of a session that still needs explicit recovery or cleanup.
  */
 export const interruptedTeamNameOf = (sessionId: string | null | undefined) => (state: TeamPlanState): string | undefined => {
   const plan = sessionId ? state.bySession[sessionId]?.plan : null
@@ -63,9 +64,16 @@ export const useTeamPlanStore = create<TeamPlanState>((set, get) => {
   const update = (id: string, fn: (entry: TeamPlanEntry) => TeamPlanEntry) => set(state => ({
     bySession: { ...state.bySession, [id]: fn(state.bySession[id] ?? EMPTY) },
   }))
-  const fail = async (id: string, error: unknown, generation: number, writeEpoch: number) => {
+  const fail = async (id: string, error: unknown, generation: number, writeEpoch: number, action?: TeamPlanAction) => {
     if (generation !== storeEpoch || writeEpochs.get(id) !== writeEpoch) return
-    update(id, entry => ({ ...entry, busy: false, loading: false, error: error instanceof Error ? error.message : String(error) }))
+    const recoveryError = action !== 'recover' ? undefined : error instanceof ApiError && error.status === 422 ? 'unavailable' : 'retry'
+    update(id, entry => ({
+      ...entry,
+      busy: false,
+      loading: false,
+      recoveryError,
+      error: recoveryError ? null : error instanceof Error ? error.message : String(error),
+    }))
     if (error instanceof ApiError && error.status === 409) {
       await reads.get(id)
       if (generation !== storeEpoch || writeEpochs.get(id) !== writeEpoch) return
@@ -169,7 +177,7 @@ export const useTeamPlanStore = create<TeamPlanState>((set, get) => {
       const writeEpoch = (writeEpochs.get(id) ?? 0) + 1
       writeEpochs.set(id, writeEpoch)
       readEpochs.set(id, (readEpochs.get(id) ?? 0) + 1)
-      update(id, current => ({ ...current, busy: true, error: null }))
+      update(id, current => ({ ...current, busy: true, error: null, recoveryError: undefined }))
       try {
         const { plan: next } = await teamPlansApi.act(plan, action, requestId, feedback)
         if (generation !== storeEpoch || writeEpochs.get(id) !== writeEpoch) return false
@@ -178,7 +186,7 @@ export const useTeamPlanStore = create<TeamPlanState>((set, get) => {
         update(id, current => ({ ...current, plan: next, draft: draftFor(next), busy: false, loading: false, conflict: false }))
         return true
       } catch (error) {
-        await fail(id, error, generation, writeEpoch)
+        await fail(id, error, generation, writeEpoch, action)
         return false
       }
     },

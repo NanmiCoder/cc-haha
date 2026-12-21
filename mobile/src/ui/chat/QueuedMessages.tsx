@@ -59,7 +59,15 @@ export function QueuedMessages({
               {item.browserUse ? ' · 浏览器' : ''}
             </Text>
             <Text numberOfLines={1} style={{ fontSize: 14, lineHeight: 20, color: colors.ink }}>
-              {item.text || item.references?.map((reference) => `@${reference.displayName || reference.name}`).join(' ') || '（只有材料）'}
+              {item.text ||
+                item.references
+                  ?.map((reference) =>
+                    reference.kind === 'session'
+                      ? `@${reference.label}`
+                      : `@${reference.displayName || reference.name}`
+                  )
+                  .join(' ') ||
+                '（只有材料）'}
             </Text>
           </View>
           {guiding ? (

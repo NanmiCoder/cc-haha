@@ -421,15 +421,16 @@ describe('public transport boundary', () => {
     }
   })
 
-  test('native sockets opt into tool image references and image reads stay on the session surface', async () => {
+  test('native sockets opt into tool image references and never receive livePreview opt-in through public access', async () => {
     const f = fixture()
     const { claim } = await f.pairNative()
-    const upgrades: Array<{ mediaRefs?: boolean }> = []
-    const server = { upgrade: (_request: Request, options: { data: { mediaRefs?: boolean } }) => { upgrades.push(options.data); return true } }
+    const upgrades: Array<{ mediaRefs?: boolean; livePreview?: boolean }> = []
+    const server = { upgrade: (_request: Request, options: { data: { mediaRefs?: boolean; livePreview?: boolean } }) => { upgrades.push(options.data); return true } }
     const headers = { Origin: 'https://fixture.trycloudflare.com', Authorization: `Bearer ${claim.token}` }
-    await f.service.fetch(new Request(`${f.base}/ws/fixture?media=ref`, { headers }), server as never)
-    await f.service.fetch(new Request(`${f.base}/ws/fixture`, { headers }), server as never)
+    await f.service.fetch(new Request(`${f.base}/ws/fixture?media=ref&livePreview=1`, { headers }), server as never)
+    await f.service.fetch(new Request(`${f.base}/ws/fixture?livePreview=1`, { headers }), server as never)
     expect(upgrades.map(data => data.mediaRefs)).toEqual([true, false])
+    expect(upgrades.every(data => !data.livePreview)).toBe(true)
     expect(isPublicBusinessPathAllowed(new URL('https://x/api/sessions/s/tool-images/toolu_1/0?variant=full'), 'GET')).toBe(true)
   })
 
@@ -524,6 +525,58 @@ test('remote notification readiness is an exact read-only scheduler resource', (
   expect(allowed(endpoint)).toBe(true)
   for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) expect(allowed(endpoint, method)).toBe(false)
   for (const path of [endpoint + '/extra', endpoint + '/', endpoint + '?include=secrets', '/api/adapters']) expect(allowed(path)).toBe(false)
+})
+
+test('draft prompt-optimize and read-only session-collaboration candidate lookup stay tightly scoped', async () => {
+  const calls: string[] = []
+  const f = fixture(async (request, url) => {
+    calls.push(`${request.method} ${url.pathname}${url.search}`)
+    return Response.json({ ok: true })
+  })
+  const { claim } = await f.pairNative()
+
+  for (const [route, method, body] of [
+    ['/api/prompt-optimize', 'POST', { requestId: '00000000-0000-4000-8000-000000000001', prompt: 'hello' }],
+    ['/api/prompt-optimize/00000000-0000-4000-8000-000000000001', 'DELETE'],
+    ['/api/session-collaboration', 'GET'],
+    ['/api/session-collaboration?query=deploy&limit=20&offset=0', 'GET'],
+  ] as const) {
+    const res = await f.native(route, claim.token, {
+      method,
+      ...(body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}),
+    })
+    expect([method, route, res.status]).toEqual([method, route, 200])
+  }
+
+  for (const [route, method] of [
+    ['/api/prompt-optimize', 'GET'],
+    ['/api/prompt-optimize', 'PUT'],
+    ['/api/prompt-optimize', 'DELETE'],
+    ['/api/prompt-optimize/req-1', 'GET'],
+    ['/api/prompt-optimize/req-1', 'POST'],
+    ['/api/prompt-optimize/req-1/extra', 'DELETE'],
+    ['/api/session-collaboration', 'POST'],
+    ['/api/session-collaboration', 'PUT'],
+    ['/api/session-collaboration', 'DELETE'],
+    ['/api/session-collaboration/read', 'GET'],
+    ['/api/session-collaboration/s1/delegation', 'GET'],
+    ['/api/session-collaboration/s1/stop', 'POST'],
+    ['/api/session-collaboration?extra=1', 'GET'],
+    ['/api/session-collaboration?query=ok&secret=1', 'GET'],
+  ] as const) {
+    const res = await f.native(route, claim.token, {
+      method,
+      ...(method === 'POST' || method === 'PUT' ? { body: '{}' } : {}),
+    })
+    expect([method, route, res.status]).toEqual([method, route, 403])
+  }
+
+  expect(calls).toEqual([
+    'POST /api/prompt-optimize',
+    'DELETE /api/prompt-optimize/00000000-0000-4000-8000-000000000001',
+    'GET /api/session-collaboration',
+    'GET /api/session-collaboration?query=deploy&limit=20&offset=0',
+  ])
 })
 
 test('session status exposes only the authenticated device expiry', async () => {

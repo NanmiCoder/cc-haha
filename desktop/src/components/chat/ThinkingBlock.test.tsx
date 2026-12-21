@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import '@testing-library/jest-dom'
 
 import { ThinkingBlock, thinkingPreview } from './ThinkingBlock'
+import { thinkingTailLines } from './thinkingPreview'
 import { useActivityDisplayModeStore } from '../../stores/activityDisplayModeStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { clearDisclosureMemory } from '../../lib/disclosureMemory'
@@ -49,8 +50,9 @@ describe('ThinkingBlock', () => {
 
   it('shows the in-progress label while thinking is active', () => {
     render(<ThinkingBlock content="reasoning..." isActive />)
-    expect(screen.getByRole('button')).toHaveTextContent('思考中')
-    expect(screen.getByRole('button')).not.toHaveTextContent('已思考')
+    const toggle = screen.getByRole('button', { expanded: false })
+    expect(toggle).toHaveTextContent('思考中')
+    expect(toggle).not.toHaveTextContent('已思考')
   })
 
   it('shows the done label once thinking has completed', () => {
@@ -67,9 +69,9 @@ describe('ThinkingBlock', () => {
   it('localizes both labels in English', () => {
     useSettingsStore.setState({ locale: 'en' })
     const { rerender } = render(<ThinkingBlock content="reasoning..." isActive />)
-    expect(screen.getByRole('button')).toHaveTextContent('Thinking')
+    expect(screen.getByRole('button', { expanded: false })).toHaveTextContent('Thinking')
     rerender(<ThinkingBlock content="reasoning..." isActive={false} />)
-    expect(screen.getByRole('button')).toHaveTextContent('Thought')
+    expect(screen.getByRole('button', { expanded: false })).toHaveTextContent('Thought')
   })
 
   it('draws a quiet borderless row whose chevron turns and reveals a flush edge-faded body when open', () => {
@@ -110,7 +112,7 @@ describe('ThinkingBlock', () => {
     const settled = Array.from({ length: 4 }, (_, index) => paragraph(index + 1)).join('\n\n')
     const before = `${settled}\n\nStill thinking about`
     const { container, rerender } = render(<ThinkingBlock content={before} isActive />)
-    fireEvent.click(screen.getByRole('button'))
+    fireEvent.click(screen.getByRole('button', { expanded: false }))
     const body = container.querySelector('[data-thinking-content="expanded"]')!
     const segmentsBefore = Array.from(body.querySelectorAll('.markdown-prose'))
     expect(segmentsBefore.length).toBeGreaterThan(1)
@@ -131,7 +133,7 @@ describe('ThinkingBlock', () => {
     const paragraph = (index: number) => `Paragraph ${index}: ${'reasoning about the request '.repeat(40)}`.trim()
     const content = `${Array.from({ length: 4 }, (_, index) => paragraph(index + 1)).join('\n\n')}\n\nDone.`
     const { container, rerender } = render(<ThinkingBlock content={content} isActive />)
-    fireEvent.click(screen.getByRole('button'))
+    fireEvent.click(screen.getByRole('button', { expanded: false }))
     expect(container.querySelectorAll('.markdown-prose').length).toBeGreaterThan(1)
 
     rerender(<ThinkingBlock content={content} isActive={false} />)
@@ -193,7 +195,7 @@ describe('ThinkingBlock', () => {
 
   it('pins streaming thinking to the bottom before syncing fade so data-fade-bottom never flickers true (#2084)', () => {
     const { container, rerender } = render(<ThinkingBlock content="Step 1: inspect" isActive />)
-    fireEvent.click(screen.getByRole('button'))
+    fireEvent.click(screen.getByRole('button', { expanded: false }))
     const expandedBody = container.querySelector<HTMLElement>('[data-thinking-content="expanded"]')!
 
     let scrollHeight = 200
@@ -264,5 +266,35 @@ describe('ThinkingBlock', () => {
     fireEvent.click(settledView.container.querySelector('button')!)
     expect(settledView.container.querySelector('[data-thinking-content="expanded"]')).not.toBeNull()
     expect(settledView.container.querySelector('[data-thinking-preview]')).toBeNull()
+  })
+
+  it('shows the V1-A live tail cascade under standalone active thinking in compact mode and clears it on expand or settle', () => {
+    const content = 'Checking StatusBarController.swift\nVerifying visibleFrame cache invalidation'
+    expect(thinkingTailLines(`# Heading\n- ${content}`, 2)).toEqual([
+      'Checking StatusBarController.swift',
+      'Verifying visibleFrame cache invalidation',
+    ])
+
+    render(<ThinkingBlock content={content} isActive />)
+
+    const feed = screen.getByTestId('thinking-live-feed')
+    expect(feed.querySelector('[data-thinking-live-prev="true"]')).toHaveTextContent('Checking StatusBarController.swift')
+    expect(feed.querySelector('[data-thinking-live-curr="true"]')).toHaveTextContent('Verifying visibleFrame cache invalidation')
+
+    // Clicking the feed expands the full thinking block and hides the live strip.
+    fireEvent.click(feed)
+    expect(screen.queryByTestId('thinking-live-feed')).toBeNull()
+
+    // Settling a collapsed active block removes the live feed cleanly.
+    cleanup()
+    const view = render(<ThinkingBlock content={content} isActive />)
+    expect(screen.getByTestId('thinking-live-feed')).toBeInTheDocument()
+    view.rerender(<ThinkingBlock content={content} isActive={false} />)
+    expect(screen.queryByTestId('thinking-live-feed')).toBeNull()
+
+    // Nested timeline thinking opts out via showLiveFeed={false}.
+    cleanup()
+    render(<ThinkingBlock content={content} isActive showLiveFeed={false} />)
+    expect(screen.queryByTestId('thinking-live-feed')).toBeNull()
   })
 })

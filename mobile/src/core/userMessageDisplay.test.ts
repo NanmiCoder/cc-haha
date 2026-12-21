@@ -64,3 +64,24 @@ test('recovers Browser Use without fabricating an Agent Team badge and handles c
     ],
   })
 })
+
+test('strips <session_references> XML and renders deduplicated session reference pills', () => {
+  const xml =
+    '对比之前的改动\n\n<session_references>\nReferenced sessions:\n[{"sessionId":"sess-1234567890"}]\n</session_references>'
+  expect(userMessageDisplay(xml)).toEqual({
+    text: '对比之前的改动',
+    capabilities: [{ kind: 'session', id: 'sess-1234567890', label: '会话 sess-123' }],
+  })
+  expect(
+    userMessageDisplay(xml, false, undefined, [
+      { sessionId: 'sess-1234567890', title: '登录重构' },
+      { sessionId: 'sess-second', title: '权限修复' },
+    ])
+  ).toEqual({
+    text: '对比之前的改动',
+    capabilities: [
+      { kind: 'session', id: 'sess-1234567890', label: '@登录重构' },
+      { kind: 'session', id: 'sess-second', label: '@权限修复' },
+    ],
+  })
+})

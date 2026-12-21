@@ -1,4 +1,4 @@
-import { create } from 'zustand'
+import { create, type StoreApi } from 'zustand'
 import { getBaseUrl, setAuthToken, setBaseUrl } from '../api/client'
 import { serverStatusApi, type ServerCapabilitiesResponse, type ServerHostInfoResponse } from '../api/serverStatus'
 import { wsManager } from '../api/websocket'
@@ -17,6 +17,7 @@ import type {
   ServerProfileSaveInput,
   ServerProfileSummary,
   ServerProfilesState,
+  ServerSwitchResult,
 } from '../lib/desktopHost/types'
 import { invalidateRecentProjectsCache } from '../lib/recentProjectsCache'
 import {
@@ -96,7 +97,7 @@ type ServerConnectionStore = {
 function applyProfilesState(
   state: ServerProfilesState,
   set: (partial: Partial<ServerConnectionStore>) => void,
-  previousActiveProfileId?: string,
+  resetConnection: boolean,
 ) {
   setActiveTabProfileScope(state.activeProfileId)
   setActiveServerMode(state.activeMode)
@@ -105,7 +106,6 @@ function applyProfilesState(
     state.activeMode === 'remote' && activeProfile
       ? isInsecurePublicHttpServerUrl(activeProfile.baseUrl)
       : false
-  const profileChanged = previousActiveProfileId !== undefined && previousActiveProfileId !== state.activeProfileId
   set({
     initialized: true,
     activeProfileId: state.activeProfileId,
@@ -114,7 +114,7 @@ function applyProfilesState(
     profiles: state.profiles,
     insecurePublicHttp,
     capabilities: state.activeMode === 'remote' ? DEFAULT_REMOTE_CAPABILITIES : DEFAULT_LOCAL_CAPABILITIES,
-    ...(profileChanged
+    ...(resetConnection
       ? {
           hostInfo: null,
           workspaceRoots: [],
@@ -150,6 +150,7 @@ async function resetStoresForServerSwitch(defaultWorkDir?: string | null) {
     { useTeamStore },
     { useTeamPlanStore },
     { useUIStore },
+    { useGitPrStatusStore },
   ] = await Promise.all([
     import('./tabStore'),
     import('./sessionStore'),
@@ -159,11 +160,13 @@ async function resetStoresForServerSwitch(defaultWorkDir?: string | null) {
     import('./teamStore'),
     import('./teamPlanStore'),
     import('./uiStore'),
+    import('./gitPrStatusStore'),
   ])
   useTabStore.getState().resetInMemoryTabsForProfileSwitch()
   useBrowserUseStore.getState().reset()
   useTeamStore.getState().clearTeam()
   useTeamPlanStore.getState().reset()
+  useGitPrStatusStore.getState().clearStatuses()
   useSessionStore.getState().resetForServerSwitch()
   useChatStore.setState({
     sessions: {},
@@ -177,6 +180,19 @@ async function resetStoresForServerSwitch(defaultWorkDir?: string | null) {
       : null,
     draftWorkspaceRequest: null,
   })
+}
+
+async function applySwitchedConnection(
+  outcome: Extract<ServerSwitchResult, { status: 'switched' }>,
+  set: StoreApi<ServerConnectionStore>['setState'],
+) {
+  const target = outcome.state.profiles.find((entry) => entry.id === outcome.state.activeProfileId)
+  setBaseUrl(outcome.serverUrl)
+  setAuthToken(outcome.authToken)
+  set({ pendingBusySwitch: null, connectionStatus: 'connecting' })
+  applyProfilesState(outcome.state, set, true)
+  await resetStoresForServerSwitch(target?.defaultWorkDir ?? null)
+  set((s) => ({ switchGeneration: s.switchGeneration + 1 }))
 }
 
 let hostSubscriptionInstalled = false
@@ -207,10 +223,13 @@ export const useServerConnectionStore = create<ServerConnectionStore>((set, get)
     try {
       const prevProfileId = get().activeProfileId
       const state = await host.serverProfiles.getState()
-      applyProfilesState(state, set, prevProfileId)
+      applyProfilesState(state, set, prevProfileId !== state.activeProfileId)
       if (!hostSubscriptionInstalled) {
         hostSubscriptionInstalled = true
         void host.serverProfiles.onProfileChanged((nextState) => {
+          // The switch response carries the matching URL and token. Wait for
+          // that pair before publishing a remote profile to the renderer.
+          if (get().switching && nextState.activeMode === 'remote') return
           set({
             activeProfileId: nextState.activeProfileId,
             activeMode: nextState.activeMode,
@@ -281,14 +300,29 @@ export const useServerConnectionStore = create<ServerConnectionStore>((set, get)
 
   saveProfile: async (input) => {
     const host = getDesktopHost()
-    const { profile, state } = await host.serverProfiles.save(input)
-    set({
-      activeProfileId: state.activeProfileId,
-      activeMode: state.activeMode,
-      localSidecarRunning: state.localSidecarRunning,
-      profiles: state.profiles,
-    })
-    return profile
+    if (get().switching) throw new Error('Server switch already in progress')
+    const editingActive = input.id === get().activeProfileId
+    if (editingActive) set({ switching: true })
+    try {
+      const { profile, state } = await host.serverProfiles.save(input)
+      if (profile.id === state.activeProfileId && (profile.baseUrl !== getBaseUrl() || input.token?.trim())) {
+        // Reuse the host's saved token and HTTP origin handling without
+        // stopping a local runtime the user previously chose to keep.
+        await saveOpenTabsBeforeSwitch()
+        const outcome = await host.serverProfiles.switchProfile({ profileId: profile.id, localSidecarPolicy: 'keep' })
+        if (outcome.status === 'switched') await applySwitchedConnection(outcome, set)
+      } else {
+        set({
+          activeProfileId: state.activeProfileId,
+          activeMode: state.activeMode,
+          localSidecarRunning: state.localSidecarRunning,
+          profiles: state.profiles,
+        })
+      }
+      return profile
+    } finally {
+      if (editingActive) set({ switching: false })
+    }
   },
 
   deleteProfile: async (id) => {
@@ -299,7 +333,7 @@ export const useServerConnectionStore = create<ServerConnectionStore>((set, get)
     }
     const prevProfileId = get().activeProfileId
     const result = await host.serverProfiles.delete(id)
-    applyProfilesState(result.state, set, prevProfileId)
+    applyProfilesState(result.state, set, prevProfileId !== result.state.activeProfileId)
     if (result.switchedToLocal && result.serverUrl) {
       setBaseUrl(result.serverUrl)
       setAuthToken(result.authToken ?? null)
@@ -340,18 +374,7 @@ export const useServerConnectionStore = create<ServerConnectionStore>((set, get)
         return false
       }
 
-      const prevProfileId = get().activeProfileId
-      const targetProfile = outcome.state.profiles.find((entry) => entry.id === outcome.state.activeProfileId)
-      set({ pendingBusySwitch: null })
-      setBaseUrl(outcome.serverUrl)
-      setAuthToken(outcome.authToken)
-      applyProfilesState(outcome.state, set, prevProfileId)
-      await resetStoresForServerSwitch(targetProfile?.defaultWorkDir ?? null)
-      set((s) => ({
-        connectionStatus: 'connecting',
-        latencyMs: null,
-        switchGeneration: s.switchGeneration + 1,
-      }))
+      await applySwitchedConnection(outcome, set)
       return true
     } finally {
       set({ switching: false })

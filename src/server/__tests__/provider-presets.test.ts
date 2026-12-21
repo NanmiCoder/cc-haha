@@ -123,7 +123,7 @@ describe('provider presets API', () => {
     const { presets } = await response.json()
     const sponsors = presets.filter((preset: { featured?: boolean }) => preset.featured)
     expect(sponsors.map((preset: { id: string }) => preset.id))
-      .toEqual(['aruhub', 'modelflare', 'modelgo'])
+      .toEqual(['aruhub', 'modelflare', 'modelgo', 'codeduo'])
     expect(sponsors[1]).toMatchObject({
       id: 'modelflare',
       name: 'Modelflare',
@@ -178,7 +178,7 @@ describe('provider presets API', () => {
     const { presets } = await response.json()
     const sponsors = presets.filter((preset: { featured?: boolean }) => preset.featured)
     expect(sponsors.map((preset: { id: string }) => preset.id))
-      .toEqual(['aruhub', 'modelflare', 'modelgo'])
+      .toEqual(['aruhub', 'modelflare', 'modelgo', 'codeduo'])
     expect(sponsors[2]).toMatchObject({
       id: 'modelgo',
       name: 'ModelGo',
@@ -228,6 +228,68 @@ describe('provider presets API', () => {
       'claude-fable-5.2': 1000000,
       'claude-opus-5.5': 1000000,
       'claude-sonnet-5.5': 1000000,
+    })
+  })
+
+  test('exposes Code Duo fourth among sponsors with its new badge and direct Anthropic defaults', async () => {
+    const { req, url, segments } = makeRequest('GET', '/api/providers/presets')
+    const response = await handleProvidersApi(req, url, segments)
+    expect(response.status).toBe(200)
+    const { presets } = await response.json()
+    const sponsors = presets.filter((preset: { featured?: boolean }) => preset.featured)
+    expect(sponsors.map((preset: { id: string }) => preset.id))
+      .toEqual(['aruhub', 'modelflare', 'modelgo', 'codeduo'])
+    expect(sponsors[3]).toMatchObject({
+      id: 'codeduo',
+      name: 'Code Duo',
+      baseUrl: 'https://api.codeduo.ai',
+      apiFormat: 'anthropic',
+      authStrategy: 'auth_token',
+      websiteUrl: 'https://codeduo.ai',
+      apiKeyUrl: 'https://codeduo.ai/?utm_source=github&utm_medium=sponsor&utm_campaign=cc_haha_202612&utm_content=app',
+      promoText: 'Code Duo 面向开发者和团队提供 Claude、GPT、Gemini、Grok、DeepSeek、Kimi 等主流模型，价格低至官方 1.2 折，添加客服即可领取 5 额度体验金。',
+      featured: true,
+      isNew: true,
+      needsApiKey: true,
+      defaultModels: {
+        main: 'claude-opus-5-5',
+        fable: 'claude-fable-5-2',
+        haiku: 'claude-sonnet-5-5',
+        sonnet: 'claude-sonnet-5-5',
+        opus: 'claude-opus-5-5',
+      },
+      modelContextWindows: {
+        'claude-fable-5-2': 1000000,
+        'claude-opus-5-5': 1000000,
+        'claude-sonnet-5-5': 1000000,
+        'claude-sonnet-4-6': 200000,
+      },
+    })
+
+    const preset = PROVIDER_PRESETS.find((candidate) => candidate.id === 'codeduo')!
+    expect(providerNeedsProxy(preset.apiFormat, undefined)).toBe(false)
+    const env = buildProviderManagedEnv({
+      id: 'codeduo-test', presetId: preset.id, name: preset.name,
+      baseUrl: preset.baseUrl, apiFormat: preset.apiFormat,
+      authStrategy: preset.authStrategy, apiKey: 'fake-codeduo-key',
+      models: preset.defaultModels,
+    })
+    expect(env).toMatchObject({
+      ANTHROPIC_BASE_URL: 'https://api.codeduo.ai',
+      ANTHROPIC_AUTH_TOKEN: 'fake-codeduo-key',
+      ANTHROPIC_MODEL: 'claude-opus-5-5',
+      ANTHROPIC_DEFAULT_FABLE_MODEL: 'claude-fable-5-2',
+      ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-5-5',
+      ANTHROPIC_DEFAULT_SONNET_MODEL: 'claude-sonnet-5-5',
+      // Code Duo's Claude group serves no Haiku model; keep Sonnet for background work.
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: 'claude-sonnet-5-5',
+    })
+    expect(env.ANTHROPIC_API_KEY).toBe('')
+    expect(JSON.parse(env.CLAUDE_CODE_MODEL_CONTEXT_WINDOWS!)).toMatchObject({
+      'claude-fable-5-2': 1000000,
+      'claude-opus-5-5': 1000000,
+      'claude-sonnet-5-5': 1000000,
+      'claude-sonnet-4-6': 200000,
     })
   })
 

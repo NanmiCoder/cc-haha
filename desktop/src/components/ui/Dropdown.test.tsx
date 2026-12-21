@@ -264,4 +264,25 @@ it.each([
   expect(allowed).toBe(true)
   expect(screen.queryByRole('listbox')).not.toBeInTheDocument()
   expect(screen.getByRole('button', { name: 'Model' })).toHaveFocus()
- })
+})
+
+it('does not self-dismiss a portaled menu on a stale ancestor scroll, but dismisses when the ancestor actually scrolls', () => {
+  render(
+    <div data-testid="modal-body">
+      <Dropdown portal items={ITEMS} value="sonnet" onChange={() => {}} label="Model" trigger={<Button>Model</Button>} />
+    </div>,
+  )
+  const scroller = screen.getByTestId('modal-body')
+  scroller.scrollTop = 120
+  open()
+  expect(screen.getByRole('listbox')).toBeInTheDocument()
+
+  // Stale scroll event with unchanged scrollTop (queued by pointerdown/focus).
+  fireEvent.scroll(scroller)
+  expect(screen.getByRole('listbox')).toBeInTheDocument()
+
+  // Genuine user scroll moves the anchor container and dismisses the portaled menu.
+  scroller.scrollTop = 180
+  fireEvent.scroll(scroller)
+  expect(screen.queryByRole('listbox')).not.toBeInTheDocument()
+})

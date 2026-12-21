@@ -8,7 +8,11 @@ import { diagnosticsService } from '../services/diagnosticsService.js'
 import { normalizeIconSize, readAppIconPng } from '../services/macAppIcon.js'
 import { listInstalledMacApps } from './macInstalledApps.js'
 import { isPythonVersionAtLeast } from './computer-use-python.js'
-import { getAgentDesktopStatus, type AgentDesktopStatus } from '../../utils/computerUse/agentDesktopBridge.js'
+import {
+  getAgentDesktopStatus,
+  resolveAgentDesktopBinary,
+  type AgentDesktopStatus,
+} from '../../utils/computerUse/agentDesktopBridge.js'
 import { buildPipInstallAttempts } from '../../utils/computerUse/pipInstall.js'
 import {
   getComputerUseConfigPath,
@@ -42,15 +46,20 @@ function getPythonCommandEnv(): Record<string, string> | undefined {
   } as Record<string, string>
 }
 
+export function buildFocusWindowArgs(windowId: string): string[] {
+  return ['focus-window', '--window-id', windowId]
+}
+
 async function runCommand(
   cmd: string,
   args: string[],
+  envOverride?: Record<string, string>,
 ): Promise<{ ok: boolean; stdout: string; stderr: string; code: number }> {
   try {
     const proc = Bun.spawn([cmd, ...args], {
       stdout: 'pipe',
       stderr: 'pipe',
-      env: getPythonCommandEnv(),
+      env: envOverride ?? getPythonCommandEnv(),
       windowsHide: true,
     })
     const [stdout, stderr] = await Promise.all([
@@ -940,6 +949,99 @@ export async function handleComputerUseApi(
   ) {
     const result = await openNativePermissionCard()
     return Response.json(result)
+  }
+
+  if (action === 'focus-app' && req.method === 'POST') {
+    let body: unknown
+    try {
+      body = await req.json()
+    } catch {
+      return Response.json(
+        { error: 'INVALID_FOCUS_APP_REQUEST', message: 'Invalid focus app request' },
+        { status: 400 },
+      )
+    }
+
+    if (process.platform === 'darwin') {
+      const bundleId = isPlainObject(body) && typeof body.bundleId === 'string'
+        ? body.bundleId.trim()
+        : ''
+      if (!bundleId || !/^[A-Za-z0-9._-]{1,200}$/.test(bundleId)) {
+        return Response.json(
+          { error: 'INVALID_BUNDLE_ID', message: 'Valid bundleId is required' },
+          { status: 400 },
+        )
+      }
+      const stored = await loadStoredComputerUseConfigResult()
+      if (stored.error || !stored.config.enabled) {
+        return Response.json(
+          { error: 'COMPUTER_USE_DISABLED', message: 'Computer Use is not enabled' },
+          { status: 403 },
+        )
+      }
+      const result = await runCommand('/usr/bin/open', ['-b', bundleId])
+      if (!result.ok) {
+        return Response.json(
+          { error: 'FOCUS_APP_FAILED', message: result.stderr || 'Could not focus application' },
+          { status: 500 },
+        )
+      }
+      return Response.json({ ok: true })
+    }
+
+    if (process.platform === 'win32' || process.platform === 'linux') {
+      const hasWindowIdField = isPlainObject(body) && 'windowId' in body
+      const windowId = isPlainObject(body) && typeof body.windowId === 'string'
+        ? body.windowId.trim()
+        : ''
+      if (!hasWindowIdField) {
+        return Response.json(
+          { error: 'UNSUPPORTED_PLATFORM', message: 'Focus by bundleId is only supported on macOS; pass windowId on Windows/Linux' },
+          { status: 400 },
+        )
+      }
+      if (!windowId || !/^[A-Za-z0-9._:-]{1,128}$/.test(windowId)) {
+        return Response.json(
+          { error: 'INVALID_WINDOW_ID', message: 'Valid windowId is required' },
+          { status: 400 },
+        )
+      }
+      const stored = await loadStoredComputerUseConfigResult()
+      if (stored.error || !stored.config.enabled) {
+        return Response.json(
+          { error: 'COMPUTER_USE_DISABLED', message: 'Computer Use is not enabled' },
+          { status: 403 },
+        )
+      }
+      const binaryPath = await resolveAgentDesktopBinary()
+      if (!binaryPath) {
+        return Response.json(
+          { error: 'AGENT_DESKTOP_UNAVAILABLE', message: 'Native agent-desktop binary is not available' },
+          { status: 503 },
+        )
+      }
+      const agentEnv: Record<string, string> = {}
+      for (const [key, value] of Object.entries(process.env)) {
+        if (value !== undefined && !key.toUpperCase().startsWith('AGENT_DESKTOP_')) {
+          agentEnv[key] = value
+        }
+      }
+      const leaf = process.platform === 'win32' ? 'agent-desktop-private' : 'agent-desktop'
+      agentEnv.AGENT_DESKTOP_HOME = join(runtimeStateRoot, leaf)
+      const result = await runCommand(binaryPath, buildFocusWindowArgs(windowId), agentEnv)
+      if (!result.ok) {
+        return Response.json(
+          { error: 'FOCUS_APP_FAILED', message: result.stderr || 'Could not focus target window' },
+          { status: 500 },
+        )
+      }
+      return Response.json({ ok: true })
+    }
+
+    return Response.json(
+      { error: 'UNSUPPORTED_PLATFORM', message: 'Focus app is not supported on this platform' },
+      { status: 400 },
+    )
   }
 
   if (action === 'request-access' && req.method === 'POST') {

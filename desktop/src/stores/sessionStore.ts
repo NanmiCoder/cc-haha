@@ -18,6 +18,7 @@ import { isPlaceholderSessionTitle } from '../lib/sessionTitle'
 import { invalidateRecentProjectsCache } from '../lib/recentProjectsCache'
 import { releaseWorkspaceSession } from '../lib/workspace/releaseSession'
 import { SIDEBAR_PROJECT_SESSION_PREVIEW_LIMIT } from '../lib/sessionListPagination'
+import { resetLiveSessionActivity } from '../hooks/useLiveSessionActivity'
 import {
   normalizeProjectKeyList,
   readStoredSessionPins,
@@ -25,6 +26,7 @@ import {
 } from '../components/layout/sidebarProjectPreferenceStorage'
 
 const PROJECT_HISTORY_PAGE_SIZE = 50
+const RECENT_HISTORY_PAGE_SIZE = 50
 
 export type ProjectHistoryState = {
   isLoading: boolean
@@ -36,7 +38,24 @@ export type ProjectHistoryState = {
   excludedSessionIds?: Set<string>
   requestId: number
 }
+export type RecentHistoryState = ProjectHistoryState & {
+  loadedPages: number
+}
 type RecentProjectBoundary = { beforeModifiedAt: string; beforeId: string }
+
+function createEmptyRecentHistoryState(): RecentHistoryState {
+  return {
+    isLoading: false,
+    error: null,
+    initialized: false,
+    hasMore: true,
+    nextCursor: null,
+    sessionIds: new Set(),
+    excludedSessionIds: new Set(),
+    loadedPages: 0,
+    requestId: 0,
+  }
+}
 
 type CreateSessionOptions = Omit<CreateSessionRequest, 'workDir'>
 
@@ -50,6 +69,8 @@ type SessionStore = {
   activeSessionId: string | null
   isLoading: boolean
   error: string | null
+  consecutiveRefreshFailures: number
+  lastRefreshErrorCode: string | null
   indexStatus: LocalIndexStatus | null
   sessionListRequestId: number
   isBatchMode: boolean
@@ -63,6 +84,7 @@ type SessionStore = {
   projectSessionTotals: Record<string, number>
   projectArchivedTotals: Record<string, number>
   projectHistory: Record<string, ProjectHistoryState>
+  recentHistory: RecentHistoryState
 
   fetchSessions: (project?: string) => Promise<void>
   resetForServerSwitch: () => void
@@ -78,6 +100,8 @@ type SessionStore = {
   migratePinnedSession: (oldSessionId: string, newSessionId: string) => Promise<void>
   loadMoreProjectSessions: (projectRoot: string) => Promise<void>
   releaseProjectHistory: (projectRoot: string) => void
+  loadMoreRecentSessions: () => Promise<void>
+  releaseRecentHistory: () => void
   hydrateHistoricalSessions: (sessions: SessionListItem[], runtimeSelections?: Record<string, RuntimeSelection>) => SessionListItem[]
   openHistoricalSession: (session: SessionListItem, runtimeSelections?: Record<string, RuntimeSelection>) => void
   createSession: (workDir?: string, options?: CreateSessionOptions) => Promise<string>
@@ -107,12 +131,29 @@ type SessionStore = {
 }
 
 let fetchSessionsRequestId = 0
+let sessionListMutationEpoch = 0
+const fetchSessionsInFlight = new Map<string, {
+  key: string
+  project: string | undefined
+  generation: number
+  requestId: number
+  mutationEpoch: number
+  trailingRequested: boolean
+  promise: Promise<void>
+}>()
 let projectHistoryRequestId = 0
+let recentHistoryRequestId = 0
+let recentHistoryGeneration = 0
 const projectHistoryRequests = new Map<string, {
   controller: AbortController
   requestId: number
   excludedSessionIds: Set<string>
 }>()
+let activeRecentHistoryRequest: {
+  controller: AbortController
+  requestId: number
+  excludedSessionIds: Set<string>
+} | null = null
 // The local index can lag the create response by one refresh. Keep explicit
 // ids from that response until the list has observed them at least once.
 const pendingCreatedSessionIds = new Set<string>()
@@ -209,11 +250,29 @@ function sameStringList(a: readonly string[], b: readonly string[]): boolean {
 const pendingSessionTitles = new Map<string, string>()
 const pendingSessionWorkDirs = new Map<string, string>()
 
+function extractSessionListErrorCode(error: unknown): string | null {
+  if (error instanceof ApiError) {
+    if (error.body && typeof error.body === 'object') {
+      if ('code' in error.body && typeof error.body.code === 'string' && error.body.code) {
+        return error.body.code
+      }
+      if ('error' in error.body && typeof error.body.error === 'string' && error.body.error) {
+        return error.body.error
+      }
+    }
+    return `HTTP_${error.status}`
+  }
+  if (error instanceof Error && error.name) return error.name
+  return 'UNKNOWN_ERROR'
+}
+
 export const useSessionStore = create<SessionStore>((set, get) => ({
   sessions: [],
   activeSessionId: null,
   isLoading: false,
   error: null,
+  consecutiveRefreshFailures: 0,
+  lastRefreshErrorCode: null,
   indexStatus: null,
   sessionListRequestId: 0,
   isBatchMode: false,
@@ -226,10 +285,14 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   projectSessionTotals: {},
   projectArchivedTotals: {},
   projectHistory: {},
+  recentHistory: createEmptyRecentHistoryState(),
 
   resetForServerSwitch: () => {
     pinSyncGeneration += 1
     fetchSessionsRequestId += 1
+    sessionListMutationEpoch += 1
+    fetchSessionsInFlight.clear()
+    recentHistoryGeneration += 1
     pinMutationQueue = Promise.resolve()
     pendingPinMutations.length = 0
     deletedSessionIdsDuringPinSync.clear()
@@ -240,6 +303,9 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     pendingSessionWorkDirs.clear()
     for (const request of projectHistoryRequests.values()) request.controller.abort()
     projectHistoryRequests.clear()
+    activeRecentHistoryRequest?.controller.abort()
+    activeRecentHistoryRequest = null
+    resetLiveSessionActivity()
     writeStoredSessionPins([])
     set({
       sessions: [],
@@ -250,6 +316,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       locallyCreatedEmptySessionIds: new Set(),
       recentProjectBoundaries: {},
       projectHistory: {},
+      recentHistory: createEmptyRecentHistoryState(),
       projectSessionTotals: {},
       projectArchivedTotals: {},
       isBatchMode: false,
@@ -258,6 +325,8 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       sessionListRequestId: fetchSessionsRequestId,
       isLoading: false,
       error: null,
+      consecutiveRefreshFailures: 0,
+      lastRefreshErrorCode: null,
     })
   },
 
@@ -387,6 +456,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
           const olderThanPreviewBoundary = !pinned
             && Boolean(session && boundary && isSessionOlderThanBoundary(session, boundary))
           if (hasUnloadedInProject || olderThanPreviewBoundary) {
+            sessionListMutationEpoch += 1
             void get().fetchSessions()
           }
         }
@@ -446,21 +516,50 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     await get().setSessionPinned(newSessionId, true, { replaceSessionId: oldSessionId })
   },
 
-  fetchSessions: async (project?: string) => {
+  fetchSessions: (project?: string) => {
+    const key = project ? `project:${project}` : 'sidebar'
     const generation = pinSyncGeneration
-    const requestId = ++fetchSessionsRequestId
-    const runtimeSelections = useSessionRuntimeStore.getState().selections
-    // A failed refresh must not clear the list or surface a banner. The sidebar
-    // polls this endpoint, so painting the failure and clearing it on the next
-    // attempt makes the whole pane flicker.
-    set({ isLoading: true, sessionListRequestId: requestId })
-    try {
-      const response = await sessionsApi.list(buildSessionListParams(project))
+    const currentRequestId = get().sessionListRequestId
+    const existing = fetchSessionsInFlight.get(key)
+    if (
+      existing &&
+      existing.generation === generation &&
+      existing.requestId === currentRequestId
+    ) {
+      if (existing.mutationEpoch !== sessionListMutationEpoch) {
+        existing.trailingRequested = true
+      }
+      return existing.promise
+    }
+
+    const executeOnce = async (requestId: number) => {
+      const runtimeSelections = useSessionRuntimeStore.getState().selections
+      const shouldRefreshRecentHead = !project
+        && get().recentHistory.initialized
+        && typeof sessionsApi.listRecentHistory === 'function'
+      const capturedRecentGeneration = recentHistoryGeneration
+      // A failed refresh must not clear the list or surface a banner. The sidebar
+      // polls this endpoint, so painting the failure and clearing it on the next
+      // attempt makes the whole pane flicker.
+      set({ isLoading: true, sessionListRequestId: requestId })
+      try {
+      const recentHeadPromise = shouldRefreshRecentHead
+        ? Promise.resolve(sessionsApi.listRecentHistory({ limit: RECENT_HISTORY_PAGE_SIZE }))
+            .catch(() => null)
+        : Promise.resolve(null)
+      const [response, recentHead] = await Promise.all([
+        sessionsApi.list(buildSessionListParams(project)),
+        recentHeadPromise,
+      ])
       if (generation !== pinSyncGeneration || requestId !== get().sessionListRequestId) return
       const raw = response.sessions
+      const validRecentHead = recentHead && capturedRecentGeneration === recentHistoryGeneration
+        ? recentHead
+        : null
+      const recentHeadRows = validRecentHead?.sessions ?? []
       // Only server rows can acknowledge a cwd notification. During index
       // building, mergeSessionList also visits retained local rows.
-      for (const row of raw) {
+      for (const row of [...raw, ...recentHeadRows]) {
         if (pendingSessionWorkDirs.get(row.id) === row.workDir) pendingSessionWorkDirs.delete(row.id)
       }
       const archivedIds = response.archivedSessionIds ? new Set(response.archivedSessionIds) : null
@@ -468,7 +567,10 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         ? normalizeProjectKeyList(response.pinnedSessionIds)
         : null
       const indexStatus = response.index ?? null
-      useSessionRuntimeStore.getState().syncFromSessions(raw, runtimeSelections)
+      useSessionRuntimeStore.getState().syncFromSessions(
+        recentHeadRows.length > 0 ? [...raw, ...recentHeadRows] : raw,
+        runtimeSelections,
+      )
       let syncedSessions: SessionListItem[] = []
       let pinnedToCache: string[] | null = null
       set((state) => {
@@ -501,29 +603,73 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
           }
         }
         const nextPinnedSet = new Set(nextPinnedSessionIds)
-        const boundaryPinnedIds = new Set(serverPinnedIds ?? nextPinnedSessionIds)
-        const historicalSessionIds = new Set([...state.historicalSessionIds]
-          .filter((id) => openSessionIds.has(id)))
+        const boundaryExcludedIds = new Set([
+          ...(serverPinnedIds ?? nextPinnedSessionIds),
+          ...(response.liveSessionIds ?? []),
+        ])
+        let nextRecentHistory = state.recentHistory
+        let appliedRecentHeadRows: SessionListItem[] = []
+        if (
+          validRecentHead
+          && state.recentHistory.initialized
+          && capturedRecentGeneration === recentHistoryGeneration
+        ) {
+          const excluded = state.recentHistory.excludedSessionIds ?? new Set<string>()
+          appliedRecentHeadRows = validRecentHead.sessions.filter((session) => (
+            !excluded.has(session.id) && !(archivedIds && archivedIds.has(session.id))
+          ))
+          const headIds = appliedRecentHeadRows.map((session) => session.id)
+          const survivingExistingIds = [...state.recentHistory.sessionIds].filter(
+            (id) => !(archivedIds && archivedIds.has(id)),
+          )
+          nextRecentHistory = state.recentHistory.loadedPages <= 1 && !state.recentHistory.isLoading
+            ? {
+                ...state.recentHistory,
+                sessionIds: new Set(headIds),
+                nextCursor: validRecentHead.nextCursor,
+                hasMore: validRecentHead.nextCursor !== null,
+              }
+            : {
+                ...state.recentHistory,
+                sessionIds: new Set([...survivingExistingIds, ...headIds]),
+              }
+        }
+        const recentHistoryIds = nextRecentHistory.sessionIds
         const sessionsWithArchive = state.sessions.map((session) => (
           archivedIds && Boolean(session.archived) !== archivedIds.has(session.id)
             ? { ...session, archived: archivedIds.has(session.id) }
             : session
         ))
+        const serverIncoming = appliedRecentHeadRows.length > 0
+          ? [...raw, ...appliedRecentHeadRows]
+          : raw
+        const serverIncomingIds = new Set(serverIncoming.map((session) => session.id))
+        const historicalSessionIds = new Set([
+          ...[...state.historicalSessionIds].filter((id) => openSessionIds.has(id)),
+          // Sessions created or opened while inside the preview window can age
+          // past the per-project cap while their tab stays open; retain them
+          // until the tab closes just like explicitly opened history.
+          ...sessionsWithArchive
+            .filter((session) => openSessionIds.has(session.id) && !serverIncomingIds.has(session.id))
+            .map((session) => session.id),
+        ])
         // Only explicitly opened history needs metadata outside the recent
         // page. Closing its tab releases it even while the index is building,
-        // unless it is still loaded in project history or pinned (non-archived).
+        // unless it is still loaded in project/recent history or pinned (non-archived).
         const retainedSessions = sessionsWithArchive.filter((session) => (
           !state.historicalSessionIds.has(session.id)
           || historicalSessionIds.has(session.id)
           || projectSessionIds.has(session.id)
+          || recentHistoryIds.has(session.id)
           || (nextPinnedSet.has(session.id) && !session.archived)
         ))
-        const incomingSessions = reconcilePendingCreatedSessions(raw, retainedSessions)
+        const incomingSessions = reconcilePendingCreatedSessions(serverIncoming, retainedSessions)
         const incomingIds = new Set(incomingSessions.map((session) => session.id))
         const retainedHistory = retainedSessions.filter((session) => (
           (
             historicalSessionIds.has(session.id)
             || projectSessionIds.has(session.id)
+            || recentHistoryIds.has(session.id)
             || (syncingPinnedIds.has(session.id) && nextPinnedSet.has(session.id) && !session.archived)
           ) && !incomingIds.has(session.id)
         ))
@@ -539,6 +685,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
           sessions,
           pinnedSessionIds: nextPinnedSessionIds,
           historicalSessionIds,
+          recentHistory: nextRecentHistory,
           locallyCreatedEmptySessionIds: nonEmptyIds.length > 0
             ? removeIdsFromSet(state.locallyCreatedEmptySessionIds, nonEmptyIds)
             : state.locallyCreatedEmptySessionIds,
@@ -548,7 +695,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
           ]),
           recentProjectBoundaries: shouldRetainRenderedSessions(indexStatus)
             ? {}
-            : buildRecentProjectBoundaries(raw, SIDEBAR_PROJECT_SESSION_PREVIEW_LIMIT, boundaryPinnedIds),
+            : buildRecentProjectBoundaries(raw, SIDEBAR_PROJECT_SESSION_PREVIEW_LIMIT, boundaryExcludedIds),
           projectSessionTotals: response.projects
             ? Object.fromEntries(response.projects.map((project) => [project.projectRoot, project.total]))
             : {},
@@ -557,6 +704,8 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
             : {},
           indexStatus,
           isLoading: indexStatus?.state === 'building' && sessions.length === 0,
+          consecutiveRefreshFailures: 0,
+          lastRefreshErrorCode: null,
         }
       })
       if (pinnedToCache !== null) {
@@ -564,10 +713,49 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       }
       syncOpenSessionTabTitles(syncedSessions)
     } catch (err) {
-      if (requestId !== get().sessionListRequestId) return
+      if (generation !== pinSyncGeneration || requestId !== get().sessionListRequestId) return
       console.error('[session-list] refresh failed', err)
-      set({ isLoading: false })
+      const errorCode = extractSessionListErrorCode(err)
+      set((state) => ({
+        isLoading: false,
+        consecutiveRefreshFailures: state.consecutiveRefreshFailures + 1,
+        lastRefreshErrorCode: errorCode,
+      }))
     }
+    }
+
+    const entry = {
+      key,
+      project,
+      generation,
+      requestId: 0,
+      mutationEpoch: sessionListMutationEpoch,
+      trailingRequested: false,
+      promise: Promise.resolve(),
+    }
+    entry.promise = (async () => {
+      try {
+        let shouldRun = true
+        while (shouldRun) {
+          if (generation !== pinSyncGeneration) break
+          const requestId = ++fetchSessionsRequestId
+          entry.requestId = requestId
+          entry.mutationEpoch = sessionListMutationEpoch
+          entry.trailingRequested = false
+          await executeOnce(requestId)
+          shouldRun =
+            entry.trailingRequested &&
+            generation === pinSyncGeneration &&
+            fetchSessionsInFlight.get(key) === entry
+        }
+      } finally {
+        if (fetchSessionsInFlight.get(key) === entry) {
+          fetchSessionsInFlight.delete(key)
+        }
+      }
+    })()
+    fetchSessionsInFlight.set(key, entry)
+    return entry.promise
   },
 
   loadMoreProjectSessions: async (projectRoot) => {
@@ -679,7 +867,144 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         historicalSessionIds,
         sessions: state.sessions.filter((session) => (
           !history.sessionIds.has(session.id) || state.recentSessionIds.has(session.id) ||
+          state.recentHistory.sessionIds.has(session.id) ||
           remainingProjectIds.has(session.id) || historicalSessionIds.has(session.id) ||
+          pinnedIds.has(session.id) || pendingCreatedSessionIds.has(session.id)
+        )),
+      }
+    })
+  },
+
+  loadMoreRecentSessions: async () => {
+    if (typeof sessionsApi.listRecentHistory !== 'function') return
+    const previous = get().recentHistory
+    if (previous.isLoading || (previous.initialized && !previous.hasMore)) return
+    const requestId = ++recentHistoryRequestId
+    const generation = recentHistoryGeneration
+    const controller = new AbortController()
+    const request = { controller, requestId, excludedSessionIds: new Set(previous.excludedSessionIds) }
+    activeRecentHistoryRequest = request
+    set((state) => ({
+      recentHistory: {
+        ...state.recentHistory,
+        isLoading: true,
+        error: null,
+        requestId,
+      },
+    }))
+    const isCurrent = () => !controller.signal.aborted
+      && generation === recentHistoryGeneration
+      && get().recentHistory.requestId === requestId
+    const cursor = previous.nextCursor
+    const initialResumeBoundary = !cursor && previous.sessionIds.size > 0
+      ? recentHistoryResumeBoundary(get())
+      : null
+    let resumedFromBoundary = initialResumeBoundary !== null
+    let restartedFromFirstPage = false
+    try {
+      let response: ProjectSessionHistoryResponse
+      try {
+        response = await sessionsApi.listRecentHistory(
+          cursor
+            ? { limit: RECENT_HISTORY_PAGE_SIZE, cursor }
+            : {
+                limit: RECENT_HISTORY_PAGE_SIZE,
+                ...(initialResumeBoundary ?? {}),
+              },
+          { signal: controller.signal },
+        )
+      } catch (error) {
+        if (!isCurrent()) return
+        if (!cursor || !(error instanceof ApiError) || error.status !== 409) throw error
+        // Snapshot cursors can expire. Resume from the oldest loaded global
+        // row so the user immediately advances to the next page on a single click,
+        // and preserve `initialized` if rows are already loaded so a subsequent
+        // failure still allows head refreshes and Retry continues from the tail.
+        restartedFromFirstPage = true
+        const resumeBoundary = recentHistoryResumeBoundary(get())
+        resumedFromBoundary = resumeBoundary !== null
+        set((state) => ({
+          recentHistory: {
+            ...state.recentHistory,
+            nextCursor: null,
+            initialized: state.recentHistory.sessionIds.size > 0,
+            hasMore: true,
+          },
+        }))
+        response = await sessionsApi.listRecentHistory(
+          {
+            limit: RECENT_HISTORY_PAGE_SIZE,
+            ...(resumeBoundary ?? {}),
+          },
+          { signal: controller.signal },
+        )
+      }
+      if (!isCurrent()) return
+      const incoming = reconcileSessionSnapshots(
+        response.sessions.filter((session) => !request.excludedSessionIds.has(session.id)),
+        get().sessions,
+      )
+      set((state) => {
+        const history = state.recentHistory
+        if (history.requestId !== requestId || generation !== recentHistoryGeneration) return state
+        const nonEmptyIds = incoming.filter((session) => session.messageCount > 0).map((session) => session.id)
+        const nextLoadedPages = restartedFromFirstPage && !resumedFromBoundary
+          ? Math.max(1, history.loadedPages)
+          : history.loadedPages + 1
+        return {
+          sessions: mergeSessionList([...incoming, ...state.sessions], state.sessions),
+          locallyCreatedEmptySessionIds: nonEmptyIds.length > 0
+            ? removeIdsFromSet(state.locallyCreatedEmptySessionIds, nonEmptyIds)
+            : state.locallyCreatedEmptySessionIds,
+          recentHistory: {
+            ...history,
+            sessionIds: new Set([...history.sessionIds, ...incoming.map((session) => session.id)]),
+            nextCursor: response.nextCursor,
+            hasMore: response.nextCursor !== null,
+            initialized: true,
+            loadedPages: nextLoadedPages,
+            isLoading: false,
+            error: null,
+          },
+        }
+      })
+      syncOpenSessionTabTitles(incoming)
+    } catch (error) {
+      if (!isCurrent()) return
+      set((state) => ({
+        recentHistory: {
+          ...state.recentHistory,
+          isLoading: false,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      }))
+    } finally {
+      if (activeRecentHistoryRequest === request) activeRecentHistoryRequest = null
+    }
+  },
+
+  releaseRecentHistory: () => {
+    recentHistoryGeneration += 1
+    activeRecentHistoryRequest?.controller.abort()
+    activeRecentHistoryRequest = null
+    set((state) => {
+      const history = state.recentHistory
+      if (!history.initialized && !history.isLoading && history.sessionIds.size === 0 && !history.error) {
+        return state
+      }
+      const openSessionIds = getOpenSessionIds()
+      const historicalSessionIds = new Set([
+        ...state.historicalSessionIds,
+        ...[...history.sessionIds].filter((id) => openSessionIds.has(id)),
+      ])
+      const projectIds = getProjectHistorySessionIds(state.projectHistory)
+      const pinnedIds = new Set(state.pinnedSessionIds)
+      return {
+        recentHistory: createEmptyRecentHistoryState(),
+        historicalSessionIds,
+        sessions: state.sessions.filter((session) => (
+          !history.sessionIds.has(session.id) || state.recentSessionIds.has(session.id) ||
+          projectIds.has(session.id) || historicalSessionIds.has(session.id) ||
           pinnedIds.has(session.id) || pendingCreatedSessionIds.has(session.id)
         )),
       }
@@ -758,6 +1083,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       }
     })
 
+    sessionListMutationEpoch += 1
     void get().fetchSessions()
     return id
   },
@@ -812,6 +1138,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       activeSessionId: result.sessionId,
     }))
 
+    sessionListMutationEpoch += 1
     void get().fetchSessions()
     return {
       sessionId: result.sessionId,
@@ -824,6 +1151,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     await sessionsApi.delete(id)
     await releaseDeletedSessions([id])
     removePinMutationsForSessions([id])
+    fetchSessionsInFlight.clear()
     let nextPinnedToCache: string[] | null = null
     set((s) => {
       const nextPinned = s.pinnedSessionIds.filter((pinnedId) => pinnedId !== id)
@@ -834,6 +1162,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         recentSessionIds: removeIdsFromSet(s.recentSessionIds, [id]),
         pinnedSessionIds: nextPinned,
         projectHistory: removeProjectHistorySessionIds(s.projectHistory, [id]),
+        recentHistory: removeRecentHistorySessionIds(s.recentHistory, [id]),
         activeSessionId: s.activeSessionId === id ? null : s.activeSessionId,
         selectedSessionIds: removeIdsFromSet(s.selectedSessionIds, [id]),
         sessionListRequestId: ++fetchSessionsRequestId,
@@ -848,6 +1177,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     const result = await sessionsApi.batchDelete(sessionIds)
     await releaseDeletedSessions(result.successes)
     removePinMutationsForSessions(result.successes)
+    if (result.successes.length > 0) fetchSessionsInFlight.clear()
     const removedSet = new Set(result.successes)
     let nextPinnedToCache: string[] | null = null
     set((s) => {
@@ -861,6 +1191,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         recentSessionIds: removeIdsFromSet(s.recentSessionIds, result.successes),
         pinnedSessionIds: nextPinned,
         projectHistory: removeProjectHistorySessionIds(s.projectHistory, result.successes),
+        recentHistory: removeRecentHistorySessionIds(s.recentHistory, result.successes),
         activeSessionId: s.activeSessionId && result.successes.includes(s.activeSessionId)
           ? null
           : s.activeSessionId,
@@ -931,6 +1262,9 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       for (const request of projectHistoryRequests.values()) {
         for (const id of successes) request.excludedSessionIds.delete(id)
       }
+      if (activeRecentHistoryRequest) {
+        for (const id of successes) activeRecentHistoryRequest.excludedSessionIds.delete(id)
+      }
     }
     invalidateRecentProjectsCache()
     const changed = new Set(successes)
@@ -961,10 +1295,20 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
             : history.sessionIds,
           excludedSessionIds: removeIdsFromSet(history.excludedSessionIds ?? new Set(), successes),
         }])),
+      recentHistory: archived
+        ? removeRecentHistorySessionIds(state.recentHistory, successes)
+        : {
+            ...state.recentHistory,
+            sessionIds: state.recentHistory.initialized && restoredSessions.length > 0
+              ? new Set([...state.recentHistory.sessionIds, ...restoredSessions.map((session) => session.id)])
+              : state.recentHistory.sessionIds,
+            excludedSessionIds: removeIdsFromSet(state.recentHistory.excludedSessionIds ?? new Set(), successes),
+          },
       // A response begun before this mutation may still contain the old flag.
       sessionListRequestId: ++fetchSessionsRequestId,
       isLoading: false,
     }))
+    fetchSessionsInFlight.clear()
     await get().fetchSessions()
     return { successes, failures }
   },
@@ -1065,19 +1409,37 @@ function initialProjectHistoryParams(
   }
 }
 
+function recentHistoryResumeBoundary(
+  state: Pick<SessionStore, 'sessions' | 'recentHistory'>,
+): RecentProjectBoundary | null {
+  const loadedIds = state.recentHistory.sessionIds
+  if (loadedIds.size === 0) return null
+  const loaded: Array<{ id: string; modifiedAt: string; timestamp: number }> = []
+  for (const session of state.sessions) {
+    if (!loadedIds.has(session.id) || session.archived) continue
+    const timestamp = Date.parse(session.modifiedAt)
+    if (!Number.isFinite(timestamp)) continue
+    loaded.push({ id: session.id, modifiedAt: session.modifiedAt, timestamp })
+  }
+  if (loaded.length === 0) return null
+  loaded.sort((a, b) => b.timestamp - a.timestamp || a.id.localeCompare(b.id))
+  const oldest = loaded[loaded.length - 1]!
+  return { beforeModifiedAt: oldest.modifiedAt, beforeId: oldest.id }
+}
+
 function buildRecentProjectBoundaries(
   sessions: SessionListItem[],
   perProjectLimit = SIDEBAR_PROJECT_SESSION_PREVIEW_LIMIT,
-  pinnedSessionIds: ReadonlySet<string> = new Set(),
+  excludedSessionIds: ReadonlySet<string> = new Set(),
 ): Record<string, RecentProjectBoundary> {
-  // Sidebar previews hydrate up to `perProjectLimit` unpinned rows per project
-  // separately from pinned rows. Exclude pinned rows before anchoring the
-  // history cursor so an older pinned row never skips unpinned history when
-  // fewer than `perProjectLimit` unpinned rows hydrate, and pinning the newest
-  // rows never forces redundant re-paging.
+  // Sidebar previews hydrate up to `perProjectLimit` regular rows per project
+  // separately from pinned and live always-included rows. Exclude those extra
+  // rows before anchoring the history cursor so an older pinned or running row
+  // never skips intermediate history when fewer than `perProjectLimit` regular
+  // rows hydrate, and pinning/running the newest rows never forces skipped rows.
   const grouped = new Map<string, Array<{ id: string; modifiedAt: string; timestamp: number }>>()
   for (const session of sessions) {
-    if (pinnedSessionIds.has(session.id)) continue
+    if (excludedSessionIds.has(session.id)) continue
     const root = session.projectRoot || session.workDir || session.projectPath
     const timestamp = Date.parse(session.modifiedAt)
     if (!root || !Number.isFinite(timestamp)) continue
@@ -1138,6 +1500,29 @@ async function releaseDeletedSessions(ids: string[]): Promise<void> {
 function excludeDeletedProjectSessions(ids: string[]): void {
   for (const request of projectHistoryRequests.values()) {
     for (const id of ids) request.excludedSessionIds.add(id)
+  }
+  if (activeRecentHistoryRequest) {
+    for (const id of ids) activeRecentHistoryRequest.excludedSessionIds.add(id)
+  }
+}
+
+function removeRecentHistorySessionIds(
+  recentHistory: RecentHistoryState,
+  ids: string[],
+): RecentHistoryState {
+  if (ids.length === 0) return recentHistory
+  if (
+    !recentHistory.initialized &&
+    !recentHistory.isLoading &&
+    recentHistory.sessionIds.size === 0 &&
+    (recentHistory.excludedSessionIds?.size ?? 0) === 0
+  ) {
+    return recentHistory
+  }
+  return {
+    ...recentHistory,
+    sessionIds: removeIdsFromSet(recentHistory.sessionIds, ids),
+    excludedSessionIds: new Set([...(recentHistory.excludedSessionIds ?? []), ...ids]),
   }
 }
 

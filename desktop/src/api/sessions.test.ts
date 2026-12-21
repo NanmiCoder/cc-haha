@@ -460,6 +460,33 @@ describe('sessionsApi', () => {
       indexed: 4,
     })
   })
+
+  it('requests global recent session history with optional limit, cursor, and archived params', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ sessions: [], nextCursor: 'cur-1' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ sessions: [], nextCursor: null }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }))
+
+    const first = await sessionsApi.listRecentHistory()
+    expect(first.nextCursor).toBe('cur-1')
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('http://127.0.0.1:3456/api/sessions/recent-history')
+
+    const second = await sessionsApi.listRecentHistory({
+      limit: 50,
+      beforeModifiedAt: '2026-12-01T00:00:00.000Z',
+      beforeId: 'sess-99',
+      archived: false,
+    })
+    expect(second.nextCursor).toBeNull()
+    expect(fetchMock.mock.calls[1]?.[0]).toBe(
+      'http://127.0.0.1:3456/api/sessions/recent-history?limit=50&beforeModifiedAt=2026-12-01T00%3A00%3A00.000Z&beforeId=sess-99&archived=false',
+    )
+  })
 })
 
 describe('full session history assembly', () => {
@@ -494,8 +521,8 @@ describe('full session history assembly', () => {
     expect(result.page).toMatchObject({ nextCursor: null, hasMore: false, historyComplete: true, scannedBytes: 30 })
     expect(fetchMock.mock.calls.map(call => call[0])).toEqual([
       'http://127.0.0.1:3456/api/sessions/fixture/messages?mode=full',
-      'http://127.0.0.1:3456/api/sessions/fixture/messages?cursor=middle',
-      'http://127.0.0.1:3456/api/sessions/fixture/messages?cursor=oldest',
+      'http://127.0.0.1:3456/api/sessions/fixture/messages?cursor=middle&batch=large',
+      'http://127.0.0.1:3456/api/sessions/fixture/messages?cursor=oldest&batch=large',
     ])
   })
 

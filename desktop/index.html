@@ -116,7 +116,9 @@
           if (window.location.pathname !== '/' || window.location.search || window.location.hash) return
           var narrow = window.matchMedia('(max-width: 767px)').matches
           var coarse = window.matchMedia('(pointer: coarse)').matches
-          if (!narrow && !coarse) return
+          var fine = window.matchMedia('(pointer: fine)').matches
+          var touchFallback = !coarse && !fine && (navigator.maxTouchPoints || 0) > 0
+          if (!narrow && !coarse && !touchFallback) return
           var server = window.localStorage.getItem('cc-haha-h5-server-url')
           var token = window.localStorage.getItem('cc-haha-h5-token')
           if (!server || !token || new URL(server).origin !== window.location.origin) return

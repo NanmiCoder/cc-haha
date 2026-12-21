@@ -21,7 +21,7 @@ import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
 
 export { readPinnedSessionIds, type PinnedSessionsSnapshot }
 
-const CURRENT_DESKTOP_UI_PREFERENCES_SCHEMA_VERSION = 10
+const CURRENT_DESKTOP_UI_PREFERENCES_SCHEMA_VERSION = 11
 const MAX_PINNED_USAGE_METRICS = 24
 const MAX_PINNED_USAGE_METRIC_KEY_LENGTH = 120
 const MAX_PROJECT_PREFERENCE_ENTRIES = 2_000
@@ -95,6 +95,10 @@ export type DesktopUsageWidgetPreferences = {
   pinnedMetricKeys: string[]
 }
 
+export type DesktopLivePreviewPipPreferences = {
+  enabled: boolean
+}
+
 export type ProjectDisplayNames = Record<string, string>
 
 export type DesktopUiPreferences = {
@@ -104,6 +108,7 @@ export type DesktopUiPreferences = {
   pet: DesktopPetPreferences
   voiceInput: DesktopVoiceInputPreferences
   usageWidget: DesktopUsageWidgetPreferences
+  livePreviewPip: DesktopLivePreviewPipPreferences
   projectDisplayNames: ProjectDisplayNames
   explicitProjectRoots: string[]
   projectAdditionalDirectories: ProjectAdditionalDirectories
@@ -152,6 +157,10 @@ export const DEFAULT_USAGE_WIDGET_PREFERENCES: DesktopUsageWidgetPreferences = {
   pinnedMetricKeys: ['claude-official:five_hour', 'openai-official:five_hour'],
 }
 
+export const DEFAULT_LIVE_PREVIEW_PIP_PREFERENCES: DesktopLivePreviewPipPreferences = {
+  enabled: false,
+}
+
 function createProjectDisplayNames(): ProjectDisplayNames {
   return Object.fromEntries([]) as ProjectDisplayNames
 }
@@ -173,6 +182,7 @@ function defaultPreferences(): DesktopUiPreferences {
       ...DEFAULT_USAGE_WIDGET_PREFERENCES,
       pinnedMetricKeys: [...DEFAULT_USAGE_WIDGET_PREFERENCES.pinnedMetricKeys],
     },
+    livePreviewPip: { ...DEFAULT_LIVE_PREVIEW_PIP_PREFERENCES },
     projectDisplayNames: createProjectDisplayNames(),
     explicitProjectRoots: [],
     projectAdditionalDirectories: {},
@@ -464,6 +474,21 @@ export function normalizeDesktopUsageWidgetPreferences(value: unknown): DesktopU
   }
 }
 
+export function normalizeDesktopLivePreviewPipPreferences(
+  value: unknown,
+): DesktopLivePreviewPipPreferences {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return { ...DEFAULT_LIVE_PREVIEW_PIP_PREFERENCES }
+  }
+  const record = value as Record<string, unknown>
+  return {
+    ...record,
+    enabled: typeof record.enabled === 'boolean'
+      ? record.enabled
+      : DEFAULT_LIVE_PREVIEW_PIP_PREFERENCES.enabled,
+  }
+}
+
 function normalizeDesktopUiPreferences(value: unknown): DesktopUiPreferences | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return null
@@ -483,6 +508,7 @@ function normalizeDesktopUiPreferences(value: unknown): DesktopUiPreferences | n
     pet: normalizeDesktopPetPreferences(record.pet),
     voiceInput: normalizeVoicePreferences(record.voiceInput),
     usageWidget: normalizeDesktopUsageWidgetPreferences(record.usageWidget),
+    livePreviewPip: normalizeDesktopLivePreviewPipPreferences(record.livePreviewPip),
     projectDisplayNames: normalizeProjectDisplayNames(record.projectDisplayNames),
     explicitProjectRoots: normalizeExplicitProjectRoots(record.explicitProjectRoots),
     projectAdditionalDirectories: normalizeProjectAdditionalDirectories(record.projectAdditionalDirectories),
@@ -495,8 +521,28 @@ function errnoCode(error: unknown): string | undefined {
     : undefined
 }
 
+type LivePreviewPipChangeListener = (enabled: boolean, configDir: string) => void
+
 export class DesktopUiPreferencesService {
   private static writeLocks = new Map<string, Promise<void>>()
+  private static livePreviewPipCache = new Map<string, boolean>()
+  private static livePreviewPipListeners = new Set<LivePreviewPipChangeListener>()
+
+  static subscribeLivePreviewPipChange(listener: LivePreviewPipChangeListener): () => void {
+    DesktopUiPreferencesService.livePreviewPipListeners.add(listener)
+    return () => {
+      DesktopUiPreferencesService.livePreviewPipListeners.delete(listener)
+    }
+  }
+
+  static getCachedLivePreviewPipEnabled(configDirOverride?: string): boolean | undefined {
+    const dir = path.resolve(configDirOverride || getClaudeConfigHomeDir())
+    return DesktopUiPreferencesService.livePreviewPipCache.get(dir)
+  }
+
+  static resetLivePreviewPipCacheForTest(): void {
+    DesktopUiPreferencesService.livePreviewPipCache.clear()
+  }
 
   constructor(private readonly configDirOverride?: string) {}
 
@@ -561,6 +607,19 @@ export class DesktopUiPreferencesService {
       await fs.writeFile(tmpFile, contents, 'utf-8')
       await fs.rename(tmpFile, filePath)
       invalidatePinnedSessionIdsCache(filePath)
+      const configDir = this.getConfigDir()
+      const nextEnabled = preferences.livePreviewPip?.enabled === true
+      const prevEnabled = DesktopUiPreferencesService.livePreviewPipCache.get(configDir)
+      DesktopUiPreferencesService.livePreviewPipCache.set(configDir, nextEnabled)
+      if (prevEnabled !== nextEnabled) {
+        for (const listener of DesktopUiPreferencesService.livePreviewPipListeners) {
+          try {
+            listener(nextEnabled, configDir)
+          } catch {
+            // Isolate listener errors from preference writes
+          }
+        }
+      }
     } catch (error) {
       await fs.unlink(tmpFile).catch(() => {})
       throw ApiError.internal(`Failed to write desktop-ui.json: ${error}`)
@@ -588,6 +647,11 @@ export class DesktopUiPreferencesService {
           },
         }
       : preferences
+
+    DesktopUiPreferencesService.livePreviewPipCache.set(
+      configDir,
+      mergedPreferences.livePreviewPip?.enabled === true,
+    )
 
     return {
       preferences: mergedPreferences,
@@ -895,12 +959,48 @@ export class DesktopUiPreferencesService {
           ...currentUsageWidget,
           ...patch,
         }),
+        livePreviewPip: normalizeDesktopLivePreviewPipPreferences(preferences.livePreviewPip),
         projectDisplayNames: normalizeProjectDisplayNames(preferences.projectDisplayNames),
       }
 
       await this.writePreferences(nextPreferences)
       return nextPreferences
     })
+  }
+
+  async updateLivePreviewPipPreferences(livePreviewPip: unknown): Promise<DesktopUiPreferences> {
+    const filePath = this.getPreferencesPath()
+    return this.withWriteLock(filePath, async () => {
+      const { preferences } = await this.readPreferences()
+      const currentLivePreviewPip = normalizeDesktopLivePreviewPipPreferences(preferences.livePreviewPip)
+      const patch = livePreviewPip && typeof livePreviewPip === 'object' && !Array.isArray(livePreviewPip)
+        ? livePreviewPip as Record<string, unknown>
+        : {}
+      const nextPreferences: DesktopUiPreferences = {
+        ...preferences,
+        schemaVersion: preferences.schemaVersion,
+        sidebar: normalizeSidebarProjectPreferences(preferences.sidebar),
+        profile: normalizeProfilePreferences(preferences.profile),
+        pet: normalizeDesktopPetPreferences(preferences.pet),
+        voiceInput: normalizeVoicePreferences(preferences.voiceInput),
+        usageWidget: normalizeDesktopUsageWidgetPreferences(preferences.usageWidget),
+        livePreviewPip: normalizeDesktopLivePreviewPipPreferences({
+          ...currentLivePreviewPip,
+          ...patch,
+        }),
+        projectDisplayNames: normalizeProjectDisplayNames(preferences.projectDisplayNames),
+      }
+
+      await this.writePreferences(nextPreferences)
+      return nextPreferences
+    })
+  }
+
+  async isLivePreviewPipEnabled(): Promise<boolean> {
+    const cached = DesktopUiPreferencesService.getCachedLivePreviewPipEnabled(this.configDirOverride)
+    if (cached !== undefined) return cached
+    const { preferences } = await this.readPreferences()
+    return preferences.livePreviewPip.enabled === true
   }
 
   async updateProfileAvatar(bytes: Uint8Array, contentType: string | null): Promise<DesktopUiPreferences> {
