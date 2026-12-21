@@ -1,13 +1,29 @@
 import { existsSync } from 'node:fs'
 import path from 'node:path'
 import type { App, Tray } from 'electron'
+import type { Locale } from '../../src/i18n/locale'
 
 type ElectronTrayRuntime = Pick<typeof import('electron'), 'Menu' | 'Tray' | 'nativeImage'>
 
 export type TrayController = {
   tray: Tray
   setUsageSummary(summary: { title?: string; tooltip?: string }): void
+  setLocale(locale: Locale): void
   dispose(): void
+}
+
+type TrayMenuLabels = {
+  show: string
+  toggleUsageWidget: string
+  quit: string
+}
+
+const TRAY_MENU_LABELS: Record<Locale, TrayMenuLabels> = {
+  en: { show: 'Show cc-haha', toggleUsageWidget: 'Toggle Usage Widget', quit: 'Quit cc-haha' },
+  zh: { show: '显示 cc-haha', toggleUsageWidget: '切换用量小组件', quit: '退出 cc-haha' },
+  'zh-TW': { show: '顯示 cc-haha', toggleUsageWidget: '切換用量小工具', quit: '結束 cc-haha' },
+  jp: { show: 'cc-haha を表示', toggleUsageWidget: '利用状況ウィジェットを切り替え', quit: 'cc-haha を終了' },
+  kr: { show: 'cc-haha 표시', toggleUsageWidget: '사용량 위젯 전환', quit: 'cc-haha 종료' },
 }
 
 export function resolveTrayIconPath(desktopRoot: string): string {
@@ -34,6 +50,7 @@ export async function installTray({
   show,
   quit,
   toggleUsageWidget,
+  locale = 'en',
   electronRuntime,
 }: {
   app?: App
@@ -41,6 +58,7 @@ export async function installTray({
   show: () => void
   quit: () => void
   toggleUsageWidget?: () => void
+  locale?: Locale
   electronRuntime?: ElectronTrayRuntime
 }): Promise<TrayController> {
   const { Menu, Tray, nativeImage } = electronRuntime ?? await import('electron')
@@ -48,12 +66,17 @@ export async function installTray({
   const tray = new Tray(icon)
   const defaultTooltip = TRAY_BRAND_NAME
   tray.setToolTip(defaultTooltip)
-  tray.setContextMenu(Menu.buildFromTemplate([
-    { label: `Show ${TRAY_BRAND_NAME}`, click: show },
-    ...(toggleUsageWidget ? [{ label: 'Toggle Usage Widget', click: toggleUsageWidget }] : []),
-    { type: 'separator' },
-    { label: `Quit ${TRAY_BRAND_NAME}`, click: quit },
-  ]))
+  let currentLocale = locale
+  const applyContextMenu = () => {
+    const labels = TRAY_MENU_LABELS[currentLocale]
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: labels.show, click: show },
+      ...(toggleUsageWidget ? [{ label: labels.toggleUsageWidget, click: toggleUsageWidget }] : []),
+      { type: 'separator' },
+      { label: labels.quit, click: quit },
+    ]))
+  }
+  applyContextMenu()
   tray.on('click', show)
 
   return {
@@ -68,6 +91,10 @@ export async function installTray({
         tray.setTitle(summary.title)
       }
     },
+    setLocale(locale) {
+      currentLocale = locale
+      applyContextMenu()
+    },
     dispose() {
       tray.destroy()
     },
@@ -79,6 +106,7 @@ export async function installUsageMenuBarTray({
   toggleUsageWidget,
   showMain,
   quit,
+  locale = 'en',
   electronRuntime,
 }: {
   app?: App
@@ -86,6 +114,7 @@ export async function installUsageMenuBarTray({
   toggleUsageWidget: () => void
   showMain: () => void
   quit: () => void
+  locale?: Locale
   electronRuntime?: ElectronTrayRuntime
 }): Promise<TrayController> {
   const { Menu, Tray, nativeImage } = electronRuntime ?? await import('electron')
@@ -96,13 +125,15 @@ export async function installUsageMenuBarTray({
   const tray = new Tray(icon)
   const defaultTooltip = `${TRAY_BRAND_NAME} — Usage`
   tray.setToolTip(defaultTooltip)
+  let currentLocale = locale
   tray.on('click', toggleUsageWidget)
   tray.on('right-click', () => {
+    const labels = TRAY_MENU_LABELS[currentLocale]
     tray.popUpContextMenu(Menu.buildFromTemplate([
-      { label: 'Toggle Usage Widget', click: toggleUsageWidget },
-      { label: `Show ${TRAY_BRAND_NAME}`, click: showMain },
+      { label: labels.toggleUsageWidget, click: toggleUsageWidget },
+      { label: labels.show, click: showMain },
       { type: 'separator' },
-      { label: `Quit ${TRAY_BRAND_NAME}`, click: quit },
+      { label: labels.quit, click: quit },
     ]))
   })
 
@@ -117,6 +148,9 @@ export async function installUsageMenuBarTray({
       if (typeof summary.title === 'string' && typeof tray.setTitle === 'function') {
         tray.setTitle(summary.title)
       }
+    },
+    setLocale(locale) {
+      currentLocale = locale
     },
     dispose() {
       tray.destroy()
