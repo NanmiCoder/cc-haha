@@ -236,6 +236,17 @@ describe('Theme Skin Pack (.cchaha-skin.zip)', () => {
     expect(buildExternalSkinAuthoringPrompt('en')).toContain('WCAG AA')
   })
 
+  it('allocates distinct IDs for concurrent imports unless the caller explicitly targets a theme', async () => {
+    const pack = (name: string) => strToU8(JSON.stringify({
+      id: 'shared', name, baseGround: 'light', tokens: { '--cc-bg': '#F9F6F0' },
+    }))
+    const imports = await Promise.all(['First', 'Second'].map(name => importSkinPack(pack(name), service)))
+    expect(imports.map(item => item.theme.id).sort()).toEqual(['shared', 'shared-2'])
+    const edited = await importSkinPack(pack('Edited'), service, { id: imports[0]!.theme.id })
+    expect(edited.theme.id).toBe(imports[0]!.theme.id)
+    expect(edited.snapshot.themes.map(theme => theme.name).sort()).toEqual(['Edited', 'Second'])
+  })
+
   it('never overwrites an existing skin when importing renamed packs sharing manifest.id, and strips missing assets on export', async () => {
     const makePack = (bg: string) => zipSync({
       'theme.json': strToU8(JSON.stringify({

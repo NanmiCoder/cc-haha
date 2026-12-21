@@ -1,6 +1,9 @@
 import { Marked, Renderer } from 'marked'
 import DOMPurify from 'dompurify'
 import { docsContent, docsIndex, imageSizes, sections } from '../generated/docs-index'
+import { EXPLICIT_HEADING_ID, getDocHeading, parseHeadingAnchor } from './docHeading.js'
+
+export { parseHeadingAnchor, slugifyHeading } from './docHeading.js'
 
 const EXTERNAL_PROTOCOL = /^(?:[a-z][a-z\d+.-]*:|\/\/)/i
 const SITE_BASE = `/${String(import.meta.env.BASE_URL || '/').replace(/^\/+|\/+$/g, '')}`
@@ -239,42 +242,6 @@ export function resolveDocAsset(doc, href) {
   return `${toSiteHref(`/${reference.sourcePath}`)}${reference.suffix}`
 }
 
-function plainText(value) {
-  return value
-    .replace(/<[^>]*>/g, '')
-    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-    .replace(/[*_`~]/g, '')
-    .trim()
-}
-
-function textFromTokens(tokens = []) {
-  return tokens.map((token) => {
-    if (typeof token.text === 'string') return plainText(token.text)
-    if (Array.isArray(token.tokens)) return textFromTokens(token.tokens)
-    return ''
-  }).join('')
-}
-
-const EXPLICIT_HEADING_ID = /\s*\{#([A-Za-z][A-Za-z0-9_-]*)\}\s*$/
-
-export function parseHeadingAnchor(value) {
-  const match = value.match(EXPLICIT_HEADING_ID)
-  if (!match) return { explicitId: null, text: value }
-  return {
-    explicitId: match[1],
-    text: value.slice(0, match.index).trimEnd()
-  }
-}
-
-export function slugifyHeading(value) {
-  return plainText(parseHeadingAnchor(value).text)
-    .toLowerCase()
-    .replace(/[^\p{L}\p{M}\p{N}\p{Pc}\- ]/gu, '')
-    .trim()
-    .replace(/\s+/g, '-')
-}
-
 function escapeAttribute(value) {
   return String(value)
     .replace(/&/g, '&amp;')
@@ -361,9 +328,7 @@ export function renderMarkdown(doc, markdown) {
     const rawContent = this.parser.parseInline(tokens)
     const { explicitId } = parseHeadingAnchor(rawContent)
     const content = explicitId ? rawContent.replace(EXPLICIT_HEADING_ID, '') : rawContent
-    const rawText = textFromTokens(tokens) || plainText(content)
-    const text = explicitId ? rawText.replace(EXPLICIT_HEADING_ID, '').trimEnd() : rawText
-    const baseSlug = explicitId || slugifyHeading(text) || 'section'
+    const { text, baseSlug } = getDocHeading(tokens, rawContent)
     const count = headingCounts.get(baseSlug) || 0
     const id = count === 0 ? baseSlug : `${baseSlug}-${count}`
     headingCounts.set(baseSlug, count + 1)

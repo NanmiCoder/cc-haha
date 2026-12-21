@@ -45,6 +45,7 @@ function startupFixture(
     getPublicAccessManager: vi.fn(() => ({ restore: async () => { step('publicAccess'); await options.restore } })),
     installApplicationMenu: vi.fn(async () => {}), shouldInstallTray: () => options.tray ?? false,
     installTray: vi.fn(async () => ({ dispose: vi.fn() })), trayController: null,
+    currentAppLocale: () => 'en',
     appRoot: () => '/fixture/desktop', showMainWindow: vi.fn(), isQuitting: false,
     scheduleNotificationSmoke: vi.fn(), Notification: {}, emitNotificationAction: () => {},
     console: { error: vi.fn() },
@@ -116,6 +117,7 @@ describe('public access restore during startup', () => {
       await new Promise<void>(resolve => setTimeout(resolve, 0))
       expect(f.context.installApplicationMenu).toHaveBeenCalledOnce()
       expect(f.context.installTray).toHaveBeenCalledOnce()
+      expect(f.context.installTray).toHaveBeenCalledWith(expect.objectContaining({ locale: 'en' }))
       expect(f.context.createMainWindow).toHaveBeenCalledOnce()
       expect(f.context.scheduleNotificationSmoke).toHaveBeenCalledOnce()
       const activate = f.context.app.on.mock.calls.find(([event]) => event === 'activate')
