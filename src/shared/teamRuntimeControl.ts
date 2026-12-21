@@ -44,11 +44,12 @@ export type TeamRuntimeControlView = Pick<TeamRuntimeControlRecord,
   resumeEligibleCount: number
   members: Array<{
     agentId: string
-    sessionId: string
-    planId: string
-    memberId: string
+    sessionId?: string
+    planId?: string
+    memberId?: string
     name: string
-    status: 'paused' | 'running' | 'waiting' | 'completed' | 'failed'
+    status: 'paused' | 'running' | 'waiting' | 'completed' | 'failed' | 'unavailable'
+    modelEditable?: boolean
     error?: string
   }>
 }

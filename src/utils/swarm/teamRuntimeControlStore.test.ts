@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
+import * as fs from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -44,6 +45,27 @@ test('only a fresh approved launch initializes running; a new owner pauses the s
   expect(stopped.epoch).toBeGreaterThan(started.epoch)
   expect(stopped.revision).toBeGreaterThan(started.revision)
   expect(await ensureTeamRuntimeControl(teamName, identity, 'owner-b')).toEqual(stopped)
+})
+
+test('a Windows reader can briefly block saving a pause without losing the previous control', async () => {
+  const running = await ensureTeamRuntimeControl(teamName, identity, 'owner-a', { approvedLaunch: true })
+  const original = fs.rename
+  const rename = spyOn(fs, 'rename').mockImplementationOnce(async () => {
+    expect(await readTeamRuntimeControl(teamName, identity)).toEqual(running)
+    throw Object.assign(new Error('sharing violation'), { code: 'EPERM' })
+  }).mockImplementation(original)
+  try {
+    const pause = ensureTeamRuntimeControl(teamName, identity, 'owner-b')
+    if (process.platform === 'win32') {
+      expect(await pause).toMatchObject({ status: 'paused', revision: running.revision + 1 })
+      expect(rename).toHaveBeenCalledTimes(2)
+    } else {
+      await expect(pause).rejects.toThrow('sharing violation')
+      expect(await readTeamRuntimeControl(teamName, identity)).toEqual(running)
+    }
+  } finally {
+    rename.mockRestore()
+  }
 })
 
 test('control CAS and the actual team identity reject stale revisions and same-name ABA', async () => {

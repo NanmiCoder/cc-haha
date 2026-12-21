@@ -8,7 +8,8 @@ import * as syncFs from 'node:fs'
 import * as path from 'node:path'
 import * as os from 'node:os'
 import type { ServerMessage } from '../ws/events.js'
-import { teamIncarnationId } from '../services/teamService.js'
+import { teamIncarnationId, teamService } from '../services/teamService.js'
+import { conversationService } from '../services/conversationService.js'
 
 // ============================================================================
 // Test helpers
@@ -451,6 +452,96 @@ describe('TeamWatcher polling', () => {
     deliveries.length = 0
     await watcher.checkNow()
     expect(deliveries).toEqual([])
+  })
+
+  it('pushes team_workbench_updated when worker liveness changes without rewriting archives', async () => {
+    const deliveries: Array<{ message: ServerMessage; sessionId?: string }> = []
+    const getWorkbench = spyOn(teamService, 'getWorkbench').mockResolvedValue({} as never)
+    const hasSession = spyOn(conversationService, 'hasSession').mockImplementation(
+      id => id === 'lead-session-liveness' || id === 'worker-session-liveness',
+    )
+    let restarting = false
+    teamService.setWorkerStartingCheck((teamName, _incarnationId, id) =>
+      restarting && teamName === 'liveness-team' && id === 'worker-session-liveness',
+    )
+    watcher = new TeamWatcher((message, sessionId) => deliveries.push({ message, sessionId }))
+    try {
+      await writeTeamConfig('liveness-team', makeTeamConfig({
+        name: 'liveness-team',
+        leadSessionId: 'lead-session-liveness',
+        members: [
+          {
+            agentId: 'agent-lead',
+            name: 'Lead Agent',
+            agentType: 'lead',
+            joinedAt: 1700000000000,
+            tmuxPaneId: '',
+            cwd: '/tmp/project',
+            sessionId: 'lead-session-liveness',
+            isActive: true,
+          },
+          {
+            agentId: 'agent-worker',
+            name: 'Worker Agent',
+            agentType: 'worker',
+            joinedAt: 1700000000001,
+            tmuxPaneId: '',
+            cwd: '/tmp/project',
+            backendType: 'process',
+            planMemberId: 'worker-plan-id',
+            sessionId: 'worker-session-liveness',
+            isActive: true,
+          },
+        ],
+      }))
+
+      await watcher.checkNow()
+      expect(getWorkbench).toHaveBeenCalledTimes(1)
+      deliveries.length = 0
+
+      // Worker exits while config.json, tasks/, and inboxes/ stay untouched.
+      hasSession.mockImplementation(id => id === 'lead-session-liveness')
+      await watcher.checkNow()
+      expect(deliveries).toEqual([{
+        message: expect.objectContaining({
+          type: 'team_workbench_updated',
+          teamName: 'liveness-team',
+        }),
+        sessionId: 'lead-session-liveness',
+      }])
+      expect(getWorkbench).toHaveBeenCalledTimes(1)
+
+      // No repeat notification while stopped state is unchanged.
+      deliveries.length = 0
+      await watcher.checkNow()
+      expect(deliveries).toEqual([])
+
+      // Restarting clears stopped status without rewriting the archive.
+      restarting = true
+      await watcher.checkNow()
+      expect(deliveries).toEqual([{
+        message: expect.objectContaining({
+          type: 'team_workbench_updated',
+          teamName: 'liveness-team',
+        }),
+        sessionId: 'lead-session-liveness',
+      }])
+      expect(getWorkbench).toHaveBeenCalledTimes(1)
+
+      // Process returns while restarting clears — still not stopped, so no extra push.
+      deliveries.length = 0
+      restarting = false
+      hasSession.mockImplementation(
+        id => id === 'lead-session-liveness' || id === 'worker-session-liveness',
+      )
+      await watcher.checkNow()
+      expect(deliveries).toEqual([])
+      expect(getWorkbench).toHaveBeenCalledTimes(1)
+    } finally {
+      teamService.setWorkerStartingCheck(() => false)
+      hasSession.mockRestore()
+      getWorkbench.mockRestore()
+    }
   })
 
   it('emits an exact delete/create transition when a name is recreated between polls', async () => {

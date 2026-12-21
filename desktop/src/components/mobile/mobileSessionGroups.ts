@@ -1,7 +1,9 @@
 import type { SessionListItem } from '../../types/session'
 import {
   buildSidebarTaskGroups,
+  getSessionProjectCompareKey,
   getSessionProjectKey,
+  normalizePathKey,
   type SidebarTaskGroupId,
 } from '../layout/sidebarTaskGroups'
 
@@ -56,7 +58,8 @@ export function listMobileProjectFilters(
   const newestFirst = [...sessions].sort((a, b) => Date.parse(b.modifiedAt) - Date.parse(a.modifiedAt))
   for (const session of newestFirst) {
     const key = getSessionProjectKey(session)
-    if (!seen.has(key)) seen.set(key, { key, label: labelFor(session) })
+    const compareKey = normalizePathKey(key)
+    if (!seen.has(compareKey)) seen.set(compareKey, { key, label: labelFor(session) })
   }
   return [...seen.values()]
 }
@@ -66,8 +69,9 @@ export function filterMobileSessions(
   { projectKey, query }: { projectKey: string | null; query: string },
 ): SessionListItem[] {
   const needle = query.trim().toLocaleLowerCase()
+  const targetCompareKey = projectKey ? normalizePathKey(projectKey) : null
   return sessions.filter((session) => {
-    if (projectKey && getSessionProjectKey(session) !== projectKey) return false
+    if (targetCompareKey && getSessionProjectCompareKey(session) !== targetCompareKey) return false
     if (needle && !(session.title || '').toLocaleLowerCase().includes(needle)) return false
     return true
   })
