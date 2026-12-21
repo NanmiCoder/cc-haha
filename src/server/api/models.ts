@@ -16,7 +16,7 @@ import { attributionHeaderEnvForModel } from '../services/attributionHeaderPolic
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
 import { hasOpenAIAuthLogin } from '../../utils/auth.js'
 import { getOpenAICodexModelCatalog } from '../../services/openaiAuth/modelCatalog.js'
-import { getDesktopOpenAICodexModelCatalog } from '../services/openaiModelCatalog.js'
+import { getDesktopOpenAICodexModelCatalog, resolveDesktopOpenAICodexModelCatalog } from '../services/openaiModelCatalog.js'
 import {
   OPENAI_DEFAULT_MAIN_MODEL,
   type OpenAIModelCatalogEntry,
@@ -26,7 +26,7 @@ import {
   OPENAI_OFFICIAL_PROVIDER_NAME,
   isOpenAIOfficialProviderId,
 } from '../services/openaiOfficialProvider.js'
-import { getGrokModelCatalog } from '../../services/grokAuth/modelCatalog.js'
+import { getDesktopGrokModelCatalog, resolveDesktopGrokModelCatalog } from '../services/grokModelCatalog.js'
 import {
   GROK_DEFAULT_MAIN_MODEL,
   type GrokModelCatalogEntry,
@@ -36,11 +36,11 @@ import {
   GROK_OFFICIAL_PROVIDER_NAME,
   isGrokOfficialProviderId,
 } from '../services/grokOfficialProvider.js'
-import { hahaGrokOAuthService } from '../services/hahaGrokOAuthService.js'
 import {
   DEEPSEEK_ACCOUNT_PROVIDER,
   isDeepSeekAccountProviderId,
   listDeepSeekAccountModels,
+  resolveDeepSeekAccountModels,
 } from '../services/deepseekAccountProvider.js'
 import type { DeepSeekAccountModel } from '../../services/deepseekAuth/modelCatalog.js'
 import {
@@ -49,12 +49,20 @@ import {
 } from '../types/provider.js'
 import { resolveClaudeOfficialRuntimeModel } from '../services/claudeOfficialRuntime.js'
 import {
+  CLAUDE_MODEL_CATALOG as DEFAULT_MODELS,
+  getDesktopClaudeModelCatalog,
+  resolveDesktopClaudeModelCatalog,
+} from '../services/claudeModelCatalog.js'
+import {
   getPresetDefaultEnv,
   getPresetReasoningProviderKind,
+  resolveManagedSettingsModelForActiveProvider,
 } from '../services/providerRuntimeEnv.js'
 import {
   getModelReasoningCapabilityOverride,
+  isSchemaEffortLevel,
   MODEL_REASONING_EFFORTS,
+  resolveConfiguredEffortSetting,
   resolveModelReasoningProfile,
   type ModelReasoningApiFormat,
   type ModelReasoningProviderKind,
@@ -62,76 +70,6 @@ import {
 
 // ─── Fallback models (used when no provider is configured) ────────────────────
 
-const DEFAULT_MODELS = [
-  {
-    id: 'claude-fable-5-1',
-    name: 'Fable 5.1',
-    description: 'Highest capability for long-running tasks',
-    context: '1m',
-    defaultReasoningEffort: 'high',
-    supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-  },
-  {
-    id: 'claude-fable-5',
-    name: 'Fable 5',
-    description: 'Highest capability for long-running tasks',
-    context: '1m',
-  },
-  {
-    id: 'claude-opus-5-5',
-    name: 'Opus 5.5',
-    description: 'Best for complex agentic coding and enterprise work',
-    context: '1m',
-    defaultReasoningEffort: 'medium',
-    supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-  },
-  {
-    id: 'claude-opus-5',
-    name: 'Opus 5',
-    description: 'Best for complex agentic coding and enterprise work',
-    context: '1m',
-    defaultReasoningEffort: 'high',
-    supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-  },
-  {
-    id: 'claude-opus-4-8',
-    name: 'Opus 4.8',
-    description: 'Best for complex agentic coding and enterprise work',
-    context: '1m',
-    defaultReasoningEffort: 'high',
-    supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-  },
-  {
-    id: 'claude-sonnet-5-5',
-    name: 'Sonnet 5.5',
-    description: 'Best combination of speed and intelligence',
-    context: '1m',
-    defaultReasoningEffort: 'medium',
-    supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-  },
-  {
-    id: 'claude-sonnet-5',
-    name: 'Sonnet 5',
-    description: 'Best combination of speed and intelligence',
-    context: '1m',
-    defaultReasoningEffort: 'high',
-    supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-  },
-  {
-    id: 'claude-haiku-5-5',
-    name: 'Haiku 5.5',
-    description: 'Fastest for high-volume, latency-sensitive tasks',
-    context: '1m',
-    defaultReasoningEffort: 'medium',
-    supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-  },
-  {
-    id: 'claude-haiku-4-5',
-    name: 'Haiku 4.5',
-    description: 'Fastest with near-frontier intelligence',
-    context: '200k',
-  },
-] as const
 
 const EFFORT_LEVELS = MODEL_REASONING_EFFORTS
 
@@ -149,6 +87,8 @@ type ApiModelInfo = {
   name: string
   description: string
   context: string
+  /** Highest window a user may set for this model, when the catalog states one. */
+  maxContext?: string
   defaultReasoningEffort?: string
   supportedReasoningEfforts?: string[]
 }
@@ -230,13 +170,24 @@ function buildOpenAIModelList(catalog: OpenAIModelCatalogEntry[]): ApiModelInfo[
     name: model.label,
     description: model.description,
     context: model.contextWindow ? String(model.contextWindow) : '',
+    ...(model.maxContextWindow ? { maxContext: String(model.maxContextWindow) } : {}),
     defaultReasoningEffort: model.defaultReasoningEffort,
     supportedReasoningEfforts: model.supportedReasoningEfforts,
   }))
 }
 
-async function getOpenAIModelList(): Promise<ApiModelInfo[]> {
-  return buildOpenAIModelList(await getDesktopOpenAICodexModelCatalog())
+type CatalogRefreshOptions = { forceRefresh?: boolean; waitForInitial?: boolean; throwOnError?: boolean }
+
+async function getOpenAIModelList(options?: CatalogRefreshOptions): Promise<ApiModelInfo[]> {
+  return buildOpenAIModelList(await getDesktopOpenAICodexModelCatalog(options))
+}
+
+async function resolveOpenAIModelCatalog(options?: CatalogRefreshOptions): Promise<{
+  models: ApiModelInfo[]
+  isFallback: boolean
+}> {
+  const { models, isFallback } = await resolveDesktopOpenAICodexModelCatalog(options)
+  return { models: buildOpenAIModelList(models), isFallback }
 }
 
 function buildGrokModelList(catalog: GrokModelCatalogEntry[]): ApiModelInfo[] {
@@ -245,6 +196,7 @@ function buildGrokModelList(catalog: GrokModelCatalogEntry[]): ApiModelInfo[] {
     name: model.label,
     description: model.description,
     context: model.contextWindow ? String(model.contextWindow) : '',
+    ...(model.maxContextWindow ? { maxContext: String(model.maxContextWindow) } : {}),
     ...(model.reasoningEffort && { defaultReasoningEffort: model.reasoningEffort }),
     ...(model.supportsReasoningEffort === false
       ? { supportedReasoningEfforts: [] }
@@ -254,12 +206,16 @@ function buildGrokModelList(catalog: GrokModelCatalogEntry[]): ApiModelInfo[] {
   }))
 }
 
-async function getGrokModelList(): Promise<ApiModelInfo[]> {
-  const tokens = await hahaGrokOAuthService.ensureFreshTokens()
-  return buildGrokModelList(await getGrokModelCatalog({
-    ...(tokens?.accessToken ? { accessToken: tokens.accessToken } : {}),
-    accountKey: tokens?.email ?? (tokens ? 'authenticated-default' : 'logged-out'),
-  }))
+async function getGrokModelList(options?: CatalogRefreshOptions): Promise<ApiModelInfo[]> {
+  return buildGrokModelList(await getDesktopGrokModelCatalog(options))
+}
+
+async function resolveGrokModelCatalog(options?: CatalogRefreshOptions): Promise<{
+  models: ApiModelInfo[]
+  isFallback: boolean
+}> {
+  const { models, isFallback } = await resolveDesktopGrokModelCatalog(options)
+  return { models: buildGrokModelList(models), isFallback }
 }
 
 // Effort levels come from the same reasoning profile the CLI runs with, so
@@ -455,29 +411,46 @@ async function handleModelsList(): Promise<Response> {
     })
   }
   if (await resolveClaudeOfficialRuntimeModel()) {
-    return Response.json({ models: DEFAULT_MODELS, provider: null })
+    return Response.json({ models: await getDesktopClaudeModelCatalog(), provider: null })
   }
-  return Response.json({ models: await getStandaloneModelList(), provider: null })
+  return Response.json({ models: await getStandaloneModelList(), provider: null, runtimeSource: 'standalone' })
 }
 
 // The models one built-in OAuth provider's account can use, whichever provider
 // is active: the settings card of an inactive provider must not list the
-// active provider's models.
+// active provider's models. Unlike `/api/models` (which gates startup first
+// paint), this endpoint is requested lazily by settings and the model picker,
+// so a cold cache waits for the initial upstream listing instead of handing
+// back the bundled fallback.
 async function handleModelCatalog(url: URL): Promise<Response> {
   const providerId = url.searchParams.get('provider')
   if (!providerId || !isBuiltInProviderId(providerId)) {
     throw ApiError.notFound(`Official provider not found: ${providerId ?? ''}`)
   }
-  const models = isOpenAIOfficialProviderId(providerId)
-    ? await getOpenAIModelList()
-    : isGrokOfficialProviderId(providerId)
-      ? await getGrokModelList()
-      : isDeepSeekAccountProviderId(providerId)
-        ? buildDeepSeekAccountModelList(await listDeepSeekAccountModels({ forceRefresh: true }))
-        : providerId === CLAUDE_OFFICIAL_PROVIDER_ID
-          ? [...DEFAULT_MODELS]
-          : []
-  return Response.json({ models })
+  const forceRefresh = url.searchParams.get('refresh') === 'true'
+  const options: CatalogRefreshOptions = {
+    forceRefresh,
+    waitForInitial: !forceRefresh,
+    throwOnError: forceRefresh,
+  }
+  try {
+    const { models, isFallback } = isOpenAIOfficialProviderId(providerId)
+      ? await resolveOpenAIModelCatalog(options)
+      : isGrokOfficialProviderId(providerId)
+        ? await resolveGrokModelCatalog(options)
+        : isDeepSeekAccountProviderId(providerId)
+          ? await resolveDeepSeekAccountModels({ ...options, forceRefresh: true }).then((result) => ({
+            models: buildDeepSeekAccountModelList(result.models),
+            isFallback: result.isFallback,
+          }))
+          : providerId === CLAUDE_OFFICIAL_PROVIDER_ID
+            ? await resolveDesktopClaudeModelCatalog(options)
+            : { models: [], isFallback: false }
+    return Response.json(isFallback ? { models, fallback: true } : { models })
+  } catch {
+    // Keep raw upstream errors and credentials out of API responses and logs.
+    throw new ApiError(502, 'Could not refresh the account model list. Retry or sign in again.', 'MODEL_CATALOG_REFRESH_FAILED')
+  }
 }
 
 async function handleCurrentModel(req: Request): Promise<Response> {
@@ -487,16 +460,24 @@ async function handleCurrentModel(req: Request): Promise<Response> {
     const isOpenAIProviderActive = isOpenAIOfficialProviderId(activeId)
     const isGrokProviderActive = isGrokOfficialProviderId(activeId)
     const activeProvider = await resolveActiveProvider(providers, activeId)
-    const settings = activeProvider || isOpenAIProviderActive || isGrokProviderActive
+    const isProviderScoped = Boolean(activeProvider || isOpenAIProviderActive || isGrokProviderActive)
+    const settings = isProviderScoped
       ? await providerService.getManagedSettings()
       : await settingsService.getUserSettings()
-    const explicitModel = (settings.model as string) || ''
-    const contextTier = (settings.modelContext as string) || undefined
+    const managedModel = isProviderScoped && activeId
+      ? resolveManagedSettingsModelForActiveProvider(settings, activeId, activeProvider)
+      : undefined
+    const explicitModel = isProviderScoped
+      ? (managedModel?.model ?? '')
+      : ((settings.model as string) || '')
+    const contextTier = isProviderScoped
+      ? managedModel?.modelContext
+      : ((settings.modelContext as string) || undefined)
     const env = (settings.env as Record<string, string>) || {}
     const runtimeEnvModel = process.env.ANTHROPIC_MODEL?.trim() || ''
-    const settingsEnvModel = typeof env.ANTHROPIC_MODEL === 'string'
-      ? env.ANTHROPIC_MODEL.trim()
-      : ''
+    const settingsEnvModel = isProviderScoped
+      ? (managedModel?.envModel ?? '')
+      : (typeof env.ANTHROPIC_MODEL === 'string' ? env.ANTHROPIC_MODEL.trim() : '')
     const claudeOfficialModel = activeId === null
       ? await resolveClaudeOfficialRuntimeModel(
           explicitModel || runtimeEnvModel || settingsEnvModel,
@@ -507,16 +488,15 @@ async function handleCurrentModel(req: Request): Promise<Response> {
     let currentModelName: string
 
     if (isOpenAIProviderActive) {
-      currentModelId = explicitModel || env.ANTHROPIC_MODEL || OPENAI_DEFAULT_MAIN_MODEL
+      currentModelId = explicitModel || settingsEnvModel || OPENAI_DEFAULT_MAIN_MODEL
       currentModelName = currentModelId
     } else if (isGrokProviderActive) {
-      currentModelId = explicitModel || env.ANTHROPIC_MODEL || GROK_DEFAULT_MAIN_MODEL
+      currentModelId = explicitModel || settingsEnvModel || GROK_DEFAULT_MAIN_MODEL
       currentModelName = currentModelId
     } else if (activeProvider) {
-      // Provider is active — only use the provider-managed cc-haha settings.
-      // This avoids leaking global ~/.claude/settings.json model choices into
-      // the active provider flow.
-      const providerEnvModel = env.ANTHROPIC_MODEL
+      // Provider is active — only use the provider-managed cc-haha settings
+      // when owned by and in sync with the active provider.
+      const providerEnvModel = settingsEnvModel
       if (providerEnvModel && !explicitModel) {
         currentModelId = providerEnvModel
         currentModelName = providerEnvModel
@@ -543,11 +523,17 @@ async function handleCurrentModel(req: Request): Promise<Response> {
         : activeProvider
           ? await buildActiveProviderModelList(activeProvider)
           : claudeOfficialModel
-            ? [...DEFAULT_MODELS]
+            ? await getDesktopClaudeModelCatalog()
             : await getStandaloneModelList()
 
+    // A saved account model may omit the default alias's 1M marker. Reuse its
+    // catalog metadata without changing the user's selected model id.
+    const accountModelEntry = isDeepSeekAccountProviderId(activeId)
+      ? availableModels.find((model) => baseModelId(model.id) === baseModelId(currentModelId))
+      : undefined
     const modelEntry = availableModels.find((m) => m.id === lookupId)
       || availableModels.find((m) => m.id === currentModelId)
+      || (accountModelEntry && { ...accountModelEntry, id: currentModelId })
       || {
         id: currentModelId,
         name: currentModelName,
@@ -565,11 +551,12 @@ async function handleCurrentModel(req: Request): Promise<Response> {
       throw ApiError.badRequest('Missing or invalid "modelId" in request body')
     }
 
-    // Parse composite IDs like 'claude-opus-4-7-20250610:1m'
-    // Persist the base model ID for CLI compatibility and context tier separately
-    const colonIdx = modelId.indexOf(':')
-    const baseId = colonIdx !== -1 ? modelId.slice(0, colonIdx) : modelId
-    const contextTier = colonIdx !== -1 ? modelId.slice(colonIdx + 1) : undefined
+    // Parse composite IDs like 'claude-opus-4-7-20250610:1m'.
+    // Only split recognized context-tier suffixes so colon-tagged model IDs
+    // (such as Ollama 'ollama/qwen3.6:27b' or OpenRouter ':free') stay intact.
+    const contextMatch = /^(.+):(1m|200k)$/i.exec(modelId)
+    const baseId = contextMatch ? contextMatch[1]! : modelId
+    const contextTier = contextMatch ? contextMatch[2]!.toLowerCase() : undefined
 
     const updates: Record<string, unknown> = { model: baseId }
     if (contextTier) {
@@ -580,7 +567,11 @@ async function handleCurrentModel(req: Request): Promise<Response> {
     }
     const { activeId } = await providerService.listProviders()
     if (activeId) {
-      const currentManagedSettings = await providerService.getManagedSettings()
+      let currentManagedSettings = await providerService.getManagedSettings()
+      if (currentManagedSettings.providerEnvOwner !== activeId) {
+        await providerService.ensureManagedSettingsOwner(activeId)
+        currentManagedSettings = await providerService.getManagedSettings()
+      }
       const currentEnv =
         (currentManagedSettings.env as Record<string, string> | undefined) ?? {}
       await providerService.updateManagedSettings({
@@ -602,7 +593,11 @@ async function handleCurrentModel(req: Request): Promise<Response> {
 async function handleEffort(req: Request): Promise<Response> {
   if (req.method === 'GET') {
     const settings = await settingsService.getUserSettings()
-    const level = normalizeEffortLevel(settings.effort)
+    const level = normalizeEffortLevel(
+      resolveConfiguredEffortSetting(settings, {
+        allowAntMaxEffortLevel: process.env.USER_TYPE === 'ant',
+      }),
+    )
     return Response.json({ level, available: EFFORT_LEVELS })
   }
 
@@ -617,7 +612,10 @@ async function handleEffort(req: Request): Promise<Response> {
         `Invalid effort level: "${level}". Valid levels: ${EFFORT_LEVELS.join(', ')}`,
       )
     }
-    await settingsService.updateUserSettings({ effort: level })
+    await settingsService.updateUserSettings({
+      effort: level,
+      effortLevel: isSchemaEffortLevel(level) ? level : undefined,
+    })
     return Response.json({ ok: true, level })
   }
 

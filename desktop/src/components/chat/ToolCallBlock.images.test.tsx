@@ -7,10 +7,12 @@ import { useChatStore } from '@/stores/chatStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useTabStore } from '@/stores/tabStore'
 import type { UIMessage } from '@/types/chat'
+import type { GalleryImage } from '@/components/chat/conversationImageGallery'
 import { ToolCallBlock } from './ToolCallBlock'
 import { ToolCallGroup } from './ToolCallGroup'
+import { useWorkspaceContentStore } from '../../stores/workspaceContentStore'
 
-type GalleryImages = Array<{ src: string; name: string; path?: string }>
+type GalleryImages = GalleryImage[]
 
 // The real lightbox renders; it is wrapped only to record what it was handed.
 const lightbox = vi.hoisted(() => ({ images: [] as GalleryImages }))
@@ -152,8 +154,8 @@ describe('ToolCallBlock · images returned by a tool (#1397)', () => {
     expect(strip).toBeTruthy()
     expect(disclosureOf(container).contains(strip)).toBe(false)
     // The row has no card padding; the strip hangs under the text column, past
-    // the 22px node and its gap, where the expanded details also start.
-    expect(strip.className).toMatch(/\bpl-\[30px\]/)
+    // the 24px icon column and its gap (pl-7), where the expanded details also start.
+    expect(strip.className).toMatch(/\bpl-7\b/)
     expect(strip.className).not.toMatch(/\bpx-4\b/)
     expect(screen.getByRole('button', { name: 'Open image 1 of 1' })).toBeInTheDocument()
   })
@@ -297,7 +299,10 @@ describe('ToolCallBlock · opening a returned image', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Open image 1 of 1' }))
 
     expect(lightbox.images).toEqual([
-      { src: 'blob:tool-image-1', name: 'pic.png', path: '/Users/me/project/shots/pic.png' },
+      {
+        src: 'blob:tool-image-1', name: 'pic.png', path: '/Users/me/project/shots/pic.png',
+        inline: { mediaType: 'image/png', data: MARKER },
+      },
     ])
     expect(screen.getByRole('dialog', { name: 'pic.png' })).toBeInTheDocument()
   })
@@ -392,5 +397,132 @@ describe('ToolCallGroup · images returned by a tool', () => {
     fireEvent.click(screen.getByTestId('activity-group').querySelector('[data-chat-disclosure="true"]')!)
 
     expect(screen.getByRole('button', { name: 'Open image 1 of 1' })).toBeInTheDocument()
+  })
+
+  it('renders generated image paths inside the subagent result preview modal', () => {
+    const artifactPath = '/Users/nanmi/.gemini/antigravity-cli/brain/c35ad68f/shanghai_bund_v3.jpg'
+    const agentCall: Extract<UIMessage, { type: 'tool_use' }> = {
+      id: 'agent-use',
+      type: 'tool_use',
+      toolName: 'Agent',
+      toolUseId: 'agent-1',
+      input: {
+        description: 'Silkscreen Poster Generator',
+        subagent_type: 'image-generator',
+        antigravityToolName: 'invoke_subagent',
+      },
+      timestamp: 10,
+    }
+    const agentResults = new Map<string, Extract<UIMessage, { type: 'tool_result' }>>([
+      [
+        'agent-1',
+        {
+          id: 'agent-result',
+          type: 'tool_result',
+          toolUseId: 'agent-1',
+          content: 'Created subagent',
+          isError: false,
+          timestamp: 11,
+        },
+      ],
+    ])
+    render(
+      <ToolCallGroup
+        toolCalls={[agentCall]}
+        resultMap={agentResults}
+        childToolCallsByParent={new Map()}
+        agentTaskNotifications={{
+          'agent-1': {
+            taskId: 'child-1',
+            toolUseId: 'agent-1',
+            status: 'completed',
+            summary: 'Silkscreen Poster Generator completed',
+            result: `Generated poster:\n\n- **Image Path:** \`${artifactPath}\``,
+            timestamp: '2026-11-28T16:22:30Z',
+          },
+        }}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: /dispatched an agent/i }))
+    fireEvent.click(screen.getByRole('button', { name: /view result/i }))
+
+    const dialog = screen.getByRole('dialog')
+    const img = dialog.querySelector('img')
+    expect(img).not.toBeNull()
+    expect(img).toHaveAttribute('src', expect.stringContaining(encodeURIComponent(artifactPath)))
+
+    // Opening the lightbox from the result modal and pressing Escape closes
+    // only the lightbox, leaving the subagent result modal open.
+    fireEvent.click(img!.closest('button')!)
+    expect(screen.getAllByRole('dialog')).toHaveLength(2)
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.getAllByRole('dialog')).toHaveLength(1)
+    expect(screen.getByRole('dialog', { name: 'Silkscreen Poster Generator' })).toBeInTheDocument()
+  })
+
+  it('renders Markdown image embeds and workspace-relative image links inside the subagent result modal', () => {
+    useWorkspaceContentStore.setState({
+      statusBySession: {
+        s1: { state: 'ok', workDir: '/private/tmp', repoName: null, branch: null, isGitRepo: false, changedFiles: [] },
+      },
+    })
+    try {
+      const artifactPath = '/Users/nanmi/.gemini/antigravity-cli/brain/c35ad68f/inline_poster.jpg'
+      const agentCall: Extract<UIMessage, { type: 'tool_use' }> = {
+        id: 'agent-use-2',
+        type: 'tool_use',
+        toolName: 'Agent',
+        toolUseId: 'agent-2',
+        input: {
+          description: 'Poster Generator',
+          subagent_type: 'image-generator',
+          antigravityToolName: 'invoke_subagent',
+        },
+        timestamp: 20,
+      }
+      const agentResults = new Map<string, Extract<UIMessage, { type: 'tool_result' }>>([
+        [
+          'agent-2',
+          {
+            id: 'agent-result-2',
+            type: 'tool_result',
+            toolUseId: 'agent-2',
+            content: 'Created subagent',
+            isError: false,
+            timestamp: 21,
+          },
+        ],
+      ])
+      render(
+        <ToolCallGroup
+          sessionId="s1"
+          toolCalls={[agentCall]}
+          resultMap={agentResults}
+          childToolCallsByParent={new Map()}
+          agentTaskNotifications={{
+            'agent-2': {
+              taskId: 'child-2',
+              toolUseId: 'agent-2',
+              status: 'completed',
+              summary: 'Poster Generator completed',
+              result: `![poster](file://${artifactPath})\n\n[rel.jpg](outputs/rel.jpg)`,
+              timestamp: '2026-11-28T16:23:00Z',
+            },
+          }}
+        />,
+      )
+
+      fireEvent.click(screen.getByRole('button', { name: /dispatched an agent/i }))
+      fireEvent.click(screen.getByRole('button', { name: /view result/i }))
+
+      const dialog = screen.getByRole('dialog')
+      const imgs = Array.from(dialog.querySelectorAll('img'))
+      expect(imgs).toHaveLength(2)
+      expect(imgs[0]).toHaveAttribute('src', expect.stringContaining(`/api/filesystem/file?path=${encodeURIComponent(artifactPath)}`))
+      expect(imgs[1]).toHaveAttribute('src', expect.stringContaining('/preview-fs/s1/outputs/rel.jpg'))
+    } finally {
+      useWorkspaceContentStore.setState({ statusBySession: {} })
+    }
   })
 })

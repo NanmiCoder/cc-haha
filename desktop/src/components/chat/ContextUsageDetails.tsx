@@ -5,6 +5,7 @@ import {
   formatCacheHitRate,
   formatCompactTokens,
   formatTokensPerSecond,
+  formatTtftMs,
 } from '../../lib/sessionUsageMetrics'
 
 type ContextCategory = {
@@ -22,6 +23,8 @@ type ContextCategory = {
 export type ContextUsageSessionStats = {
   cacheHitRate: number | null
   tokensPerSecond: number | null
+  avgTtftMs: number | null
+  ttftTooltip?: string
   /** Pre-formatted by the server (unknown-model sessions included), displayed verbatim. */
   costDisplay: string
 }
@@ -33,11 +36,15 @@ export type ContextUsageDetailsProps = {
   modelLabel: string
   /** Remaining-window headline (e.g. "79%") — the number the user actually budgets against. */
   remainingLabel: string
+  /** Used-window percentage shown beside used tokens (e.g. "21%") so it matches the toolbar trigger. */
+  usedPercentLabel?: string
   usedTokens: number
   maxTokens: number
   categories: ContextCategory[]
   sessionStats?: ContextUsageSessionStats | null
   updatedAtLabel?: string
+  /** "Compacts automatically at about …", when the session reports its threshold. */
+  autoCompactLabel?: string
   estimate?: boolean
   status: ContextUsageDetailsStatus
   labels: {
@@ -52,6 +59,7 @@ export type ContextUsageDetailsProps = {
     breakdown: string
     sessionCacheHit: string
     sessionSpeed: string
+    sessionTtft: string
     sessionCost: string
     sessionSpeedUnit: string
   }
@@ -99,17 +107,19 @@ function UsageMeter({
 }
 
 /**
- * The three numbers a user watches while a session runs: how fast it is generating, how much of
- * the prompt is being served from cache, and what the session has cost so far.
+ * The four numbers a user watches while a session runs, paired in a 2×2 grid:
+ * top row = responsiveness (generation speed & TTFT), bottom row = efficiency (cache hit & cost).
  */
 function SessionStatGrid({
   stats,
   labels,
   density,
+  showTtftDetail = false,
 }: {
   stats: ContextUsageSessionStats
   labels: ContextUsageDetailsProps['labels']
   density: 'compact' | 'comfortable'
+  showTtftDetail?: boolean
 }) {
   const labelClass = 'truncate text-xs text-[var(--color-text-tertiary)]'
   const valueClass = density === 'compact'
@@ -117,7 +127,7 @@ function SessionStatGrid({
     : 'mt-0.5 font-mono text-sm tabular-nums text-[var(--color-text-primary)]'
 
   return (
-    <div className="mt-3 grid grid-cols-3 gap-3 border-t border-[var(--color-border)] pt-3">
+    <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2.5 border-t border-[var(--color-border)] pt-3">
       <div className="min-w-0">
         <div className={labelClass}>{labels.sessionSpeed}</div>
         <div className={valueClass} data-testid="session-speed">
@@ -126,6 +136,24 @@ function SessionStatGrid({
             <span className="ml-1 text-[11px] text-[var(--color-text-tertiary)]">{labels.sessionSpeedUnit}</span>
           )}
         </div>
+      </div>
+      <div className="min-w-0">
+        <div className={labelClass}>{labels.sessionTtft}</div>
+        <div
+          className={valueClass}
+          data-testid="session-ttft"
+          title={stats.ttftTooltip}
+        >
+          {stats.avgTtftMs === null ? '--' : formatTtftMs(stats.avgTtftMs)}
+        </div>
+        {showTtftDetail && stats.ttftTooltip && (
+          <div
+            data-testid="session-ttft-detail"
+            className="mt-0.5 text-[11px] leading-4 text-[var(--color-text-tertiary)]"
+          >
+            {stats.ttftTooltip}
+          </div>
+        )}
       </div>
       <div className="min-w-0">
         <div className={labelClass}>{labels.sessionCacheHit}</div>
@@ -190,17 +218,19 @@ function CategoryBars({
 function ReadyBody({
   variant,
   remainingLabel,
+  usedPercentLabel,
   usedTokens,
   maxTokens,
   categories,
   sessionStats,
   updatedAtLabel,
+  autoCompactLabel,
   labels,
 }: {
   variant: 'popover' | 'sheet'
 } & Pick<
   ContextUsageDetailsProps,
-  'remainingLabel' | 'usedTokens' | 'maxTokens' | 'categories' | 'sessionStats' | 'updatedAtLabel' | 'labels'
+  'remainingLabel' | 'usedPercentLabel' | 'usedTokens' | 'maxTokens' | 'categories' | 'sessionStats' | 'updatedAtLabel' | 'autoCompactLabel' | 'labels'
 >) {
   const density = variant === 'sheet' ? 'comfortable' : 'compact'
   const [breakdownOpen, setBreakdownOpen] = useState(false)
@@ -225,8 +255,9 @@ function ReadyBody({
 
       {/* This timestamp describes the window composition, so it sits with the used/window figures
           rather than next to the live session totals. */}
-      <div className="mt-2 text-xs tabular-nums text-[var(--color-text-tertiary)]">
+      <div className="mt-2 text-xs tabular-nums text-[var(--color-text-tertiary)]" data-testid="context-usage-summary">
         {labels.used} {formatNumber(usedTokens)}
+        {maxTokens > 0 && usedPercentLabel && ` (${usedPercentLabel})`}
         {' · '}
         {labels.window} {maxTokens > 0 ? formatNumber(maxTokens) : '--'}
         {updatedAtLabel && (
@@ -236,9 +267,19 @@ function ReadyBody({
           </>
         )}
       </div>
+      {autoCompactLabel && (
+        <div className="mt-1 text-xs tabular-nums text-[var(--color-text-secondary)]" data-testid="context-auto-compact">
+          {autoCompactLabel}
+        </div>
+      )}
 
       {sessionStats && (
-        <SessionStatGrid stats={sessionStats} labels={labels} density={density} />
+        <SessionStatGrid
+          stats={sessionStats}
+          labels={labels}
+          density={density}
+          showTtftDetail={variant === 'sheet'}
+        />
       )}
 
       {categories.length > 0 && (
@@ -280,11 +321,13 @@ export function ContextUsageDetails({
   variant,
   modelLabel,
   remainingLabel,
+  usedPercentLabel,
   usedTokens,
   maxTokens,
   categories,
   sessionStats,
   updatedAtLabel,
+  autoCompactLabel,
   estimate = false,
   status,
   labels,
@@ -299,11 +342,13 @@ export function ContextUsageDetails({
     <ReadyBody
       variant={variant}
       remainingLabel={remainingLabel}
+      usedPercentLabel={usedPercentLabel}
       usedTokens={usedTokens}
       maxTokens={maxTokens}
       categories={categories}
       sessionStats={sessionStats}
       updatedAtLabel={updatedAtLabel}
+      autoCompactLabel={autoCompactLabel}
       labels={labels}
     />
   ) : (

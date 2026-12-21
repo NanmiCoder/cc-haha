@@ -1,4 +1,10 @@
+import { Database } from 'bun:sqlite'
+import type { Stats } from 'node:fs'
+import { basename, dirname } from 'node:path'
+import { z } from 'zod/v4'
 import type { LocalIndexDatabase, LocalIndexReadOperation } from './database.js'
+import { prepareManagedDatabasePath } from './managedDatabasePath.js'
+import { deserializeSourceFingerprint } from './sourceFingerprint.js'
 import { createActivityIndex, type ActivityIndex } from './activityIndex.js'
 import type {
   ClaudeCodeStats,
@@ -9,6 +15,7 @@ import type {
   LocalIndexStatus,
   PersistedRepositorySession,
   PersistedWorktreeSession,
+  SessionListSummary,
   TranscriptEntryLocator,
   TranscriptProjection,
 } from './types.js'
@@ -22,6 +29,7 @@ export type IndexedSessionRow = {
   messageCount: number
   projectPath: string
   workDir: string | null
+  agentProfile?: 'standard' | 'lean'
   permissionMode?: string
   runtimeProviderId?: string | null
   runtimeModelId?: string
@@ -78,6 +86,8 @@ export interface LocalIndexGateway extends SessionIndexReader {
   getMode(): LocalIndexMode
   getPublicStatus(): LocalIndexStatus
   isSessionScopeReady(): boolean
+  /** A file list can reuse an individual summary even when the index cannot own the list. */
+  getFileListSummary?: FileListSummaryLookup
   isActivityScopeReady?(): boolean
   getActivityStats?(range: StatsDateRange, now?: Date): ClaudeCodeStats | null
   rebuild(): Promise<LocalIndexStatus>
@@ -142,6 +152,7 @@ type SessionRow = {
   modified_at_ms: number
   message_count: number
   work_dir: string | null
+  agent_profile?: 'standard' | 'lean'
   permission_mode: string | null
   runtime_provider_id: string | null
   runtime_provider_present: number
@@ -234,19 +245,26 @@ function searchUnicodeSessionMetadata(operation: LocalIndexReadOperation, needle
 }
 
 function sessionFromRow(row: SessionRow): IndexedSessionRow {
+  return {
+    transcriptPath: row.transcript_path,
+    id: row.session_id,
+    projectPath: row.project_path,
+    ...summaryFromRow(row),
+  }
+}
+
+function summaryFromRow(row: SessionRow): SessionListSummary {
   const repository = parseStoredJson<PersistedRepositorySession>(row.repository_json)
   const worktreeSession = row.worktree_session_json === 'null'
     ? null
     : parseStoredJson<PersistedWorktreeSession>(row.worktree_session_json)
   return {
-    transcriptPath: row.transcript_path,
-    id: row.session_id,
     title: row.title,
     createdAt: row.created_at,
     modifiedAt: row.modified_at,
     messageCount: row.message_count,
-    projectPath: row.project_path,
     workDir: row.work_dir,
+    agentProfile: row.agent_profile ?? 'standard',
     ...(row.permission_mode ? { permissionMode: row.permission_mode } : {}),
     ...(row.runtime_provider_present === 1
       ? { runtimeProviderId: row.runtime_provider_id }
@@ -256,6 +274,89 @@ function sessionFromRow(row: SessionRow): IndexedSessionRow {
     ...(row.openai_fast_mode != null ? { openAIFastMode: row.openai_fast_mode === 1 } : {}),
     ...(repository ? { repository } : {}),
     ...(row.worktree_session_json !== null ? { worktreeSession } : {}),
+  }
+}
+
+export type FileListSummaryLookup = (file: string, stat: Stats) => SessionListSummary | undefined
+
+const COMPATIBLE_LIST_SCHEMA = 10
+const COMPATIBLE_LIST_PARSER = 18
+
+// Only the file-list boundary reads rows from a schema we cannot migrate.
+// Validate the values used by grouping, workspace resolution and search before
+// a single malformed row can reach any of those consumers.
+const compatibleSummary = z.object({
+  title: z.string(),
+  createdAt: z.string().refine(value => Number.isFinite(Date.parse(value))),
+  modifiedAt: z.string().refine(value => Number.isFinite(Date.parse(value))),
+  messageCount: z.number().int().nonnegative(),
+  workDir: z.string().nullable(),
+  agentProfile: z.enum(['standard', 'lean']),
+  permissionMode: z.string().optional(),
+  runtimeProviderId: z.string().nullish(),
+  runtimeModelId: z.string().optional(),
+  effortLevel: z.string().optional(),
+  repository: z.object({
+    requestedWorkDir: z.string(),
+    repoRoot: z.string(),
+    worktree: z.boolean(),
+    worktreePath: z.string().optional(),
+  }).optional(),
+  worktreeSession: z.object({
+    originalCwd: z.string(),
+    worktreePath: z.string(),
+    worktreeName: z.string(),
+    sessionId: z.string(),
+  }).nullish(),
+})
+
+/**
+ * The additive v10 layout kept the ordinary session projection. Only reuse that
+ * known layout and parser for list summaries. Files still determine membership
+ * and freshness. No locators, launch lookups or activity reads use this cache.
+ */
+export function readCompatibleFileSummaries(scope: string, databasePath: string): FileListSummaryLookup | null {
+  prepareManagedDatabasePath({ scope, databasePath, filename: 'index-v1.sqlite' })
+  const db = new Database(databasePath, { readonly: true })
+  try {
+    if (db.query<{ user_version: number }, []>('PRAGMA user_version').get()?.user_version !== COMPATIBLE_LIST_SCHEMA) return null
+    const rows = db.query<SessionRow & { prefix_hash: string; is_team_worker: number }, [number]>(`
+      SELECT s.transcript_path, s.session_id, s.project_path, s.title, s.created_at,
+        s.modified_at, s.message_count, s.work_dir, s.permission_mode, s.agent_profile,
+        s.runtime_provider_id, s.runtime_provider_present, s.runtime_model_id,
+        s.effort_level, s.openai_fast_mode, s.repository_json, s.worktree_session_json,
+        s.is_team_worker, f.prefix_hash
+      FROM sessions s JOIN source_files f ON f.path = s.transcript_path
+      WHERE f.state = 'ready' AND f.parser_version = ? AND s.session_kind IS NULL
+        -- Older writers ignored an empty title after a rename. Only repeated
+        -- custom titles are ambiguous. Stop at the second matching entry.
+        AND NOT EXISTS (
+          SELECT 1 FROM session_entries e INDEXED BY session_entries_kind_idx
+          WHERE e.transcript_path = s.transcript_path AND e.entry_type = 'custom-title'
+          LIMIT 1 OFFSET 1
+        )
+      LIMIT 20000
+    `).all(COMPATIBLE_LIST_PARSER)
+    const summaries = new Map(rows.map(row => [row.transcript_path, row]))
+    return (file, stat) => {
+      const row = summaries.get(file)
+      if (!row || !stat.isFile() || typeof row.prefix_hash !== 'string' ||
+        row.project_path !== basename(dirname(file)) || row.session_id !== basename(file, '.jsonl')) return
+      const fingerprint = deserializeSourceFingerprint(row.prefix_hash)
+      if (!fingerprint || fingerprint.parserVersion !== COMPATIBLE_LIST_PARSER ||
+        fingerprint.indexedBytes !== stat.size ||
+        fingerprint.size !== stat.size || fingerprint.mtimeMs !== stat.mtimeMs ||
+        fingerprint.ctimeMs !== stat.ctimeMs ||
+        (fingerprint.fileIdentity !== null && fingerprint.fileIdentity !== `${stat.dev}:${stat.ino}`)) return
+      const summary = summaryFromRow(row)
+      if ((row.repository_json !== null && !summary.repository) ||
+        (row.worktree_session_json !== null && summary.worktreeSession === undefined) ||
+        (row.is_team_worker !== 0 && row.is_team_worker !== 1) ||
+        !compatibleSummary.safeParse(summary).success) return
+      return { ...summary, isTeamWorker: row.is_team_worker === 1 }
+    }
+  } finally {
+    db.close()
   }
 }
 
@@ -329,7 +430,7 @@ export function createSessionIndex(database: LocalIndexDatabase): SessionIndex {
         const rows = project === undefined
           ? operation.all<SessionRow>(`
               SELECT transcript_path, session_id, project_path, title, created_at,
-                modified_at, message_count, work_dir, permission_mode,
+                modified_at, message_count, work_dir, permission_mode, agent_profile,
                 runtime_provider_id, runtime_provider_present,
                 runtime_model_id, effort_level, openai_fast_mode,
                 repository_json, worktree_session_json
@@ -340,7 +441,7 @@ export function createSessionIndex(database: LocalIndexDatabase): SessionIndex {
             `, limit, offset)
           : operation.all<SessionRow>(`
               SELECT transcript_path, session_id, project_path, title, created_at,
-                modified_at, message_count, work_dir, permission_mode,
+                modified_at, message_count, work_dir, permission_mode, agent_profile,
                 runtime_provider_id, runtime_provider_present,
                 runtime_model_id, effort_level, openai_fast_mode,
                 repository_json, worktree_session_json
@@ -359,7 +460,7 @@ export function createSessionIndex(database: LocalIndexDatabase): SessionIndex {
       if (!ids.length) return []
       return database.read(operation => operation.all<SessionRow>(`
         SELECT transcript_path, session_id, project_path, title, created_at,
-          modified_at, message_count, work_dir, permission_mode,
+          modified_at, message_count, work_dir, permission_mode, agent_profile,
           runtime_provider_id, runtime_provider_present, runtime_model_id,
           effort_level, openai_fast_mode, repository_json, worktree_session_json
         FROM sessions WHERE session_id IN (${ids.map(() => '?').join(',')})
@@ -388,7 +489,7 @@ export function createSessionIndex(database: LocalIndexDatabase): SessionIndex {
         const total = operation.get<{ total: number }>(`SELECT COUNT(*) AS total FROM sessions WHERE ${where}`, needle, needle, needle, needle)?.total ?? 0
         const rows = operation.all<SessionRow>(`
           SELECT transcript_path, session_id, project_path, title, created_at,
-            modified_at, message_count, work_dir, permission_mode,
+            modified_at, message_count, work_dir, permission_mode, agent_profile,
             runtime_provider_id, runtime_provider_present, runtime_model_id,
             effort_level, openai_fast_mode, repository_json, worktree_session_json
           FROM sessions WHERE ${where}
@@ -425,7 +526,7 @@ export function createSessionIndex(database: LocalIndexDatabase): SessionIndex {
       return database.read(operation => {
         const row = operation.get<SessionRow>(`
           SELECT transcript_path, session_id, project_path, title, created_at,
-            modified_at, message_count, work_dir, permission_mode,
+            modified_at, message_count, work_dir, permission_mode, agent_profile,
             runtime_provider_id, runtime_provider_present,
             runtime_model_id, effort_level, openai_fast_mode,
             repository_json, worktree_session_json
@@ -524,7 +625,7 @@ export function createSessionIndex(database: LocalIndexDatabase): SessionIndex {
             sessions.project_path, sessions.title, sessions.created_at,
             sessions.modified_at, sessions.modified_at_ms,
             sessions.message_count, sessions.work_dir,
-            sessions.permission_mode, sessions.runtime_provider_id,
+            sessions.permission_mode, sessions.agent_profile, sessions.runtime_provider_id,
             sessions.runtime_provider_present,
             sessions.runtime_model_id, sessions.effort_level, sessions.openai_fast_mode,
             sessions.repository_json, sessions.worktree_session_json,
@@ -549,6 +650,7 @@ export function createSessionIndex(database: LocalIndexDatabase): SessionIndex {
             modifiedAt: row.modified_at,
             messageCount: row.message_count,
             workDir: row.work_dir,
+            agentProfile: row.agent_profile ?? 'standard',
             ...(row.permission_mode ? { permissionMode: row.permission_mode } : {}),
             ...(row.runtime_provider_present === 1
               ? { runtimeProviderId: row.runtime_provider_id }

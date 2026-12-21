@@ -6,8 +6,13 @@ import {
   OPENAI_DEFAULT_OPUS_MODEL,
   OPENAI_DEFAULT_SONNET_MODEL,
   getOpenAICodexContextWindowForModel,
+  type OpenAIModelCatalogEntry,
 } from '../../services/openaiAuth/models.js'
-import { MODEL_CONTEXT_WINDOWS_ENV_KEY } from '../../utils/model/modelContextWindows.js'
+import {
+  MODEL_CONTEXT_WINDOW_MAX,
+  MODEL_CONTEXT_WINDOW_MIN,
+  MODEL_CONTEXT_WINDOWS_ENV_KEY,
+} from '../../utils/model/modelContextWindows.js'
 import {
   IMAGE_GENERATION_MODEL_ENV_KEY,
   IMAGE_GENERATION_PROVIDER_ID_ENV_KEY,
@@ -61,10 +66,25 @@ export const OPENAI_OFFICIAL_PROVIDER: SavedProvider = {
   modelContextWindows,
 }
 
+/**
+ * Use the account's default windows when available. Saved overrides take precedence.
+ */
 export function buildOpenAIOfficialRuntimeEnv(
   models: SavedProvider['models'] = OPENAI_OFFICIAL_PROVIDER.models,
+  windowOverrides?: Record<string, number>,
+  catalog: readonly OpenAIModelCatalogEntry[] = [],
 ): Record<string, string> {
-  const modelContextWindows = OPENAI_OFFICIAL_PROVIDER.modelContextWindows ?? {}
+  const catalogWindows = Object.fromEntries(catalog.flatMap(({ value, contextWindow }) =>
+    contextWindow !== undefined && Number.isInteger(contextWindow) &&
+    contextWindow >= MODEL_CONTEXT_WINDOW_MIN && contextWindow <= MODEL_CONTEXT_WINDOW_MAX
+      ? [[value, contextWindow] as const]
+      : [],
+  ))
+  const modelContextWindows = {
+    ...OPENAI_OFFICIAL_PROVIDER.modelContextWindows,
+    ...catalogWindows,
+    ...windowOverrides,
+  }
   return {
     [OPENAI_OAUTH_PROVIDER_ENV_KEY]: '1',
     [OPENAI_CODEX_OAUTH_FILE_ENV_KEY]: getHahaOpenAIOAuthFilePath(),

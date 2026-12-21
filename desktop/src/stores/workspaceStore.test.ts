@@ -25,11 +25,12 @@ vi.mock('../lib/workspace/browserHost', () => ({
 }))
 
 import {
-  WORKSPACE_SIDE_MAX_WIDTH,
+  WORKSPACE_SIDE_DEFAULT_WIDTH,
   WORKSPACE_SIDE_MIN_WIDTH,
   useWorkspaceStore,
   workspaceTabTitle,
 } from './workspaceStore'
+import { useWorkspaceContentStore } from './workspaceContentStore'
 import type {
   WorkspaceBrowserTab,
   WorkspaceTerminalTab,
@@ -108,7 +109,19 @@ describe('layout', () => {
     store().setSideWidth(10)
     expect(store().sideWidth).toBe(WORKSPACE_SIDE_MIN_WIDTH)
     store().setSideWidth(99999)
-    expect(store().sideWidth).toBe(WORKSPACE_SIDE_MAX_WIDTH)
+    expect(store().sideWidth).toBe(99999)
+    store().setSideWidth(Number.POSITIVE_INFINITY)
+    expect(store().sideWidth).toBe(WORKSPACE_SIDE_DEFAULT_WIDTH)
+  })
+
+  it('remembers wide-screen pixel widths without the old 1120px ceiling', () => {
+    store().setSideWidth(1680)
+    expect(store().sideWidth).toBe(1680)
+    store().toggleWorkspace(SESSION)
+    store().toggleWorkspace(SESSION)
+    openFile('other.ts')
+    store().openTarget(OTHER, { kind: 'file', path: 'another.ts' })
+    expect(store().sideWidth).toBe(1680)
   })
 })
 
@@ -702,4 +715,132 @@ it('keeps side chats alive on navigation and releases them only on close without
   expect(mocks.closeSideChat).toHaveBeenCalledWith('side-child')
   expect(store().getTab(SESSION, fileId)).not.toBeNull()
   expect(store().bySession[SESSION]?.closed.flatMap(group => group.tabs)).toEqual([])
+})
+
+it('deduplicates background-task tabs by taskId and updates their title', () => {
+  const firstId = store().openTarget(SESSION, {
+    kind: 'background-task',
+    taskId: 'ci-1',
+    title: 'Watch CI',
+    toolUseId: 'tool-1',
+  })!
+  const secondId = store().openTarget(SESSION, {
+    kind: 'background-task',
+    taskId: 'ci-1',
+    title: 'Watch GitHub CI checks',
+  })!
+  expect(secondId).toBe(firstId)
+  expect(store().getTabs(SESSION, 'side')).toHaveLength(1)
+  expect(store().getTab(SESSION, firstId)).toMatchObject({
+    kind: 'background-task',
+    taskId: 'ci-1',
+    title: 'Watch GitHub CI checks',
+    toolUseId: 'tool-1',
+  })
+  expect(store().getSession(SESSION).layout).toBe('split')
+})
+
+it('keeps side panel hidden when opening a browser tab with reveal: false', () => {
+  const tabId = store().openTarget(
+    SESSION,
+    { kind: 'browser', url: 'https://example.com' },
+    { reveal: false },
+  )
+  expect(tabId).toBeTruthy()
+  expect(store().getTabs(SESSION, 'side')).toHaveLength(1)
+  expect(store().getSession(SESSION).layout).toBe('hidden')
+})
+
+describe('file tab path deduplication across absolute and relative opens', () => {
+  beforeEach(() => {
+    useWorkspaceContentStore.setState({
+      filesByKey: {},
+      statusBySession: {
+        [SESSION]: {
+          state: 'ok',
+          workDir: '/repo',
+          repoName: 'repo',
+          branch: 'main',
+          isGitRepo: true,
+          changedFiles: [],
+        },
+      },
+    })
+  })
+
+  it('reuses a chat-opened absolute file tab when a relative link reopens the same file or sibling', () => {
+    // Regression anchor: clicking file:///repo/README_ZH.md in chat stores the
+    // absolute path on the tab, while links inside MarkdownSurface resolve to
+    // workspace-relative paths (`README_ZH.md`, `README.md`).
+    const zhId = store().openTarget(SESSION, { kind: 'file', path: '/repo/README_ZH.md' })!
+    const enId = store().openTarget(SESSION, { kind: 'file', path: '/repo/README.md' })!
+
+    const selfJumpId = store().openTarget(SESSION, {
+      kind: 'file',
+      path: 'README_ZH.md',
+      reveal: { line: 20 },
+    })
+    const siblingJumpId = store().openTarget(SESSION, { kind: 'file', path: 'README.md' })
+
+    expect(selfJumpId).toBe(zhId)
+    expect(siblingJumpId).toBe(enId)
+    expect(sideTabs()).toHaveLength(2)
+    expect(store().getTab(SESSION, zhId)).toMatchObject({
+      kind: 'file',
+      path: '/repo/README_ZH.md',
+      reveal: { line: 20 },
+    })
+  })
+
+  it('reuses a tab via server watchPath alias and across Windows drive casing', () => {
+    useWorkspaceContentStore.setState((state) => ({
+      filesByKey: {
+        ...state.filesByKey,
+        [`${SESSION}::/resolved/alias/README_ZH.md`]: {
+          path: '/resolved/alias/README_ZH.md',
+          watchPath: 'README_ZH.md',
+          state: 'ok',
+        },
+      },
+    }))
+    const aliasId = store().openTarget(SESSION, { kind: 'file', path: '/resolved/alias/README_ZH.md' })!
+    expect(store().openTarget(SESSION, { kind: 'file', path: 'README_ZH.md' })).toBe(aliasId)
+    expect(sideTabs()).toHaveLength(1)
+
+    useWorkspaceContentStore.setState((state) => ({
+      statusBySession: {
+        ...state.statusBySession,
+        [OTHER]: {
+          state: 'ok',
+          workDir: 'C:\\Repo',
+          repoName: 'Repo',
+          branch: 'main',
+          isGitRepo: true,
+          changedFiles: [],
+        },
+      },
+    }))
+    const winId = store().openTarget(OTHER, { kind: 'file', path: 'c:\\repo\\docs\\Guide.md' })!
+    expect(store().openTarget(OTHER, { kind: 'file', path: 'docs/guide.md' })).toBe(winId)
+    expect(sideTabs(OTHER)).toHaveLength(1)
+  })
+
+  it('does not collide an outside-workspace file with a workspace file sharing the same filename', () => {
+    const wsId = store().openTarget(SESSION, { kind: 'file', path: 'README.md' })!
+    const outsideId = store().openTarget(SESSION, { kind: 'file', path: '/Users/me/notes/README.md' })!
+
+    expect(outsideId).not.toBe(wsId)
+    expect(sideTabs()).toHaveLength(2)
+  })
+
+  it('deduplicates undo-close when an equivalent relative/absolute tab was already reopened', () => {
+    const absId = store().openTarget(SESSION, { kind: 'file', path: '/repo/README.md' })!
+    store().closeTab(SESSION, absId)
+    const relId = store().openTarget(SESSION, { kind: 'file', path: 'README.md' })!
+
+    const restoredId = store().reopenClosedTab(SESSION)
+
+    expect(restoredId).toBe(relId)
+    expect(sideTabs()).toHaveLength(1)
+  })
 })

@@ -68,6 +68,32 @@ async function makeExternalFixtureDir(): Promise<string | null> {
 }
 
 describe('filesystem API', () => {
+  it('directory-only mobile browse decodes project paths and returns navigable canonical parents', async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'mobile-directory-browse-'))
+    cleanupDirs.add(root)
+    registerFilesystemAccessRoot(root)
+    const project = path.join(root, '项目 & app')
+    await fsp.mkdir(project)
+    await fsp.mkdir(path.join(project, 'src'))
+    await fsp.mkdir(path.join(project, '.project'))
+    await fsp.mkdir(path.join(project, '.git'))
+    await fsp.writeFile(path.join(project, 'private.txt'), 'fixture-only')
+    const response = await handleFilesystemRoute('/api/filesystem/browse', makeUrl('/api/filesystem/browse', { path: project }))
+    expect(response.status).toBe(200)
+    const body = await response.json() as { currentPath: string, parentPath: string, entries: Array<{ name: string, path: string, isDirectory: boolean }> }
+    const canonical = await fsp.realpath(project)
+    expect(body.currentPath).toBe(canonical)
+    expect(body.parentPath).toBe(path.dirname(canonical))
+    expect(body.entries.map(entry => entry.name).sort()).toEqual(['.project', 'src'])
+    expect(body.entries.every(entry => entry.isDirectory && entry.path === path.join(canonical, entry.name))).toBe(true)
+    const empty = await handleFilesystemRoute('/api/filesystem/browse', makeUrl('/api/filesystem/browse', { path: path.join(project, 'src') }))
+    expect((await empty.json() as { entries: unknown[] }).entries).toEqual([])
+    const missing = await handleFilesystemRoute('/api/filesystem/browse', makeUrl('/api/filesystem/browse', { path: path.join(project, 'deleted') }))
+    expect(missing.status).toBe(404)
+    const file = await handleFilesystemRoute('/api/filesystem/browse', makeUrl('/api/filesystem/browse', { path: path.join(project, 'private.txt') }))
+    expect(file.status).toBe(400)
+  })
+
   it('allows browsing a directory under the user home directory', async () => {
     const homeFixtureDir = await fsp.mkdtemp(path.join(os.homedir(), 'claude-filesystem-test-'))
     cleanupDirs.add(homeFixtureDir)
@@ -409,6 +435,51 @@ describe('filesystem API', () => {
 
       expect(res.status).toBe(403)
       expect((await res.json() as { error: string }).error).toContain('outside allowed directory')
+    })
+
+    it.each([
+      ['clip.wav', 'audio/wav'],
+      ['clip.mp3', 'audio/mpeg'],
+      ['clip.m4a', 'audio/mp4'],
+      ['clip.ogg', 'audio/ogg'],
+      ['clip.flac', 'audio/flac'],
+      ['clip.aac', 'audio/aac'],
+      ['clip.opus', 'audio/ogg'],
+    ])('serves local audio %s with %s and byte-range streaming', async (filename, expectedType) => {
+      const dir = await homeFixture()
+      const audioBytes = Uint8Array.from({ length: 128 }, (_, i) => i)
+      const filePath = path.join(dir, filename)
+      await fsp.writeFile(filePath, audioBytes)
+
+      const full = await handleFilesystemRoute(
+        '/api/filesystem/file',
+        makeUrl('/api/filesystem/file', { path: filePath }),
+      )
+      expect(full.status).toBe(200)
+      expect(full.headers.get('Content-Type')).toBe(expectedType)
+      expect(full.headers.get('Accept-Ranges')).toBe('bytes')
+      expect(full.headers.get('Cache-Control')).toBe('private, no-cache')
+      expect(new Uint8Array(await full.arrayBuffer())).toEqual(audioBytes)
+
+      const partial = await handleFilesystemRoute(
+        '/api/filesystem/file',
+        makeUrl('/api/filesystem/file', { path: filePath }),
+        undefined,
+        new Headers({ Range: 'bytes=16-31' }),
+      )
+      expect(partial.status).toBe(206)
+      expect(partial.headers.get('Content-Type')).toBe(expectedType)
+      expect(partial.headers.get('Content-Range')).toBe('bytes 16-31/128')
+      expect(partial.headers.get('Content-Length')).toBe('16')
+      expect(new Uint8Array(await partial.arrayBuffer())).toEqual(audioBytes.slice(16, 32))
+
+      const unsatisfiable = await handleFilesystemRoute(
+        '/api/filesystem/file',
+        makeUrl('/api/filesystem/file', { path: filePath }),
+        undefined,
+        new Headers({ Range: 'bytes=999-' }),
+      )
+      expect(unsatisfiable.status).toBe(416)
     })
   })
 

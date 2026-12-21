@@ -2,8 +2,9 @@ import {
   Box,
   Bot,
   Compass,
+  Feather,
+  Globe,
   MonitorSmartphone,
-  Ellipsis,
   List,
   Paperclip,
   Plug,
@@ -21,6 +22,8 @@ import type { ConnectorDto } from '@/types/connector'
 import type { ComposerReferenceCandidate } from '@/types/composerReference'
 import type { NormalizedSkill } from '@/types/market'
 import type { WorkflowDefinition } from '@/types/workflow'
+import type { AgentProfile } from '@/types/session'
+import type { BrowserPreferredTarget } from '@/api/browserUse'
 
 /**
  * Data model behind the composer's capability ("+") menu.
@@ -32,8 +35,9 @@ import type { WorkflowDefinition } from '@/types/workflow'
  *
  * The root has two titled groups: things the user hands to this task (skills,
  * connectors, files — picking one inserts it into the composer) and how the
- * task runs (Agent Team, Computer Use — switches that stay on). Everything
- * else sits under More.
+ * task runs (Agent Team, Computer Use — switches that stay on). The other
+ * tools (agents, workflows, slash commands) follow as an untitled third group,
+ * so running an agent or a workflow is one hover away rather than two.
  */
 
 export type CapabilityAction =
@@ -44,8 +48,8 @@ export type CapabilityAction =
   /** Insert `/command ` as plain text (agents and workflows run this way). */
   | { type: 'insertSlashText', command: string }
   | { type: 'settings', tab: SettingsTab }
-  /** Open the extension market; a connector id opens that connector's detail. */
-  | { type: 'market', section: 'plugins' | 'skills', connectorId?: string }
+  /** Open the plugins hub; a connector id opens that connector's detail. */
+  | { type: 'market', section: 'all' | 'connectors' | 'plugins' | 'skills', connectorId?: string }
   /** Install a curated market skill from the menu. */
   | { type: 'installSkill', id: string, name: string }
   /** Open the save-workflow panel above the composer. */
@@ -54,6 +58,12 @@ export type CapabilityAction =
   | { type: 'toggleAgentTeam' }
   /** Flip the global Computer Use switch; turning it on asks for consent first. */
   | { type: 'toggleComputerUse' }
+  /** Arm or disarm Browser Use for the next message; enables globally with consent if off. */
+  | { type: 'toggleBrowserUse' }
+  /** Update the global Browser Use preferred target (`auto` | `workspace` | `chrome`). */
+  | { type: 'setBrowserUseTarget', target: BrowserPreferredTarget }
+  /** Pick the draft's Agent mode. Only a draft offers it; a session's is fixed. */
+  | { type: 'setAgentProfile', profile: AgentProfile }
 
 export type CapabilityIcon =
   | { kind: 'lucide', icon: LucideIcon }
@@ -73,6 +83,15 @@ export type CapabilityMenuItem = {
   action?: CapabilityAction
   /** Mode rows (Agent Team, Computer Use): an inline switch instead of a chevron. */
   switch?: { checked: boolean, disabled: boolean }
+  /** A pick between a few values, as a segmented control at the end of the row. */
+  choice?: {
+    value: string
+    options: Array<{ value: string, label: string, action: CapabilityAction }>
+    /** Fixed for this session: shown, not changeable. */
+    locked: boolean
+  }
+  /** Lines of explanation shown under the row (the root rows otherwise carry only a name). */
+  detail?: Array<{ label?: string, text: string }>
   /** A small button at the end of the row (Connect, Authorize, Install). */
   button?: { label: string, action: CapabilityAction, busy?: boolean }
   /** Connection state dot for connector rows. */
@@ -88,7 +107,7 @@ export type CapabilityMenuItem = {
 export type CapabilityMenuSection = {
   id: 'use' | 'run' | 'more'
   title: string
-  /** Show the title above the rows (the More group is a single row). */
+  /** Show the title above the rows (the trailing tools group stands on its hairline). */
   showTitle: boolean
   items: CapabilityMenuItem[]
   /** Rows reachable only through search (plugins that no sub-list shows). */
@@ -100,7 +119,15 @@ export type CapabilityMenuComputerUse = {
   enabled: boolean
 } | null
 
+export type CapabilityMenuBrowserUse = {
+  enabled: boolean
+  armed: boolean
+  preferredTarget: BrowserPreferredTarget
+} | null
+
 export type CapabilityMenuInput = {
+  /** Antigravity ACP engine keeps attachments, Browser Use, Computer Use, and slash commands while hiding Claude-only rows. */
+  antigravity?: boolean
   /** Skill mention candidates (kind 'skill'), already loaded for the composer. */
   skills: ComposerReferenceCandidate[]
   /** Plugin mention candidates (kind 'plugin'), already loaded for the composer. */
@@ -115,6 +142,12 @@ export type CapabilityMenuInput = {
   workflows: WorkflowDefinition[]
   agentTeam: { enabled: boolean, armed: boolean }
   computerUse: CapabilityMenuComputerUse
+  browserUse?: CapabilityMenuBrowserUse
+  /**
+   * The Agent mode row. Absent when there is nothing to pick or to say: the
+   * lean mode is off in Settings, or this is an ordinary (standard) session.
+   */
+  agentProfile?: { value: AgentProfile, locked: boolean }
   t: (key: TranslationKey, params?: Record<string, string | number>) => string
 }
 
@@ -170,19 +203,36 @@ function isVisibleConnector(connector: ConnectorDto): boolean {
 
 /** Catalog names and descriptions are localized under `connectors.<id>.*`. */
 function connectorText(connector: ConnectorDto, field: 'name' | 'description', t: CapabilityMenuInput['t']): string {
-  const key = `connectors.${connector.id}.${field}` as TranslationKey
-  const translated = t(key)
-  if (translated !== key) return translated
+  if (connector.source !== 'custom' && connector.source !== 'plugin') {
+    const key = `connectors.${connector.id}.${field}` as TranslationKey
+    const translated = t(key)
+    if (translated !== key) return translated
+  }
   return field === 'name' ? connector.displayName || connector.id : connector.description ?? ''
 }
 
-/** Every catalog connector ships its logo as `public/connectors/<id>.svg`, as the market cards use. */
+/** Built-in catalog connectors ship `public/connectors/<id>.svg`; custom/plugin connectors use a crisp icon. */
 function connectorIcon(connector: ConnectorDto): CapabilityIcon {
+  if (connector.source === 'custom' || connector.source === 'plugin') {
+    return { kind: 'lucide', icon: Plug }
+  }
   return { kind: 'image', src: `connectors/${connector.id}.svg`, fallback: Plug }
 }
 
+function connectorNeedsTrust(connector: ConnectorDto): boolean {
+  return connector.trustState === 'approval-required' || connector.trustState === 'stale'
+}
+
+function isConnectorReady(connector: ConnectorDto): boolean {
+  if (connectorNeedsTrust(connector)) return false
+  if (connector.connection === 'connected') return true
+  return connector.source === 'custom' && (connector.status === 'ready' || connector.status === 'configured')
+}
+
 function connectorNeedsAttention(connector: ConnectorDto): boolean {
-  return connector.installed && !connector.operation && connector.connection !== 'connected'
+  if (connector.operation) return false
+  if (connectorNeedsTrust(connector)) return true
+  return connector.installed && connector.connection !== 'connected'
     && (connector.connection === 'needs-auth' || connector.status === 'needs-auth' || connector.status === 'error')
 }
 
@@ -240,10 +290,12 @@ function buildConnectorChildren(input: CapabilityMenuInput): CapabilityMenuItem[
   const connectedGroup = t('chat.capabilities.connectorsConnected')
   const attentionGroup = t('chat.capabilities.connectorsNeedsAction')
   const suggestedGroup = t('chat.capabilities.connectorsSuggested')
+  const marketSectionFor = (connector: ConnectorDto): 'connectors' | 'plugins' =>
+    connector.source === 'plugin' ? 'plugins' : 'connectors'
   const pluginFor = (connector: ConnectorDto) => input.plugins.find(candidate => candidate.id === connector.pluginId)
 
   const connected: CapabilityMenuItem[] = visible
-    .filter(connector => connector.connection === 'connected')
+    .filter(isConnectorReady)
     .map(connector => {
       // A connector backed by an installed plugin can be referenced as a mention;
       // anything else only has a management surface, so the row opens its detail.
@@ -257,7 +309,7 @@ function buildConnectorChildren(input: CapabilityMenuInput): CapabilityMenuItem[
         group: connectedGroup,
         action: plugin
           ? { type: 'insertMention', reference: plugin }
-          : { type: 'market', section: 'plugins', connectorId: connector.id },
+          : { type: 'market', section: marketSectionFor(connector), connectorId: connector.id },
       }
     })
   // Plugins that bring their own MCP servers are connectors to the user, even
@@ -269,17 +321,33 @@ function buildConnectorChildren(input: CapabilityMenuInput): CapabilityMenuItem[
   }
 
   const attention: CapabilityMenuItem[] = visible.filter(connectorNeedsAttention).map(connector => {
-    const open: CapabilityAction = { type: 'market', section: 'plugins', connectorId: connector.id }
-    const needsAuth = connector.status !== 'error'
+    const open: CapabilityAction = { type: 'market', section: marketSectionFor(connector), connectorId: connector.id }
+    const needsTrust = connectorNeedsTrust(connector)
+    const needsAuth = !needsTrust && connector.status !== 'error'
     return {
       key: `connector:${connector.id}`,
       label: connectorText(connector, 'name', t),
-      description: t(needsAuth ? 'chat.capabilities.connectorNeedsAuth' : 'chat.capabilities.connectorFailed'),
+      description: t(
+        needsTrust
+          ? 'chat.capabilities.connectorNeedsApproval'
+          : needsAuth
+            ? 'chat.capabilities.connectorNeedsAuth'
+            : 'chat.capabilities.connectorFailed',
+      ),
       icon: connectorIcon(connector),
       status: 'attention',
       group: attentionGroup,
       action: open,
-      button: { label: t(needsAuth ? 'chat.capabilities.connectorAuthorize' : 'chat.capabilities.connectorView'), action: open },
+      button: {
+        label: t(
+          needsTrust
+            ? 'chat.capabilities.connectorReview'
+            : needsAuth
+              ? 'chat.capabilities.connectorAuthorize'
+              : 'chat.capabilities.connectorView',
+        ),
+        action: open,
+      },
     }
   })
 
@@ -289,7 +357,7 @@ function buildConnectorChildren(input: CapabilityMenuInput): CapabilityMenuItem[
     .filter((connector): connector is ConnectorDto => !!connector && !connector.installed && !connector.operation)
     .slice(0, SUGGESTED_CONNECTOR_LIMIT)
     .map(connector => {
-      const open: CapabilityAction = { type: 'market', section: 'plugins', connectorId: connector.id }
+      const open: CapabilityAction = { type: 'market', section: marketSectionFor(connector), connectorId: connector.id }
       return {
         key: `connector:${connector.id}`,
         label: connectorText(connector, 'name', t),
@@ -311,9 +379,42 @@ function buildConnectorChildren(input: CapabilityMenuInput): CapabilityMenuItem[
         ? t('chat.capabilities.connectorsBrowseCount', { count: visible.length })
         : t('chat.capabilities.connectorsBrowse'),
       icon: { kind: 'lucide', icon: Compass },
-      action: { type: 'market', section: 'plugins' },
+      action: { type: 'market', section: 'connectors' },
     },
   ]
+}
+
+function buildAgentProfileItem(
+  profile: NonNullable<CapabilityMenuInput['agentProfile']>,
+  t: CapabilityMenuInput['t'],
+): CapabilityMenuItem {
+  const lean = profile.value === 'lean'
+  const limits = { label: t('agentProfile.unavailableLabel'), text: t('agentProfile.unavailable') }
+  const detail = profile.locked
+    ? [{ text: t('agentProfile.locked') }, ...(lean ? [limits] : [])]
+    : lean
+      ? [
+        { text: t('agentProfile.leanSummary') },
+        { label: t('agentProfile.availableLabel'), text: t('agentProfile.available') },
+        limits,
+        { text: t('agentProfile.draftHint') },
+      ]
+      : [{ text: t('agentProfile.standardSummary') }, { text: t('agentProfile.draftHint') }]
+  return {
+    key: 'agent-profile',
+    label: t('agentProfile.label'),
+    icon: { kind: 'lucide', icon: Feather },
+    choice: {
+      value: profile.value,
+      locked: profile.locked,
+      options: (['standard', 'lean'] as const).map(value => ({
+        value,
+        label: t(value === 'lean' ? 'agentProfile.leanShort' : 'agentProfile.standard'),
+        action: { type: 'setAgentProfile', profile: value },
+      })),
+    },
+    detail,
+  }
 }
 
 export function buildCapabilitySections(input: CapabilityMenuInput): CapabilityMenuSection[] {
@@ -354,6 +455,23 @@ export function buildCapabilitySections(input: CapabilityMenuInput): CapabilityM
         description: t('chat.capabilities.teamsDisabled'),
         icon: { kind: 'lucide', icon: Users },
         action: { type: 'settings', tab: 'general' },
+      }
+
+  const browserUseItem: CapabilityMenuItem = input.browserUse
+    ? {
+        key: 'browser-use',
+        label: t('chat.capabilities.browserUse'),
+        description: t('chat.capabilities.browserUseDescription'),
+        icon: { kind: 'lucide', icon: Globe },
+        switch: { checked: input.browserUse.armed, disabled: false },
+        action: { type: 'toggleBrowserUse' },
+      }
+    : {
+        key: 'browser-use',
+        label: t('chat.capabilities.browserUse'),
+        description: t('chat.capabilities.browserUseDescription'),
+        icon: { kind: 'lucide', icon: Globe },
+        action: { type: 'settings', tab: 'browserUse' },
       }
 
   const computerUseItem: CapabilityMenuItem = input.computerUse?.supported
@@ -420,6 +538,43 @@ export function buildCapabilitySections(input: CapabilityMenuInput): CapabilityM
     .filter(plugin => !listedPluginIds.has(plugin.id))
     .map(plugin => mentionItem(plugin))
 
+  if (input.antigravity) {
+    return [
+      {
+        id: 'use',
+        title: t('chat.capabilities.sectionUse'),
+        showTitle: true,
+        items: [
+          {
+            key: 'add-files',
+            label: t('chat.addFiles'),
+            icon: { kind: 'lucide', icon: Paperclip },
+            action: { type: 'attachment' },
+          },
+        ],
+      },
+      {
+        id: 'run',
+        title: t('chat.capabilities.sectionRun'),
+        showTitle: true,
+        items: [agentTeamItem, browserUseItem, computerUseItem],
+      },
+      {
+        id: 'more',
+        title: t('chat.capabilities.moreTools'),
+        showTitle: false,
+        items: [
+          {
+            key: 'slash-commands',
+            label: t('chat.slashCommands'),
+            icon: { kind: 'slash' },
+            action: { type: 'slashTrigger' },
+          },
+        ],
+      },
+    ]
+  }
+
   return [
     {
       id: 'use',
@@ -440,41 +595,41 @@ export function buildCapabilitySections(input: CapabilityMenuInput): CapabilityM
       id: 'run',
       title: t('chat.capabilities.sectionRun'),
       showTitle: true,
-      items: [agentTeamItem, computerUseItem],
+      items: [
+        ...(input.agentProfile ? [buildAgentProfileItem(input.agentProfile, t)] : []),
+        agentTeamItem,
+        browserUseItem,
+        computerUseItem,
+      ],
     },
     {
       id: 'more',
       title: t('chat.capabilities.moreTools'),
       showTitle: false,
-      items: [{
-        key: 'more',
-        label: t('chat.capabilities.moreTools'),
-        icon: { kind: 'lucide', icon: Ellipsis },
-        children: [
-          {
-            key: 'agents',
-            label: t('chat.capabilities.agents'),
-            description: t('chat.capabilities.agentsDescription'),
-            icon: { kind: 'lucide', icon: Bot },
-            count: agentChildren.length - 1,
-            children: agentChildren,
-          },
-          {
-            key: 'workflows',
-            label: t('chat.capabilities.workflows'),
-            description: t('chat.capabilities.workflowsDescription'),
-            icon: { kind: 'lucide', icon: Workflow },
-            count: input.workflows.length,
-            children: workflowChildren,
-          },
-          {
-            key: 'slash-commands',
-            label: t('chat.slashCommands'),
-            icon: { kind: 'slash' },
-            action: { type: 'slashTrigger' },
-          },
-        ],
-      }],
+      items: [
+        {
+          key: 'agents',
+          label: t('chat.capabilities.agents'),
+          description: t('chat.capabilities.agentsDescription'),
+          icon: { kind: 'lucide', icon: Bot },
+          count: agentChildren.length - 1,
+          children: agentChildren,
+        },
+        {
+          key: 'workflows',
+          label: t('chat.capabilities.workflows'),
+          description: t('chat.capabilities.workflowsDescription'),
+          icon: { kind: 'lucide', icon: Workflow },
+          count: input.workflows.length,
+          children: workflowChildren,
+        },
+        {
+          key: 'slash-commands',
+          label: t('chat.slashCommands'),
+          icon: { kind: 'slash' },
+          action: { type: 'slashTrigger' },
+        },
+      ],
       searchOnly,
     },
   ]

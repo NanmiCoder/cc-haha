@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { H5Settings } from './H5Settings'
+import { H5Settings, H5SettingsShellContext, type H5SettingsSubpage } from './H5Settings'
 import { Settings } from '../Settings'
 import { ProviderSettings } from './ProviderSettings'
 import { useUIStore } from '@/stores/uiStore'
@@ -12,13 +12,17 @@ import { settingsApi } from '@/api/settings'
 import { modelsApi } from '@/api/models'
 import type { SavedProvider } from '@/types/provider'
 
+vi.mock('../ActivitySettings', () => ({
+  ActivitySettings: ({ browserMode }: { browserMode?: boolean }) => <div>{browserMode ? 'Connected personal homepage' : 'Editable personal homepage'}</div>,
+}))
+
 const saved: SavedProvider = {
   id: 'fixture-provider', name: 'Fixture provider', presetId: 'custom', baseUrl: 'https://fixture.example', apiKey: '', apiFormat: 'anthropic',
   models: { main: 'fixture-model', haiku: 'fixture-model', sonnet: 'fixture-model', opus: 'fixture-model' },
 }
 beforeEach(() => {
   useSettingsStore.setState({ locale: 'en', outputStyle: 'default', responseLanguage: '', effortLevel: 'high', currentModel: { id: 'fixture-model', name: 'Fixture model', context: '', description: '', supportedReasoningEfforts: ['low', 'high'] } })
-  useUIStore.setState({ activeSettingsTab: 'providers', pendingSettingsTab: null })
+  useUIStore.setState({ activeSettingsTab: 'providers', pendingSettingsTab: null, sidebarPosition: 'left' })
   useProviderStore.setState({ providers: [saved], activeId: null, hasLoadedProviders: true })
   vi.spyOn(providersApi, 'list').mockResolvedValue({ providers: [saved], activeId: null })
   vi.spyOn(useSettingsStore.getState(), 'fetchAll').mockResolvedValue()
@@ -46,8 +50,18 @@ it('shows one grouped list: connection, provider, phone-editable preferences, an
   // offer nothing to press.
   const desktopOnly = screen.getByTestId('h5-settings-desktop-only')
   expect(desktopOnly).toHaveTextContent('MCP')
+  expect(desktopOnly).toHaveTextContent('Browser Use')
   expect(within(desktopOnly).queryAllByRole('button')).toHaveLength(0)
 })
+it('explains thinking mode and Ultracode on the browser settings list too', () => {
+  render(<H5Settings />)
+  const thinking = screen.getByRole('button', { name: 'What is thinking mode?' })
+  expect(thinking.previousElementSibling).toHaveTextContent('Enable thinking mode')
+  expect(screen.getByRole('button', { name: 'What is Ultracode?' })).toBeInTheDocument()
+  fireEvent.click(thinking)
+  expect(screen.getByRole('dialog', { name: 'What is thinking mode?' })).toHaveTextContent('non-thinking mode')
+})
+
 it('opens the model provider page from the list and comes back', async () => {
   useUIStore.setState({ activeSettingsTab: 'general' })
   render(<H5Settings />)
@@ -60,6 +74,20 @@ it('opens on the list even when the providers page was the last one seen', () =>
   useUIStore.setState({ activeSettingsTab: 'providers' })
   render(<H5Settings />)
   expect(screen.getByTestId('h5-settings-providers')).toBeInTheDocument()
+})
+it('opens the token usage page from the list in browser mode and returns to settings', () => {
+  render(<H5Settings />)
+  fireEvent.click(screen.getByRole('button', { name: /Token usage/ }))
+  expect(screen.getByText('Connected personal homepage')).toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'All settings' }))
+  expect(screen.getByRole('button', { name: /Token usage/ })).toBeInTheDocument()
+})
+it('honours a link to the token usage page without changing the remembered desktop settings section', () => {
+  useUIStore.setState({ activeSettingsTab: 'general', pendingSettingsTab: 'activity' })
+  render(<H5Settings />)
+  expect(screen.getByText('Connected personal homepage')).toBeInTheDocument()
+  expect(useUIStore.getState().pendingSettingsTab).toBeNull()
+  expect(useUIStore.getState().activeSettingsTab).toBe('general')
 })
 it('honours a link that asks for the providers page', async () => {
   useUIStore.setState({ pendingSettingsTab: 'providers' })
@@ -106,13 +134,16 @@ it('activates and deletes providers through the existing API without connection 
   await waitFor(() => expect(remove).toHaveBeenCalledWith('fixture-provider'))
   expect(probe).not.toHaveBeenCalled()
 })
-it('changes browser appearance without writing connected computer settings', async () => {
+it.each(['dark', 'white'] as const)('changes browser appearance to %s without writing connected computer settings', async (theme) => {
   useUIStore.setState({ activeSettingsTab: 'general', followSystemTheme: true })
   const update = vi.spyOn(settingsApi, 'updateUser')
   render(<H5Settings />)
-  fireEvent.change(screen.getByLabelText('Appearance'), { target: { value: 'ink-blue' } })
-  expect(useUIStore.getState().theme).toBe('ink-blue')
+  expect(screen.getByRole('option', { name: theme === 'dark' ? 'Dark' : 'Light' })).toHaveValue(theme)
+  fireEvent.change(screen.getByLabelText('Appearance'), { target: { value: theme } })
+  expect(useUIStore.getState().theme).toBe(theme)
   expect(useUIStore.getState().followSystemTheme).toBe(false)
+  expect(window.localStorage.getItem('cc-haha-theme')).toBe(theme)
+  expect(document.documentElement.style.colorScheme).toBe(theme === 'dark' ? 'dark' : 'light')
   expect(update).not.toHaveBeenCalled()
 })
 
@@ -132,4 +163,114 @@ it.each([true, false])('shows beta details on focus without overflowing narrow f
   const description = await screen.findByRole('tooltip')
   expect(description).toHaveTextContent('CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1')
   expect(description.classList.contains('[overflow-wrap:anywhere]')).toBe(true)
+})
+
+it('renders a clean desktop page header and autohide scroller without modal-close padding workarounds', () => {
+  render(<H5Settings />)
+  const header = screen.getByTestId('h5-settings-desktop-header')
+  expect(header).toHaveTextContent('Settings')
+  expect(header.className).toContain('md:flex')
+  expect(header.className).not.toContain('pr-10')
+  expect(screen.getByTestId('h5-settings-scroll').className).toContain('scrollbar-autohide')
+})
+
+it('keeps H5Settings and its subpages on opaque paper surfaces', async () => {
+  render(<H5Settings />)
+  expect(screen.getByTestId('h5-settings-scroll')).toHaveClass('bg-[var(--color-surface)]')
+  expect(screen.getByTestId('h5-settings-scroll')).not.toHaveClass('bg-transparent')
+  fireEvent.click(screen.getByTestId('h5-settings-providers'))
+  expect(await screen.findByTestId('h5-settings-subpage')).toHaveClass('bg-[var(--color-surface)]')
+  expect(screen.getByTestId('h5-settings-subpage')).not.toHaveClass('bg-transparent')
+})
+
+it('supports Follow the system appearance in H5GeneralSettings without writing connected computer settings', () => {
+  useUIStore.setState({ theme: 'dark', followSystemTheme: false })
+  const update = vi.spyOn(settingsApi, 'updateUser')
+  render(<H5Settings />)
+  const select = screen.getByLabelText('Appearance')
+  expect(screen.getByRole('option', { name: 'Follow the system' })).toHaveValue('system')
+  expect(select).toHaveValue('dark')
+  fireEvent.change(select, { target: { value: 'system' } })
+  expect(useUIStore.getState().followSystemTheme).toBe(true)
+  expect(select).toHaveValue('system')
+  expect(update).not.toHaveBeenCalled()
+})
+
+it('applies V6C pressable and hover feedback to interactive navigation rows', () => {
+  render(<H5Settings />)
+  const activityRow = screen.getByRole('button', { name: /Token usage/ })
+  const providersRow = screen.getByTestId('h5-settings-providers')
+  for (const row of [activityRow, providersRow]) {
+    expect(row).toHaveClass('v6c-pressable', 'hover:bg-[var(--color-surface-hover)]')
+  }
+})
+
+it('suppresses the duplicate inline subpage back bar when MobileShell owns back navigation', async () => {
+  let current: H5SettingsSubpage = null
+  const setSubpage = vi.fn((next: H5SettingsSubpage) => {
+    current = next
+  })
+  const { rerender } = render(
+    <H5SettingsShellContext.Provider value={{ subpage: current, setSubpage }}>
+      <H5Settings />
+    </H5SettingsShellContext.Provider>,
+  )
+  fireEvent.click(screen.getByTestId('h5-settings-providers'))
+  expect(setSubpage).toHaveBeenCalledWith('providers')
+
+  rerender(
+    <H5SettingsShellContext.Provider value={{ subpage: 'providers', setSubpage }}>
+      <H5Settings />
+    </H5SettingsShellContext.Provider>,
+  )
+  expect(await screen.findByTestId('provider-fixture-provider')).toBeInTheDocument()
+  expect(screen.queryByTestId('h5-settings-subpage-backbar')).not.toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'All settings' })).not.toBeInTheDocument()
+})
+
+it('lets desktop browser users switch primary sidebar position and hides it on touch H5', () => {
+  render(<H5Settings />)
+
+  const positionSelect = screen.getByLabelText('Primary sidebar position')
+  expect(positionSelect).toHaveValue('left')
+  fireEvent.change(positionSelect, { target: { value: 'right' } })
+  expect(useUIStore.getState().sidebarPosition).toBe('right')
+
+  cleanup()
+  document.documentElement.setAttribute('data-touch-h5', 'true')
+  try {
+    render(<H5Settings />)
+    expect(screen.queryByLabelText('Primary sidebar position')).not.toBeInTheDocument()
+  } finally {
+    document.documentElement.removeAttribute('data-touch-h5')
+  }
+})
+
+it('exposes autoQuestion toggle and timeout selector in H5 General Settings', async () => {
+  useSettingsStore.setState({ autoQuestion: { enabled: false, timeoutMinutes: 5 } })
+  const update = vi.spyOn(settingsApi, 'updateUser').mockResolvedValue({ ok: true })
+
+  const { rerender } = render(<H5Settings />)
+
+  const toggle = screen.getByRole('switch', { name: 'Answer questions automatically after a timeout' })
+  expect(toggle).not.toBeChecked()
+  expect(screen.queryByLabelText('Wait before answering')).not.toBeInTheDocument()
+
+  fireEvent.click(toggle)
+  await waitFor(() => {
+    expect(update).toHaveBeenCalledWith({
+      autoQuestion: { enabled: true, timeoutMinutes: 5 },
+    })
+  })
+
+  useSettingsStore.setState({ autoQuestion: { enabled: true, timeoutMinutes: 5 } })
+  rerender(<H5Settings />)
+
+  const timeoutSelect = screen.getByLabelText('Wait before answering')
+  fireEvent.change(timeoutSelect, { target: { value: '10' } })
+  await waitFor(() => {
+    expect(update).toHaveBeenCalledWith({
+      autoQuestion: { enabled: true, timeoutMinutes: 10 },
+    })
+  })
 })

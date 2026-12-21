@@ -4,14 +4,16 @@ import { useTranslation } from '@/i18n'
 import { useRoomAbove } from '@/hooks/useRoomAbove'
 import { publicAssetPath } from '@/lib/publicAsset'
 import { Button } from '@/components/ui/Button'
+import { Kbd } from '@/components/ui/Kbd'
 import { Switch } from '@/components/ui/Switch'
+import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { IconButton } from '@/components/ui/IconButton'
 import { ComposerSuggestionRow } from '@/components/chat/ComposerSuggestionRow'
 import { ComposerReferenceMenu, type ComposerReferenceMenuHandle } from '@/components/chat/ComposerReferenceMenu'
 import type { NewComposerMention } from '@/lib/composerMentions'
 import type { ComposerReferenceCandidate } from '@/types/composerReference'
 import type { CapabilityAction, CapabilityIcon, CapabilityMenuItem, CapabilityMenuSection } from './capabilityMenuModel'
-import { COMPOSER_KBD, COMPOSER_MENU_SECTION, COMPOSER_MENU_SEPARATOR } from './composerMenuStyles'
+import { COMPOSER_MENU_SECTION, COMPOSER_MENU_SEPARATOR } from './composerMenuStyles'
 
 type Props = {
   id: string
@@ -42,7 +44,7 @@ const FLYOUT_HEADER_HEIGHT = 40
 const VIEWPORT_MARGIN = 8
 /** The full skill list reuses the @ menu's reference browser. */
 const BROWSE_REFERENCES_KEY = 'skills:all'
-const PANEL = 'overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] shadow-[var(--shadow-dropdown)]'
+const PANEL = 'dropdown-glass popover-motion overflow-hidden rounded-[var(--radius-xl)]'
 
 export function getCapabilityMenuOptionId(id: string, index: number): string {
   return `${id}-option-${index}`
@@ -249,7 +251,22 @@ export function ComposerCapabilityMenu({ id, sections, cwd = '', referencesLoadi
     const status = item.status
       ? <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${item.status === 'ok' ? 'bg-[var(--color-success)]' : 'bg-[var(--color-warning)]'}`} />
       : null
-    const trailing = item.switch
+    const choice = item.choice
+    const trailing = choice
+      ? <span className="-my-1 shrink-0" onClick={event => event.stopPropagation()}>
+        <SegmentedControl
+          size="sm"
+          layout="auto"
+          label={item.label}
+          value={choice.value}
+          items={choice.options.map(option => ({ value: option.value, label: option.label, disabled: choice.locked }))}
+          onChange={value => {
+            const option = choice.options.find(candidate => candidate.value === value)
+            if (option) onAction(option.action)
+          }}
+        />
+      </span>
+      : item.switch
       ? <span className="-my-1 shrink-0" onClick={event => event.stopPropagation()}>
         <Switch size="sm" checked={item.switch.checked} disabled={item.switch.disabled} label={item.label} labelHidden onChange={() => item.action && onAction(item.action)} />
       </span>
@@ -261,7 +278,7 @@ export function ComposerCapabilityMenu({ id, sections, cwd = '', referencesLoadi
             {item.count ? <span className="shrink-0 text-xs tabular-nums text-[var(--color-text-tertiary)]">{item.count}</span> : null}
             <ChevronRight aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--color-text-tertiary)]" />
           </>
-          : item.key === 'slash-commands' ? <kbd className={COMPOSER_KBD}>/</kbd> : status
+          : item.key === 'slash-commands' ? <Kbd size="xs">/</Kbd> : status
     return <ComposerSuggestionRow
       key={item.key} id={optionId} label={item.label}
       // The root stays a short list of names; sub-lists say what each row is.
@@ -291,7 +308,7 @@ export function ComposerCapabilityMenu({ id, sections, cwd = '', referencesLoadi
   }
 
   const renderSubList = (listItems: CapabilityMenuItem[]) => <div id={subListId} role="listbox" aria-label={drillParent?.label}
-    className={sheet ? 'p-2' : 'min-h-0 max-h-[min(360px,50vh)] overflow-y-auto p-1'}>
+    className={sheet ? 'p-2' : 'scrollbar-autohide min-h-0 max-h-[min(360px,50vh)] overflow-y-auto p-[5px]'}>
     {listItems.map((item, index) => {
       const previous = listItems[index - 1]
       const heading = item.group && item.group !== previous?.group
@@ -309,13 +326,18 @@ export function ComposerCapabilityMenu({ id, sections, cwd = '', referencesLoadi
     referencesLoading={referencesLoading} referencesError={referencesError} onSelect={selectMention} onActiveChange={setReferenceOptionId} />
 
   let offset = 0
-  const rootList = <div id={listId} role="listbox" aria-label={t('chat.composerTools')} className={sheet ? 'p-2' : 'min-h-0 max-h-[min(420px,60vh)] overflow-y-auto p-1'}>
+  const rootList = <div id={listId} role="listbox" aria-label={t('chat.composerTools')} className={sheet ? 'p-2' : 'scrollbar-autohide min-h-0 max-h-[min(420px,60vh)] overflow-y-auto p-[5px]'}>
     {sections.map(section => {
       const start = offset
       offset += section.items.length
       return <div key={section.id} role="group" aria-label={section.title} className="border-b border-[var(--color-border)] py-1 first:pt-0 last:border-b-0 last:pb-0">
         {section.showTitle ? <div role="presentation" className={COMPOSER_MENU_SECTION}>{section.title}</div> : null}
-        {section.items.map((item, index) => renderRow(item, start + index, 'root'))}
+        {section.items.map((item, index) => <Fragment key={item.key}>
+          {renderRow(item, start + index, 'root')}
+          {item.detail ? <div role="presentation" data-testid={`${item.key}-detail`} className="mx-2 mb-1 mt-0.5 space-y-1 rounded-[var(--radius-sm)] bg-[var(--color-surface-container-low)] px-2.5 py-2 text-xs leading-relaxed text-[var(--color-text-secondary)]">
+            {item.detail.map(line => <p key={`${line.label ?? ''}${line.text}`}>{line.label ? <span className="font-medium text-[var(--color-text-primary)]">{line.label} </span> : null}{line.text}</p>)}
+          </div> : null}
+        </Fragment>)}
       </div>
     })}
   </div>
@@ -335,6 +357,7 @@ export function ComposerCapabilityMenu({ id, sections, cwd = '', referencesLoadi
       placeholder={inPlace && drillParent ? drillParent.label : t('chat.capabilities.searchPlaceholder')} aria-label={t('chat.capabilities.searchPlaceholder')}
       role="combobox" aria-expanded="true" aria-controls={controlsId} aria-activedescendant={activeOptionId}
       className={`min-w-0 flex-1 bg-transparent text-[var(--color-text-primary)] outline-none placeholder:text-[var(--color-text-tertiary)] ${sheet ? 'text-[15px]' : 'text-[13px]'}`} />
+    {!sheet && !query ? <Kbd size="xs" appearance="subtle">Esc</Kbd> : null}
   </div>
 
   if (inPlace) {

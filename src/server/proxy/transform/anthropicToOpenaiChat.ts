@@ -32,6 +32,7 @@ export type OpenAIChatTransformOptions = RequestCompatibilityOptions & {
   passReasoningEffort?: boolean
   passSamplingParams?: boolean
   imageContentMode?: OpenAIChatImageContentMode
+  protocol?: 'openai_chat' | 'azure_openai'
 }
 
 // Synthetic degradation text carries its own separators: the parts are
@@ -49,7 +50,10 @@ export function anthropicToOpenaiChat(
   body: AnthropicRequest,
   options: OpenAIChatTransformOptions = {},
 ): OpenAIChatRequest {
-  const compatibility = resolveRequestCompatibility(body, { ...options, protocol: 'openai_chat' })
+  const compatibility = resolveRequestCompatibility(body, {
+    ...options,
+    protocol: options.protocol ?? 'openai_chat',
+  })
   const messages: OpenAIChatMessage[] = []
 
   // Convert system prompt, minus the leading billing attribution: its
@@ -135,7 +139,9 @@ export function anthropicToOpenaiChat(
       result.reasoning_effort = 'high'
     }
     if (options.passThinkingToggle) {
-      result.thinking = { type: body.thinking.type }
+      result.thinking = {
+        type: body.thinking.type === 'adaptive' ? 'enabled' : body.thinking.type,
+      }
     }
   }
   const outputConfigEffort = normalizeOpenAIReasoningEffort(body.output_config?.effort)
@@ -146,6 +152,9 @@ export function anthropicToOpenaiChat(
 
   if (compatibility.parallelToolCalls !== undefined && result.tools?.length) {
     result.parallel_tool_calls = compatibility.parallelToolCalls
+  }
+  if (compatibility.serviceTier) {
+    result.service_tier = compatibility.serviceTier
   }
   if (compatibility.structuredOutput) {
     const { type, ...jsonSchema } = compatibility.structuredOutput
@@ -556,7 +565,7 @@ function documentContentToParts(
  * string when neither is set, otherwise a newline-terminated prefix so the
  * document body follows on its own line.
  */
-function documentProvenanceText(document: { title?: string; context?: string }): string {
+export function documentProvenanceText(document: { title?: string; context?: string }): string {
   const lines = [
     ...(document.title ? [`[Document: ${document.title}]`] : []),
     ...(document.context ? [`[Document context: ${document.context}]`] : []),
@@ -579,7 +588,7 @@ function toImageUrl(block: Extract<AnthropicContentBlock, { type: 'image' }>): {
  * Flatten an Anthropic search_result block into its visible text (title,
  * body, source URL), matching the official schema where `source` is a string.
  */
-function searchResultToText(block: Extract<AnthropicContentBlock, { type: 'search_result' }>): string {
+export function searchResultToText(block: Extract<AnthropicContentBlock, { type: 'search_result' }>): string {
   const contentText = Array.isArray(block.content)
     ? block.content.filter((part): part is { type: 'text'; text: string } => part.type === 'text').map(part => part.text)
     : []

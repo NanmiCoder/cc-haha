@@ -425,6 +425,7 @@ describe('local index database', () => {
       'activity_daily_tools',
       'activity_sessions',
       'activity_sources',
+      'activity_usage_records',
       'backfill_state',
       'schema_meta',
       'session_entries',
@@ -441,6 +442,7 @@ describe('local index database', () => {
       'activity_skills_date_idx',
       'activity_sources_parent_idx',
       'activity_tools_date_idx',
+      'activity_usage_records_date_idx',
       'session_entries_kind_idx',
       'session_entries_message_idx',
       'sessions_id_project_idx',
@@ -561,6 +563,7 @@ describe('local index database', () => {
         'activity_daily_tools',
         'activity_sessions',
         'activity_sources',
+        'activity_usage_records',
       ])
       expect(upgraded.read(operation => operation.get<{ count: number }>(
         'SELECT COUNT(*) AS count FROM activity_sources',
@@ -635,6 +638,71 @@ describe('local index database', () => {
     }
   })
 
+  it('upgrades a frozen v7 cache with standard profiles without losing extension data', async () => {
+    const databasePath = join(process.env.CLAUDE_CONFIG_DIR!, 'frozen-v7-profile.sqlite')
+    await mkdir(dirname(databasePath), { recursive: true })
+    const seed = await openRawDatabase(databasePath)
+    seedFrozenV3(seed)
+    seed.exec('ALTER TABLE activity_sessions ADD COLUMN active_duration_ms INTEGER NOT NULL DEFAULT 0')
+    seed.exec('ALTER TABLE sessions ADD COLUMN session_api_format TEXT')
+    seed.exec('ALTER TABLE sessions ADD COLUMN is_team_worker INTEGER NOT NULL DEFAULT 0')
+    seed.exec('ALTER TABLE sessions ADD COLUMN openai_fast_mode INTEGER')
+    seed.exec("INSERT INTO schema_meta (key, value) VALUES ('future-extension', 'preserved')")
+    seed.exec('PRAGMA user_version = 7')
+    const original = queryAll<Record<string, unknown>>(seed, 'SELECT * FROM sessions')
+    seed.close(true)
+    const { openLocalIndexDatabase } = await loadDatabase()
+    const reopened = openLocalIndexDatabase({ path: databasePath })
+    try {
+      expect(reopened.read(operation => operation.all('SELECT * FROM sessions'))).toEqual(original.map(row => ({ ...row, agent_profile: 'standard' })))
+      expect(reopened.read(operation => operation.get<{ value: string }>("SELECT value FROM schema_meta WHERE key = 'future-extension'")?.value)).toBe('preserved')
+      expect(reopened.read(operation => operation.get<{ user_version: number }>('PRAGMA user_version')?.user_version)).toBe(LOCAL_INDEX_SCHEMA_VERSION)
+    } finally { reopened.close() }
+  })
+
+  it('upgrades a frozen v8 cache additively to current and adds activity_usage_records without losing existing rows', async () => {
+    const databasePath = join(process.env.CLAUDE_CONFIG_DIR!, 'frozen-v8.sqlite')
+    await mkdir(dirname(databasePath), { recursive: true })
+    const seed = await openRawDatabase(databasePath)
+    seedFrozenV3(seed)
+    seed.exec('ALTER TABLE activity_sessions ADD COLUMN active_duration_ms INTEGER NOT NULL DEFAULT 0')
+    seed.exec('ALTER TABLE sessions ADD COLUMN session_api_format TEXT')
+    seed.exec('ALTER TABLE sessions ADD COLUMN is_team_worker INTEGER NOT NULL DEFAULT 0')
+    seed.exec('ALTER TABLE sessions ADD COLUMN openai_fast_mode INTEGER')
+    seed.exec("ALTER TABLE sessions ADD COLUMN agent_profile TEXT NOT NULL DEFAULT 'standard' CHECK (agent_profile IN ('standard', 'lean'))")
+    seed.exec("INSERT INTO schema_meta (key, value) VALUES ('future-extension', 'v8-preserved')")
+    seed.exec('PRAGMA user_version = 8')
+    const originalSessions = queryAll<Record<string, unknown>>(seed, 'SELECT * FROM sessions')
+    const originalActivity = queryAll<Record<string, unknown>>(seed, 'SELECT * FROM activity_sessions')
+    seed.close(true)
+    const { openLocalIndexDatabase } = await loadDatabase()
+    const upgraded = openLocalIndexDatabase({ path: databasePath })
+    try {
+      expect(upgraded.read(operation => operation.get<{ user_version: number }>('PRAGMA user_version')?.user_version)).toBe(LOCAL_INDEX_SCHEMA_VERSION)
+      expect(upgraded.read(operation => operation.all('SELECT * FROM sessions'))).toEqual(originalSessions)
+      expect(upgraded.read(operation => operation.all('SELECT * FROM activity_sessions'))).toEqual(originalActivity)
+      expect(upgraded.read(operation => operation.get<{ value: string }>("SELECT value FROM schema_meta WHERE key = 'future-extension'")?.value)).toBe('v8-preserved')
+      expect(upgraded.read(operation => operation.all<{ name: string }>('PRAGMA table_info(activity_usage_records)').map(column => column.name))).toEqual([
+        'transcript_path',
+        'usage_key',
+        'is_keyed',
+        'date',
+        'model',
+        'speed',
+        'input_tokens',
+        'output_tokens',
+        'cache_read_input_tokens',
+        'cache_creation_input_tokens',
+        'web_search_requests',
+        'cost_usd',
+      ])
+      expect(upgraded.read(operation => operation.get<{ on_delete: string }>('PRAGMA foreign_key_list(activity_usage_records)')?.on_delete)).toBe('CASCADE')
+      expect(upgraded.read(operation => operation.get<{ count: number }>('SELECT COUNT(*) AS count FROM activity_usage_records')?.count)).toBe(0)
+    } finally {
+      upgraded.close()
+    }
+  })
+
   it('reopens a frozen v5 cache after protocol rollback without losing existing data', async () => {
     const databasePath = join(process.env.CLAUDE_CONFIG_DIR!, 'frozen-v5.sqlite')
     await mkdir(dirname(databasePath), { recursive: true })
@@ -655,7 +723,7 @@ describe('local index database', () => {
       expect(reopened.read(operation => operation.get<{ user_version: number }>(
         'PRAGMA user_version',
       )?.user_version)).toBe(LOCAL_INDEX_SCHEMA_VERSION)
-      expect(reopened.read(operation => operation.all('SELECT * FROM sessions'))).toEqual(originalSessions.map(row => ({ ...row, is_team_worker: 0, openai_fast_mode: null })))
+      expect(reopened.read(operation => operation.all('SELECT * FROM sessions'))).toEqual(originalSessions.map(row => ({ ...row, is_team_worker: 0, openai_fast_mode: null, agent_profile: 'standard' })))
       expect(reopened.read(operation => operation.all('SELECT * FROM activity_sessions'))).toEqual(originalActivity)
       expect(reopened.read(operation => operation.get<{ value: string }>(
         "SELECT value FROM schema_meta WHERE key = 'future-extension'",

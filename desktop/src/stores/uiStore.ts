@@ -24,6 +24,21 @@ import {
   subscribeThemeStorageChanges,
 } from '../theme/systemAppearance'
 
+import {
+  hydrateCachedCustomThemeOverlay,
+  paintCustomThemeOverlay,
+  subscribeCustomThemeOverlayStorage,
+} from '../theme/customThemeRuntime'
+import {
+  normalizeSidebarPosition,
+  readStoredSidebarPosition,
+  SIDEBAR_POSITION_STORAGE_KEY,
+  writeStoredSidebarPosition,
+  type SidebarPosition,
+} from '../lib/sidebarPosition'
+
+export { SIDEBAR_POSITION_STORAGE_KEY, type SidebarPosition }
+
 const ACTIVE_SETTINGS_TAB_STORAGE_KEY = 'cc-haha-active-settings-tab'
 const SIDEBAR_WIDTH_STORAGE_KEY = 'cc-haha-sidebar-width'
 
@@ -43,8 +58,11 @@ function getStoredSidebarWidth(): number {
   return SIDEBAR_DEFAULT_WIDTH
 }
 
+export type GeneralSettingsCategory = 'appearance' | 'workflow' | 'agent' | 'desktop' | 'network'
+
 const SETTINGS_TABS = [
   'providers',
+  'serverConnection',
   'activity',
   'general',
   'voice',
@@ -57,6 +75,7 @@ const SETTINGS_TABS = [
   'memory',
   'plugins',
   'pets',
+  'browserUse',
   'computerUse',
   'diagnostics',
   'about',
@@ -125,9 +144,8 @@ function getStoredSettingsTab(): SettingsTab {
  */
 function paintDocumentTheme(theme: ThemeMode) {
   document.documentElement.setAttribute('data-theme', theme)
-  // Two of the six palettes sit on a dark ground, so this cannot test for the
-  // literal 'dark' key — ink-blue would render native scrollbars and form
-  // controls in their light variant against a near-black page.
+  // Delegate to `isDarkTheme` so native scrollbars and form controls stay in
+  // sync with the theme system if additional dark palettes are ever added.
   document.documentElement.style.colorScheme = isDarkTheme(theme) ? 'dark' : 'light'
   document.querySelector('meta[name="theme-color"]')?.setAttribute('content', THEME_BACKGROUNDS[theme])
 }
@@ -136,10 +154,11 @@ export function applyTheme(
   theme: ThemeMode,
   followSystem = readStoredFollowSystemTheme(),
   lightTheme = readStoredLightTheme(),
+  darkTheme = readStoredDarkTheme(),
 ) {
   if (typeof document === 'undefined') return
   paintDocumentTheme(theme)
-  notifyHostAppearance(theme, followSystem, lightTheme)
+  notifyHostAppearance(theme, followSystem, lightTheme, darkTheme)
 }
 
 /**
@@ -147,15 +166,16 @@ export function applyTheme(
  * window background matches it on the next launch. Best effort: the browser
  * host and the Tauri shell have no such channel and simply no-op.
  *
- * `lightBackground` travels along because a cache written at night would
- * otherwise have no way to know which light theme to repaint in the morning.
+ * Both ground preferences travel along so a cache written in one appearance
+ * can paint the other correctly on the next launch or native OS update.
  */
-function notifyHostAppearance(theme: ThemeMode, followSystem: boolean, lightTheme: LightThemeMode) {
+function notifyHostAppearance(theme: ThemeMode, followSystem: boolean, lightTheme: LightThemeMode, darkTheme: DarkThemeMode) {
   void import('../lib/desktopHost')
     .then(({ desktopHost }) => desktopHost.appearance.setApplied({
       isDark: isDarkTheme(theme),
       background: THEME_BACKGROUNDS[theme],
       lightBackground: THEME_BACKGROUNDS[lightTheme],
+      darkBackground: THEME_BACKGROUNDS[darkTheme],
       followSystem,
     }))
     .catch(() => { /* host channel unavailable */ })
@@ -163,10 +183,18 @@ function notifyHostAppearance(theme: ThemeMode, followSystem: boolean, lightThem
 
 let stopSystemAppearanceWatch: (() => void) | null = null
 let stopStorageSync: (() => void) | null = null
+let stopCustomOverlaySync: (() => void) | null = null
 
 export function initializeTheme() {
   const state = useUIStore.getState()
-  applyTheme(state.theme, state.followSystemTheme, state.lightTheme)
+  const expectedGround = isDarkTheme(state.theme) ? 'dark' : 'light'
+  const hydratedCustom = hydrateCachedCustomThemeOverlay({
+    followSystem: state.followSystemTheme,
+    expectedGround,
+  })
+  if (!hydratedCustom) {
+    applyTheme(state.theme, state.followSystemTheme, state.lightTheme, state.darkTheme)
+  }
   // Pin down the inferred default so it survives the next launch.
   persistThemeState({
     theme: state.theme,
@@ -194,9 +222,14 @@ export function initializeTheme() {
       systemAppearance: appearance,
     })
     if (next === current.theme) return
-    applyTheme(next, true, lightTheme)
+    // Clear any stale custom overlay from the previous polarity before painting the new OS ground.
+    paintCustomThemeOverlay(null, { persistCache: false, notifyHost: false })
+    applyTheme(next, true, lightTheme, darkTheme)
     persistThemeState({ theme: next, lightTheme, darkTheme, followSystem: true })
     useUIStore.setState({ theme: next, lightTheme, darkTheme, followSystemTheme: true })
+    void import('./customThemeStore').then(({ useCustomThemeStore }) => {
+      useCustomThemeStore.getState().syncAppliedOverlay()
+    })
   })
 
   stopStorageSync?.()
@@ -216,6 +249,25 @@ export function initializeTheme() {
     useUIStore.setState({ theme, lightTheme, darkTheme, followSystemTheme })
     if (typeof document !== 'undefined') paintDocumentTheme(theme)
   })
+
+  stopCustomOverlaySync?.()
+  stopCustomOverlaySync = subscribeCustomThemeOverlayStorage((overlay) => {
+    if (overlay) {
+      paintCustomThemeOverlay(overlay, { persistCache: false, notifyHost: false })
+      const nextTheme: ThemeMode = overlay.baseGround === 'dark' ? 'dark' : 'white'
+      if (useUIStore.getState().theme !== nextTheme) {
+        useUIStore.setState({ theme: nextTheme })
+      }
+    } else {
+      paintCustomThemeOverlay(null, { persistCache: false, notifyHost: false })
+      const current = useUIStore.getState()
+      if (typeof document !== 'undefined') paintDocumentTheme(current.theme)
+    }
+    void import('./customThemeStore').then(({ useCustomThemeStore }) => {
+      useCustomThemeStore.setState((s) => ({ overlayRevision: s.overlayRevision + 1 }))
+      void useCustomThemeStore.getState().loadThemes()
+    })
+  })
 }
 
 /** Test seam: drop the listeners installed by initializeTheme. */
@@ -224,6 +276,8 @@ export function teardownTheme() {
   stopSystemAppearanceWatch = null
   stopStorageSync?.()
   stopStorageSync = null
+  stopCustomOverlaySync?.()
+  stopCustomOverlaySync = null
 }
 
 export type Toast = {
@@ -231,16 +285,19 @@ export type Toast = {
   type: 'success' | 'error' | 'warning' | 'info'
   message: string
   duration?: number
+  /** One follow-up, such as undo. Running it also dismisses the toast. */
+  action?: { label: string; onClick: () => void }
 }
 
 export type MarketTarget = {
-  section: 'plugins' | 'skills'
+  section: 'all' | 'connectors' | 'plugins' | 'skills'
   /** Open this connector's detail once the catalog loads. */
   connectorId?: string
 }
 
 export type SettingsTab =
   | 'providers'
+  | 'serverConnection'
   | 'activity'
   | 'general'
   | 'voice'
@@ -253,11 +310,37 @@ export type SettingsTab =
   | 'memory'
   | 'plugins'
   | 'pets'
+  | 'browserUse'
   | 'computerUse'
   | 'diagnostics'
   | 'about'
 
 type ActiveView = 'code' | 'scheduled' | 'terminal' | 'history' | 'settings'
+
+/** The desktop's retained new-session composer. Memory only, never persisted. */
+export type NewSessionDraft = {
+  workDir: string
+  /** Identifies one composer mount; a new draft gets a new one. */
+  revision: number
+  /**
+   * Unsent text or attachments, as reported by the composer. Only an empty
+   * draft may be moved to the project a "New session" entry asks for; picking
+   * a project, model or mode alone is not content.
+   */
+  hasContent: boolean
+}
+
+/** A workspace action the draft composer should perform after it assigns a session. */
+export type DraftWorkspaceAction = 'toggle-side' | 'toggle-bottom' | 'toggle-fullscreen'
+
+export type DraftWorkspaceRequest = {
+  action: DraftWorkspaceAction
+  /** Only the draft revision that asked for it may consume the request. */
+  revision: number
+  nonce: number
+  originatingTabId: string | null
+  originatingView: ActiveView
+}
 
 type UIStore = {
   /** The theme currently on `<html>` — resolved, not necessarily the manual pick. */
@@ -271,9 +354,12 @@ type UIStore = {
   sidebarOpen: boolean
   /** Expanded-state sidebar width in px, user-resizable within the clamp range. */
   sidebarWidth: number
+  /** Which edge of the desktop window the primary navigation sidebar docks to. */
+  sidebarPosition: SidebarPosition
   activeView: ActiveView
   activeSettingsTab: SettingsTab
   pendingSettingsTab: SettingsTab | null
+  pendingGeneralSettingsCategory: GeneralSettingsCategory | null
   pendingMemoryPath: string | null
   /** Where the extension market should open next (set by the composer + menu). */
   pendingMarketTarget: MarketTarget | null
@@ -282,6 +368,10 @@ type UIStore = {
    * shortcut it advertises does exactly what clicking it does.
    */
   newSessionRequest: number
+  /** Ephemeral composer seed. No server session exists until the first send. */
+  newSessionDraft: NewSessionDraft | null
+  /** Set when a workspace control is used before the draft owns a session. */
+  draftWorkspaceRequest: DraftWorkspaceRequest | null
   activeModal: string | null
   toasts: Toast[]
 
@@ -291,12 +381,23 @@ type UIStore = {
   toggleSidebar: () => void
   setSidebarOpen: (open: boolean) => void
   setSidebarWidth: (width: number) => void
+  setSidebarPosition: (position: SidebarPosition) => void
   setActiveView: (view: ActiveView) => void
   setActiveSettingsTab: (tab: SettingsTab) => void
   setPendingSettingsTab: (tab: SettingsTab | null) => void
+  setPendingGeneralSettingsCategory: (category: GeneralSettingsCategory | null) => void
   setPendingMemoryPath: (path: string | null) => void
   setPendingMarketTarget: (target: MarketTarget | null) => void
   requestNewSession: () => void
+  /**
+   * Opens the retained draft for `workDir`. An empty draft moves there; one
+   * with unsent content keeps its project. No `workDir` keeps the draft as is.
+   */
+  startNewSessionDraft: (workDir?: string) => void
+  /** The composer of draft `revision` reports whether it holds unsent content. */
+  setNewSessionDraftContent: (revision: number, hasContent: boolean) => void
+  requestDraftWorkspace: (action: DraftWorkspaceAction, originatingTabId?: string | null, originatingView?: ActiveView) => void
+  clearDraftWorkspaceRequest: (nonce: number) => void
   openModal: (id: string) => void
   closeModal: () => void
   addToast: (toast: Omit<Toast, 'id'>) => void
@@ -304,6 +405,8 @@ type UIStore = {
 }
 
 let toastCounter = 0
+let newSessionDraftRevision = 0
+let draftWorkspaceRequestNonce = 0
 
 export const useUIStore = create<UIStore>((set) => ({
   theme: getInitialAppliedTheme(),
@@ -312,18 +415,22 @@ export const useUIStore = create<UIStore>((set) => ({
   darkTheme: readStoredDarkTheme(),
   sidebarOpen: true,
   sidebarWidth: getStoredSidebarWidth(),
+  sidebarPosition: readStoredSidebarPosition(),
   activeView: 'code',
   activeSettingsTab: getStoredSettingsTab(),
   pendingSettingsTab: null,
+  pendingGeneralSettingsCategory: null,
   pendingMemoryPath: null,
   pendingMarketTarget: null,
   newSessionRequest: 0,
+  newSessionDraft: null,
+  draftWorkspaceRequest: null,
   activeModal: null,
   toasts: [],
 
   // Picking a palette while following the system does not fight the OS: it
   // becomes the preference for its own half and shows up once the OS is on
-  // that ground. So choosing ink-blue at noon is remembered for tonight.
+  // that ground (e.g. choosing dark during the day is remembered for night).
   setTheme: (theme) => {
     set((state) => {
       const lightTheme = isLightThemeMode(theme) ? theme : state.lightTheme
@@ -335,7 +442,7 @@ export const useUIStore = create<UIStore>((set) => ({
         darkTheme,
         systemAppearance: getSystemAppearance(),
       })
-      applyTheme(applied, state.followSystemTheme, lightTheme)
+      applyTheme(applied, state.followSystemTheme, lightTheme, darkTheme)
       persistThemeState({ theme: applied, lightTheme, darkTheme, followSystem: state.followSystemTheme })
       return { theme: applied, lightTheme, darkTheme }
     })
@@ -352,7 +459,7 @@ export const useUIStore = create<UIStore>((set) => ({
         darkTheme: state.darkTheme,
         systemAppearance: getSystemAppearance(),
       })
-      applyTheme(applied, follow, state.lightTheme)
+      applyTheme(applied, follow, state.lightTheme, state.darkTheme)
       persistThemeState({
         theme: applied,
         lightTheme: state.lightTheme,
@@ -371,7 +478,7 @@ export const useUIStore = create<UIStore>((set) => ({
       const next = THEME_MODES[(currentIndex + 1) % THEME_MODES.length] ?? 'white'
       const lightTheme = isLightThemeMode(next) ? next : state.lightTheme
       const darkTheme = isDarkThemeMode(next) ? next : state.darkTheme
-      applyTheme(next, false, lightTheme)
+      applyTheme(next, false, lightTheme, darkTheme)
       persistThemeState({ theme: next, lightTheme, darkTheme, followSystem: false })
       return { theme: next, lightTheme, darkTheme, followSystemTheme: false }
     })
@@ -384,14 +491,54 @@ export const useUIStore = create<UIStore>((set) => ({
     persist(SIDEBAR_WIDTH_STORAGE_KEY, String(clamped))
     set({ sidebarWidth: clamped })
   },
+  setSidebarPosition: (position) => {
+    const normalized = normalizeSidebarPosition(position)
+    writeStoredSidebarPosition(normalized)
+    set({ sidebarPosition: normalized })
+  },
   setActiveView: (view) => set({ activeView: view }),
   setActiveSettingsTab: (tab) => {
     try { localStorage.setItem(ACTIVE_SETTINGS_TAB_STORAGE_KEY, tab) } catch { /* noop */ }
     set({ activeSettingsTab: tab })
   },
   setPendingSettingsTab: (tab) => set({ pendingSettingsTab: tab }),
+  setPendingGeneralSettingsCategory: (category) => set({ pendingGeneralSettingsCategory: category }),
   setPendingMemoryPath: (path) => set({ pendingMemoryPath: path }),
   setPendingMarketTarget: (target) => set({ pendingMarketTarget: target }),
+  startNewSessionDraft: (workDir) => set(state => {
+    const draft = state.newSessionDraft
+    if (!draft) {
+      return {
+        activeView: 'code',
+        newSessionDraft: { workDir: workDir ?? '', revision: ++newSessionDraftRevision, hasContent: false },
+        draftWorkspaceRequest: null,
+      }
+    }
+    // New-chat navigation returns to the retained composer and never replaces
+    // its revision: that would unmount it and silently discard unsent input,
+    // attachments and the mode picked in it. An empty one is moved in place;
+    // unsent content keeps the project it was written for.
+    if (workDir === undefined || draft.hasContent || draft.workDir === workDir) return { activeView: 'code' }
+    return { activeView: 'code', newSessionDraft: { ...draft, workDir } }
+  }),
+  setNewSessionDraftContent: (revision, hasContent) => set(state => (
+    state.newSessionDraft?.revision === revision && state.newSessionDraft.hasContent !== hasContent
+      ? { newSessionDraft: { ...state.newSessionDraft, hasContent } }
+      : state
+  )),
+  requestDraftWorkspace: (action, originatingTabId = null, originatingView = 'code') => set(state => state.newSessionDraft
+    ? {
+        draftWorkspaceRequest: {
+          action,
+          revision: state.newSessionDraft.revision,
+          nonce: ++draftWorkspaceRequestNonce,
+          originatingTabId,
+          originatingView,
+        },
+      }
+    : state),
+  clearDraftWorkspaceRequest: (nonce) => set(state =>
+    state.draftWorkspaceRequest?.nonce === nonce ? { draftWorkspaceRequest: null } : state),
   requestNewSession: () => set((state) => ({ newSessionRequest: state.newSessionRequest + 1 })),
   openModal: (id) => set({ activeModal: id }),
   closeModal: () => set({ activeModal: null }),

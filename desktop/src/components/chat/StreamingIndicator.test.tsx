@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import '@testing-library/jest-dom'
 
 vi.mock('../../api/websocket', () => ({
@@ -27,6 +27,9 @@ import { StreamingIndicator } from './StreamingIndicator'
 import { useChatStore, type PerSessionState } from '../../stores/chatStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useTabStore } from '../../stores/tabStore'
+
+const copyText = vi.fn(async (_text: string) => true)
+vi.mock('@/lib/clipboard', () => ({ copyTextToClipboard: (text: string) => copyText(text) }))
 
 const ACTIVE_TAB = 'active-tab'
 
@@ -87,7 +90,42 @@ describe('StreamingIndicator', () => {
     expect(screen.getByText(/↓ 2\.2k tokens/)).toBeTruthy()
   })
 
-  it('draws the live line as a running ring, a sweeping verb and monospaced meta', () => {
+  it('explains unclassified failures and copies actionable diagnostics', async () => {
+    useChatStore.setState({ sessions: {
+      [ACTIVE_TAB]: makeSession({ apiRetry: {
+        attempt: 2, maxRetries: 10, retryDelayMs: 1000, errorStatus: null,
+        errorType: 'unknown', errorMessage: 'Connection closed: ECONNRESET',
+        requestId: 'req-test-123', receivedAt: Date.now(),
+      } }),
+    } })
+    render(<StreamingIndicator />)
+    expect(screen.queryByText('unknown')).toBeNull()
+    expect(screen.getByText('Request interrupted')).toBeInTheDocument()
+    fireEvent.click(screen.getByText('Error details'))
+    expect(screen.getByText(/Connection closed: ECONNRESET/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Copy diagnostics' }))
+    await waitFor(() => expect(copyText).toHaveBeenCalled())
+    const report = copyText.mock.calls.at(-1)?.[0]
+    expect(report).toContain(ACTIVE_TAB)
+    expect(report).toContain('req-test-123')
+    expect(report).toContain('Connection closed: ECONNRESET')
+    expect(report).toContain('2/10')
+  })
+
+  it('does not invent a network cause when the runtime supplied no reason', () => {
+    useChatStore.setState({ sessions: {
+      [ACTIVE_TAB]: makeSession({ apiRetry: {
+        attempt: 1, maxRetries: 10, retryDelayMs: 1000, errorStatus: null,
+        errorType: 'unknown', receivedAt: Date.now(),
+      } }),
+    } })
+    render(<StreamingIndicator />)
+    fireEvent.click(screen.getByText('Error details'))
+    expect(screen.getByText(/The runtime did not provide a specific cause/)).toBeInTheDocument()
+    expect(screen.queryByText('network error')).toBeNull()
+  })
+
+  it('draws the live line as a calm borderless shimmer verb and monospaced meta without inline styles', () => {
     useChatStore.setState({
       sessions: {
         [ACTIVE_TAB]: makeSession({ chatState: 'thinking', elapsedSeconds: 12, streamingResponseChars: 8976 }),
@@ -97,19 +135,54 @@ describe('StreamingIndicator', () => {
     render(<StreamingIndicator />)
 
     const status = screen.getByTestId('turn-status-indicator')
-    // The spinner a running tool shows, in the running colour — not the
-    // generic "AI" sparkle, which said nothing about the turn's state.
-    const ring = status.querySelector('svg.lucide-loader-circle')
-    expect(ring).toHaveClass('motion-safe:animate-spin', 'text-[var(--color-info)]')
     expect(status.querySelector('svg.lucide-sparkles')).toBeNull()
-    expect(status.querySelector('svg')?.getAttribute('class')).not.toContain('--color-brand')
     expect(status.textContent).not.toContain('✦')
-    expect(screen.getByText('Thinking...')).toHaveClass('turn-status-shimmer')
+    expect(screen.getByText('Thinking...')).toHaveClass('codex-shimmer-text')
     // Elapsed time and tokens are numbers that tick: mono, tabular, tertiary.
     const tokens = screen.getByText(/↓ 2\.2k tokens/)
     expect(tokens).toHaveClass('font-mono', 'tabular-nums', 'text-[11px]')
-    // The keyframes ship beside the line, not inside the live region.
+    // No inline <style> tag injected into DOM.
     expect(status.querySelector('style')).toBeNull()
+  })
+
+  it('renders early short retries as a quiet inline status line and escalates rate-limit or high retries', () => {
+    useChatStore.setState({
+      sessions: {
+        [ACTIVE_TAB]: makeSession({
+          chatState: 'thinking',
+          apiRetry: {
+            attempt: 1,
+            maxRetries: 5,
+            retryDelayMs: 4000,
+            errorStatus: 503,
+            errorType: 'server_error',
+            receivedAt: Date.now(),
+          },
+        }),
+      },
+    })
+
+    const { rerender } = render(<StreamingIndicator />)
+    expect(screen.getByTestId('api-retry-indicator')).toHaveAttribute('data-retry-tone', 'quiet')
+    expect(screen.getByTestId('api-retry-indicator').className).not.toContain('bg-[var(--color-warning-container)]')
+
+    useChatStore.setState({
+      sessions: {
+        [ACTIVE_TAB]: makeSession({
+          chatState: 'thinking',
+          apiRetry: {
+            attempt: 3,
+            maxRetries: 5,
+            retryDelayMs: 4000,
+            errorStatus: 503,
+            errorType: 'server_error',
+            receivedAt: Date.now(),
+          },
+        }),
+      },
+    })
+    rerender(<StreamingIndicator />)
+    expect(screen.getByTestId('api-retry-indicator')).toHaveAttribute('data-retry-tone', 'escalated')
   })
 
   it('hides the token estimate until this turn has streamed output', () => {

@@ -5,10 +5,28 @@ import {
   ELECTRON_IPC_VALIDATORS,
   isElectronIpcChannel,
   isElectronIpcChannelAllowedForPetWindow,
+  isElectronIpcChannelAllowedForUsageWidgetWindow,
   validateElectronIpcPayload,
 } from './capabilities'
 
 describe('Electron IPC capabilities', () => {
+  it('allows only an optional WeChat target for adapter restart', () => {
+    const channel = ELECTRON_IPC_CHANNELS.adaptersRestartSidecar
+    expect(validateElectronIpcPayload(channel, undefined)).toBe(true)
+    expect(validateElectronIpcPayload(channel, { target: 'wechat' })).toBe(true)
+    for (const payload of [null, {}, { target: 'feishu' }, { target: 'wechat', command: 'anything' }]) {
+      expect(validateElectronIpcPayload(channel, payload)).toBe(false)
+    }
+  })
+  it('accepts only boolean power preferences and denies the pet renderer access', () => {
+    const channel = ELECTRON_IPC_CHANNELS.powerSetPreventSleepWhileRunning
+    expect(validateElectronIpcPayload(channel, true)).toBe(true)
+    expect(validateElectronIpcPayload(channel, false)).toBe(true)
+    for (const payload of [undefined, null, 'true', 1, {}, { enabled: true }]) {
+      expect(validateElectronIpcPayload(channel, payload)).toBe(false)
+    }
+    expect(isElectronIpcChannelAllowedForPetWindow(channel)).toBe(false)
+  })
   it('validates migration paths and identities and keeps migration IPC unavailable to pet windows', () => {
     expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.migrationPrepare, { targetDir: 'D:\\cc-haha-data' })).toBe(true)
     for (const payload of [undefined, {}, { targetDir: '' }, { targetDir: '   ' }, { targetDir: 2 }, { targetDir: 'bad\u0000path' }, { targetDir: 'D:\\data', sourceDir: 'C:\\data' }]) {
@@ -27,18 +45,28 @@ describe('Electron IPC capabilities', () => {
     }
   })
 
-  it('restricts public access credentials and consent to validated desktop IPC', () => {
-    expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.publicAccessSaveCredential, 'fake-token')).toBe(true)
-    for (const value of ['', 'a b', 'x'.repeat(4097), {}, null]) {
-      expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.publicAccessSaveCredential, value)).toBe(false)
+  it('restricts public tunnel consent to validated desktop IPC and retires credential channels', () => {
+    for (const channel of ['desktop:public-access:save-credential', 'desktop:public-access:delete-credential']) {
+      expect(isElectronIpcChannel(channel)).toBe(false)
     }
     expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.publicAccessStart, PUBLIC_ACCESS_CONSENT_VERSION)).toBe(true)
-    for (const value of [0, PUBLIC_ACCESS_CONSENT_VERSION - 1, PUBLIC_ACCESS_CONSENT_VERSION + 1, '2', null]) {
+    for (const value of [0, PUBLIC_ACCESS_CONSENT_VERSION - 1, PUBLIC_ACCESS_CONSENT_VERSION + 1, '3', null]) {
       expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.publicAccessStart, value)).toBe(false)
     }
     for (const channel of Object.values(ELECTRON_IPC_CHANNELS).filter(value => value.startsWith('desktop:public-access:'))) {
       expect(isElectronIpcChannelAllowedForPetWindow(channel)).toBe(false)
     }
+  })
+
+  it('accepts only typed Cloudflare configuration and a fixed local port', () => {
+    const channel = ELECTRON_IPC_CHANNELS.publicAccessConfigure
+    const configuration = { mode: 'named', customUrl: 'https://phone.example.test', localPort: 17463 }
+    expect(validateElectronIpcPayload(channel, configuration)).toBe(true)
+    expect(validateElectronIpcPayload(channel, { mode: 'quick', customUrl: '', localPort: 17463 })).toBe(true)
+    for (const value of [undefined, {}, { ...configuration, customUrl: 'http://phone.example.test' }, { ...configuration, customUrl: 'https://phone.example.test/remote' }, { ...configuration, customUrl: 'https://user:password@phone.example.test' }, { ...configuration, localPort: 80 }, { ...configuration, localPort: '17463' }, { ...configuration, mode: 'ngrok' }, { ...configuration, mode: 'tailscale' }, { ...configuration, localHost: '0.0.0.0' }, { ...configuration, command: 'cloudflared tunnel run' }]) {
+      expect(validateElectronIpcPayload(channel, value)).toBe(false)
+    }
+    expect(isElectronIpcChannelAllowedForPetWindow(channel)).toBe(false)
   })
 
   it('accepts only the typed browser-menu fields and keeps the channel unavailable to pets', () => {
@@ -60,7 +88,9 @@ describe('Electron IPC capabilities', () => {
     const channel = ELECTRON_IPC_CHANNELS.workspaceBrowserCreate
     const identity = { tabId: 'wb-1', storageId: 'store-1', webContentsId: 7 }
     expect(validateElectronIpcPayload(channel, identity)).toBe(true)
+    expect(validateElectronIpcPayload(channel, { ...identity, sessionId: 'session-1' })).toBe(true)
     expect(validateElectronIpcPayload(channel, { ...identity, url: 'https://example.com/' })).toBe(true)
+    expect(validateElectronIpcPayload(channel, { ...identity, sessionId: '../escape' })).toBe(false)
     for (const webContentsId of [undefined, 0, -1, 1.5, '7', Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
       expect(validateElectronIpcPayload(channel, { ...identity, webContentsId })).toBe(false)
     }
@@ -86,6 +116,8 @@ describe('Electron IPC capabilities', () => {
   it('validates structured payloads before they reach ipcRenderer.invoke', () => {
     expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.shellOpen, 'https://example.com')).toBe(true)
     expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.shellOpen, { url: 'https://example.com' })).toBe(false)
+    expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.shellShowItemInFolder, '/tmp/report.pdf')).toBe(true)
+    expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.shellShowItemInFolder, { path: '/tmp/report.pdf' })).toBe(false)
     expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.clipboardReadText, undefined)).toBe(true)
     expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.clipboardWriteText, 'paste me')).toBe(true)
     expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.clipboardWriteText, { text: 'paste me' })).toBe(false)
@@ -238,6 +270,7 @@ describe('Electron IPC capabilities', () => {
       followSystem: false,
     }
     expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.appearanceSetApplied, valid)).toBe(true)
+    expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.appearanceSetApplied, { ...valid, darkBackground: '#202020' })).toBe(true)
 
     for (const invalid of [
       undefined,
@@ -251,6 +284,10 @@ describe('Electron IPC capabilities', () => {
       { ...valid, background: '#800E0E0E' },
       { ...valid, lightBackground: '#80FFFFFF' },
       { ...valid, lightBackground: 'white' },
+      { ...valid, darkBackground: '#80202020' },
+      { ...valid, darkBackground: '#222' },
+      { ...valid, darkBackground: 'black' },
+      { ...valid, darkBackground: null },
       { ...valid, extra: 1 },
     ]) {
       expect(
@@ -265,6 +302,66 @@ describe('Electron IPC capabilities', () => {
     expect(isElectronIpcChannelAllowedForPetWindow(
       ELECTRON_IPC_CHANNELS.appearanceSetApplied,
     )).toBe(false)
+  })
+
+  it('validates browser-use IPC payloads and denies the pet window access', () => {
+    expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.browserUseTabReady, {
+      requestId: 'ensure-1',
+      tabId: 'wb-1',
+      ok: true,
+    })).toBe(true)
+    expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.browserUseTabReady, {
+      requestId: 'ensure-1',
+      tabId: '',
+      ok: false,
+      error: 'failed to mount tab',
+    })).toBe(true)
+    for (const bad of [
+      undefined,
+      { requestId: 'ensure-1', tabId: '', ok: true },
+      { requestId: '../bad', tabId: 'wb-1', ok: true },
+      { requestId: 'ensure-1', tabId: 'wb-1', ok: 'yes' },
+      { requestId: 'ensure-1', tabId: 'wb-1', ok: true, extra: 1 },
+    ]) {
+      expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.browserUseTabReady, bad)).toBe(false)
+    }
+
+    expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.browserUseCursorArrived, {
+      moveId: 'move-1',
+      tabId: 'wb-1',
+      skipped: false,
+    })).toBe(true)
+    for (const bad of [
+      undefined,
+      { moveId: '', tabId: 'wb-1' },
+      { moveId: 'move-1', tabId: '../escape' },
+      { moveId: 'move-1', tabId: 'wb-1', skipped: 'no' },
+    ]) {
+      expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.browserUseCursorArrived, bad)).toBe(false)
+    }
+
+    for (const action of ['takeover', 'resume', 'stop', 'cancel'] as const) {
+      expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.browserUseUserAction, {
+        tabId: 'wb-1',
+        action,
+      })).toBe(true)
+    }
+    for (const bad of [
+      undefined,
+      { tabId: 'wb-1', action: 'destroy' },
+      { tabId: 'wb-1', action: 'takeover', reason: 'x'.repeat(501) },
+      { tabId: 'wb-1', action: 'takeover', extra: true },
+    ]) {
+      expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.browserUseUserAction, bad)).toBe(false)
+    }
+
+    for (const channel of [
+      ELECTRON_IPC_CHANNELS.browserUseTabReady,
+      ELECTRON_IPC_CHANNELS.browserUseCursorArrived,
+      ELECTRON_IPC_CHANNELS.browserUseUserAction,
+    ]) {
+      expect(isElectronIpcChannelAllowedForPetWindow(channel)).toBe(false)
+    }
   })
 
   it('gives the pet renderer only runtime bootstrap and companion controls', () => {
@@ -304,6 +401,7 @@ describe('Electron IPC capabilities', () => {
       ELECTRON_IPC_CHANNELS.runtimeGetLocalAccessToken,
       ELECTRON_IPC_CHANNELS.shellOpen,
       ELECTRON_IPC_CHANNELS.shellOpenPath,
+      ELECTRON_IPC_CHANNELS.shellShowItemInFolder,
       ELECTRON_IPC_CHANNELS.dialogOpen,
       ELECTRON_IPC_CHANNELS.petsCreateFromImage,
       ELECTRON_IPC_CHANNELS.petsCreateFromAtlas,
@@ -314,6 +412,40 @@ describe('Electron IPC capabilities', () => {
       ELECTRON_IPC_CHANNELS.adaptersRestartSidecar,
     ]) {
       expect(isElectronIpcChannelAllowedForPetWindow(forbidden)).toBe(false)
+    }
+  })
+
+  it('gives the usage widget renderer only scoped access and widget controls', () => {
+    expect(isElectronIpcChannelAllowedForUsageWidgetWindow(
+      ELECTRON_IPC_CHANNELS.runtimeGetUsageWidgetAccessToken,
+    )).toBe(true)
+    expect(isElectronIpcChannelAllowedForUsageWidgetWindow(
+      ELECTRON_IPC_CHANNELS.usageWidgetNotifyPreferencesChanged,
+    )).toBe(true)
+    expect(isElectronIpcChannelAllowedForUsageWidgetWindow(
+      ELECTRON_IPC_CHANNELS.usageWidgetGetTheme,
+    )).toBe(true)
+    expect(isElectronIpcChannelAllowedForPetWindow(
+      ELECTRON_IPC_CHANNELS.usageWidgetGetTheme,
+    )).toBe(false)
+    expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.usageWidgetGetTheme, undefined)).toBe(true)
+    expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.usageWidgetGetTheme, 'dark')).toBe(false)
+    expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.usageWidgetOpenSettings, undefined)).toBe(true)
+    expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.usageWidgetOpenSettings, 'providers')).toBe(true)
+    expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.usageWidgetOpenSettings, 'general')).toBe(true)
+    expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.usageWidgetOpenSettings, 'shell')).toBe(false)
+
+    for (const forbidden of [
+      ELECTRON_IPC_CHANNELS.runtimeGetLocalAccessToken,
+      ELECTRON_IPC_CHANNELS.runtimeGetPetAccessToken,
+      ELECTRON_IPC_CHANNELS.appearanceSetApplied,
+      ELECTRON_IPC_CHANNELS.zoomSet,
+      ELECTRON_IPC_CHANNELS.shellOpen,
+      ELECTRON_IPC_CHANNELS.shellShowItemInFolder,
+      ELECTRON_IPC_CHANNELS.terminalSpawn,
+      ELECTRON_IPC_CHANNELS.commandInvoke,
+    ]) {
+      expect(isElectronIpcChannelAllowedForUsageWidgetWindow(forbidden)).toBe(false)
     }
   })
 })

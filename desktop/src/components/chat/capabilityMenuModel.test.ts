@@ -112,16 +112,10 @@ function rootItem(input: CapabilityMenuInput, key: string): CapabilityMenuItem {
   return item
 }
 
-function moreItem(input: CapabilityMenuInput, key: string): CapabilityMenuItem {
-  const item = rootItem(input, 'more').children!.find(candidate => candidate.key === key)
-  if (!item) throw new Error(`missing More item ${key}`)
-  return item
-}
-
 const keys = (items: CapabilityMenuItem[]) => items.map(item => item.key)
 
 describe('buildCapabilitySections', () => {
-  it('splits the root into things for this task, how it runs, and More', () => {
+  it('splits the root into things for this task, how it runs, and the other tools', () => {
     const sections = buildCapabilitySections(buildInput())
     expect(sections.map(section => [section.id, section.title, section.showTitle])).toEqual([
       ['use', 'chat.capabilities.sectionUse', true],
@@ -130,8 +124,10 @@ describe('buildCapabilitySections', () => {
     ])
     expect(keys(sections[0]!.items)).toEqual(['skills', 'connectors', 'add-files'])
     expect(sections[0]!.items[2]!.action).toEqual({ type: 'attachment' })
-    expect(keys(sections[1]!.items)).toEqual(['agent-team', 'computer-use'])
-    expect(keys(sections[2]!.items[0]!.children!)).toEqual(['agents', 'workflows', 'slash-commands'])
+    expect(keys(sections[1]!.items)).toEqual(['agent-team', 'browser-use', 'computer-use'])
+    // Agents, workflows and slash commands sit on the root, not behind a More row.
+    expect(keys(sections[2]!.items)).toEqual(['agents', 'workflows', 'slash-commands'])
+    expect(sections[2]!.items[2]!.action).toEqual({ type: 'slashTrigger' })
   })
 
   it('leads Skills with recent ones, then all skills, market picks and the market', () => {
@@ -205,10 +201,10 @@ describe('buildCapabilitySections', () => {
     expect(item.count).toBe(3)
     // Feishu has an installed plugin candidate → mention; DingTalk does not → its detail.
     expect(item.children![0]).toMatchObject({ status: 'ok', group: 'chat.capabilities.connectorsConnected', action: { type: 'insertMention', reference: feishuPlugin } })
-    expect(item.children![1]!.action).toEqual({ type: 'market', section: 'plugins', connectorId: 'dingtalk' })
+    expect(item.children![1]!.action).toEqual({ type: 'market', section: 'connectors', connectorId: 'dingtalk' })
     expect(item.children![2]!.action).toEqual({ type: 'insertMention', reference: mcpPlugin })
 
-    const authorize = { type: 'market', section: 'plugins', connectorId: 'notion' }
+    const authorize = { type: 'market', section: 'connectors', connectorId: 'notion' }
     expect(item.children![3]).toMatchObject({
       status: 'attention',
       group: 'chat.capabilities.connectorsNeedsAction',
@@ -219,11 +215,11 @@ describe('buildCapabilitySections', () => {
 
     expect(item.children![5]).toMatchObject({
       group: 'chat.capabilities.connectorsSuggested',
-      button: { label: 'chat.capabilities.connectorConnect', action: { type: 'market', section: 'plugins', connectorId: 'github' } },
+      button: { label: 'chat.capabilities.connectorConnect', action: { type: 'market', section: 'connectors', connectorId: 'github' } },
     })
     expect(item.children!.at(-1)).toMatchObject({
       label: 'chat.capabilities.connectorsBrowseCount#9',
-      action: { type: 'market', section: 'plugins' },
+      action: { type: 'market', section: 'connectors' },
     })
   })
 
@@ -282,7 +278,7 @@ describe('buildCapabilitySections', () => {
   })
 
   it('lists active agents as /agent text insertions and skips inactive ones', () => {
-    const agents = moreItem(buildInput(), 'agents')
+    const agents = rootItem(buildInput(), 'agents')
     expect(agents.count).toBe(1)
     expect(agents.children![0]).toMatchObject({ key: 'agent:debugger', action: { type: 'insertSlashText', command: 'agent debugger' } })
     expect(agents.children!.some(child => child.key === 'agent:retired')).toBe(false)
@@ -290,7 +286,7 @@ describe('buildCapabilitySections', () => {
   })
 
   it('lists workflows as /name text insertions with a save footer', () => {
-    const workflows = moreItem(buildInput(), 'workflows')
+    const workflows = rootItem(buildInput(), 'workflows')
     expect(workflows.count).toBe(1)
     expect(workflows.children![0]!.action).toEqual({ type: 'insertSlashText', command: 'nightly-review' })
     expect(workflows.children!.at(-1)!.action).toEqual({ type: 'saveWorkflowPanel' })
@@ -339,4 +335,144 @@ it('shows each connector with its catalog logo and the plug as fallback', () => 
   }
   // The category row itself keeps the plain plug.
   expect(item.icon).toMatchObject({ kind: 'lucide' })
+})
+
+describe('the Agent mode row', () => {
+  const runKeys = (input: CapabilityMenuInput) => keys(buildCapabilitySections(input)[1]!.items)
+
+  it('is absent while there is nothing to pick or to say', () => {
+    expect(runKeys(buildInput())).toEqual(['agent-team', 'browser-use', 'computer-use'])
+  })
+
+  it('leads the run group on a draft, offering both modes with Standard explained', () => {
+    const input = buildInput({ agentProfile: { value: 'standard', locked: false } })
+    expect(runKeys(input)).toEqual(['agent-profile', 'agent-team', 'browser-use', 'computer-use'])
+    const row = rootItem(input, 'agent-profile')
+    expect(row.choice).toMatchObject({ value: 'standard', locked: false })
+    expect(row.choice!.options.map(option => [option.value, option.label, option.action])).toEqual([
+      ['standard', 'agentProfile.standard', { type: 'setAgentProfile', profile: 'standard' }],
+      ['lean', 'agentProfile.leanShort', { type: 'setAgentProfile', profile: 'lean' }],
+    ])
+    // Standard has no limits to list; it says when the choice is made.
+    expect(row.detail).toEqual([{ text: 'agentProfile.standardSummary' }, { text: 'agentProfile.draftHint' }])
+  })
+
+  it('lists what lean offers and gives up before the draft commits to it', () => {
+    const row = rootItem(buildInput({ agentProfile: { value: 'lean', locked: false } }), 'agent-profile')
+    expect(row.detail).toEqual([
+      { text: 'agentProfile.leanSummary' },
+      { label: 'agentProfile.availableLabel', text: 'agentProfile.available' },
+      { label: 'agentProfile.unavailableLabel', text: 'agentProfile.unavailable' },
+      { text: 'agentProfile.draftHint' },
+    ])
+  })
+
+  it('is the read-only record of a locked session: it says so and still lists lean limits', () => {
+    const lean = rootItem(buildInput({ agentProfile: { value: 'lean', locked: true } }), 'agent-profile')
+    expect(lean.choice).toMatchObject({ value: 'lean', locked: true })
+    expect(lean.detail).toEqual([
+      { text: 'agentProfile.locked' },
+      { label: 'agentProfile.unavailableLabel', text: 'agentProfile.unavailable' },
+    ])
+    const standard = rootItem(buildInput({ agentProfile: { value: 'standard', locked: true } }), 'agent-profile')
+    expect(standard.detail).toEqual([{ text: 'agentProfile.locked' }])
+  })
+})
+
+describe('the Browser Use row', () => {
+  it('renders a live per-message toggle switch reflecting armed state when loaded, and falls back to settings otherwise', () => {
+    const loadedIdle = rootItem(buildInput({ browserUse: { enabled: true, armed: false, preferredTarget: 'chrome' } }), 'browser-use')
+    expect(loadedIdle.switch).toEqual({ checked: false, disabled: false })
+    expect(loadedIdle.action).toEqual({ type: 'toggleBrowserUse' })
+
+    const loadedArmed = rootItem(buildInput({ browserUse: { enabled: true, armed: true, preferredTarget: 'chrome' } }), 'browser-use')
+    expect(loadedArmed.switch).toEqual({ checked: true, disabled: false })
+    expect(loadedArmed.action).toEqual({ type: 'toggleBrowserUse' })
+
+    const fallback = rootItem(buildInput({ browserUse: null }), 'browser-use')
+    expect(fallback.switch).toBeUndefined()
+    expect(fallback.action).toEqual({ type: 'settings', tab: 'browserUse' })
+  })
+})
+
+describe('Antigravity capability menu', () => {
+  it('keeps add-files, agent-team, browser-use, computer-use, and slash-commands while hiding Claude-only controls', () => {
+    const sections = buildCapabilitySections(buildInput({
+      antigravity: true,
+      agentProfile: { value: 'standard', locked: false },
+      browserUse: { enabled: true, armed: false, preferredTarget: 'auto' },
+    }))
+    const allKeys = sections.flatMap((section) => section.items.map((item) => item.key))
+    expect(allKeys).toEqual(['add-files', 'agent-team', 'browser-use', 'computer-use', 'slash-commands'])
+    expect(allKeys).not.toContain('agent-profile')
+    expect(allKeys).not.toContain('skills')
+    expect(allKeys).not.toContain('connectors')
+
+    const browserRow = sections.flatMap((section) => section.items).find((item) => item.key === 'browser-use')
+    expect(browserRow).toMatchObject({
+      action: { type: 'toggleBrowserUse' },
+      switch: { checked: false, disabled: false },
+    })
+  })
+})
+
+describe('custom connectors in capability menu', () => {
+  it('surfaces ready custom connectors with a lucide icon and flags unapproved ones under needs-action', () => {
+    const readyCustom = connector('intranet-wiki', {
+      displayName: 'Intranet Wiki',
+      description: 'Internal knowledge base',
+      pluginId: 'intranet-wiki@haha-custom',
+      source: 'custom',
+      trustState: 'trusted',
+      installed: true,
+      enabled: true,
+      status: 'configured',
+      connection: 'disconnected',
+    })
+    const untrustedCustom = connector('erp-api', {
+      displayName: 'ERP API',
+      description: 'Intranet ERP',
+      pluginId: 'erp-api@haha-custom',
+      source: 'custom',
+      trustState: 'approval-required',
+      installed: true,
+      enabled: false,
+      status: 'needs-auth',
+      connection: 'disconnected',
+    })
+
+    const item = rootItem(buildInput({ connectors: [readyCustom, untrustedCustom], plugins: [] }), 'connectors')
+    const readyRow = item.children!.find((child) => child.key === 'connector:intranet-wiki')!
+    expect(readyRow).toMatchObject({
+      label: 'Intranet Wiki',
+      status: 'ok',
+      group: 'chat.capabilities.connectorsConnected',
+      icon: { kind: 'lucide' },
+    })
+
+    const untrustedRow = item.children!.find((child) => child.key === 'connector:erp-api')!
+    expect(untrustedRow).toMatchObject({
+      label: 'ERP API',
+      status: 'attention',
+      group: 'chat.capabilities.connectorsNeedsAction',
+      description: 'chat.capabilities.connectorNeedsApproval',
+      button: { label: 'chat.capabilities.connectorReview', action: { type: 'market', section: 'connectors', connectorId: 'erp-api' } },
+      icon: { kind: 'lucide' },
+    })
+  })
+
+  it('routes third-party plugin connectors to section=plugins so closing detail stays on the plugins list', () => {
+    const pluginConnector = connector('plugin:sentry@team', {
+      displayName: 'Sentry MCP',
+      pluginId: 'sentry@team',
+      source: 'plugin',
+      installed: true,
+      enabled: true,
+      status: 'needs-auth',
+      connection: 'needs-auth',
+    })
+    const item = rootItem(buildInput({ connectors: [pluginConnector], plugins: [] }), 'connectors')
+    const row = item.children!.find((child) => child.key === 'connector:plugin:sentry@team')!
+    expect(row.action).toEqual({ type: 'market', section: 'plugins', connectorId: 'plugin:sentry@team' })
+  })
 })

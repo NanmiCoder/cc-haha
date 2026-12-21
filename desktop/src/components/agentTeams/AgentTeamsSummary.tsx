@@ -5,6 +5,7 @@ import { useTranslation, type TranslationKey } from '../../i18n'
 import type { TeamMember, TeamWorkbenchSnapshot } from '../../types/team'
 import { MEMBER_AVATARS } from './agentTeamsAvatars'
 import {
+  endedBeforeAnyMemberJoined,
   getMemberAvatarKey,
   getWorkbenchPhase,
   getWorkbenchProgress,
@@ -16,10 +17,20 @@ const MAX_STACKED_AVATARS = 5
 
 /**
  * The app-wide status vocabulary: work under way is `info`, done is `success`.
- * Forming, running and finishing are all a team still at work.
+ * Forming, running and finishing are all a team still at work; a team that
+ * ended before its work was done is neither.
  */
 function phaseTone(phase: WorkbenchPhase): Tone {
-  return phase === 'completed' ? 'success' : 'info'
+  if (phase === 'completed') return 'success'
+  if (phase === 'interrupted') return 'warning'
+  return phase === 'ended' ? 'neutral' : 'info'
+}
+
+function phaseRing(phase: WorkbenchPhase, notStarted = false): string {
+  if (notStarted || phase === 'ended') return ''
+  if (phase === 'completed') return 'v6c-ring-success'
+  if (phase === 'interrupted') return 'v6c-ring-waiting'
+  return 'v6c-ring-running'
 }
 
 function AvatarStack({
@@ -76,13 +87,16 @@ export function AgentTeamsStrip({
   snapshot,
   onOpen,
   compact,
+  phaseOverride,
 }: {
   snapshot: TeamWorkbenchSnapshot
   onOpen: () => void
   compact: boolean
+  /** What the team's plan knows and its tasks cannot show (an interrupted launch). */
+  phaseOverride?: WorkbenchPhase
 }) {
   const t = useTranslation()
-  const phase = getWorkbenchPhase(snapshot)
+  const phase = phaseOverride ?? getWorkbenchPhase(snapshot)
   const progress = getWorkbenchProgress(snapshot)
   const members = snapshot.team.members
 
@@ -91,13 +105,16 @@ export function AgentTeamsStrip({
       type="button"
       data-testid="agent-teams-strip"
       onClick={onOpen}
-      title={snapshot.team.name}
+      title={snapshot.team.name.startsWith('agy-swarm-') && snapshot.team.description
+        ? snapshot.team.description
+        : snapshot.team.name}
       className={[
-        'mt-2 flex w-full max-w-full items-center gap-2 rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] px-2.5 py-1.5 text-left transition-colors',
+        'v6c-glass-card v6c-pressable mt-2 flex min-w-0 w-full max-w-full flex-wrap items-center gap-x-2 gap-y-1.5 rounded-[var(--radius-card-inner)] border border-[var(--color-border)] px-2.5 py-1.5 text-left transition-colors',
+        phaseRing(phase),
         'hover:border-[var(--color-outline)]',
         'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]',
         compact ? 'text-[11px]' : 'text-xs',
-      ].join(' ')}
+      ].filter(Boolean).join(' ')}
     >
       <UsersRound size={compact ? 12 : 14} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
       <span className="shrink-0 font-medium text-[var(--color-text-primary)]">
@@ -115,7 +132,7 @@ export function AgentTeamsStrip({
       ) : null}
       <span className="ml-auto flex shrink-0 items-center gap-0.5 text-[var(--color-text-secondary)]">
         {t('agentTeams.inline.open')}
-        <ChevronRight size={12} strokeWidth={2} aria-hidden="true" />
+        <ChevronRight size={12} strokeWidth={1.75} aria-hidden="true" />
       </span>
     </button>
   )
@@ -145,16 +162,22 @@ export function AgentTeamsInlineCard({
   const phase = phaseOverride ?? (snapshot ? getWorkbenchPhase(snapshot) : fallbackPhase)
   const progress = snapshot ? getWorkbenchProgress(snapshot) : { completed: 0, total: 0 }
   const members = snapshot?.team.members ?? []
-  const canOpen = Boolean(snapshot && onOpen)
+  // A team cancelled before any member joined never ran: it is neither done
+  // nor has a run report to open.
+  const notStarted = snapshot !== undefined && endedBeforeAnyMemberJoined(snapshot)
+  const canOpen = Boolean(snapshot && onOpen && !notStarted)
 
   return (
-    <div className="mb-5 px-1">
+    <div className="@container mb-5 min-w-0 max-w-full">
       <button
         type="button"
         data-testid="agent-teams-inline-card"
         onClick={onOpen}
         disabled={!canOpen}
-        className="flex w-full items-center gap-3 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] px-3 py-2.5 text-left transition-colors enabled:hover:border-[var(--color-outline)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
+        className={[
+          'v6c-glass-card v6c-pressable flex min-w-0 w-full max-w-full flex-wrap items-center gap-3 rounded-[var(--radius-lg)] border border-[var(--color-border)] px-3 py-2.5 text-left transition-colors enabled:hover:border-[var(--color-outline)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]',
+          phaseRing(phase, notStarted),
+        ].filter(Boolean).join(' ')}
       >
         {members.length > 0 ? (
           <AvatarStack members={members} leadAgentId={snapshot?.team.leadAgentId} size={30} />
@@ -163,17 +186,17 @@ export function AgentTeamsInlineCard({
             <UsersRound size={16} strokeWidth={1.75} aria-hidden="true" />
           </span>
         )}
-        <span className="min-w-0 flex-1">
-          <span className="flex min-w-0 items-center gap-1.5">
+        <span className="min-w-0 flex-1 basis-36">
+          <span className="flex min-w-0 flex-wrap items-center gap-1.5">
             <span className="min-w-0 truncate text-[13px] font-medium text-[var(--color-text-primary)]">
               {teamName}
             </span>
-            <Badge tone={phaseTone(phase)} size="xs">
-              {t(`agentTeams.phase.${phase}` as TranslationKey)}
+            <Badge tone={notStarted ? 'neutral' : phaseTone(phase)} size="xs">
+              {notStarted ? t('agentTeams.inline.notStarted') : t(`agentTeams.phase.${phase}` as TranslationKey)}
             </Badge>
           </span>
           {snapshot ? (
-            <span className="mt-0.5 flex items-center gap-1.5 text-xs text-[var(--color-text-tertiary)]">
+            <span className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-[var(--color-text-tertiary)]">
               <span>{t('agentTeams.inline.created', { count: members.length })}</span>
               {progress.total > 0 ? (
                 <>

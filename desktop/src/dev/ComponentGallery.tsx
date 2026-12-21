@@ -1,6 +1,13 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Check, Ellipsis, Filter, Folder, RefreshCw, Settings, SlidersHorizontal, Trash2, X } from 'lucide-react'
 
+import { AgentProfileChip } from '@/components/chat/AgentProfileChip'
+import { AgentProfileControl, type AgentProfileControlHandle } from '@/components/chat/AgentProfileControl'
+import { ActivityGroup } from '@/components/chat/ActivityGroup'
+import { ThinkingBlock } from '@/components/chat/ThinkingBlock'
+import type { ActivityStep } from '@/components/chat/activityGroupModel'
+import type { UIMessage } from '@/types/chat'
+import type { AgentProfile } from '@/types/session'
 import { AgentTeamsPlanCard } from '@/components/agentTeams/AgentTeamsPlanCard'
 import { installTeamPlanGalleryFixture, TEAM_PLAN_GALLERY_SESSION } from './teamPlanGalleryFixture'
 import { AgentTeamsWorkbench } from '@/components/agentTeams/AgentTeamsWorkbench'
@@ -14,10 +21,12 @@ import { EmptyState } from '@/components/ui/EmptyState'
 import { ErrorState } from '@/components/ui/ErrorState'
 import { IconButton, type IconButtonSize, type IconButtonTone } from '@/components/ui/IconButton'
 import { Input } from '@/components/ui/Input'
+import { Kbd, KbdGroup } from '@/components/ui/Kbd'
 import { LoadingState } from '@/components/ui/LoadingState'
 import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
 import { Modal } from '@/components/ui/Modal'
 import { Progress } from '@/components/ui/Progress'
+import { ScrollArea } from '@/components/ui/ScrollArea'
 import { SearchField } from '@/components/ui/SearchField'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { SelectField } from '@/components/ui/SelectField'
@@ -432,6 +441,8 @@ function SessionSurfacePreview({ kind }: { kind: 'main' | 'agent' }) {
 }
 
 export function ComponentGallery() {
+  const [agentProfile, setAgentProfile] = useState<AgentProfile>('standard')
+  const agentProfileSheet = useRef<AgentProfileControlHandle>(null)
   const [planFixture, setPlanFixture] = useState<ReturnType<typeof installTeamPlanGalleryFixture> | null>(null)
   useEffect(() => {
     const fixture = installTeamPlanGalleryFixture()
@@ -506,6 +517,15 @@ export function ComponentGallery() {
           />
         </div>
       </header>
+
+      <Section title="Agent mode" note="The removable chip of a lean draft, the locked chip of a lean conversation, and the sheet the phone's + sheet opens. The desktop picks the mode in a row of the + menu. Experimental core coding tools only.">
+        <div className="flex flex-wrap items-center gap-2">
+          <AgentProfileChip onRemove={() => setAgentProfile('standard')} />
+          <AgentProfileChip />
+          <Button variant="secondary" size="sm" onClick={() => agentProfileSheet.current?.open()}>Open phone sheet</Button>
+          <AgentProfileControl ref={agentProfileSheet} value={agentProfile} onChange={setAgentProfile} />
+        </div>
+      </Section>
 
       <Section title="Team plan review" note="In-memory providers and plan API only. No credentials, model calls or real team launches.">
         <div id="team-plan-review" className="flex flex-wrap gap-2">
@@ -623,16 +643,22 @@ export function ComponentGallery() {
       <Section title="Form controls">
         <div className="grid max-w-3xl grid-cols-2 gap-4">
           <Input label="Server name" placeholder="my-server" />
-          <Input label="Port" error="Must be a number" defaultValue="abc" />
+          <Input label="Port" error="Must be a number" defaultValue="abc" mono />
           <Input label="Disabled" disabled defaultValue="locked" />
-          <Input label="With hint" hint="Between 1024 and 65535" />
+          <Input label="With hint" hint="Between 1024 and 65535" tabularNums defaultValue="8080" />
           <SelectField
             label="Transport"
             options={[{ value: 'stdio', label: 'stdio' }, { value: 'http', label: 'HTTP' }]}
             value={transport}
             onChange={setTransport}
           />
-          <SearchField label="Search sessions" clearLabel="Clear search" value={search} onChange={setSearch} />
+          <SearchField
+            label="Search sessions"
+            clearLabel="Clear search"
+            value={search}
+            onChange={setSearch}
+            trailing={<Kbd size="xs">⌘K</Kbd>}
+          />
           <TextArea label="System prompt" hint="Markdown is supported" />
           <TextArea label="Broken" error="Cannot be empty" />
         </div>
@@ -701,17 +727,93 @@ export function ComponentGallery() {
         <SkeletonCards label="Loading cards" count={3} withAvatar className="grid-cols-3" />
       </Section>
 
-      <Section title="Card">
+      <Section title="Card" note="Surface layers including frosted glass, tactile settings group, and 1px hairline bevel.">
         <div className="flex flex-wrap gap-3">
           <Card>base</Card>
           <Card surface="low">low</Card>
           <Card surface="lowest">lowest</Card>
           <Card surface="high">high</Card>
+          <Card surface="group" shadow="bevel">group + bevel</Card>
+          <Card surface="glass">glass</Card>
           <Card border="dashed">dashed</Card>
           <Card interactive>interactive (hover / focus)</Card>
           <Card shadow="card">shadow=card</Card>
           <Card shadow="composer">shadow=composer</Card>
           <Card interactive lift>lift (hover raises 2px)</Card>
+        </div>
+      </Section>
+
+      <Section
+        title="V6C surfaces"
+        note="V6C Pure Neutral surface utilities from globals.css: the neutral shell wall, paper canvas, frosted sidebar, glass card, raised/field/track controls, menu highlight, status rings and the monochrome send key. No colored outer glow anywhere."
+      >
+        <div className="v6c-ambient-shell grid gap-3 rounded-[var(--radius-2xl)] p-4 sm:grid-cols-[180px_1fr]">
+          <div className="v6c-sidebar-glass flex flex-col gap-1 rounded-[var(--radius-xl)] p-2">
+            <div className="v6c-raised flex h-[34px] items-center rounded-[var(--radius-control)] px-3 text-[13px] font-medium text-[var(--color-text-primary)]">Active row</div>
+            <div className="flex h-[34px] items-center rounded-[var(--radius-control)] px-3 text-[13px] text-[var(--color-text-secondary)]">Idle row</div>
+            <div className="v6c-field flex h-8 items-center rounded-[var(--radius-card-inner)] px-3 text-[12px] text-[var(--color-text-tertiary)]">Search field</div>
+          </div>
+          <div className="v6c-main-canvas flex flex-col gap-3 rounded-[var(--radius-xl)] p-4">
+            <div className="flex flex-wrap gap-3">
+              <div className="v6c-glass-card rounded-[var(--radius-lg)] px-3 py-2 text-[13px]">glass card</div>
+              <div className="v6c-glass-card v6c-ring-running rounded-[var(--radius-lg)] px-3 py-2 text-[13px]">running</div>
+              <div className="v6c-glass-card v6c-ring-waiting rounded-[var(--radius-lg)] px-3 py-2 text-[13px]">waiting</div>
+              <div className="v6c-glass-card v6c-ring-success rounded-[var(--radius-lg)] px-3 py-2 text-[13px]">success</div>
+              <div className="v6c-glass-card v6c-ring-error rounded-[var(--radius-lg)] px-3 py-2 text-[13px]">error</div>
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="v6c-track flex h-8 items-center gap-0.5 rounded-[var(--radius-control)] p-[3px] text-[12px]">
+                <span className="v6c-raised rounded-[var(--radius-sm)] px-3 py-1">On track</span>
+                <span className="px-3 py-1 text-[var(--color-text-secondary)]">Off</span>
+              </div>
+              <div className="v6c-row-highlight rounded-[var(--radius-control)] px-3 py-1.5 text-[13px]">Menu highlight</div>
+              <button type="button" className="v6c-send-btn v6c-pressable grid h-9 w-9 place-items-center rounded-[var(--radius-key)]" aria-label="Send (demo)">
+                <Check size={16} strokeWidth={1.75} aria-hidden="true" />
+              </button>
+              <button type="button" disabled className="v6c-send-btn grid h-9 w-9 place-items-center rounded-[var(--radius-key)]" aria-label="Send disabled (demo)">
+                <Check size={16} strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        </div>
+      </Section>
+
+      <Section title="Kbd / ScrollArea" note="Physical keycap hints and single-node auto-hiding scroll containers with optional 24px edge fades.">
+        <div className="flex flex-wrap items-center gap-4">
+          <KbdGroup>
+            <Kbd size="xs">⌘</Kbd>
+            <Kbd size="xs">K</Kbd>
+          </KbdGroup>
+          <KbdGroup>
+            <Kbd size="sm">⌘</Kbd>
+            <Kbd size="sm">⇧</Kbd>
+            <Kbd size="sm">P</Kbd>
+          </KbdGroup>
+          <Kbd size="md">Enter</Kbd>
+          <Kbd appearance="subtle">Esc</Kbd>
+          <Kbd appearance="inverse">⌘J</Kbd>
+        </div>
+        <div className="grid max-w-3xl grid-cols-2 gap-4">
+          <Card padding="none" surface="low" className="overflow-hidden">
+            <ScrollArea fadeTop fadeBottom className="h-36 px-3 py-2 text-xs text-[var(--color-text-secondary)]">
+              {Array.from({ length: 12 }, (_, index) => (
+                <div key={index} className="flex items-center justify-between py-1.5">
+                  <span>Scrollable row {index + 1}</span>
+                  <Badge pill={false}>{index + 1}</Badge>
+                </div>
+              ))}
+            </ScrollArea>
+          </Card>
+          <Card padding="none" surface="low" className="overflow-hidden">
+            <ScrollArea topbarFade className="h-36 px-3 py-2 text-xs text-[var(--color-text-secondary)]">
+              {Array.from({ length: 12 }, (_, index) => (
+                <div key={index} className="flex items-center justify-between py-1.5">
+                  <span>Topbar 7-stop fade row {index + 1}</span>
+                  <Kbd size="xs">{index + 1}</Kbd>
+                </div>
+              ))}
+            </ScrollArea>
+          </Card>
         </div>
       </Section>
 
@@ -755,13 +857,13 @@ export function ComponentGallery() {
           <Tooltip content="This is a tooltip. It should flip near the viewport edge.">
             <Button variant="ghost">Hover / focus me</Button>
           </Tooltip>
-          <Tooltip appearance="surface" content={<span className="flex items-center gap-3">Toggle bottom panel <kbd>⌘J</kbd></span>}>
+          <Tooltip appearance="surface" content={<span className="flex items-center gap-3">Toggle bottom panel <Kbd size="xs">⌘J</Kbd></span>}>
             <Button variant="ghost">Workspace tooltip</Button>
           </Tooltip>
           <Dropdown
             items={[
-              { value: 'sonnet', label: 'Sonnet', description: 'Balanced' },
-              { value: 'opus', label: 'Opus', description: 'Most capable' },
+              { value: 'sonnet', label: 'Sonnet', description: 'Balanced', shortcut: <Kbd size="xs">⌘1</Kbd> },
+              { value: 'opus', label: 'Opus', description: 'Most capable', shortcut: <Kbd size="xs">⌘2</Kbd> },
               { value: 'haiku', label: 'Haiku', description: 'Fastest', disabled: true },
             ]}
             value={model}
@@ -791,6 +893,10 @@ export function ComponentGallery() {
         </MobileBottomSheet>
       </Section>
 
+      <Section title="ActivityLiveFeed (V1-A)" note="Borderless 2-row upward cascade + 1.5px event-driven rail drop under collapsed live activity & standalone thinking.">
+        <ActivityLiveFeedGalleryDemo />
+      </Section>
+
       <Section title="Overlay entrance animations" note="These classes replaced tailwindcss-animate; a static render means they are dead again.">
         <div className="flex flex-wrap gap-3">
           {['animate-overlay-in', 'animate-overlay-in-top', 'animate-overlay-in-bottom', 'animate-overlay-in-right'].map((cls) => (
@@ -803,6 +909,171 @@ export function ComponentGallery() {
           ))}
         </div>
       </Section>
+    </div>
+  )
+}
+
+type GalleryToolCall = Extract<UIMessage, { type: 'tool_use' }>
+type GalleryToolResult = Extract<UIMessage, { type: 'tool_result' }>
+
+const GALLERY_LIVE_BASE_TS = Date.now() - 45_000
+
+const GALLERY_LIVE_SEQUENCE: Array<{
+  step: ActivityStep
+  result?: GalleryToolResult
+  thinkingActive?: boolean
+}> = [
+  {
+    step: {
+      kind: 'thinking',
+      message: {
+        id: 'gal-think-1',
+        type: 'thinking',
+        content: 'Inspect StatusBarController.swift first.\nChecking visibleFrame offset cache on external 4K monitor hot-plug.',
+        timestamp: GALLERY_LIVE_BASE_TS,
+      },
+    },
+  },
+  {
+    step: {
+      kind: 'tool',
+      toolCall: {
+        id: 'gal-read-1',
+        type: 'tool_use',
+        toolUseId: 'gal-read-1',
+        toolName: 'Read',
+        input: { file_path: '/repo/Sources/VibeBar/StatusBarController.swift' },
+        timestamp: GALLERY_LIVE_BASE_TS + 5_000,
+      } as GalleryToolCall,
+    },
+    result: {
+      id: 'gal-res-read-1',
+      type: 'tool_result',
+      toolUseId: 'gal-read-1',
+      content: 'ok',
+      isError: false,
+      durationMs: 14,
+      timestamp: GALLERY_LIVE_BASE_TS + 5_014,
+    },
+  },
+  {
+    step: {
+      kind: 'tool',
+      toolCall: {
+        id: 'gal-grep-1',
+        type: 'tool_use',
+        toolUseId: 'gal-grep-1',
+        toolName: 'Grep',
+        input: { pattern: 'visibleFrame|screenParameters' },
+        timestamp: GALLERY_LIVE_BASE_TS + 12_000,
+      } as GalleryToolCall,
+    },
+    result: {
+      id: 'gal-res-grep-1',
+      type: 'tool_result',
+      toolUseId: 'gal-grep-1',
+      content: 'ok',
+      isError: false,
+      durationMs: 26,
+      timestamp: GALLERY_LIVE_BASE_TS + 12_026,
+    },
+  },
+  {
+    step: {
+      kind: 'tool',
+      toolCall: {
+        id: 'gal-bash-1',
+        type: 'tool_use',
+        toolUseId: 'gal-bash-1',
+        toolName: 'Bash',
+        input: { command: 'swift test --filter StatusBarPopoverAnchorTests' },
+        timestamp: GALLERY_LIVE_BASE_TS + 20_000,
+      } as GalleryToolCall,
+    },
+    result: {
+      id: 'gal-res-bash-1',
+      type: 'tool_result',
+      toolUseId: 'gal-bash-1',
+      content: 'ok',
+      isError: false,
+      durationMs: 842,
+      timestamp: GALLERY_LIVE_BASE_TS + 20_842,
+    },
+  },
+  {
+    step: {
+      kind: 'thinking',
+      message: {
+        id: 'gal-think-2',
+        type: 'thinking',
+        content: 'Found the stale frame cache in DisplayObserver.swift.\nPreparing minimal patch for StatusBarPopoverAnchor.swift.',
+        timestamp: GALLERY_LIVE_BASE_TS + 28_000,
+      },
+    },
+    thinkingActive: true,
+  },
+]
+
+function ActivityLiveFeedGalleryDemo() {
+  const [cursor, setCursor] = useState(3)
+  const [isLive, setIsLive] = useState(true)
+  const [waitingGap, setWaitingGap] = useState(false)
+
+  useEffect(() => {
+    if (!isLive || waitingGap) return undefined
+    const timer = window.setInterval(() => {
+      setCursor((current) => (current >= GALLERY_LIVE_SEQUENCE.length ? 2 : current + 1))
+    }, 1800)
+    return () => window.clearInterval(timer)
+  }, [isLive, waitingGap])
+
+  const visible = GALLERY_LIVE_SEQUENCE.slice(0, cursor)
+  const steps = visible.map((entry) => entry.step)
+  const resultMap = new Map<string, GalleryToolResult>()
+  visible.forEach((entry, index) => {
+    if (entry.result && (index < visible.length - 1 || waitingGap || !isLive)) {
+      resultMap.set(entry.result.toolUseId, entry.result)
+    }
+  })
+  const lastEntry = visible[visible.length - 1]
+  const activeThinkingId =
+    isLive && !waitingGap && lastEntry?.step.kind === 'thinking'
+      ? lastEntry.step.message.id
+      : null
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" variant="secondary" onClick={() => { setWaitingGap(false); setIsLive((v) => !v) }}>
+          {isLive ? 'Settle turn' : 'Resume live'}
+        </Button>
+        <Button size="sm" variant="secondary" onClick={() => { setIsLive(true); setWaitingGap((v) => !v) }}>
+          {waitingGap ? 'Resume events' : 'Simulate waiting gap'}
+        </Button>
+        <Button size="sm" variant="ghost" onClick={() => setCursor((c) => (c >= GALLERY_LIVE_SEQUENCE.length ? 2 : c + 1))}>
+          Step next
+        </Button>
+      </div>
+
+      <div className="rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
+        <ActivityGroup
+          steps={steps}
+          resultMap={resultMap}
+          childToolCallsByParent={new Map()}
+          activeThinkingId={activeThinkingId}
+          isStreaming={isLive && !waitingGap && lastEntry?.step.kind === 'tool'}
+          isLive={isLive}
+          disclosureKey="gallery-v1a-activity"
+        />
+      </div>
+
+      <div className="rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
+        <ThinkingBlock
+          content={'Inspecting StatusBarController.swift line 142.\nChecking visibleFrame cache invalidation on external display reconnect.'}
+          isActive={isLive}
+          disclosureKey="gallery-v1a-thinking"
+        />
+      </div>
     </div>
   )
 }

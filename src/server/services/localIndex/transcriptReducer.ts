@@ -4,14 +4,19 @@ import { extractShotCountFromAssistantContent } from '../../../utils/shotStats.j
 import { normalizeDriveRootPathForPlatform } from '../windowsDrivePath.js'
 import {
   activeGapMs,
+  claimUsageIncrement,
   estimateCostUSD,
   isBillableUsageRecord,
   usageRecordKey,
+  type PricedTokens,
+  type UsageIncrement,
+  type UsageLedger,
 } from '../../../utils/usageAccounting.js'
 import type {
   ActivityDailyProjection,
   ActivityModelProjection,
   ActivityNamedUsageProjection,
+  ActivityUsageRecordProjection,
   PersistedRepositorySession,
   PersistedWorktreeSession,
   SessionListSummary,
@@ -56,6 +61,7 @@ type ReducerEntry = {
   timestamp?: string
   customTitle?: unknown
   aiTitle?: unknown
+  agentProfile?: unknown
   permissionMode?: unknown
   requestId?: unknown
   version?: unknown
@@ -86,6 +92,7 @@ type ReducerState = {
   customTitle: string | null
   latestWorkDir: string | null
   latestCwd: string | null
+  agentProfile: 'standard' | 'lean'
   permissionMode: string | undefined
   runtimeProviderId: string | null | undefined
   runtimeModelId: string | undefined
@@ -109,15 +116,18 @@ type ReducerState = {
   activityShotCount: number | null
   activityDaily: Map<string, ActivityDailyProjection>
   activityModels: Map<string, ActivityModelProjection>
+  activityKeyedUsage: Map<string, ActivityUsageRecordProjection>
+  activityUnkeyedUsage: Map<string, ActivityUsageRecordProjection>
   activityTools: Map<string, ActivityNamedUsageProjection>
   activitySkills: Map<string, ActivityNamedUsageProjection>
-  // (message.id, requestId) pairs whose usage has already been counted for this source. Claude
-  // Code writes one JSONL line per content block of an assistant message — a turn with thinking,
-  // text and 12 tool_use blocks is 14 lines — and every one of them repeats the same complete
-  // `usage` object. Without this the tokens of a single reply get counted once per block; on real
-  // transcripts that inflated the total by 2.2x. Lives only in memory alongside the projection
-  // Maps: a full re-read starts empty (correct), and an incremental read clones it forward.
-  activityUsageKeys: Set<string>
+  // Usage already counted per (message.id, requestId) for this source. Claude Code writes one
+  // JSONL line per content block of an assistant message — a turn with thinking, text and 12
+  // tool_use blocks is 14 lines — and each repeats a `usage` object. Counting every line inflated
+  // real transcripts 2.2x; counting only the first under-counted replies whose first line carried
+  // zero/partial usage. The ledger keeps the per-field maximum seen and bills only the excess.
+  // Lives only in memory alongside the projection Maps: a full re-read starts empty (correct),
+  // and an incremental read clones it forward.
+  activityUsageLedger: UsageLedger
 }
 
 export type TranscriptReductionOptions = {
@@ -236,13 +246,21 @@ function cloneState(state: ReducerState): ReducerState {
     activityModels: new Map(
       [...state.activityModels].map(([key, value]) => [key, { ...value }]),
     ),
+    activityKeyedUsage: new Map(
+      [...state.activityKeyedUsage].map(([key, value]) => [key, { ...value }]),
+    ),
+    activityUnkeyedUsage: new Map(
+      [...state.activityUnkeyedUsage].map(([key, value]) => [key, { ...value }]),
+    ),
     activityTools: new Map(
       [...state.activityTools].map(([key, value]) => [key, { ...value }]),
     ),
     activitySkills: new Map(
       [...state.activitySkills].map(([key, value]) => [key, { ...value }]),
     ),
-    activityUsageKeys: new Set(state.activityUsageKeys),
+    activityUsageLedger: new Map(
+      [...state.activityUsageLedger].map(([key, value]) => [key, { ...value }]),
+    ),
   }
 }
 
@@ -266,6 +284,7 @@ function createInitialState(
     customTitle: null,
     latestWorkDir: null,
     latestCwd: null,
+    agentProfile: 'standard',
     permissionMode: undefined,
     runtimeProviderId: undefined,
     runtimeModelId: undefined,
@@ -297,6 +316,16 @@ function createInitialState(
         { ...model },
       ]),
     ),
+    activityKeyedUsage: new Map(
+      (activity?.usageRecords ?? [])
+        .filter(record => record.isKeyed)
+        .map(record => [record.usageKey, { ...record }]),
+    ),
+    activityUnkeyedUsage: new Map(
+      (activity?.usageRecords ?? [])
+        .filter(record => !record.isKeyed)
+        .map(record => [`${record.date}\0${record.model}`, { ...record }]),
+    ),
     activityTools: new Map(
       (activity?.tools ?? []).map(tool => [
         `${tool.date}\0${tool.name}`,
@@ -309,7 +338,7 @@ function createInitialState(
         { ...skill },
       ]),
     ),
-    activityUsageKeys: new Set(),
+    activityUsageLedger: new Map(),
   }
 }
 
@@ -352,15 +381,100 @@ function usageIdentity(entry: ReducerEntry) {
 }
 
 /**
- * Claim this usage record, returning false when its key was already counted — i.e. this line is
- * another content block of a reply already accounted for.
+ * Fold this line's usage into the reply's running total and return its key + what it adds.
+ * Another content-block line of an already-counted reply adds only the fields that grew.
  */
-function claimUsageRecord(state: ReducerState, entry: ReducerEntry, suffix = ''): boolean {
+function claimUsageRecord(
+  state: ReducerState,
+  entry: ReducerEntry,
+  tokens: PricedTokens,
+  suffix = '',
+): { key: string | null; increment: UsageIncrement } {
   const key = usageRecordKey(usageIdentity(entry), suffix)
-  if (key === null) return true
-  if (state.activityUsageKeys.has(key)) return false
-  state.activityUsageKeys.add(key)
-  return true
+  return {
+    key,
+    increment: claimUsageIncrement(state.activityUsageLedger, key, tokens),
+  }
+}
+
+function recordUsageProjection(
+  state: ReducerState,
+  key: string | null,
+  date: string,
+  model: string,
+  speed: string | undefined,
+  increment: UsageIncrement,
+): void {
+  if (key !== null) {
+    const existing = state.activityKeyedUsage.get(key)
+    if (!existing) {
+      state.activityKeyedUsage.set(key, {
+        usageKey: key,
+        isKeyed: true,
+        date,
+        model,
+        speed: speed ?? null,
+        inputTokens: increment.total.inputTokens,
+        outputTokens: increment.total.outputTokens,
+        cacheReadInputTokens: increment.total.cacheReadInputTokens,
+        cacheCreationInputTokens: increment.total.cacheCreationInputTokens,
+        webSearchRequests: increment.total.webSearchRequests,
+        costUSD: estimateCostUSD(model, increment.total, speed) ?? 0,
+      })
+    } else {
+      if (date < existing.date) existing.date = date
+      if (model < existing.model) existing.model = model
+      if (speed && (!existing.speed || speed > existing.speed)) {
+        existing.speed = speed
+      }
+      existing.inputTokens = increment.total.inputTokens
+      existing.outputTokens = increment.total.outputTokens
+      existing.cacheReadInputTokens = increment.total.cacheReadInputTokens
+      existing.cacheCreationInputTokens = increment.total.cacheCreationInputTokens
+      existing.webSearchRequests = increment.total.webSearchRequests
+      existing.costUSD =
+        estimateCostUSD(existing.model, increment.total, existing.speed ?? undefined) ?? 0
+    }
+    return
+  }
+
+  const unkeyedKey = `${date}\0${model}`
+  let aggregate = state.activityUnkeyedUsage.get(unkeyedKey)
+  if (!aggregate) {
+    aggregate = {
+      usageKey: unkeyedKey,
+      isKeyed: false,
+      date,
+      model,
+      speed: null,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadInputTokens: 0,
+      cacheCreationInputTokens: 0,
+      webSearchRequests: 0,
+      costUSD: 0,
+    }
+    state.activityUnkeyedUsage.set(unkeyedKey, aggregate)
+  }
+  aggregate.inputTokens += increment.delta.inputTokens
+  aggregate.outputTokens += increment.delta.outputTokens
+  aggregate.cacheReadInputTokens += increment.delta.cacheReadInputTokens
+  aggregate.cacheCreationInputTokens += increment.delta.cacheCreationInputTokens
+  aggregate.webSearchRequests += increment.delta.webSearchRequests
+  const recordCost = estimateCostUSD(model, increment.total, speed)
+  if (recordCost !== null) {
+    aggregate.costUSD += recordCost
+  }
+}
+
+function pricedTokens(usage: ReducerUsage): PricedTokens {
+  return {
+    inputTokens: usage.input_tokens ?? 0,
+    outputTokens: usage.output_tokens ?? 0,
+    cacheReadInputTokens: usage.cache_read_input_tokens ?? 0,
+    cacheCreationInputTokens: cacheCreationTokens(usage),
+    webSearchRequests: usage.server_tool_use?.web_search_requests ?? 0,
+  }
 }
 
 function cacheCreationTokens(usage: ReducerUsage): number {
@@ -375,7 +489,8 @@ function accumulateUsage(
   state: ReducerState,
   date: string,
   model: string,
-  usage: ReducerUsage,
+  speed: string | undefined,
+  increment: UsageIncrement,
 ): void {
   const key = `${date}\0${model}`
   let aggregate = state.activityModels.get(key)
@@ -394,32 +509,22 @@ function accumulateUsage(
     }
     state.activityModels.set(key, aggregate)
   }
-  const inputTokens = usage.input_tokens ?? 0
-  const outputTokens = usage.output_tokens ?? 0
-  const cacheReadInputTokens = usage.cache_read_input_tokens ?? 0
-  const cacheCreationInputTokens = cacheCreationTokens(usage)
-  const webSearchRequests = usage.server_tool_use?.web_search_requests ?? 0
+  const { delta, total, previous } = increment
 
-  aggregate.inputTokens += inputTokens
-  aggregate.outputTokens += outputTokens
-  aggregate.cacheReadInputTokens += cacheReadInputTokens
-  aggregate.cacheCreationInputTokens += cacheCreationInputTokens
-  aggregate.webSearchRequests += webSearchRequests
+  aggregate.inputTokens += delta.inputTokens
+  aggregate.outputTokens += delta.outputTokens
+  aggregate.cacheReadInputTokens += delta.cacheReadInputTokens
+  aggregate.cacheCreationInputTokens += delta.cacheCreationInputTokens
+  aggregate.webSearchRequests += delta.webSearchRequests
 
   // A model we have no published rates for (every third-party provider) contributes tokens but no
-  // dollars — see modelPricing.ts for why a null must never be folded in as a zero.
-  const cost = estimateCostUSD(
-    model,
-    {
-      inputTokens,
-      outputTokens,
-      cacheReadInputTokens,
-      cacheCreationInputTokens,
-      webSearchRequests,
-    },
-    usage.speed,
-  )
-  if (cost !== null) aggregate.costUSD += cost
+  // dollars — see modelPricing.ts for why a null must never be folded in as a zero. Priced on the
+  // reply's running total and billed as the difference, so a prompt-length tier is decided by the
+  // whole prompt rather than by whichever fragment arrived last.
+  const totalCost = estimateCostUSD(model, total, speed)
+  if (totalCost === null) return
+  const previousCost = previous ? estimateCostUSD(model, previous, speed) : 0
+  aggregate.costUSD += totalCost - (previousCost ?? 0)
 }
 
 /**
@@ -444,8 +549,10 @@ function accumulateAdvisorUsage(
     // key as the first line's Nth advisor rather than shifting by the number already claimed.
     const index = advisorIndex
     advisorIndex += 1
-    if (!claimUsageRecord(state, entry, `\0advisor:${index}`)) continue
-    accumulateUsage(state, date, record.model, record)
+    const { key, increment } = claimUsageRecord(state, entry, pricedTokens(record), `\0advisor:${index}`)
+    recordUsageProjection(state, key, date, record.model, record.speed, increment)
+    if (increment.isEmpty && increment.previous) continue
+    accumulateUsage(state, date, record.model, record.speed, increment)
   }
 }
 
@@ -523,10 +630,33 @@ function applyActivityEntry(state: ReducerState, entry: ReducerEntry): void {
   const model = entry.message?.model || 'unknown'
   if (!usage || model === SYNTHETIC_MODEL) return
   if (!isBillableUsageRecord(usageIdentity(entry))) return
-  // Every content-block line of this reply carries the same usage; bill only the first one.
-  if (!claimUsageRecord(state, entry)) return
-  accumulateUsage(state, timestamp.date, model, usage)
+  // Every content-block line of this reply carries a usage object; bill each field's excess over
+  // what earlier lines of the same reply already reported.
+  const { key, increment } = claimUsageRecord(state, entry, pricedTokens(usage))
+  recordUsageProjection(state, key, timestamp.date, model, usage.speed, increment)
+  if (!(increment.isEmpty && increment.previous)) {
+    accumulateUsage(state, timestamp.date, model, usage.speed, increment)
+  }
   accumulateAdvisorUsage(state, entry, timestamp.date, usage)
+}
+
+export function resolveEntryMessageRole(
+  entry: { type?: string; message?: { role?: string } | null },
+): string | undefined {
+  const message = entry.message
+  if (!message || typeof message !== 'object' || Array.isArray(message)) {
+    return undefined
+  }
+  if (typeof message.role === 'string') {
+    const trimmedRole = message.role.trim()
+    if (trimmedRole.length > 0) {
+      return trimmedRole
+    }
+  }
+  if (entry.type === 'user' || entry.type === 'assistant' || entry.type === 'system') {
+    return entry.type
+  }
+  return undefined
 }
 
 function applyEntry(state: ReducerState, entry: ReducerEntry): void {
@@ -539,7 +669,7 @@ function applyEntry(state: ReducerState, entry: ReducerEntry): void {
 
   if (
     (entry.type === 'user' || entry.type === 'assistant') &&
-    entry.message?.role
+    resolveEntryMessageRole(entry)
   ) {
     state.messageCount += 1
     if (!entry.isMeta) {
@@ -552,6 +682,7 @@ function applyEntry(state: ReducerState, entry: ReducerEntry): void {
 
   const record = entry as Record<string, unknown>
   if (entry.type === 'session-meta') {
+    if (entry.agentProfile === 'standard' || entry.agentProfile === 'lean') state.agentProfile = entry.agentProfile
     if (typeof record.workDir === 'string') {
       state.latestWorkDir = normalizeDriveRootPathForPlatform(record.workDir)
     }
@@ -593,8 +724,9 @@ function applyEntry(state: ReducerState, entry: ReducerEntry): void {
     }
   }
 
-  if (entry.type === 'custom-title' && entry.customTitle) {
-    state.customTitle = String(entry.customTitle)
+  // An external writer can explicitly clear an earlier title with "".
+  if (entry.type === 'custom-title' && typeof entry.customTitle === 'string') {
+    state.customTitle = entry.customTitle
   }
 
   if (!state.goalTitle) {
@@ -610,9 +742,9 @@ function applyEntry(state: ReducerState, entry: ReducerEntry): void {
     !state.firstUserTitle &&
     entry.type === 'user' &&
     !entry.isMeta &&
-    entry.message?.role === 'user'
+    resolveEntryMessageRole(entry) === 'user'
   ) {
-    state.firstUserTitle = extractTranscriptUserTitle(entry.message.content)
+    state.firstUserTitle = extractTranscriptUserTitle(entry.message?.content)
   }
 }
 
@@ -627,6 +759,7 @@ function summaryFromState(state: ReducerState): SessionListSummary {
     modifiedAt: state.semanticModifiedAt ?? state.fallbackModifiedAt,
     messageCount: state.messageCount,
     workDir: state.latestWorkDir || state.latestCwd || state.fallbackWorkDir,
+    agentProfile: state.agentProfile ?? 'standard',
     ...(state.permissionMode ? { permissionMode: state.permissionMode } : {}),
     ...(state.runtimeProviderId !== undefined
       ? { runtimeProviderId: state.runtimeProviderId }
@@ -663,6 +796,7 @@ function cloneProjection(projection: TranscriptProjection): TranscriptProjection
           ...projection.activity,
           daily: projection.activity.daily.map(value => ({ ...value })),
           models: projection.activity.models.map(value => ({ ...value })),
+          usageRecords: projection.activity.usageRecords.map(value => ({ ...value })),
           tools: projection.activity.tools.map(value => ({ ...value })),
           skills: projection.activity.skills.map(value => ({ ...value })),
         }
@@ -790,6 +924,19 @@ export function reduceTranscriptWithLocators(
     }
   }
 
+  // Antigravity ACP sessions persist wrapper transcripts without `message.usage` while
+  // Antigravity's native SQLite DBs hold authoritative token and session records. Exclude
+  // pure Antigravity ACP wrappers from Claude activity projections while keeping `summary`
+  // intact for the task sidebar.
+  const excludeAntigravityAcpActivity =
+    !state.activityIsSubagent &&
+    state.runtimeProviderId === 'antigravity-acp' &&
+    state.activityModels.size === 0
+  const hasValidActivity =
+    !excludeAntigravityAcpActivity &&
+    state.activityFirstTimestampValid &&
+    state.activityLastTimestampValid
+
   const projection: TranscriptProjection = {
     summary: summaryFromState(state),
     indexedBytes,
@@ -797,36 +944,36 @@ export function reduceTranscriptWithLocators(
     malformedLineCount,
     activity: {
       isSubagent: state.activityIsSubagent,
-      firstTimestamp: state.activityFirstTimestampValid && state.activityLastTimestampValid
-        ? state.activityFirstTimestamp
-        : null,
-      lastTimestamp: state.activityFirstTimestampValid && state.activityLastTimestampValid
-        ? state.activityLastTimestamp
-        : null,
-      activeDurationMs: state.activityFirstTimestampValid && state.activityLastTimestampValid
-        ? state.activityActiveDurationMs
-        : 0,
-      messageCount: state.activityFirstTimestampValid && state.activityLastTimestampValid
-        ? state.activityMessageCount
-        : 0,
-      startHour: state.activityFirstTimestampValid && state.activityLastTimestampValid
-        ? state.activityStartHour
-        : null,
-      speculationTimeSavedMs: state.activitySpeculationTimeSavedMs,
-      shotCount: state.activityShotCount,
-      daily: state.activityFirstTimestampValid && state.activityLastTimestampValid
+      firstTimestamp: hasValidActivity ? state.activityFirstTimestamp : null,
+      lastTimestamp: hasValidActivity ? state.activityLastTimestamp : null,
+      activeDurationMs: hasValidActivity ? state.activityActiveDurationMs : 0,
+      messageCount: hasValidActivity ? state.activityMessageCount : 0,
+      startHour: hasValidActivity ? state.activityStartHour : null,
+      speculationTimeSavedMs: excludeAntigravityAcpActivity
+        ? 0
+        : state.activitySpeculationTimeSavedMs,
+      shotCount: excludeAntigravityAcpActivity ? null : state.activityShotCount,
+      daily: hasValidActivity
         ? [...state.activityDaily.values()].sort((left, right) =>
             left.date.localeCompare(right.date))
         : [],
-      models: state.activityFirstTimestampValid && state.activityLastTimestampValid
+      models: hasValidActivity
         ? [...state.activityModels.values()].sort((left, right) =>
             left.date.localeCompare(right.date) || left.model.localeCompare(right.model))
         : [],
-      tools: state.activityFirstTimestampValid && state.activityLastTimestampValid
+      usageRecords: hasValidActivity
+        ? [
+            ...state.activityKeyedUsage.values(),
+            ...state.activityUnkeyedUsage.values(),
+          ].sort((left, right) =>
+            (left.isKeyed === right.isKeyed ? 0 : left.isKeyed ? -1 : 1) ||
+            (left.usageKey < right.usageKey ? -1 : left.usageKey > right.usageKey ? 1 : 0))
+        : [],
+      tools: hasValidActivity
         ? [...state.activityTools.values()].sort((left, right) =>
             left.date.localeCompare(right.date) || left.name.localeCompare(right.name))
         : [],
-      skills: state.activityFirstTimestampValid && state.activityLastTimestampValid
+      skills: hasValidActivity
         ? [...state.activitySkills.values()].sort((left, right) =>
             left.date.localeCompare(right.date) || left.name.localeCompare(right.name))
         : [],

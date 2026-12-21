@@ -2,7 +2,7 @@ import { api } from './client'
 import type { ModelInfo, EffortLevel } from '../types/settings'
 
 type ModelsResponse = { models: ModelInfo[]; provider: { id: string; name: string } | null }
-type ModelCatalogResponse = { models: ModelInfo[] }
+type ModelCatalogResponse = { models: ModelInfo[]; fallback?: boolean }
 type CurrentModelResponse = { model: ModelInfo }
 type EffortResponse = { level: EffortLevel; available: EffortLevel[] }
 
@@ -12,8 +12,9 @@ export const modelsApi = {
   },
 
   /** Models one built-in OAuth provider's account offers, whether or not it is the active provider. */
-  catalog(providerId: string) {
-    return api.get<ModelCatalogResponse>(`/api/models/catalog?provider=${encodeURIComponent(providerId)}`)
+  catalog(providerId: string, options?: { forceRefresh?: boolean }) {
+    const refresh = options?.forceRefresh ? '&refresh=true' : ''
+    return api.get<ModelCatalogResponse>(`/api/models/catalog?provider=${encodeURIComponent(providerId)}${refresh}`)
   },
 
   getCurrent() {

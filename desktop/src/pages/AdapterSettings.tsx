@@ -19,6 +19,7 @@ import {
   SettingsSwitchRow,
 } from '@/components/settings/SettingsSection'
 import QRCode from 'qrcode'
+import { WechatConnectionStatus } from './settings/WechatConnectionStatus'
 
 type ImTab = 'telegram' | 'feishu' | 'wechat' | 'dingtalk' | 'whatsapp' | 'wecom' | 'qq' | 'slack'
 type ImPlatform = ImTab
@@ -548,6 +549,15 @@ export function AdapterSettings() {
     }
   }, [activeIm, slackManifest, getSlackManifest, t])
 
+  // The "Saved" label fades after a moment. A timer started from `handleSave`
+  // outlived the page: leaving Settings (or a test ending) within the two
+  // seconds let it fire into an unmounted component.
+  useEffect(() => {
+    if (saveStatus !== 'saved') return
+    const timer = setTimeout(() => setSaveStatus('idle'), 2000)
+    return () => clearTimeout(timer)
+  }, [saveStatus])
+
   async function handleSave() {
     setIsSaving(true)
     setSaveStatus('idle')
@@ -634,7 +644,6 @@ export function AdapterSettings() {
 
       await updateConfig(patch)
       setSaveStatus('saved')
-      setTimeout(() => setSaveStatus('idle'), 2000)
     } catch (err) {
       setSaveStatus('error')
       setSaveError(err instanceof Error ? err.message : 'Save failed')
@@ -917,7 +926,7 @@ export function AdapterSettings() {
     )
   }
 
-  const wechatTone: Tone = config.wechat?.accountId ? 'success' : isWechatBinding ? 'info' : 'neutral'
+  const wechatTone: Tone = isWechatBinding ? 'info' : 'neutral'
   const whatsappTone: Tone = config.whatsapp?.accountJid ? 'success' : isWhatsAppBinding ? 'info' : 'neutral'
   const dingtalkTone: Tone = dtAuthStatus === 'error'
     ? 'danger'
@@ -943,7 +952,7 @@ export function AdapterSettings() {
               className="inline-flex items-center gap-0.5 rounded-[var(--radius-xs)] text-[var(--color-text-accent)] transition-colors hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface)]"
             >
               {t('settings.adapters.configurationDocs')}
-              <ExternalLink size={12} strokeWidth={2} aria-hidden="true" />
+              <ExternalLink size={12} strokeWidth={1.75} aria-hidden="true" />
             </a>
             {t('settings.adapters.descriptionAfterDocs')}
           </>
@@ -999,7 +1008,7 @@ export function AdapterSettings() {
                     key={`${user.platform}-${user.userId}`}
                     className="flex min-h-[36px] items-center gap-2 rounded-[var(--radius-sm)] px-2 py-1 transition-colors hover:bg-[var(--color-surface-hover)]"
                   >
-                    <Badge size="xs">{t(`settings.adapters.platform.${user.platform}`)}</Badge>
+                    <Badge size="xs" pill={false}>{t(`settings.adapters.platform.${user.platform}`)}</Badge>
                     <span className="min-w-0 truncate text-[13px] text-[var(--color-text-primary)]">{user.displayName}</span>
                     <span className="shrink-0 text-xs tabular-nums text-[var(--color-text-tertiary)]">
                       {new Date(user.pairedAt).toLocaleDateString()}
@@ -1153,7 +1162,7 @@ export function AdapterSettings() {
                     className={LINK_BUTTON}
                   >
                     {t('settings.adapters.feishuCreateBotAction')}
-                    <ExternalLink size={12} strokeWidth={2} aria-hidden="true" />
+                    <ExternalLink size={12} strokeWidth={1.75} aria-hidden="true" />
                   </a>
                 </div>
               )}
@@ -1244,6 +1253,7 @@ export function AdapterSettings() {
                 )}
               </div>
 
+              {config.wechat?.accountId && <WechatConnectionStatus paired={Boolean(config.wechat.pairedUsers?.length || config.wechat.allowedUsers?.length)} />}
               <div className="p-4">
                 <Input
                   label={t('settings.adapters.allowedUsers')}
@@ -1502,7 +1512,7 @@ export function AdapterSettings() {
                           className={LINK_BUTTON}
                         >
                           {t('settings.adapters.slackCreateAppAction')}
-                          <ExternalLink size={12} strokeWidth={2} aria-hidden="true" />
+                          <ExternalLink size={12} strokeWidth={1.75} aria-hidden="true" />
                         </a>
                       )}
                       {(config.slack?.botToken || slackBotToken) && (

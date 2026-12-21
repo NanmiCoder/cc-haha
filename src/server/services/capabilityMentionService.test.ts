@@ -112,3 +112,60 @@ describe('capability mention model text readers', () => {
     expect(deriveTitle(`${skillText} 写周报`)).toBe('/quoted"name 写周报')
   })
 })
+
+
+test('lean discovery hides known fork, MCP and plugin containers while preserving inline skills', () => {
+  const owner = plugin('fixture', { mcpServers: { remote: { type: 'http', url: 'https://example.invalid' } } })
+  const result = buildCapabilityMentions({ agentProfile: 'lean', enabledPlugins: [owner], commands: [
+    skill('inline'), skill('forked', { context: 'fork' }), skill('remote', { source: 'mcp' }),
+    pluginSkill('fixture:inline', owner),
+  ] })
+  expect(result.skills.map(item => item.name).sort()).toEqual(['fixture:inline', 'inline'])
+  expect(result.plugins).toEqual([])
+})
+
+test('lean discovery offers the compatible same-named skill the lean runtime would invoke', () => {
+  // Lean SkillTool filters incompatible commands before resolving a name, so a
+  // forked bundled skill cannot shadow a same-named inline disk skill there.
+  const forked = skill('review', { source: 'bundled', loadedFrom: 'bundled', context: 'fork', description: 'Forked built-in' })
+  const inline = skill('review', { description: 'Inline personal skill' })
+  const lean = buildCapabilityMentions({ agentProfile: 'lean', enabledPlugins: [], commands: [forked, inline] })
+  expect(lean.skills).toHaveLength(1)
+  expect(lean.skills[0]).toMatchObject({ name: 'review', source: 'userSettings', description: 'Inline personal skill' })
+  // Standard discovery keeps the first command, like the standard runtime lookup.
+  const standard = buildCapabilityMentions({ enabledPlugins: [], commands: [forked, inline] })
+  expect(standard.skills).toHaveLength(1)
+  expect(standard.skills[0]).toMatchObject({ name: 'review', source: 'bundled' })
+})
+
+test('exposes enabled custom connectors without static icons and standalone MCP servers as parseable pills', () => {
+  const custom = plugin('intranet-erp', {
+    source: 'intranet-erp@haha-custom',
+    repository: 'intranet-erp@haha-custom',
+    mcpServers: { service: { type: 'http', url: 'http://erp.internal/mcp' } },
+  })
+  const result = buildCapabilityMentions({
+    enabledPlugins: [custom],
+    commands: [],
+    brands: [{ id: 'intranet-erp', pluginId: 'intranet-erp@haha-custom', displayName: 'Intranet ERP', description: 'Internal orders', hasStaticIcon: false }],
+    standaloneMcpServers: [{ name: 'local-pg', description: 'MCP (stdio)' }, { name: 'ide' }, { name: 'plugin:foo:bar' }],
+  })
+  expect(result.plugins.map((item) => item.id)).toEqual(['intranet-erp@haha-custom', 'local-pg@mcp'])
+  const customMention = result.plugins.find((item) => item.id === 'intranet-erp@haha-custom')!
+  expect(customMention.displayName).toBe('Intranet ERP')
+  expect(customMention.icon).toBeUndefined()
+  const mcpMention = result.plugins.find((item) => item.id === 'local-pg@mcp')!
+  expect(mcpMention.mcpServerNames).toEqual(['local-pg'])
+  expect(parseUserMessageSegments(`${mcpMention.modelText} check tables`)).toEqual([
+    { type: 'plugin', id: 'local-pg@mcp', label: 'local-pg', modelText: mcpMention.modelText },
+    { type: 'text', text: ' check tables' },
+  ])
+  // Lean profile hides standalone MCP servers too
+  const lean = buildCapabilityMentions({
+    agentProfile: 'lean',
+    enabledPlugins: [custom],
+    commands: [],
+    standaloneMcpServers: [{ name: 'local-pg' }],
+  })
+  expect(lean.plugins).toEqual([])
+})

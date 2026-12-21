@@ -5,6 +5,13 @@ import { ConfirmDialog } from './ConfirmDialog'
 import { Modal } from './Modal'
 
 describe('Modal', () => {
+  it('keeps the app visible through a lightbox scrim without an opaque panel', () => {
+    render(<Modal open onClose={vi.fn()} title="Picture" variant="lightbox"><span>Image</span></Modal>)
+    const dialog = screen.getByRole('dialog', { name: 'Picture' })
+    expect(dialog).toHaveClass('h-dvh', 'w-screen')
+    expect(dialog).not.toHaveClass('dialog-panel', 'bg-[var(--color-media-bg)]')
+    expect(dialog.previousElementSibling).toHaveClass('bg-[var(--color-lightbox-scrim)]')
+  })
   it('supports a scoped interface treatment without changing other dialog defaults', () => {
     render(<Modal open onClose={vi.fn()} title="Roster" className="team-plan-dialog" typography="interface">Team</Modal>)
     expect(screen.getByRole('dialog')).toHaveClass('team-plan-dialog', 'dialog-panel')
@@ -27,11 +34,7 @@ describe('Modal', () => {
     expect(document.body.contains(dialog)).toBe(true)
   })
 
-  it('carries an opaque panel rather than the blur-dependent glass fill', () => {
-    // `.glass-panel` only hides what is behind it when `backdrop-filter` runs.
-    // Where it does not, the blur is skipped without error and the page reads
-    // through the panel — which is how the provider list stayed legible behind
-    // the provider form. Dialogs are too large and too long-lived to bet on it.
+  it('carries the frosted dialog-panel surface with popover motion rather than glass-panel', () => {
     render(
       <Modal open onClose={vi.fn()} title="Provider">
         <span>Provider form</span>
@@ -39,11 +42,11 @@ describe('Modal', () => {
     )
 
     const dialog = screen.getByRole('dialog', { name: 'Provider' })
-    expect(dialog).toHaveClass('dialog-panel')
+    expect(dialog).toHaveClass('dialog-panel', 'popover-motion')
     expect(dialog).not.toHaveClass('glass-panel')
   })
 
-  it('sits on the modal scrim, not the lighter non-modal one', () => {
+  it('sits on the blurred dialog-backdrop scrim, not the lightbox scrim', () => {
     render(
       <Modal open onClose={vi.fn()} title="Provider">
         <span>Provider form</span>
@@ -51,7 +54,7 @@ describe('Modal', () => {
     )
 
     const backdrop = screen.getByRole('dialog', { name: 'Provider' }).previousElementSibling
-    expect(backdrop).toHaveClass('bg-[var(--color-modal-scrim)]')
+    expect(backdrop).toHaveClass('dialog-backdrop')
   })
 
   it('gives media a viewport stage instead of wrapping it in a dialog card', () => {
@@ -147,5 +150,31 @@ describe('Modal', () => {
 
     expect(onClose).not.toHaveBeenCalled()
     expect(document.body.contains(dialog)).toBe(true)
+  })
+
+  it('routes Escape and Tab focus trapping only to the topmost nested modal', async () => {
+    const closeOuter = vi.fn()
+    const closeInner = vi.fn()
+    render(
+      <Modal open onClose={closeOuter} title="Subagent Result">
+        <button type="button">Outer action</button>
+        <Modal open onClose={closeInner} title="Lightbox" variant="lightbox">
+          <button type="button">Inner first</button>
+          <button type="button">Inner last</button>
+        </Modal>
+      </Modal>,
+    )
+
+    const innerDialog = await screen.findByRole('dialog', { name: 'Lightbox' })
+    const innerFirst = within(innerDialog).getByRole('button', { name: 'Inner first' })
+    const innerLast = within(innerDialog).getByRole('button', { name: 'Inner last' })
+    innerLast.focus()
+
+    fireEvent.keyDown(document, { key: 'Tab' })
+    expect(document.activeElement).toBe(innerFirst)
+
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(closeInner).toHaveBeenCalledTimes(1)
+    expect(closeOuter).not.toHaveBeenCalled()
   })
 })

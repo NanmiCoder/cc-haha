@@ -13,7 +13,6 @@ import * as path from 'node:path'
 import { WsBridge, type ServerMessage, type AttachmentRef } from '../common/ws-bridge.js'
 import { MessageDedup } from '../common/message-dedup.js'
 import { StreamingCard } from './streaming-card.js'
-import { enqueue } from '../common/chat-queue.js'
 import { loadConfig } from '../common/config.js'
 import {
   formatImHelp,
@@ -27,9 +26,10 @@ import {
   type PermissionDecision,
 } from '../common/permission.js'
 import { SessionStore } from '../common/session-store.js'
-import { syncImPermissionState } from '../common/permission-sync.js'
+import { deliverImPermissionPrompt, syncImPermissionState } from '../common/permission-sync.js'
 import { SessionSelectionController } from '../common/session-selection.js'
 import { type RecentProject } from '../common/http-client.js'
+import { formatEmptyProjectListReply, formatProjectListScopeFooter } from '../common/project-scope.js'
 import { createAdapterClient } from '../common/adapter-client.js'
 import {
   formatProjectSelectionOutcome,
@@ -45,36 +45,44 @@ import { ImageBlockWatcher } from '../common/attachment/image-block-watcher.js'
 import type { PendingUpload } from '../common/attachment/attachment-types.js'
 import { materializePendingUploadImage } from '../common/attachment/safe-remote-image.js'
 import { isOutsideWorkDir } from './path-safety.js'
+import { createFeishuHttpClient } from './http-client.js'
+import { createFeishuLogger } from './logger.js'
 
 // ---------- init ----------
 
 const config = loadConfig()
+const logger = createFeishuLogger([
+  config.feishu.appId, config.feishu.appSecret, config.feishu.encryptKey, config.feishu.verificationToken,
+])
 if (!config.feishu.appId || !config.feishu.appSecret) {
-  console.error('[Feishu] Missing FEISHU_APP_ID / FEISHU_APP_SECRET. Set env or ~/.claude/adapters.json')
+  logger.error('[Feishu] Missing FEISHU_APP_ID / FEISHU_APP_SECRET. Set env or ~/.claude/adapters.json')
   process.exit(1)
 }
 
 /** International (Lark) tenants serve the same APIs from a different origin;
  *  a bot provisioned there cannot authenticate against open.feishu.cn. */
 const larkDomain = config.feishu.domain === 'lark' ? Lark.Domain.Lark : Lark.Domain.Feishu
+const sdkHttpClient = createFeishuHttpClient()
 
 const larkClient = new Lark.Client({
   appId: config.feishu.appId,
   appSecret: config.feishu.appSecret,
   appType: Lark.AppType.SelfBuild,
   domain: larkDomain,
+  httpInstance: sdkHttpClient,
+  logger,
 })
 
 const bridge = new WsBridge(config.serverUrl, 'feishu')
 const dedup = new MessageDedup()
 const sessionStore = new SessionStore()
-const { httpClient, defaultWorkDir } = createAdapterClient(config, config.feishu)
+const { httpClient, defaultWorkDir, enqueue } = createAdapterClient(config, config.feishu)
 
 // Attachment plumbing — shared by inbound (download) and outbound (upload) paths.
 const attachmentStore = new AttachmentStore()
 const media = new FeishuMediaService(larkClient, attachmentStore)
 attachmentStore.gc().catch((err) => {
-  console.warn('[Feishu] AttachmentStore.gc failed:', err instanceof Error ? err.message : err)
+  logger.warn('[Feishu] AttachmentStore.gc failed:', err)
 })
 
 // One streaming card lifecycle per chatId (CardKit main + patch fallback).
@@ -174,7 +182,7 @@ async function dispatchOutboundImage(chatId: string, pending: PendingUpload): Pr
 
     const check = checkAttachmentLimit('image', buffer.length, mime)
     if (!check.ok) {
-      console.warn('[Feishu] Outbound image rejected:', check.hint)
+      logger.warn('[Feishu] Outbound image rejected:', check.hint)
       return
     }
 
@@ -182,9 +190,9 @@ async function dispatchOutboundImage(chatId: string, pending: PendingUpload): Pr
     cache.set(pending.id, imageKey)
     await media.sendImageMessage(chatId, imageKey)
   } catch (err) {
-    console.error(
+    logger.error(
       '[Feishu] dispatchOutboundImage failed:',
-      err instanceof Error ? err.message : err,
+      err,
     )
   }
 }
@@ -310,7 +318,7 @@ async function sendText(chatId: string, text: string, replyToMessageId?: string)
     })
     return resp.data?.message_id
   } catch (err) {
-    console.error('[Feishu] Send text error:', err)
+    logger.error('[Feishu] Send text error:', err)
     return undefined
   }
 }
@@ -328,7 +336,7 @@ async function sendCard(chatId: string, card: Record<string, unknown>): Promise<
     })
     return resp.data?.message_id
   } catch (err) {
-    console.error('[Feishu] Send card error:', err)
+    logger.error('[Feishu] Send card error:', err)
     return undefined
   }
 }
@@ -359,7 +367,7 @@ function prettyPath(realPath: string, maxLen = 64): string {
  *  Only 2 columns with one weighted + one auto means the weight distribution
  *  is trivial (auto takes its natural width, weighted takes the rest). This
  *  avoids the layout issues seen in 3-column attempts. */
-function buildProjectPickerCard(projects: RecentProject[]): Record<string, unknown> {
+function buildProjectPickerCard(projects: RecentProject[], outOfScopeCount = 0): Record<string, unknown> {
   const items = projects.slice(0, 10)
   const total = projects.length
   const subtitleText =
@@ -434,7 +442,7 @@ function buildProjectPickerCard(projects: RecentProject[]): Record<string, unkno
         { tag: 'hr', margin: '14px 0 0 0' },
         {
           tag: 'markdown',
-          content: '💡 点击右侧 **选择** 按钮，或发送 `/new <项目名>`',
+          content: `💡 点击右侧 **选择** 按钮，或发送 \`/new <项目名>\`${formatProjectListScopeFooter(outOfScopeCount) ?? ''}`,
           text_size: 'notation',
           margin: '6px 0 0 0',
         },
@@ -700,19 +708,20 @@ async function createSessionForChat(chatId: string, workDir: string): Promise<bo
 async function showProjectPicker(chatId: string): Promise<void> {
   sessionSelectionController.clear(chatId)
   try {
-    const projects = await projectSelectionController.listProjects(chatId)
+    const { projects, outOfScopeCount } = await projectSelectionController.listProjectsWithScope(chatId)
     if (projects.length === 0) {
       await sendText(chatId,
-        `没有找到最近的项目。发送 /new 会使用默认工作目录：${defaultWorkDir}\n也可以发送 /new /path/to/project 指定项目。`)
+        formatEmptyProjectListReply(defaultWorkDir, outOfScopeCount))
       return
     }
-    const cardId = await sendCard(chatId, buildProjectPickerCard(projects))
+    const cardId = await sendCard(chatId, buildProjectPickerCard(projects, outOfScopeCount))
     if (!cardId) {
       // Fallback to text picker if card delivery failed (permissions, etc.)
       const lines = projects.slice(0, 10).map((p, i) =>
         `${i + 1}. **${p.projectName}**${p.branch ? ` (${p.branch})` : ''}\n   ${p.realPath}`
       )
-      await sendText(chatId, `选择项目（回复编号）：\n\n${lines.join('\n\n')}\n\n💡 下次可直接 /new <编号、名称或绝对路径> 快速新建会话`)
+      const footer = formatProjectListScopeFooter(outOfScopeCount) ?? ''
+      await sendText(chatId, `选择项目（回复编号）：\n\n${lines.join('\n\n')}\n\n💡 下次可直接 /new <编号、名称或绝对路径> 快速新建会话${footer}`)
     }
   } catch (err) {
     await sendText(chatId, `❌ 无法获取项目列表: ${err instanceof Error ? err.message : String(err)}`)
@@ -761,7 +770,7 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
         // 幂等: 预建卡或上一次 content_delta 已经创建了卡片则复用，否则现在创建
         const card = getOrCreateStreamingCard(chatId)
         await card.ensureCreated().catch((err) => {
-          console.error('[Feishu] ensureCreated on content_start failed:', err)
+          logger.error('[Feishu] ensureCreated on content_start failed:', err)
         })
       } else if (msg.blockType === 'tool_use') {
         // 把工具调用起点登记到已存在的卡 —— 让用户看到 "⚙️ 运行中..." 指示。
@@ -785,7 +794,7 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
         const card = getOrCreateStreamingCard(chatId)
         // ensureCreated 幂等，已 streaming 时是 no-op
         void card.ensureCreated().catch((err) => {
-          console.error('[Feishu] ensureCreated on delta failed:', err)
+          logger.error('[Feishu] ensureCreated on delta failed:', err)
         })
         card.appendText(msg.text)
 
@@ -827,25 +836,23 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       break
 
     case 'permission_request': {
-      runtime.pendingPermissionCount += 1
-      runtime.state = 'permission_pending'
-      const pending = pendingPermissions.get(chatId) ?? new Set<string>()
-      pending.add(msg.requestId)
-      pendingPermissions.set(chatId, pending)
-      const stored = sessionStore.get(chatId)
-      const card = buildPermissionCard(
-        msg.toolName,
-        msg.input,
-        msg.requestId,
-        stored?.workDir,
-      )
-      const cardId = await sendCard(chatId, card)
-      if (!cardId) {
-        await sendText(
-          chatId,
-          `${formatPermissionRequest(msg.toolName, msg.input, msg.requestId)}\n\n${formatPermissionInstructions(msg.requestId)}`,
+      await deliverImPermissionPrompt(chatId, msg.requestId, runtime, pendingPermissions, async (isCurrent) => {
+        const stored = sessionStore.get(chatId)
+        const card = buildPermissionCard(
+          msg.toolName,
+          msg.input,
+          msg.requestId,
+          stored?.workDir,
         )
-      }
+        const cardId = await sendCard(chatId, card)
+        if (!cardId && isCurrent()) {
+          const messageId = await sendText(
+            chatId,
+            `${formatPermissionRequest(msg.toolName, msg.input, msg.requestId)}\n\n${formatPermissionInstructions(msg.requestId)}`,
+          )
+          if (!messageId) throw new Error('Failed to deliver Feishu permission prompt')
+        }
+      })
       break
     }
 
@@ -1065,7 +1072,7 @@ async function handleMessage(data: any): Promise<void> {
         for (const result of settled) {
           if (result.status === 'rejected') {
             downloadFailures += 1
-            console.error('[Feishu] downloadResource failed:', result.reason)
+            logger.error('[Feishu] downloadResource failed:', result.reason)
             continue
           }
           const local = result.value
@@ -1100,7 +1107,7 @@ async function handleMessage(data: any): Promise<void> {
         }
         if (accepted.length > 0) attachments = accepted
       } catch (err) {
-        console.error('[Feishu] Unexpected attachment pipeline error:', err)
+        logger.error('[Feishu] Unexpected attachment pipeline error:', err)
         await sendText(chatId, '📎 附件处理异常,请稍后重试')
         return
       }
@@ -1121,7 +1128,7 @@ async function handleMessage(data: any): Promise<void> {
     // earlier branches), so they won't leave an empty card behind.
     const card = getOrCreateStreamingCard(chatId)
     void card.ensureCreated().catch((err) => {
-      console.error('[Feishu] pre-create streaming card failed:', err)
+      logger.error('[Feishu] pre-create streaming card failed:', err)
     })
 
     const sent = bridge.sendUserMessage(chatId, effectiveText, attachments)
@@ -1176,6 +1183,9 @@ async function handleCardAction(data: any): Promise<any> {
   const action = event.action?.value?.action
   const chatId = event.context?.open_chat_id
   if (!chatId) return
+  if (!event.operator?.open_id || !isAllowedUser('feishu', event.operator.open_id)) {
+    return { toast: { type: 'warning', content: '未授权' } }
+  }
 
   if (action === 'permit') {
     const requestId = event.action?.value?.requestId
@@ -1231,28 +1241,27 @@ async function resolveBotOpenId(retries = 3): Promise<void> {
       const openId = resp?.bot?.open_id ?? resp?.data?.bot?.open_id ?? null
       if (openId) {
         botOpenId = openId
-        console.log(`[Feishu] Bot open_id: ${botOpenId}`)
+        logger.info(`[Feishu] Bot open_id: ${botOpenId}`)
         return
       }
     } catch (err) {
       if (i < retries - 1) {
-        console.warn(
+        logger.warn(
           `[Feishu] Could not resolve bot open_id, retrying (${i + 1}/${retries})...`,
-          err instanceof Error ? err.message : err,
+          err,
         )
         await new Promise((r) => setTimeout(r, 2000 * (i + 1)))
       }
     }
   }
-  console.warn('[Feishu] Could not resolve bot open_id (group @mention check may not work)')
+  logger.warn('[Feishu] Could not resolve bot open_id (group @mention check may not work)')
 }
 
 // ---------- start ----------
 
 async function start(): Promise<void> {
-  console.log('[Feishu] Starting bot...')
-  console.log(`[Feishu] Server: ${config.serverUrl}`)
-  console.log(`[Feishu] App ID: ${config.feishu.appId}`)
+  logger.info('[Feishu] Starting bot...')
+  logger.info(`[Feishu] Server: ${config.serverUrl}`)
 
   await resolveBotOpenId()
   if (adapterMigrationLifecycle.isQuiescing) return
@@ -1260,6 +1269,7 @@ async function start(): Promise<void> {
   const dispatcher = new Lark.EventDispatcher({
     encryptKey: config.feishu.encryptKey,
     verificationToken: config.feishu.verificationToken,
+    logger,
   })
 
   dispatcher.register({
@@ -1267,14 +1277,14 @@ async function start(): Promise<void> {
       try {
         await adapterMigrationLifecycle.track(handleMessage(data))
       } catch (err) {
-        console.error('[Feishu] Message handler error:', err)
+        logger.error('[Feishu] Message handler error:', err)
       }
     },
     'card.action.trigger': async (data: any) => {
       try {
         return await adapterMigrationLifecycle.track(handleCardAction(data))
       } catch (err) {
-        console.error('[Feishu] Card action error:', err)
+        logger.error('[Feishu] Card action error:', err)
       }
     },
   } as any)
@@ -1283,20 +1293,22 @@ async function start(): Promise<void> {
     appId: config.feishu.appId,
     appSecret: config.feishu.appSecret,
     domain: larkDomain,
+    httpInstance: sdkHttpClient,
+    logger,
     loggerLevel: Lark.LoggerLevel.info,
   })
 
   await wsClient.start({ eventDispatcher: dispatcher })
-  console.log('[Feishu] Bot is running! (WebSocket connected)')
+  logger.info('[Feishu] Bot is running! (WebSocket connected)')
 }
 
 if (import.meta.main || process.argv.includes('--feishu')) adapterMigrationLifecycle.track(start()).catch((err) => {
-  console.error('[Feishu] Failed to start:', err)
+  logger.error('[Feishu] Failed to start:', err)
   process.exit(1)
 })
 
 if (import.meta.main || process.argv.includes('--feishu')) registerAdapterShutdown(async () => {
-  console.log('[Feishu] Shutting down...')
+  logger.info('[Feishu] Shutting down...')
   bridge.destroy()
   dedup.destroy()
   wsClient?.close({ force: true })

@@ -2,10 +2,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { render } from '@testing-library/react'
 import { useScheduledTaskDesktopNotifications } from './useScheduledTaskDesktopNotifications'
 
-const { listMock, getRecentRunsMock, notifyDesktopMock, serverReadyMock } = vi.hoisted(() => ({
+const { listMock, getRecentRunsMock, getRunDetailMock, notifyDesktopMock, playCompletionSoundMock, serverReadyMock } = vi.hoisted(() => ({
   listMock: vi.fn(),
   getRecentRunsMock: vi.fn(),
+  getRunDetailMock: vi.fn(),
   notifyDesktopMock: vi.fn(),
+  playCompletionSoundMock: vi.fn(),
   serverReadyMock: vi.fn(),
 }))
 
@@ -13,11 +15,16 @@ vi.mock('../api/tasks', () => ({
   tasksApi: {
     list: listMock,
     getRecentRuns: getRecentRunsMock,
+    getRunDetail: getRunDetailMock,
   },
 }))
 
 vi.mock('../lib/desktopNotifications', () => ({
   notifyDesktop: notifyDesktopMock,
+}))
+
+vi.mock('../lib/completionSound', () => ({
+  playCompletionSound: playCompletionSoundMock,
 }))
 
 vi.mock('../lib/desktopRuntime', () => ({
@@ -36,10 +43,38 @@ describe('useScheduledTaskDesktopNotifications', () => {
     localStorage.clear()
     listMock.mockReset()
     getRecentRunsMock.mockReset()
+    getRunDetailMock.mockReset()
     notifyDesktopMock.mockReset()
     notifyDesktopMock.mockResolvedValue(true)
+    playCompletionSoundMock.mockReset()
+    playCompletionSoundMock.mockResolvedValue(true)
     serverReadyMock.mockReset()
     serverReadyMock.mockResolvedValue(undefined)
+  })
+
+  it('resolves important decisions from run details when summary rows omit them', async () => {
+    listMock.mockResolvedValue({ tasks: [{ id: 'task', name: 'Watch', notificationPolicy: 'important', notification: { enabled: true, channels: ['desktop'] } }] })
+    const run = { id: 'silent', taskId: 'task', status: 'completed', startedAt: '2026-05-03T00:00:29Z', completedAt: '2026-05-03T00:00:31Z' }
+    getRecentRunsMock.mockImplementation((_limit, options) => Promise.resolve({ runs: options?.nonterminalOnly ? [] : [run] }))
+    getRunDetailMock.mockResolvedValue({ run: { ...run, notificationDecision: 'silent' } })
+    render(<Harness />)
+    await vi.waitFor(() => expect(getRunDetailMock).toHaveBeenCalledWith('silent'))
+    expect(notifyDesktopMock).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(getRunDetailMock).toHaveBeenCalledTimes(1)
+    expect(notifyDesktopMock).not.toHaveBeenCalled()
+  })
+
+  it('retries unreadable important run details without sending a speculative notification', async () => {
+    listMock.mockResolvedValue({ tasks: [{ id: 'task', name: 'Watch', notificationPolicy: 'important', notification: { enabled: true, channels: ['desktop'] } }] })
+    const run = { id: 'notify', taskId: 'task', status: 'completed', startedAt: '2026-05-03T00:00:29Z', completedAt: '2026-05-03T00:00:31Z' }
+    getRecentRunsMock.mockImplementation((_limit, options) => Promise.resolve({ runs: options?.nonterminalOnly ? [] : [run] }))
+    getRunDetailMock.mockRejectedValueOnce(new Error('temporary')).mockResolvedValue({ run: { ...run, notificationDecision: 'notify' } })
+    render(<Harness />)
+    await vi.waitFor(() => expect(getRunDetailMock).toHaveBeenCalledTimes(1))
+    expect(notifyDesktopMock).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(notifyDesktopMock).toHaveBeenCalledTimes(1)
   })
 
   it('does not poll until the desktop server is ready', async () => {
@@ -1364,5 +1399,90 @@ describe('useScheduledTaskDesktopNotifications', () => {
       dedupeKey: 'scheduled-task:completed-between-initial-snapshots',
     })))
     expect(completionQueryCount).toBe(2)
+  })
+
+  it('backs off polling after consecutive failures and resets to 30s on recovery', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      listMock
+        .mockRejectedValueOnce(new Error('outage-1'))
+        .mockRejectedValueOnce(new Error('outage-2'))
+        .mockResolvedValue({ tasks: [] })
+
+      render(<Harness />)
+      // Initial poll fails (consecutiveFailures = 1) -> next retry at 30s
+      await vi.waitFor(() => expect(listMock).toHaveBeenCalledTimes(1))
+
+      await vi.advanceTimersByTimeAsync(30_000)
+      // Second poll fails (consecutiveFailures = 2) -> next retry backed off to 60s
+      await vi.waitFor(() => expect(listMock).toHaveBeenCalledTimes(2))
+
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(listMock).toHaveBeenCalledTimes(2)
+
+      await vi.advanceTimersByTimeAsync(30_000)
+      // Third poll succeeds -> resets interval back to 30s
+      await vi.waitFor(() => expect(listMock).toHaveBeenCalledTimes(3))
+
+      await vi.advanceTimersByTimeAsync(30_000)
+      await vi.waitFor(() => expect(listMock).toHaveBeenCalledTimes(4))
+    } finally {
+      warnSpy.mockRestore()
+    }
+  })
+
+  it('coalesces scheduled-task completion sounds per batch, persists across reloads when OS notifications fail, and leaves retry behavior untouched', async () => {
+    listMock.mockResolvedValue({
+      tasks: [{ id: 'task-sound', name: 'Nightly', notificationPolicy: 'always', notification: { enabled: true, channels: ['desktop'] } }],
+    })
+    const run1 = {
+      id: 'run-sound-1',
+      taskId: 'task-sound',
+      status: 'completed',
+      startedAt: '2026-05-03T00:00:29Z',
+      completedAt: '2026-05-03T00:00:31Z',
+    }
+    const run2 = {
+      id: 'run-sound-2',
+      taskId: 'task-sound',
+      status: 'completed',
+      startedAt: '2026-05-03T00:00:29Z',
+      completedAt: '2026-05-03T00:00:32Z',
+    }
+    const run3 = {
+      id: 'run-sound-3',
+      taskId: 'task-sound',
+      status: 'completed',
+      startedAt: '2026-05-03T00:00:59Z',
+      completedAt: '2026-05-03T00:01:02Z',
+    }
+    let currentRuns = [run2, run1]
+    getRecentRunsMock.mockImplementation((_limit, options) => Promise.resolve({ runs: options?.nonterminalOnly ? [] : currentRuns }))
+    // Simulate system notifications disabled / unauthorized returning false on every poll.
+    notifyDesktopMock.mockResolvedValue(false)
+
+    const { unmount } = render(<Harness />)
+
+    // Poll 1: both runs delivered to notifyDesktop, but sound chimes ONCE for the batch.
+    await vi.waitFor(() => expect(notifyDesktopMock).toHaveBeenCalledTimes(2))
+    expect(playCompletionSoundMock).toHaveBeenCalledTimes(1)
+    expect(playCompletionSoundMock).toHaveBeenCalledWith({ dedupeKey: 'scheduled-task:run-sound-1' })
+
+    // Poll 2 (30s later): notifyDesktop retries unchanged, but neither run rings a 30s ghost chime.
+    await vi.advanceTimersByTimeAsync(30_000)
+    await vi.waitFor(() => expect(notifyDesktopMock).toHaveBeenCalledTimes(4))
+    expect(playCompletionSoundMock).toHaveBeenCalledTimes(1)
+
+    // Simulated reload / restart: previously announced runs stay persisted and do NOT replay.
+    unmount()
+    render(<Harness />)
+    await vi.waitFor(() => expect(notifyDesktopMock).toHaveBeenCalledTimes(6))
+    expect(playCompletionSoundMock).toHaveBeenCalledTimes(1)
+
+    // When a brand-new run arrives, it chimes once.
+    currentRuns = [run3, run2, run1]
+    await vi.advanceTimersByTimeAsync(30_000)
+    await vi.waitFor(() => expect(playCompletionSoundMock).toHaveBeenCalledTimes(2))
+    expect(playCompletionSoundMock).toHaveBeenLastCalledWith({ dedupeKey: 'scheduled-task:run-sound-3' })
   })
 })

@@ -1,17 +1,20 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { useChatStore } from '@/stores/chatStore'
+import { createDefaultSessionState, useChatStore } from '@/stores/chatStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useTeamStore } from '@/stores/teamStore'
 import { useTabStore } from '@/stores/tabStore'
+import { FindInPageModal } from '@/components/search/FindInPageModal'
 import type { TeamWorkbenchSnapshot, TeamWorkbenchTask } from '@/types/team'
 
 import { AgentTeamsWorkbench } from './AgentTeamsWorkbench'
+import { REVEAL_PAGE_SIZE } from './useProgressiveReveal'
 
-const { getWorkbenchForSessionMock, getWorkbenchMock } = vi.hoisted(() => ({
+const { getWorkbenchForSessionMock, getWorkbenchMock, getRuntimeControlMock } = vi.hoisted(() => ({
   getWorkbenchForSessionMock: vi.fn(),
   getWorkbenchMock: vi.fn(),
+  getRuntimeControlMock: vi.fn(),
 }))
 
 vi.mock('@/api/teams', () => ({
@@ -20,6 +23,9 @@ vi.mock('@/api/teams', () => ({
     get: vi.fn(),
     getWorkbenchForSession: getWorkbenchForSessionMock,
     getWorkbench: getWorkbenchMock,
+    getRuntimeControl: getRuntimeControlMock,
+    resumeRuntime: vi.fn(),
+    updateMemberRuntime: vi.fn(),
     getMemberTranscript: vi.fn(),
     sendMemberMessage: vi.fn(),
     delete: vi.fn(),
@@ -97,9 +103,102 @@ describe('AgentTeamsWorkbench', () => {
   beforeEach(() => {
     getWorkbenchMock.mockReset()
     getWorkbenchForSessionMock.mockReset()
+    getRuntimeControlMock.mockReset()
+    getRuntimeControlMock.mockResolvedValue({ control: null })
     useTeamStore.getState().clearTeam()
     useTabStore.setState({ tabs: [], activeTabId: null })
     useSettingsStore.setState({ locale: 'en' })
+  })
+
+  it('offers runtime controls on the current incarnation and removes them during replay', async () => {
+    const snapshot = workbench('v1', ['in_progress', 'pending', 'pending'])
+    snapshot.team.incarnationId = 'live-incarnation'
+    snapshot.team.members = snapshot.team.members.map(member => ({ ...member, sessionId: `${member.name}-cli`, model: 'mock-model' }))
+    getWorkbenchMock.mockResolvedValueOnce(snapshot).mockResolvedValueOnce({
+      ...snapshot, stoppedWorkerIds: ['builder@visual-team', 'reviewer@visual-team'],
+    })
+    getRuntimeControlMock.mockResolvedValue({ control: {
+      schemaVersion: 1, teamName: 'visual-team', leadSessionId: 'lead-session', incarnationId: 'live-incarnation',
+      revision: 5, epoch: 2, status: 'paused', updatedAt: 1, resumeEligibleCount: 1,
+      members: [{ agentId: 'builder@visual-team', sessionId: 'builder-cli', planId: 'plan', memberId: 'builder', name: 'builder', status: 'paused' }],
+    } })
+    await act(async () => { await useTeamStore.getState().fetchWorkbench('visual-team') })
+    render(<AgentTeamsWorkbench sessionId="lead-session" />)
+    expect(await screen.findByRole('button', { name: 'Resume team (1)' })).toBeTruthy()
+    expect(screen.getByTestId('agent-teams-live-controls')).toBeTruthy()
+    await act(async () => { await useTeamStore.getState().fetchWorkbench('visual-team') })
+    expect(useTeamStore.getState().workbenchesBySession['lead-session']?.snapshots).toHaveLength(1)
+    expect(screen.getByText('Interrupted')).toBeTruthy()
+    expect(screen.queryByTestId('agent-teams-live-controls')).toBeNull()
+    const builder = () => screen.getByTestId('agent-teams-canvas-member-builder@visual-team')
+    expect(builder().getAttribute('data-member-state')).toBe('stopped')
+    fireEvent.click(screen.getByRole('button', { name: 'Review history' }))
+    expect(screen.queryByTestId('agent-teams-runtime-controls')).toBeNull()
+    expect(screen.getByTestId('agent-teams-replay-controls')).toBeTruthy()
+    expect(builder().getAttribute('data-member-state')).toBe('working')
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Latest' })) })
+    expect(builder().getAttribute('data-member-state')).toBe('stopped')
+  })
+
+  it('suspends live activity while reconnecting without changing the saved frame', async () => {
+    const snapshot = workbench('v1', ['in_progress', 'pending', 'pending'])
+    getWorkbenchMock.mockResolvedValue(snapshot)
+    await act(async () => { await useTeamStore.getState().fetchWorkbench('visual-team') })
+    render(<AgentTeamsWorkbench sessionId="lead-session" />)
+    const workerState = () => screen.getByTestId('agent-teams-canvas-member-builder@visual-team').getAttribute('data-member-state')
+    expect(workerState()).toBe('working')
+    const { sessions } = useChatStore.getState()
+    try {
+      act(() => useChatStore.setState({ sessions: { ...sessions, 'lead-session': {
+        ...createDefaultSessionState(), connectionState: 'reconnecting',
+      } } }))
+      expect(screen.getByText('Reconnecting...')).toBeTruthy()
+      expect(screen.queryByTestId('agent-teams-live-controls')).toBeNull()
+      expect(workerState()).toBe('working')
+      const leadState = () => screen.getByTestId('agent-teams-canvas-member-team-lead@visual-team').getAttribute('data-member-state')
+      expect(leadState()).toBe('working')
+      fireEvent.click(screen.getByRole('button', { name: 'Review history' }))
+      act(() => useChatStore.setState({ sessions: { ...sessions, 'lead-session': createDefaultSessionState() } }))
+      expect(leadState()).toBe('working')
+      expect(workerState()).toBe('working')
+      fireEvent.click(screen.getByRole('button', { name: 'Back to live' }))
+      expect(leadState()).toBe('idle')
+    } finally {
+      act(() => useChatStore.setState({ sessions }))
+    }
+  })
+
+  it('keeps a paused Antigravity swarm marked interrupted in replay', async () => {
+    const snapshot = workbench('v1', ['in_progress', 'pending', 'pending'])
+    const teamName = 'agy-swarm-visual-team'
+    snapshot.team = {
+      ...snapshot.team,
+      name: teamName,
+      leadAgentId: `coordinator@${teamName}`,
+      members: [
+        { agentId: `coordinator@${teamName}`, name: 'coordinator', role: 'coordinator', status: 'idle' },
+        { agentId: `builder@${teamName}`, name: 'builder', role: 'worker', status: 'idle', activity: 'stopped' },
+        { agentId: `reviewer@${teamName}`, name: 'reviewer', role: 'worker', status: 'completed', activity: 'exited' },
+      ],
+    }
+    getWorkbenchMock.mockResolvedValue(snapshot)
+    await act(async () => { await useTeamStore.getState().fetchWorkbench(teamName) })
+    render(<AgentTeamsWorkbench sessionId="lead-session" />)
+
+    expect(screen.getByText('Interrupted')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Review history' }))
+    expect(screen.getByText('Interrupted')).toBeTruthy()
+  })
+
+  it('does not expose active runtime controls for an archived team', () => {
+    const snapshot = workbench('v1', ['completed', 'completed', 'completed'])
+    snapshot.team.incarnationId = 'archive-incarnation'
+    useTeamStore.setState({ workbenchesBySession: { 'lead-session': {
+      teamName: 'visual-team', source: 'archive', snapshots: [snapshot], loading: false, error: null,
+    } } })
+    render(<AgentTeamsWorkbench sessionId="lead-session" />)
+    expect(screen.queryByTestId('agent-teams-runtime-controls')).toBeNull()
+    expect(getRuntimeControlMock).not.toHaveBeenCalled()
   })
 
   it('keeps live controls simple, then supports seeking, speed, playback, and returning live', async () => {
@@ -126,6 +225,10 @@ describe('AgentTeamsWorkbench', () => {
     // a fixed-width header that scrolls sideways and squeezes button labels.
     const headerRow = screen.getByTestId('agent-teams-live-controls').parentElement!
     expect(headerRow.className).toContain('flex-wrap')
+    const counters = headerRow.children[1] as HTMLElement
+    expect(counters.className).toContain('flex-wrap')
+    expect(counters.className).toContain('min-w-0')
+    expect(headerRow.closest('section')!.className).toContain('min-w-0')
     expect(headerRow.className).not.toMatch(/\bmin-w-\[\d+px\]/)
     expect(headerRow.parentElement!.className).not.toContain('overflow-x-auto')
 
@@ -551,5 +654,55 @@ describe('AgentTeamsWorkbench', () => {
     const available = screen.getByTestId('agent-teams-canvas-task-2')
     expect(within(available).getByText('Waiting for a teammate')).toBeTruthy()
     expect(within(available).queryByText('Completed · owner not recorded')).toBeNull()
+  })
+
+  it('finds canvas text and unmounted messages together while the communication panel is open', async () => {
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() })
+    const highlights = new Map<string, { ranges: Range[] }>()
+    vi.stubGlobal('CSS', { highlights })
+    vi.stubGlobal('Highlight', class {
+      ranges: Range[] = []
+      priority?: number
+      add(range: Range) { this.ranges.push(range) }
+    })
+    try {
+      const snapshot = workbench('v1', ['completed', 'in_progress', 'pending'])
+      snapshot.tasks[2] = { ...snapshot.tasks[2]!, subject: 'Zebra migration' }
+      const start = Date.parse('2026-08-08T00:00:00.000Z')
+      snapshot.messages = Array.from({ length: REVEAL_PAGE_SIZE + 10 }, (_, index) => ({
+        id: `m-${index}`,
+        from: 'builder',
+        to: 'team-lead',
+        recipients: ['team-lead'],
+        kind: 'direct' as const,
+        text: index === 0 ? 'Zebra migration rollout notes' : `Update ${index}`,
+        timestamp: new Date(start + index * 1000).toISOString(),
+      }))
+      useTeamStore.setState({
+        workbenchesBySession: {
+          'lead-session': { teamName: 'visual-team', snapshots: [snapshot], loading: false, error: null },
+        },
+      })
+      render(<>
+        <AgentTeamsWorkbench sessionId="lead-session" />
+        <FindInPageModal open onClose={() => {}} />
+      </>)
+      fireEvent.click(screen.getByTestId('agent-teams-communication-rail'))
+      expect(screen.queryByTestId('agent-teams-message-m-0')).toBeNull()
+
+      fireEvent.change(screen.getByPlaceholderText('Find'), { target: { value: 'zebra migration' } })
+
+      const counter = () => document.querySelector('[data-find-bar] span.font-mono')?.textContent
+      const active = () => highlights.get('cc-find-active')?.ranges[0]?.startContainer.parentElement
+      await waitFor(() => expect(counter()).toMatch(/^1 \/ \d+$/))
+      expect(active()?.closest('[data-testid="agent-teams-canvas-task-3"]')).toBeTruthy()
+
+      // Messages follow the rest of the page, so wrapping back lands on the oldest one.
+      fireEvent.click(screen.getByRole('button', { name: 'Previous match' }))
+      expect(screen.getByTestId('agent-teams-message-m-0')).toBeTruthy()
+      expect(active()?.closest('[data-find-row]')?.getAttribute('data-find-row')).toBe('m-0')
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

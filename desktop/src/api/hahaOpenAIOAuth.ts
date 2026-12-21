@@ -12,20 +12,33 @@ export type HahaOpenAIOAuthStatus =
     }
 
 function currentServerPort(): number {
-  const port = new URL(getBaseUrl()).port
-  const parsed = Number.parseInt(port, 10)
-  if (!Number.isFinite(parsed) || parsed <= 0) {
-    throw new Error(`Cannot determine server port from baseUrl: ${getBaseUrl()}`)
+  const parsedUrl = new URL(getBaseUrl())
+  if (parsedUrl.port) {
+    const parsed = Number.parseInt(parsedUrl.port, 10)
+    if (Number.isFinite(parsed) && parsed > 0) return parsed
   }
-  return parsed
+  return parsedUrl.protocol === 'https:' ? 443 : 80
 }
 
 export const hahaOpenAIOAuthApi = {
-  start() {
-    return api.post<{ authorizeUrl: string; state: string }>(
+  start(options?: { manual?: boolean; redirectPort?: number }) {
+    return api.post<{
+      authorizeUrl: string
+      state: string
+      redirectUri?: string
+      manual?: boolean
+      callbackPath?: string
+      callbackPort?: number
+    }>(
       '/api/haha-openai-oauth/start',
-      { serverPort: currentServerPort() },
+      options?.manual
+        ? { manual: true, ...(options.redirectPort ? { redirectPort: options.redirectPort } : {}) }
+        : { serverPort: currentServerPort() },
     )
+  },
+
+  complete(payload: { code?: string; state?: string; callbackUrl?: string; callbackInput?: string }) {
+    return api.post<{ ok: true; loggedIn: true }>('/api/haha-openai-oauth/complete', payload)
   },
 
   status() {

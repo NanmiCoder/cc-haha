@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { mkdtemp, mkdir, writeFile, appendFile, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, appendFile, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionService } from './sessionService.js'
@@ -26,6 +26,27 @@ afterEach(async () => {
   await rm(directory, { recursive: true, force: true })
 })
 
+test('history pages recover after clearing a cached transcript in place', async () => {
+  await writeFile(file, [
+    { type: 'session-meta', workDir: directory },
+    entry('user', 'old-user', 'x'.repeat(2048)),
+    entry('assistant', 'old-reply', 'old history'),
+  ].map(value => JSON.stringify(value)).join('\n') + '\n')
+  const before = await stat(file, { bigint: true })
+  expect((await service.getSessionHistoryPage(id)).messages.map(message => message.id)).toEqual(['old-user', 'old-reply'])
+
+  await service.clearSessionTranscript(id, directory)
+  await service.appendAiTitle(id, 'cleared session')
+  const after = await stat(file, { bigint: true })
+  expect(after.ino).toBe(before.ino)
+  expect(after.size < before.size).toBe(true)
+  expect((await service.getSessionHistoryPage(id)).messages).toEqual([])
+  expect((await service.getSessionHistoryPage(id)).page.contextScanBytes).toBe(0)
+
+  await appendFile(file, JSON.stringify(entry('user', 'new-user', '继续新会话')) + '\n')
+  expect((await service.getSessionHistoryPage(id)).messages.map(message => message.id)).toEqual(['new-user'])
+})
+
 test('recovery retains goal and todo evidence outside the visible tail, including dismissal boundary and exact usage deduplication', async () => {
   const entries = [
     { type: 'system', subtype: 'local_command', uuid: 'goal', content: '<local-command-stdout>Goal set: finish project</local-command-stdout>', timestamp: '2026-01-01T00:00:00.000Z' },
@@ -50,6 +71,21 @@ test('recovery retains goal and todo evidence outside the visible tail, includin
   expect(recovery.messages.map(message => message.id)).toEqual(['goal', 'todo', 'after-todo'])
   expect(recovery.tokenUsage).toMatchObject({ input_tokens: 10, output_tokens: 20 })
   expect(Buffer.byteLength(JSON.stringify(recovery))).toBeLessThan(16 * 1024)
+})
+
+test('recovery counts the final usage of a reply whose first content-block line carried zero output', async () => {
+  const line = (uuid: string, requestId: string, messageId: string, usage: object) => entry('assistant', uuid, [{ type: 'text', text: uuid }], {
+    version: '1.0.0', sessionId: id, requestId,
+    message: { role: 'assistant', id: messageId, content: [{ type: 'text', text: uuid }], usage },
+  })
+  await writeFile(file, [
+    line('a1', 'req-1', 'msg-1', { input_tokens: 10, output_tokens: 0, cache_read_input_tokens: 500 }),
+    line('a2', 'req-1', 'msg-1', { input_tokens: 10, output_tokens: 3, cache_read_input_tokens: 500 }),
+    line('a3', 'req-1', 'msg-1', { input_tokens: 10, output_tokens: 20, cache_read_input_tokens: 500 }),
+    line('b1', 'req-2', 'msg-2', { input_tokens: 4, output_tokens: 6 }),
+  ].map(value => JSON.stringify(value)).join('\n') + '\n')
+  const recovery = await service.getSessionHistoryRecovery(id)
+  expect(recovery.tokenUsage).toEqual({ input_tokens: 14, output_tokens: 26, cache_read_tokens: 500, cache_creation_tokens: 0 })
 })
 
 test('recovery retains tool lifecycle ownership and does not revive child tools as root work', async () => {
@@ -104,7 +140,7 @@ test('launch metadata, title, work directory and metadata appends never material
 })
 
 
-test('history pages hide the notification turn but keep its reply, preserve sidechain ownership, and index only appended bytes', async () => {
+test('history pages project the notification turn as a status and keep its reply, preserve sidechain ownership, and index only appended bytes', async () => {
   const notification = '<task-notification><task-id>task</task-id><tool-use-id>agent</tool-use-id><status>completed</status></task-notification>'
   await writeFile(file, [
     entry('assistant', 'owner', [{ type: 'tool_use', id: 'agent', name: 'Agent', input: {} }]),
@@ -116,7 +152,12 @@ test('history pages hide the notification turn but keep its reply, preserve side
   expect(latest.messages).toMatchObject([{ id: 'reply' }])
   expect(latest.page.contextScanBytes).toBeGreaterThan(0)
   const noticePage = await service.getSessionHistoryPage(id, { limit: 1, cursor: latest.page.nextCursor! })
-  expect(noticePage.messages).toEqual([])
+  expect(noticePage.messages).toEqual([{
+    id: 'notice',
+    type: 'system',
+    content: { subtype: 'background_continue', notifications: [{ taskId: 'task', status: 'completed' }] },
+    timestamp: '2026-01-01T00:00:00.000Z',
+  }])
   const childPage = await service.getSessionHistoryPage(id, { limit: 1, cursor: noticePage.page.nextCursor! })
   expect(childPage.messages).toMatchObject([{ id: 'child', parentToolUseId: 'agent' }])
   expect(childPage.page.contextScanBytes).toBe(0)

@@ -43,10 +43,12 @@ export type TeamMember = {
   model?: string
   providerId?: string | null
   providerName?: string
+  effortLevel?: string
 }
 
 export type TeamDetail = {
   name: string
+  description?: string
   incarnationId?: string
   leadAgentId?: string
   leadSessionId?: string
@@ -89,11 +91,14 @@ export type TeamWorkbenchSnapshot = {
   team: TeamDetail
   tasks: TeamWorkbenchTask[]
   messages: TeamWorkbenchMessage[]
+  stoppedWorkerIds?: string[]
   deletedAt?: string
 }
 
 export type TeamWorkbenchTimeline = {
   teamName: string
+  /** Discovery source; only a live team offers runtime controls. */
+  source?: 'live' | 'archive' | 'transcript'
   snapshots: TeamWorkbenchSnapshot[]
   loading: boolean
   error: string | null

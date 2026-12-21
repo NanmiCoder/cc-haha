@@ -11,10 +11,14 @@ import { conversationService } from '../services/conversationService.js'
 import { handleSettingsApi } from '../api/settings.js'
 import { handleModelsApi } from '../api/models.js'
 import { handleStatusApi, resetUsage, addUsage } from '../api/status.js'
+import { getRuntimeSettings } from '../ws/handler.js'
 import { ProviderService } from '../services/providerService.js'
 import { clearDeepSeekAccountModelCatalogCache } from '../../services/deepseekAuth/modelCatalog.js'
 import { hahaOAuthService } from '../services/hahaOAuthService.js'
+import * as claudeModelCatalog from '../services/claudeModelCatalog.js'
 import { hahaOpenAIOAuthService } from '../services/hahaOpenAIOAuthService.js'
+import { OPENAI_CODEX_CLIENT_VERSION } from '../../services/openaiAuth/client.js'
+import { OPENAI_CODEX_RELEASE_SOURCES } from '../../services/openaiAuth/clientVersion.js'
 import {
   clearOpenAICodexModelCatalogCache,
 } from '../../services/openaiAuth/modelCatalog.js'
@@ -46,6 +50,7 @@ import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import { clearAllOutputStylesCache } from '../../constants/outputStyles.js'
 import { clearOutputStyleCaches } from '../../outputStyles/loadOutputStylesDir.js'
 import * as terminalShellEnvironment from '../../utils/terminalShellEnvironment.js'
+import { clearAntigravityTokenUsageCache } from '../services/antigravityTokenUsage.js'
 
 // ─── Test helpers ─────────────────────────────────────────────────────────────
 
@@ -65,12 +70,14 @@ let originalAnthropicDefaultOpusModel: string | undefined
 let originalAnthropicDefaultFableModel: string | undefined
 let originalAnthropicDefaultFableModelName: string | undefined
 let originalDisable1mContext: string | undefined
+let originalAntigravityAppDataDir: string | undefined
 
 async function setup() {
   tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'claude-test-'))
   resetSettingsCache()
   clearAllOutputStylesCache()
   clearOutputStyleCaches()
+  clearAntigravityTokenUsageCache()
   originalConfigDir = process.env.CLAUDE_CONFIG_DIR
   originalHome = process.env.HOME
   originalUserProfile = process.env.USERPROFILE
@@ -86,6 +93,7 @@ async function setup() {
   originalAnthropicDefaultFableModel = process.env.ANTHROPIC_DEFAULT_FABLE_MODEL
   originalAnthropicDefaultFableModelName = process.env.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME
   originalDisable1mContext = process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT
+  originalAntigravityAppDataDir = process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR
   process.env.CLAUDE_CONFIG_DIR = tmpDir
   process.env.HOME = tmpDir
   process.env.USERPROFILE = tmpDir
@@ -100,6 +108,7 @@ async function setup() {
   delete process.env.ANTHROPIC_DEFAULT_FABLE_MODEL
   delete process.env.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME
   delete process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT
+  delete process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR
   clearKeychainCache()
   primeKeychainCacheFromPrefetch(null)
   clearOpenAIOAuthTokenCache()
@@ -109,9 +118,16 @@ async function teardown() {
   plainTextStorage.delete()
   clearKeychainCache()
   clearOpenAIOAuthTokenCache()
+  clearAntigravityTokenUsageCache()
   resetSettingsCache()
   clearAllOutputStylesCache()
   clearOutputStyleCaches()
+
+  if (originalAntigravityAppDataDir !== undefined) {
+    process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR = originalAntigravityAppDataDir
+  } else {
+    delete process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR
+  }
 
   if (originalConfigDir !== undefined) {
     process.env.CLAUDE_CONFIG_DIR = originalConfigDir
@@ -311,6 +327,7 @@ describe('SettingsService', () => {
     )
 
     const svc = new SettingsService()
+    await svc.updateUserSettings({ desktopTerminal: { fontFamily: 'MesloLGS NF', fontSize: 18 } })
     await svc.updateUserSettings({
       desktopTerminal: {
         startupShell: 'pwsh',
@@ -323,12 +340,16 @@ describe('SettingsService', () => {
         startupShell: 'pwsh',
         customShellPath: 'C:\\Program Files\\PowerShell\\7\\pwsh.exe',
         legacyEncoding: 'utf-8',
+        fontFamily: 'MesloLGS NF',
+        fontSize: 18,
         futureProfile: {
           id: 'work',
           inheritEnvironment: false,
         },
       },
     })
+    expect(JSON.parse(await fs.readFile(path.join(tmpDir, 'settings.json'), 'utf-8')).desktopTerminal)
+      .toMatchObject({ fontFamily: 'MesloLGS NF', fontSize: 18, startupShell: 'pwsh', legacyEncoding: 'utf-8' })
   })
 
   it('should not let cached CLI settings overwrite desktop settings updates', async () => {
@@ -503,7 +524,7 @@ describe('Settings API', () => {
 
     expect(res.status).toBe(200)
     const body = await res.json()
-    expect(body).toEqual({ agentTeamsEnabled: true, autoUpdateEnabled: true, maxConcurrentSubagents: null })
+    expect(body).toEqual({ agentTeamsEnabled: true, leanModeEnabled: false, autoUpdateEnabled: true, maxConcurrentSubagents: null })
   })
 
   it('读取旧设置为不限，并通过 API 保存数量和恢复不限', async () => {
@@ -528,6 +549,55 @@ describe('Settings API', () => {
 
   it.each([0, -1, 1.5, '3', false, {}, Number.MAX_SAFE_INTEGER + 1])('API 拒绝非法并发上限 %j 且不改写设置', async value => {
     const put = makeRequest('PUT', '/api/settings/user', { maxConcurrentSubagents: value })
+    expect((await handleSettingsApi(put.req, put.url, put.segments)).status).toBe(400)
+    expect(await new SettingsService().getUserSettings()).toEqual({})
+  })
+
+  it('persists lean mode through the user settings API and preserves unrelated fields', async () => {
+    const settingsPath = path.join(tmpDir, 'settings.json')
+    const original = JSON.stringify({ futureSetting: { keep: true } })
+    await fs.writeFile(settingsPath, original)
+    const initial = makeRequest('GET', '/api/settings/user')
+    const oldSettings = await handleSettingsApi(initial.req, initial.url, initial.segments)
+    expect(await oldSettings.json()).toMatchObject({ leanModeEnabled: false, futureSetting: { keep: true } })
+    expect(await fs.readFile(settingsPath, 'utf-8')).toBe(original)
+
+    for (const enabled of [true, false]) {
+      const put = makeRequest('PUT', '/api/settings/user', { leanModeEnabled: enabled })
+      expect((await handleSettingsApi(put.req, put.url, put.segments)).status).toBe(200)
+      const get = makeRequest('GET', '/api/settings/user')
+      const response = await handleSettingsApi(get.req, get.url, get.segments)
+      expect(await response.json()).toMatchObject({ leanModeEnabled: enabled, futureSetting: { keep: true } })
+      expect(JSON.parse(await fs.readFile(settingsPath, 'utf-8'))).toEqual({ futureSetting: { keep: true }, leanModeEnabled: enabled })
+    }
+  })
+
+  it.each(['false', null, 1])('rejects invalid lean mode preference %j without changing settings', async value => {
+    const put = makeRequest('PUT', '/api/settings/user', { leanModeEnabled: value })
+    expect((await handleSettingsApi(put.req, put.url, put.segments)).status).toBe(400)
+    expect(await new SettingsService().getUserSettings()).toEqual({})
+  })
+
+  it('persists includeCyberRiskInstruction through the user settings API and preserves unrelated fields', async () => {
+    const settingsPath = path.join(tmpDir, 'settings.json')
+    const original = JSON.stringify({ futureSetting: { keep: true } })
+    await fs.writeFile(settingsPath, original)
+
+    for (const included of [false, true]) {
+      const put = makeRequest('PUT', '/api/settings/user', { includeCyberRiskInstruction: included })
+      expect((await handleSettingsApi(put.req, put.url, put.segments)).status).toBe(200)
+      const get = makeRequest('GET', '/api/settings/user')
+      const response = await handleSettingsApi(get.req, get.url, get.segments)
+      expect(await response.json()).toMatchObject({ includeCyberRiskInstruction: included, futureSetting: { keep: true } })
+      expect(JSON.parse(await fs.readFile(settingsPath, 'utf-8'))).toEqual({
+        futureSetting: { keep: true },
+        includeCyberRiskInstruction: included,
+      })
+    }
+  })
+
+  it.each(['false', null, 1])('rejects invalid includeCyberRiskInstruction preference %j without changing settings', async value => {
+    const put = makeRequest('PUT', '/api/settings/user', { includeCyberRiskInstruction: value })
     expect((await handleSettingsApi(put.req, put.url, put.segments)).status).toBe(400)
     expect(await new SettingsService().getUserSettings()).toEqual({})
   })
@@ -577,6 +647,39 @@ describe('Settings API', () => {
 
   it.each(['false', null, 1])('rejects invalid team preference %j without changing settings', async value => {
     const put = makeRequest('PUT', '/api/settings/user', { agentTeamsEnabled: value })
+    expect((await handleSettingsApi(put.req, put.url, put.segments)).status).toBe(400)
+    expect(await new SettingsService().getUserSettings()).toEqual({})
+  })
+
+  it('reads legacy settings without agentTeamsDefaultForNewSessions as false without rewriting and round-trips booleans', async () => {
+    const settingsPath = path.join(tmpDir, 'settings.json')
+    const legacy = { env: { KEEP_ME: 'unchanged' }, futureSetting: { keep: true } }
+    const original = JSON.stringify(legacy)
+    await fs.writeFile(settingsPath, original)
+
+    const service = new SettingsService()
+    expect((await service.getUserSettings()).agentTeamsDefaultForNewSessions).toBeUndefined()
+    expect(await fs.readFile(settingsPath, 'utf-8')).toBe(original)
+
+    for (const enabled of [true, false]) {
+      const put = makeRequest('PUT', '/api/settings/user', { agentTeamsDefaultForNewSessions: enabled })
+      expect((await handleSettingsApi(put.req, put.url, put.segments)).status).toBe(200)
+      const get = makeRequest('GET', '/api/settings/user')
+      const response = await handleSettingsApi(get.req, get.url, get.segments)
+      expect(await response.json()).toMatchObject({
+        agentTeamsDefaultForNewSessions: enabled,
+        futureSetting: { keep: true },
+      })
+      const persisted = JSON.parse(await fs.readFile(settingsPath, 'utf-8'))
+      expect(persisted.agentTeamsDefaultForNewSessions).toBe(enabled)
+      expect(persisted.env.KEEP_ME).toBe('unchanged')
+      expect(persisted.futureSetting).toEqual({ keep: true })
+      expect(persisted.schemaVersion).toBeUndefined()
+    }
+  })
+
+  it.each(['true', null, 1])('rejects invalid agentTeamsDefaultForNewSessions preference %j without changing settings', async value => {
+    const put = makeRequest('PUT', '/api/settings/user', { agentTeamsDefaultForNewSessions: value })
     expect((await handleSettingsApi(put.req, put.url, put.segments)).status).toBe(400)
     expect(await new SettingsService().getUserSettings()).toEqual({})
   })
@@ -974,6 +1077,14 @@ describe('POST /api/settings/session-cleanup', () => {
 describe('Models API', () => {
   beforeEach(setup)
   afterEach(teardown)
+  let claudeCatalogSpy: ReturnType<typeof spyOn<typeof claudeModelCatalog, 'getDesktopClaudeModelCatalog'>>
+  beforeEach(() => {
+    // These cases exercise settings/defaults. Real catalog wiring is covered by
+    // models.catalog.test.ts; fake OAuth tokens must never reach a public host.
+    claudeCatalogSpy = spyOn(claudeModelCatalog, 'getDesktopClaudeModelCatalog')
+      .mockResolvedValue(claudeModelCatalog.CLAUDE_MODEL_CATALOG)
+  })
+  afterEach(() => claudeCatalogSpy.mockRestore())
 
   it('GET /api/models should return available models', async () => {
     const { req, url, segments } = makeRequest('GET', '/api/models')
@@ -982,6 +1093,14 @@ describe('Models API', () => {
     expect(res.status).toBe(200)
     const body = await res.json()
     expect(body.models).toEqual([
+      {
+        id: 'claude-fable-5-2',
+        name: 'Fable 5.2',
+        description: 'Highest capability for long-running tasks',
+        context: '1m',
+        defaultReasoningEffort: 'medium',
+        supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+      },
       {
         id: 'claude-fable-5-1',
         name: 'Fable 5.1',
@@ -1282,6 +1401,7 @@ describe('Models API', () => {
     )
     const listBody = await listResponse.json()
     expect(listBody.models.map((model: { id: string }) => model.id)).toEqual([
+      'claude-fable-5-2',
       'claude-fable-5-1',
       'claude-fable-5',
       'claude-opus-5-5',
@@ -1438,6 +1558,122 @@ describe('Models API', () => {
     expect(globalSettings.model).toBeUndefined()
   })
 
+  it('PUT /api/models/current preserves colon-tagged model IDs while splitting explicit :1m context tiers', async () => {
+    const providerSvc = new ProviderService()
+    const magpie = await providerSvc.addProvider({
+      presetId: 'magpie',
+      name: 'Magpie',
+      baseUrl: 'http://127.0.0.1:3425',
+      apiKey: '',
+      apiFormat: 'anthropic',
+      models: {
+        main: 'ollama/qwen3.6:27b',
+        haiku: 'ollama/qwen3.6:27b',
+        sonnet: 'ollama/qwen3.6:27b',
+        opus: 'ollama/qwen3.6:27b',
+      },
+    })
+    await providerSvc.activateProvider(magpie.id)
+
+    for (const modelId of ['ollama/qwen3.6:27b', 'openrouter/deepseek/deepseek-r1:free', 'provider/model:high']) {
+      const putReq = makeRequest('PUT', '/api/models/current', { modelId })
+      expect((await handleModelsApi(putReq.req, putReq.url, putReq.segments)).status).toBe(200)
+
+      const managed = await providerSvc.getManagedSettings()
+      expect(managed.model).toBe(modelId)
+      expect(managed.modelContext).toBeUndefined()
+
+      const getReq = makeRequest('GET', '/api/models/current')
+      const getBody = await (await handleModelsApi(getReq.req, getReq.url, getReq.segments)).json()
+      expect(getBody.model.id).toBe(modelId)
+    }
+
+    const tierPut = makeRequest('PUT', '/api/models/current', { modelId: 'claude-opus-4-7-20250610:1m' })
+    expect((await handleModelsApi(tierPut.req, tierPut.url, tierPut.segments)).status).toBe(200)
+    const managedTier = await providerSvc.getManagedSettings()
+    expect(managedTier.model).toBe('claude-opus-4-7-20250610')
+    expect(managedTier.modelContext).toBe('1m')
+  })
+
+  it('GET /api/models/current ignores stale cc-haha/settings.json model after external Connect, model switch, or Disconnect', async () => {
+    const providerSvc = new ProviderService()
+    const glm = await providerSvc.addProvider({
+      presetId: 'zhipuglm',
+      name: 'Zhipu GLM',
+      baseUrl: 'https://open.bigmodel.cn/api/anthropic',
+      apiKey: 'test-key',
+      apiFormat: 'anthropic',
+      models: { main: 'glm-5.1', haiku: 'glm-4.5-air', sonnet: 'glm-5-turbo', opus: 'glm-5.1' },
+    })
+    await providerSvc.activateProvider(glm.id)
+    const setGlmModel = makeRequest('PUT', '/api/models/current', { modelId: 'glm-5-turbo' })
+    expect((await handleModelsApi(setGlmModel.req, setGlmModel.url, setGlmModel.segments)).status).toBe(200)
+
+    // Simulate external Magpie Connect: providers.json switches activeId to "magpie"
+    // without touching cc-haha/settings.json (which still has providerEnvOwner: glm.id, model: glm-5-turbo).
+    const providersPath = path.join(tmpDir, 'cc-haha', 'providers.json')
+    const index = JSON.parse(await fs.readFile(providersPath, 'utf-8')) as {
+      activeId: string | null
+      providers: Array<Record<string, unknown>>
+    }
+    index.providers.push({
+      id: 'magpie',
+      presetId: 'magpie',
+      name: 'Magpie',
+      apiKey: '',
+      baseUrl: 'http://127.0.0.1:3425',
+      apiFormat: 'anthropic',
+      runtimeKind: 'anthropic_compatible',
+      models: { main: 'deepseek/pro', haiku: 'kimi/kimi-k3', sonnet: 'deepseek/pro', opus: 'deepseek/pro' },
+    })
+    index.activeId = 'magpie'
+    await fs.writeFile(providersPath, JSON.stringify(index, null, 2))
+
+    // Chain 3A: GET /api/models/current must return Magpie's main model, not stale glm-5-turbo.
+    const afterConnect = await (await handleModelsApi(...Object.values(makeRequest('GET', '/api/models/current')) as [Request, URL, string[]])).json()
+    expect(afterConnect.model.id).toBe('deepseek/pro')
+
+    // Picking a model explicitly in Desktop after external Connect syncs providerEnvOwner so it sticks.
+    const pickAfterConnect = makeRequest('PUT', '/api/models/current', { modelId: 'kimi/kimi-k3' })
+    expect((await handleModelsApi(pickAfterConnect.req, pickAfterConnect.url, pickAfterConnect.segments)).status).toBe(200)
+    expect((await providerSvc.getManagedSettings()).providerEnvOwner).toBe('magpie')
+    const afterPick = await (await handleModelsApi(...Object.values(makeRequest('GET', '/api/models/current')) as [Request, URL, string[]])).json()
+    expect(afterPick.model.id).toBe('kimi/kimi-k3')
+
+    // Chain 3B: Simulate external Magpie model switch (main -> claude/claude-opus-5-5[1m], haiku stays kimi/kimi-k3).
+    const switchedIndex = JSON.parse(await fs.readFile(providersPath, 'utf-8')) as {
+      providers: Array<{ id: string; models: Record<string, string> }>
+    }
+    const magpieEntry = switchedIndex.providers.find((p) => p.id === 'magpie')!
+    magpieEntry.models.main = 'claude/claude-opus-5-5[1m]'
+    await fs.writeFile(providersPath, JSON.stringify(switchedIndex, null, 2))
+
+    const afterSwitch = await (await handleModelsApi(...Object.values(makeRequest('GET', '/api/models/current')) as [Request, URL, string[]])).json()
+    expect(afterSwitch.model.id).toBe('claude/claude-opus-5-5[1m]')
+
+    // Chain 3C: Simulate external Magpie Disconnect clearing providerEnvOwner & env
+    // while leaving top-level model in settings.json and restoring activeId to openai-official.
+    const settingsPath = path.join(tmpDir, 'cc-haha', 'settings.json')
+    await fs.writeFile(settingsPath, JSON.stringify({ model: 'kimi/kimi-k3' }, null, 2))
+    const disconnectedIndex = JSON.parse(await fs.readFile(providersPath, 'utf-8')) as {
+      activeId: string | null
+    }
+    disconnectedIndex.activeId = 'openai-official'
+    await fs.writeFile(providersPath, JSON.stringify(disconnectedIndex, null, 2))
+
+    const afterDisconnect = await (await handleModelsApi(...Object.values(makeRequest('GET', '/api/models/current')) as [Request, URL, string[]])).json()
+    expect(afterDisconnect.model.id).toBe('gpt-6-sol')
+
+    // activateOfficial() also clears top-level model & modelContext from cc-haha/settings.json.
+    await providerSvc.activateProvider(glm.id)
+    const setModelCtx = makeRequest('PUT', '/api/models/current', { modelId: 'glm-5.1:1m' })
+    expect((await handleModelsApi(setModelCtx.req, setModelCtx.url, setModelCtx.segments)).status).toBe(200)
+    await providerSvc.activateOfficial()
+    const clearedSettings = await providerSvc.getManagedSettings()
+    expect(clearedSettings.model).toBeUndefined()
+    expect(clearedSettings.modelContext).toBeUndefined()
+  })
+
   it('GET /api/models should return the OpenAI model catalog when ChatGPT Official is active', async () => {
     const providerSvc = new ProviderService()
     await providerSvc.activateProvider('openai-official')
@@ -1459,6 +1695,7 @@ describe('Models API', () => {
       'gpt-6-sol',
       'gpt-6-luna',
       'gpt-6.1-sol',
+      'gpt-6.1-terra',
       'gpt-5.6-sol',
       'gpt-5.6-terra',
       'gpt-5.6-luna',
@@ -1474,7 +1711,8 @@ describe('Models API', () => {
     })
     expect(body.models.find(model => model.id === 'gpt-6.1-sol')).toMatchObject({
       id: 'gpt-6.1-sol',
-      context: '258400',
+      // Codex's default for GPT-6.1 Sol is 500K, at 95%.
+      context: '475000',
       defaultReasoningEffort: 'low',
       supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
     })
@@ -1498,7 +1736,10 @@ describe('Models API', () => {
     const originalFetch = globalThis.fetch
     const requests: Headers[] = []
     clearOpenAICodexModelCatalogCache()
-    globalThis.fetch = (async (_input, init) => {
+    globalThis.fetch = (async (input, init) => {
+      if ((OPENAI_CODEX_RELEASE_SOURCES as readonly string[]).includes(String(input))) {
+        return Response.json({ version: OPENAI_CODEX_CLIENT_VERSION })
+      }
       requests.push(new Headers(init?.headers))
       return Response.json({ models: [{
         slug: 'gpt-desktop-account-only',
@@ -1603,7 +1844,7 @@ describe('Models API', () => {
     expect(body.model).toMatchObject({ id: 'grok-4.5', name: 'Grok 4.5' })
   })
 
-  it('GET /api/models lists the account models, not the API-key preset ids, when DeepSeek Account is active', async () => {
+  it('GET /api/models deduplicates the default Flash aliases and retains the account catalog', async () => {
     const providerSvc = new ProviderService()
     await providerSvc.activateProvider('deepseek-account')
 
@@ -1614,28 +1855,31 @@ describe('Models API', () => {
       provider: { id: string; name: string }
     }
     expect(body.provider).toEqual({ id: 'deepseek-account', name: 'DeepSeek Account' })
-    // Signed out, so the bundled account catalog names the alias rows; the
-    // account listing does not include `deepseek-v4-flash`, and the `[1m]` alias
-    // is the same model as the listed `deepseek-v4-pro`.
+    // All five default slots collapse to one Flash row with its 1M marker;
+    // Pro remains available as an explicit choice from the account catalog.
     expect(body.models.map((model) => [model.id, model.name])).toEqual([
-      ['deepseek-v4-pro[1m]', 'DeepSeek-V4-Pro'],
-      ['deepseek-flash', 'DeepSeek-V4.1-Flash'],
+      ['deepseek-flash[1m]', 'DeepSeek-V4.1-Flash'],
+      ['deepseek-v4-pro', 'DeepSeek-V4-Pro'],
     ])
-    expect(body.models[1]?.description).toBe('Haiku model')
+    expect(body.models[0]?.description).toBe('Main model')
     expect(body.models[1]?.supportedReasoningEfforts).toEqual(
       body.models[0]?.supportedReasoningEfforts,
     )
   })
 
-  it('persists and reads a DeepSeek Account model from managed settings', async () => {
+  it.each(['deepseek-flash', 'deepseek-flash[1m]', 'deepseek-v4-pro[1m]'])('preserves the DeepSeek Account selection and catalog metadata for %s', async (modelId) => {
     const providerSvc = new ProviderService()
     await providerSvc.activateProvider('deepseek-account')
-    const put = makeRequest('PUT', '/api/models/current', { modelId: 'deepseek-flash' })
+    const put = makeRequest('PUT', '/api/models/current', { modelId })
     expect((await handleModelsApi(put.req, put.url, put.segments)).status).toBe(200)
 
     const get = makeRequest('GET', '/api/models/current')
     const body = await (await handleModelsApi(get.req, get.url, get.segments)).json()
-    expect(body.model).toMatchObject({ id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash' })
+    expect(body.model).toMatchObject({
+      id: modelId,
+      name: modelId.startsWith('deepseek-flash') ? 'DeepSeek-V4.1-Flash' : 'DeepSeek-V4-Pro',
+      context: '1000000',
+    })
   })
 
   describe('GET /api/models/catalog', () => {
@@ -1735,7 +1979,13 @@ describe('Models API', () => {
     expect(body.available).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
   })
 
-  it('PUT /api/effort should set effort level', async () => {
+  it('PUT /api/effort should set effort level with schema-valid settings.json fields', async () => {
+    const putHigh = makeRequest('PUT', '/api/effort', { level: 'high' })
+    expect((await handleModelsApi(putHigh.req, putHigh.url, putHigh.segments)).status).toBe(200)
+    const rawAfterHigh = JSON.parse(await fs.readFile(path.join(tmpDir, 'settings.json'), 'utf-8'))
+    expect(rawAfterHigh.effort).toBe('high')
+    expect(rawAfterHigh.effortLevel).toBe('high')
+
     const { req, url, segments } = makeRequest('PUT', '/api/effort', { level: 'xhigh' })
     const res = await handleModelsApi(req, url, segments)
 
@@ -1743,6 +1993,152 @@ describe('Models API', () => {
     const body = await res.json()
     expect(body.ok).toBe(true)
     expect(body.level).toBe('xhigh')
+
+    const userRaw = JSON.parse(await fs.readFile(path.join(tmpDir, 'settings.json'), 'utf-8'))
+    expect(userRaw.effort).toBe('xhigh')
+    expect(userRaw).not.toHaveProperty('effortLevel')
+
+    const managedRaw = JSON.parse(await fs.readFile(path.join(tmpDir, 'cc-haha', 'settings.json'), 'utf-8'))
+    expect(managedRaw.defaultEffort).toBe('xhigh')
+  })
+
+  it('GET /api/effort and session runtime should resolve effort and effortLevel with deterministic precedence', async () => {
+    await fs.writeFile(
+      path.join(tmpDir, 'settings.json'),
+      JSON.stringify({ effortLevel: 'high' }, null, 2),
+      'utf-8',
+    )
+
+    const { req, url, segments } = makeRequest('GET', '/api/effort')
+    const res = await handleModelsApi(req, url, segments)
+    expect(res.status).toBe(200)
+    expect((await res.json()).level).toBe('high')
+
+    const runtime = await getRuntimeSettings(`official-effort-level-${crypto.randomUUID()}`)
+    expect(runtime.effort).toBe('high')
+
+    // Official CLI effortLevel ('low'|'medium'|'high') wins over stale standard `effort` on disk.
+    await fs.writeFile(
+      path.join(tmpDir, 'settings.json'),
+      JSON.stringify({ effort: 'high', effortLevel: 'low' }, null, 2),
+      'utf-8',
+    )
+    const lowReq = makeRequest('GET', '/api/effort')
+    expect((await (await handleModelsApi(lowReq.req, lowReq.url, lowReq.segments)).json()).level).toBe('low')
+    expect((await getRuntimeSettings(`conflict-low-${crypto.randomUUID()}`)).effort).toBe('low')
+
+    // Desktop `xhigh`/`max` in `effort` wins over a stale schema-limited `effortLevel: 'low'`.
+    await fs.writeFile(
+      path.join(tmpDir, 'settings.json'),
+      JSON.stringify({ effortLevel: 'low', effort: 'xhigh' }, null, 2),
+      'utf-8',
+    )
+    const xhighReq = makeRequest('GET', '/api/effort')
+    expect((await (await handleModelsApi(xhighReq.req, xhighReq.url, xhighReq.segments)).json()).level).toBe('xhigh')
+    expect((await getRuntimeSettings(`conflict-xhigh-${crypto.randomUUID()}`)).effort).toBe('xhigh')
+  })
+
+  it('preserves default effort and response language across external PROXY_MANAGED settings.json overwrite and supports explicit language reset', async () => {
+    const putEffort = makeRequest('PUT', '/api/effort', { level: 'xhigh' })
+    expect((await handleModelsApi(putEffort.req, putEffort.url, putEffort.segments)).status).toBe(200)
+
+    const putLang = makeRequest('PUT', '/api/settings/user', { language: 'chinese' })
+    expect((await handleSettingsApi(putLang.req, putLang.url, putLang.segments)).status).toBe(200)
+
+    // When both values already live on disk, ccHahaFallbackKeys must not be emitted.
+    const getUserBeforeOverwrite = makeRequest('GET', '/api/settings/user')
+    const beforeOverwriteBody = await (
+      await handleSettingsApi(getUserBeforeOverwrite.req, getUserBeforeOverwrite.url, getUserBeforeOverwrite.segments)
+    ).json()
+    expect(beforeOverwriteBody.ccHahaFallbackKeys).toBeUndefined()
+
+    // Simulate external CC Switch overwriting ~/.claude/settings.json on reboot (#1916).
+    const ccSwitchSnapshot = {
+      $schema: 'https://json.schemastore.org/claude-code-settings.json',
+      cleanupPeriodDays: 36500,
+      env: {
+        ANTHROPIC_API_KEY: 'PROXY_MANAGED',
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:15721',
+      },
+      hooks: {},
+      includeCoAuthoredBy: false,
+      outputStyle: 'engineer-professional',
+      permissions: { allow: ['Bash', 'Read'], deny: [] },
+      statusLine: { command: '~/.claude/ccline/ccline', padding: 0, type: 'command' },
+    }
+    const overwrittenJson = JSON.stringify(ccSwitchSnapshot, null, 2)
+    await fs.writeFile(path.join(tmpDir, 'settings.json'), overwrittenJson, 'utf-8')
+    resetSettingsCache()
+
+    const getEffortAfterReboot = makeRequest('GET', '/api/effort')
+    const effortRes = await handleModelsApi(
+      getEffortAfterReboot.req,
+      getEffortAfterReboot.url,
+      getEffortAfterReboot.segments,
+    )
+    expect((await effortRes.json()).level).toBe('xhigh')
+
+    const getUserAfterReboot = makeRequest('GET', '/api/settings/user')
+    const userRes = await handleSettingsApi(
+      getUserAfterReboot.req,
+      getUserAfterReboot.url,
+      getUserAfterReboot.segments,
+    )
+    const userBody = await userRes.json()
+    expect(userBody.language).toBe('chinese')
+    expect(userBody.effort).toBe('xhigh')
+    expect(userBody.ccHahaFallbackKeys).toEqual(['language', 'effort'])
+
+    // Read-time fallback must not rewrite user-owned ~/.claude/settings.json.
+    expect(await fs.readFile(path.join(tmpDir, 'settings.json'), 'utf-8')).toBe(overwrittenJson)
+
+    // New session runtime must also launch with the preserved xhigh effort.
+    const runtime = await getRuntimeSettings(`reboot-session-${crypto.randomUUID()}`)
+    expect(runtime.effort).toBe('xhigh')
+
+    // Explicit reset to Default (English, '') must delete language from BOTH settings.json and cc-haha/settings.json,
+    // and never persist ccHahaFallbackKeys if round-tripped.
+    await fs.writeFile(
+      path.join(tmpDir, 'settings.json'),
+      JSON.stringify({ ...ccSwitchSnapshot, language: 'chinese' }, null, 2),
+      'utf-8',
+    )
+    const resetLang = makeRequest('PUT', '/api/settings/user', {
+      language: '',
+      ccHahaFallbackKeys: ['language', 'effort'],
+    })
+    expect((await handleSettingsApi(resetLang.req, resetLang.url, resetLang.segments)).status).toBe(200)
+
+    const userDiskAfterLangReset = JSON.parse(await fs.readFile(path.join(tmpDir, 'settings.json'), 'utf-8'))
+    expect(userDiskAfterLangReset.language).toBe('')
+    expect(userDiskAfterLangReset).not.toHaveProperty('ccHahaFallbackKeys')
+
+    await fs.writeFile(path.join(tmpDir, 'settings.json'), overwrittenJson, 'utf-8')
+    resetSettingsCache()
+
+    const getUserAfterReset = makeRequest('GET', '/api/settings/user')
+    const resetBody = await (
+      await handleSettingsApi(getUserAfterReset.req, getUserAfterReset.url, getUserAfterReset.segments)
+    ).json()
+    expect(resetBody.language).toBeUndefined()
+    expect(resetBody.ccHahaFallbackKeys).toEqual(['effort'])
+
+    // Direct SettingsService updates via effortLevel or null/undefined delete keys instead of writing literal null.
+    const settingsSvc = new SettingsService()
+    await settingsSvc.updateUserSettings({ effortLevel: 'high', language: 'japanese' })
+    await settingsSvc.updateUserSettings({ effortLevel: null, language: undefined })
+    const userAfterNullClear = JSON.parse(
+      await fs.readFile(path.join(tmpDir, 'settings.json'), 'utf-8'),
+    )
+    expect(userAfterNullClear).not.toHaveProperty('effort')
+    expect(userAfterNullClear).not.toHaveProperty('effortLevel')
+    expect(userAfterNullClear).not.toHaveProperty('language')
+
+    const managedAfterClear = JSON.parse(
+      await fs.readFile(path.join(tmpDir, 'cc-haha', 'settings.json'), 'utf-8'),
+    )
+    expect(managedAfterClear.defaultEffort).toBeUndefined()
+    expect(managedAfterClear.language).toBeUndefined()
   })
 
   it('PUT /api/effort should reject invalid level', async () => {
@@ -1841,11 +2237,19 @@ describe('Model Options', () => {
     expect(getModelOptions().find(option => option.value === 'opus[1m]')?.description)
       .toContain('Opus 5')
 
+    // The Fable alias now resolves to 5.2, so an older pinned Fable is offered the upgrade.
     process.env.ANTHROPIC_MODEL = 'claude-fable-5'
     expect(getModelOptions()).toContainEqual(expect.objectContaining({
       value: 'claude-fable-5',
       label: 'Fable 5',
-      description: 'claude-fable-5',
+      description: 'Newer version available · select Fable for Fable 5.2',
+    }))
+
+    process.env.ANTHROPIC_MODEL = 'claude-fable-5-2'
+    expect(getModelOptions()).toContainEqual(expect.objectContaining({
+      value: 'claude-fable-5-2',
+      label: 'Fable 5.2',
+      description: 'claude-fable-5-2',
     }))
   })
 
@@ -1968,7 +2372,7 @@ describe('Activity Stats API', () => {
 
   afterEach(teardown)
 
-  it('GET /api/activity-stats should default to the all range', async () => {
+  it('GET /api/activity-stats should default to the all range and all source', async () => {
     const { req, url } = makeRequest('GET', '/api/activity-stats')
     const res = await handleApiRequest(req, url)
 
@@ -1976,21 +2380,25 @@ describe('Activity Stats API', () => {
 
     const body = await res.json()
     expect(body.range).toBe('all')
+    expect(body.source).toBe('all')
     expect(body.stats.totalSessions).toBe(0)
     expect(body.stats.toolUsage).toEqual({})
     expect(body.stats.skillUsage).toEqual({})
     expect(new Date(body.generatedAt).toString()).not.toBe('Invalid Date')
   })
 
-  it('GET /api/activity-stats/:range should return stats for supported ranges', async () => {
+  it('GET /api/activity-stats/:range should return stats for supported ranges and sources', async () => {
     for (const range of ['7d', '30d', 'all'] as const) {
-      const { req, url } = makeRequest('GET', `/api/activity-stats/${range}`)
-      const res = await handleApiRequest(req, url)
+      for (const source of ['all', 'claude', 'antigravity'] as const) {
+        const { req, url } = makeRequest('GET', `/api/activity-stats/${range}?source=${source}`)
+        const res = await handleApiRequest(req, url)
 
-      expect(res.status).toBe(200)
-      const body = await res.json()
-      expect(body.range).toBe(range)
-      expect(body.stats).toBeDefined()
+        expect(res.status).toBe(200)
+        const body = await res.json()
+        expect(body.range).toBe(range)
+        expect(body.source).toBe(source)
+        expect(body.stats).toBeDefined()
+      }
     }
   })
 
@@ -2001,10 +2409,13 @@ describe('Activity Stats API', () => {
     expect(res.status).toBe(405)
   })
 
-  it('should reject unknown activity stats ranges', async () => {
+  it('should reject unknown activity stats ranges and sources', async () => {
     const { req, url } = makeRequest('GET', '/api/activity-stats/90d')
     const res = await handleApiRequest(req, url)
-
     expect(res.status).toBe(400)
+
+    const { req: badSourceReq, url: badSourceUrl } = makeRequest('GET', '/api/activity-stats?source=codex')
+    const badSourceRes = await handleApiRequest(badSourceReq, badSourceUrl)
+    expect(badSourceRes.status).toBe(400)
   })
 })

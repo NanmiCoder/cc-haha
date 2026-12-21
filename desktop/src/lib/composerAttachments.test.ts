@@ -1,14 +1,19 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { browserHost } from './desktopHost/browserHost'
 import {
+  clearDesktopImagePreviewCache,
   filesToComposerAttachments,
   getDataTransferFiles,
+  isSupportedImageFile,
   pathToComposerAttachment,
   selectNativeFileAttachments,
+  selectNativeImageAttachments,
+  withDesktopImagePreviews,
 } from './composerAttachments'
 
 describe('composer attachment payloads', () => {
   afterEach(() => {
+    clearDesktopImagePreviewCache()
     Reflect.deleteProperty(window, 'desktopHost')
   })
 
@@ -85,6 +90,7 @@ describe('composer attachment payloads', () => {
       isDesktop: true,
       files: {
         getPathForFile: file => nativePaths.get(file) ?? '',
+        readImagePreview: async () => null,
       },
     }
 
@@ -115,6 +121,7 @@ describe('composer attachment payloads', () => {
       isDesktop: true,
       files: {
         getPathForFile: file => nativePaths.get(file) ?? '',
+        readImagePreview: async () => null,
       },
     }
 
@@ -126,6 +133,77 @@ describe('composer attachment payloads', () => {
       { name: 'hero.webp', type: 'image', path: 'C:\\Users\\Nanmi\\Desktop\\hero.webp', data: undefined, previewUrl: undefined },
       { name: 'notes.md', type: 'file', path: '/Users/nanmi/Desktop/notes.md', data: undefined, previewUrl: undefined },
     ])
+  })
+
+  it('fills a desktop thumbnail for path-only images the server cannot serve', async () => {
+    // Regression: screenshot tools keep clipboard temp files under their own
+    // install dir, outside `$HOME`, so `/api/filesystem/file` answers 403 and the
+    // gallery silently degrades to a filename chip. The host thumbnail avoids it.
+    const readImagePreview = vi.fn(async (filePath: string) => (
+      filePath.endsWith('.png') ? 'data:image/png;base64,AAAA' : null
+    ))
+    window.desktopHost = {
+      ...browserHost,
+      kind: 'electron',
+      isDesktop: true,
+      files: { ...browserHost.files, readImagePreview },
+    }
+
+    const attachments = await withDesktopImagePreviews([
+      pathToComposerAttachment('E:\\Tool\\Temp\\shot.png'),
+      pathToComposerAttachment('E:\\Tool\\Temp\\notes.txt'),
+      {
+        ...pathToComposerAttachment('E:\\Tool\\Temp\\already.png'),
+        previewUrl: 'data:image/png;base64,KEEP',
+      },
+    ])
+
+    expect(attachments.map((attachment) => attachment.previewUrl)).toEqual([
+      'data:image/png;base64,AAAA',
+      undefined,
+      'data:image/png;base64,KEEP',
+    ])
+    expect(readImagePreview).toHaveBeenCalledTimes(1)
+    expect(readImagePreview).toHaveBeenCalledWith('E:\\Tool\\Temp\\shot.png')
+  })
+
+  it('keeps the attachment when the host cannot produce a thumbnail', async () => {
+    window.desktopHost = {
+      ...browserHost,
+      kind: 'electron',
+      isDesktop: true,
+      files: { ...browserHost.files, readImagePreview: async () => null },
+    }
+
+    const attachments = await withDesktopImagePreviews([
+      pathToComposerAttachment('E:\\Tool\\Temp\\broken.png'),
+    ])
+
+    expect(attachments[0]?.previewUrl).toBeUndefined()
+    expect(attachments[0]?.path).toBe('E:\\Tool\\Temp\\broken.png')
+  })
+
+  it('refreshes overwritten files and falls back to the cached thumbnail if a temp file is cleaned', async () => {
+    let currentPreview: string | null = 'data:image/png;base64,FIRST'
+    const readImagePreview = vi.fn(async () => currentPreview)
+    window.desktopHost = {
+      ...browserHost,
+      kind: 'electron',
+      isDesktop: true,
+      files: { ...browserHost.files, readImagePreview },
+    }
+
+    const first = await withDesktopImagePreviews([pathToComposerAttachment('E:\\Tool\\Temp\\clip.png')])
+    expect(first[0]?.previewUrl).toBe('data:image/png;base64,FIRST')
+
+    currentPreview = 'data:image/png;base64,OVERWRITTEN'
+    const second = await withDesktopImagePreviews([pathToComposerAttachment('E:\\Tool\\Temp\\clip.png')])
+    expect(second[0]?.previewUrl).toBe('data:image/png;base64,OVERWRITTEN')
+
+    // Screenshot tools often clean their clipboard temp file shortly after paste.
+    currentPreview = null
+    const afterCleanup = await withDesktopImagePreviews([pathToComposerAttachment('E:\\Tool\\Temp\\clip.png')])
+    expect(afterCleanup[0]?.previewUrl).toBe('data:image/png;base64,OVERWRITTEN')
   })
 
   it('keeps formats the server cannot inline as file attachments', () => {
@@ -161,5 +239,44 @@ describe('composer attachment payloads', () => {
     } as unknown as DataTransfer
 
     expect(getDataTransferFiles(dataTransfer)).toEqual([markdown, spreadsheet])
+  })
+
+  it('filters supported inline image files and rejects non-inline formats', () => {
+    expect(isSupportedImageFile(new File(['x'], 'shot.png', { type: 'image/png' }))).toBe(true)
+    expect(isSupportedImageFile(new File(['x'], 'photo.jpg', { type: 'image/jpeg' }))).toBe(true)
+    expect(isSupportedImageFile(new File(['x'], 'anim.gif', { type: 'image/gif' }))).toBe(true)
+    expect(isSupportedImageFile(new File(['x'], 'hero.webp', { type: 'image/webp' }))).toBe(true)
+    expect(isSupportedImageFile(new File(['x'], 'from-finder.PNG', { type: '' }))).toBe(true)
+    expect(isSupportedImageFile(new File(['<svg/>'], 'icon.svg', { type: 'image/svg+xml' }))).toBe(false)
+    expect(isSupportedImageFile(new File(['hello'], 'notes.txt', { type: 'text/plain' }))).toBe(false)
+  })
+
+  it('opens the native dialog with image filters and keeps only inline images', async () => {
+    const open = vi.fn().mockResolvedValue(['/workspace/a.png', '/workspace/b.svg', '/workspace/c.webp'])
+    window.desktopHost = {
+      ...browserHost,
+      kind: 'electron',
+      isDesktop: true,
+      capabilities: {
+        ...browserHost.capabilities,
+        dialogs: true,
+      },
+      dialogs: {
+        ...browserHost.dialogs,
+        open,
+      },
+    }
+
+    const attachments = await selectNativeImageAttachments()
+
+    expect(open).toHaveBeenCalledWith({
+      multiple: true,
+      directory: false,
+      filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] }],
+    })
+    expect(attachments?.map((attachment) => attachment.path)).toEqual([
+      '/workspace/a.png',
+      '/workspace/c.webp',
+    ])
   })
 })

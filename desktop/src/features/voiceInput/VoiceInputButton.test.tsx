@@ -3,6 +3,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { undo } from 'prosemirror-history'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom'
+import { AskUserQuestion } from '@/components/chat/AskUserQuestion'
+import { createDefaultSessionState, useChatStore } from '@/stores/chatStore'
 import { ApiError } from '@/api/client'
 import type { VoiceCatalog } from '@/api/voice'
 import {
@@ -61,8 +63,18 @@ function catalogFixture(
       info: { id: 'sensevoice-local', name: 'SenseVoice', location: 'local', languages: ['auto', 'zh', 'en'] },
       preparation: { phase },
     }],
-    preferences: { enabled: true, providerId: 'sensevoice-local', language: 'zh', downloadSource: 'auto', ...overrides },
+    preferences: {
+      enabled: true,
+      providerId: 'sensevoice-local',
+      language: 'zh',
+      downloadSource: 'auto',
+      correctionEnabled: false,
+      correctionProviderId: null,
+      correctionModelId: null,
+      ...overrides,
+    },
     limits: { maxAudioSeconds: 60, maxAudioBytes: 10_000_000 },
+    correction: { defaultTarget: null, target: null },
   }
 }
 
@@ -223,6 +235,75 @@ afterEach(() => {
   cleanup()
   vi.useRealTimers()
   vi.restoreAllMocks()
+})
+
+describe('pending question dictation', () => {
+  const input = { questions: [
+    { question: 'First?', options: [{ label: 'Yes' }] },
+    { question: 'Second?', options: [{ label: 'No' }] },
+  ] }
+
+  beforeEach(() => {
+    useTabStore.setState({ activeTabId: 'question' })
+    useChatStore.setState({
+      askUserQuestionDrafts: {},
+      sessions: {
+        question: {
+          ...createDefaultSessionState(),
+          chatState: 'permission_pending',
+          pendingPermission: { requestId: 'ask', toolUseId: 'tool', toolName: 'AskUserQuestion', input },
+        },
+      },
+    })
+  })
+
+  it('dictates into the custom reply selection without sending the answer', async () => {
+    render(<AskUserQuestion toolUseId="tool" input={input} />)
+    const field = screen.getByRole('textbox') as HTMLTextAreaElement
+    fireEvent.change(field, { target: { value: '请用英文回答' } })
+    field.focus()
+    field.setSelectionRange(2, 4)
+    await beginRecording()
+    expect(screen.queryByRole('button', { name: en('voice.composer.sendNow') })).toBeNull()
+    await stopRecording()
+    await deliver('中文')
+    expect(field).toHaveValue('请用中文回答')
+    expect(field.selectionStart).toBe(4)
+  })
+
+  it('holds text during IME composition and allows explicit insertion afterwards', async () => {
+    render(<AskUserQuestion toolUseId="tool" input={input} />)
+    const field = screen.getByRole('textbox')
+    await beginRecording()
+    await stopRecording()
+    fireEvent.compositionStart(field)
+    await deliver('你好')
+    expect(field).toHaveValue('')
+    fireEvent.compositionEnd(field)
+    fireEvent.click(screen.getByRole('button', { name: en('voice.composer.insertText') }))
+    expect(field).toHaveValue('你好')
+    expect(field).toHaveFocus()
+  })
+
+  it('routes the shortcut to the focused reply and drops late results after changing questions', async () => {
+    useVoiceShortcutStore.setState({
+      enabled: true, shortcut: { kind: 'chord', modifiers: ['shift'], code: 'Space' },
+    })
+    render(<AskUserQuestion toolUseId="tool" input={input} />)
+    const field = screen.getByRole('textbox')
+    field.focus()
+    const key = { key: ' ', code: 'Space', shiftKey: true }
+    await act(async () => {
+      fireEvent.keyDown(field, key)
+      fireEvent.keyUp(field, key)
+    })
+    expect(mocks.startRecording).toHaveBeenCalledOnce()
+    await stopRecording()
+    fireEvent.click(screen.getByText('Q2'))
+    expect(transcribeSignal?.aborted).toBe(true)
+    await deliver('第一题的答案')
+    expect(screen.getByRole('textbox')).toHaveValue('')
+  })
 })
 
 describe('visibility', () => {

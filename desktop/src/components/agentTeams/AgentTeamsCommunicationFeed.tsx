@@ -1,10 +1,13 @@
-import { useMemo, useState } from 'react'
+import { memo, useMemo, useState } from 'react'
 import { ArrowRight, Megaphone, MessageSquare, Settings2 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { MarkdownRenderer } from '../markdown/MarkdownRenderer'
 import { useTranslation, type TranslationKey } from '../../i18n'
 import type { TeamMember, TeamWorkbenchMessage, TeamWorkbenchSnapshot } from '../../types/team'
+import { AgentTeamsRevealMore } from './AgentTeamsRevealMore'
 import { MEMBER_AVATARS, memberAccentColor } from './agentTeamsAvatars'
+import { useProgressiveReveal } from './useProgressiveReveal'
+import { useTranscriptFind } from './useTranscriptFind'
 import {
   formatWorkbenchMessageTime,
   getMemberAvatarKey,
@@ -26,6 +29,8 @@ type ParsedMessageRow = {
   body: WorkbenchMessageBody
   category: FeedCategory
 }
+
+type VisibleFeedRow = ParsedMessageRow & { repeats: number }
 
 type MessageParticipant = {
   member: TeamMember
@@ -102,7 +107,7 @@ function categoryTagClass(category: FeedCategory): string {
   if (category === 'system') {
     return 'border-transparent bg-[var(--color-surface-container)] text-[var(--color-text-secondary)]'
   }
-  return 'border-[var(--color-outline)] bg-[var(--color-surface-container-lowest)] text-[var(--color-text-secondary)]'
+  return 'border-[var(--color-outline)] bg-[var(--color-surface-container)] text-[var(--color-text-secondary)]'
 }
 
 function categoryAccent(category: FeedCategory): string {
@@ -148,6 +153,32 @@ function readableSystemText(
   return t('agentTeams.communication.system')
 }
 
+function rowDisplayText(
+  message: TeamWorkbenchMessage,
+  body: WorkbenchMessageBody,
+  category: FeedCategory,
+  t: TranslationFn,
+): string {
+  if (body.kind === 'lifecycle') return lifecycleNarration(body, t)
+  if (body.kind === 'assignment') return assignmentNarration(body, message, t)
+  return category === 'system' ? readableSystemText(body, t) : body.text
+}
+
+/** Protocol notices and system text get a single line; authored messages get a card. */
+function isCompactRow(body: WorkbenchMessageBody, category: FeedCategory): boolean {
+  return body.kind !== 'text' || category === 'system'
+}
+
+/** What a row shows, in on-screen order, for find-in-page over unmounted rows. */
+function feedRowFindText({ message, body, category }: VisibleFeedRow, t: TranslationFn): string {
+  const text = rowDisplayText(message, body, category, t)
+  const task = message.taskId ? `#${message.taskId}` : ''
+  const time = formatWorkbenchMessageTime(message.timestamp)
+  if (isCompactRow(body, category)) return [categoryLabel(category, t), text, task, time].join('\n')
+  const recipient = message.kind === 'broadcast' ? t('agentTeams.communication.everyone') : message.to
+  return [categoryLabel(category, t), task, time, message.from, recipient, text].join('\n')
+}
+
 export function AgentTeamsCommunicationFeed({
   snapshot,
   fill = false,
@@ -186,14 +217,15 @@ export function AgentTeamsCommunicationFeed({
     { key: 'report', label: categoryLabel('report', t), count: categoryCounts.report },
     { key: 'system', label: categoryLabel('system', t), count: categoryCounts.system },
   ]
-  const filteredRows = filter === 'all'
-    ? rows
-    : rows.filter(({ category }) => category === filter)
+  const filteredRows = useMemo(
+    () => (filter === 'all' ? rows : rows.filter(({ category }) => category === filter)),
+    [filter, rows],
+  )
 
   // A teammate waiting for work repeats the same idle notice every few seconds.
   // Keep the newest signal and fold adjacent duplicates into its repeat count.
   const visibleRows = useMemo(() => {
-    const collapsed: Array<ParsedMessageRow & { repeats: number }> = []
+    const collapsed: VisibleFeedRow[] = []
     for (const row of filteredRows) {
       const previous = collapsed[collapsed.length - 1]
       if (
@@ -210,6 +242,15 @@ export function AgentTeamsCommunicationFeed({
     }
     return collapsed
   }, [filteredRows])
+  const reveal = useProgressiveReveal(visibleRows.length, filter)
+  const mountedRows = visibleRows.slice(0, reveal.limit)
+  useTranscriptFind({
+    rows: visibleRows,
+    rowKey: (row) => row.message.id,
+    rowText: (row) => feedRowFindText(row, t),
+    revealThrough: reveal.revealThrough,
+    anchorRef: reveal.scrollRootRef,
+  })
 
   return (
     <section
@@ -250,10 +291,10 @@ export function AgentTeamsCommunicationFeed({
                 aria-pressed={selected}
                 onClick={() => setFilter(option.key)}
                 className={[
-                  'inline-flex shrink-0 items-center rounded-full border px-2.5 py-1 text-[11px] font-semibold outline-none transition-[transform,background-color,border-color,color] duration-200 focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] active:scale-[0.98]',
+                  'v6c-pressable inline-flex shrink-0 items-center rounded-[var(--radius-control)] border px-2.5 py-1 text-[11px] font-semibold outline-none transition-[transform,background-color,border-color,color,box-shadow] duration-200 focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]',
                   selected
-                    ? 'border-[var(--color-text-primary)] bg-[var(--color-text-primary)] text-[var(--color-surface)]'
-                    : 'border-[var(--color-border)] bg-[var(--color-surface)] text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)]',
+                    ? 'v6c-raised border-[var(--color-outline)] text-[var(--color-text-primary)]'
+                    : 'border-[var(--color-border)] bg-transparent text-[var(--color-text-secondary)] hover:border-[var(--color-outline)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]',
                 ].join(' ')}
               >
                 {option.label}
@@ -263,14 +304,14 @@ export function AgentTeamsCommunicationFeed({
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div ref={reveal.scrollRootRef} className="scrollbar-autohide min-h-0 flex-1 overflow-y-auto">
         {visibleRows.length === 0 ? (
           <div className="flex min-h-28 items-center justify-center px-6 text-center text-[11px] leading-5 text-[var(--color-text-tertiary)]">
             {t('agentTeams.communication.empty')}
           </div>
         ) : (
-          <div className="divide-y divide-[var(--color-border)]">
-            {visibleRows.map(({ message, body, category, repeats }, index) => (
+          <div data-find-transcript="" className="divide-y divide-[var(--color-border)]">
+            {mountedRows.map(({ message, body, category, repeats }, index) => (
               <FeedRow
                 key={message.id}
                 message={message}
@@ -285,12 +326,17 @@ export function AgentTeamsCommunicationFeed({
             ))}
           </div>
         )}
+        <AgentTeamsRevealMore reveal={reveal} remaining={visibleRows.length - mountedRows.length} />
       </div>
     </section>
   )
 }
 
-function FeedRow({
+/**
+ * Memoized so the workbench's one-second clock and canvas hover focus, which
+ * re-render this feed without changing the snapshot, leave mounted rows alone.
+ */
+const FeedRow = memo(function FeedRow({
   message,
   body,
   category,
@@ -313,16 +359,11 @@ function FeedRow({
   const [expanded, setExpanded] = useState(false)
   const focusedTaskId = (body.kind === 'assignment' ? body.taskId : undefined) ?? message.taskId
   const time = formatWorkbenchMessageTime(message.timestamp)
-  const text = body.kind === 'lifecycle'
-    ? lifecycleNarration(body, t)
-    : body.kind === 'assignment'
-      ? assignmentNarration(body, message, t)
-      : category === 'system'
-        ? readableSystemText(body, t)
-        : body.text
-  const compact = body.kind !== 'text' || category === 'system'
+  const text = rowDisplayText(message, body, category, t)
+  const compact = isCompactRow(body, category)
   const rowProps = {
     'data-testid': `agent-teams-message-${message.id}`,
+    'data-find-row': message.id,
     'data-message-body': body.kind,
     'data-message-kind': message.kind,
     'data-message-category': category,
@@ -356,14 +397,14 @@ function FeedRow({
             {text}
           </p>
           {message.taskId ? (
-            <span className="shrink-0 rounded-full bg-[var(--color-surface-container-high)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--color-text-tertiary)]">
+            <span className="shrink-0 rounded-[var(--radius-sm)] bg-[var(--color-surface-container-high)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--color-text-tertiary)]">
               #{message.taskId}
             </span>
           ) : null}
           {repeats > 1 ? (
             <span
               data-testid={`agent-teams-message-${message.id}-repeats`}
-              className="shrink-0 rounded-full bg-[var(--color-surface-container-high)] px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]"
+              className="shrink-0 rounded-[var(--radius-sm)] bg-[var(--color-surface-container-high)] px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]"
             >
               ×{repeats}
             </span>
@@ -399,15 +440,15 @@ function FeedRow({
       <div className="flex min-w-0 items-center gap-2">
         <span
           className={[
-            'inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-semibold',
+            'inline-flex shrink-0 items-center gap-1.5 rounded-[var(--radius-sm)] border px-2 py-0.5 text-[11px] font-semibold',
             categoryTagClass(category),
           ].join(' ')}
         >
-          <Icon size={12} strokeWidth={2} aria-hidden="true" />
+          <Icon size={12} strokeWidth={1.75} aria-hidden="true" />
           {categoryLabel(category, t)}
         </span>
         {message.taskId ? (
-          <span className="shrink-0 rounded-full bg-[var(--color-surface-container-high)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--color-text-tertiary)]">
+          <span className="shrink-0 rounded-[var(--radius-sm)] bg-[var(--color-surface-container-high)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--color-text-tertiary)]">
             #{message.taskId}
           </span>
         ) : null}
@@ -429,7 +470,7 @@ function FeedRow({
           nameTestId={`agent-teams-message-${message.id}-from`}
           avatarTestId={`agent-teams-message-${message.id}-from-avatar`}
         />
-        <ArrowRight size={12} strokeWidth={2} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
+        <ArrowRight size={12} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
         {recipientParticipant ? (
           <ParticipantFigure
             participant={recipientParticipant}
@@ -443,8 +484,8 @@ function FeedRow({
             className="inline-flex min-w-0 flex-1 items-center gap-1.5"
             title={recipient}
           >
-            <span className="inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] text-[var(--color-text-secondary)]">
-              <Megaphone size={11} strokeWidth={2} aria-hidden="true" />
+            <span className="inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full border border-[var(--color-border)] bg-[var(--color-surface-container)] text-[var(--color-text-secondary)]">
+              <Megaphone size={11} strokeWidth={1.75} aria-hidden="true" />
             </span>
             <span className="min-w-0 truncate font-mono text-[11px] font-medium text-[var(--color-text-secondary)]">
               {recipient}
@@ -477,14 +518,14 @@ function FeedRow({
         <button
           type="button"
           onClick={() => setExpanded((current) => !current)}
-          className="relative mt-2 rounded-[var(--radius-sm)] text-[11px] font-medium text-[var(--color-text-accent)] outline-none transition-[transform,color] duration-200 hover:underline focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] active:scale-[0.98]"
+          className="relative mt-2 rounded-[var(--radius-control)] text-[11px] font-medium text-[var(--color-text-accent)] outline-none transition-[transform,color] duration-200 hover:underline focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] active:scale-[0.98]"
         >
           {t(expanded ? 'agentTeams.communication.collapse' : 'agentTeams.communication.expand')}
         </button>
       ) : null}
     </article>
   )
-}
+})
 
 function ParticipantFigure({
   participant,
@@ -509,7 +550,7 @@ function ParticipantFigure({
           src={MEMBER_AVATARS[participant.avatarKey]}
           alt=""
           draggable={false}
-          className="h-full w-full select-none object-contain drop-shadow-[0_1px_1px_rgba(0,0,0,0.14)]"
+          className="h-full w-full select-none object-contain"
         />
         <span
           className="absolute bottom-0 left-1/2 h-0.5 w-3 -translate-x-1/2 rounded-full border border-[var(--color-surface)]"

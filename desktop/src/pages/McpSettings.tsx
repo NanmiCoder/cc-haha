@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowLeft, Plus, RefreshCw, Server, Settings, Trash2 } from 'lucide-react'
+import { ArrowLeft, Compass, KeyRound, Plus, RefreshCw, Server, Settings, Trash2 } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { Badge, StatusDot, type Tone } from '@/components/ui/Badge'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
@@ -9,8 +9,12 @@ import { EmptyState } from '@/components/ui/EmptyState'
 import { ErrorState } from '@/components/ui/ErrorState'
 import { IconButton } from '@/components/ui/IconButton'
 import { mcpStatusTone } from '@/lib/mcpStatus'
-import { getMcpServerIdentityKey } from '@/lib/mcpIdentity'
+import { getMcpServerIdentityKey, mcpProjectPathKey } from '@/lib/mcpIdentity'
+import { getDesktopHost } from '@/lib/desktopHost'
+import { safeConnectorUrl } from '@/components/connectors/model'
 import { DirectoryPicker } from '@/components/composite/DirectoryPicker'
+import { McpProjectTargets } from './mcp/McpProjectTargets'
+import { useMcpProjectSharing } from './mcp/useMcpProjectSharing'
 import {
   SettingsBlock,
   SettingsGroup,
@@ -22,11 +26,13 @@ import {
 import { Input } from '@/components/ui/Input'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { cx } from '@/lib/cx'
+import { mcpApi } from '../api/mcp'
 import { useTranslation } from '../i18n'
+import { MARKET_TAB_ID, useTabStore } from '../stores/tabStore'
 import { useUIStore } from '../stores/uiStore'
 import { useMcpStore } from '../stores/mcpStore'
 import { useSessionStore } from '../stores/sessionStore'
-import type { McpServerRecord, McpUpsertPayload, McpWritableScope } from '../types/mcp'
+import type { McpServerRecord, McpSessionSync, McpUpsertPayload, McpWritableScope } from '../types/mcp'
 
 type EditorMode =
   | { type: 'list' }
@@ -275,9 +281,9 @@ function buildPayload(draft: McpDraft): McpUpsertPayload {
   }
 }
 
-function isDraftValid(draft: McpDraft) {
+function isDraftValid(draft: McpDraft, sharesProjects = false) {
   if (!isMcpServerNameValid(draft.name)) return false
-  if (scopeRequiresProject(draft.scope) && !draft.projectPath.trim()) return false
+  if (scopeRequiresProject(draft.scope) && !sharesProjects && !draft.projectPath.trim()) return false
   if (draft.transport === 'stdio') return draft.command.trim().length > 0
   return draft.url.trim().length > 0
 }
@@ -339,7 +345,7 @@ function statusDotTone(server: McpServerRecord): Tone {
 
 function StatusBadge({ server, t }: { server: McpServerRecord; t: ReturnType<typeof useTranslation> }) {
   return (
-    <Badge tone={statusTone(server)} size="xs">
+    <Badge tone={statusTone(server)} size="xs" pill={false}>
       {statusLabel(server, t)}
     </Badge>
   )
@@ -448,20 +454,31 @@ function ArraySection({
   )
 }
 
+function canAuthorizeServer(server: McpServerRecord): boolean {
+  return isActiveInCurrentContext(server)
+    && server.status === 'needs-auth'
+    && (server.transport === 'http' || server.transport === 'sse')
+}
+
 function ServerRow({
   server,
   isBusy,
+  isAuthorizing,
   onOpen,
   onToggle,
+  onAuthorize,
   t,
 }: {
   server: McpServerRecord
   isBusy: boolean
+  isAuthorizing: boolean
   onOpen: () => void
   onToggle: () => void
+  onAuthorize: () => void
   t: ReturnType<typeof useTranslation>
 }) {
   const active = isActiveInCurrentContext(server)
+  const showAuthorize = canAuthorizeServer(server)
   return (
     <div className="flex items-start gap-3 px-4 py-3.5">
       <StatusDot
@@ -509,6 +526,18 @@ function ServerRow({
       </div>
 
       <div className="flex shrink-0 items-center gap-2 self-center">
+        {showAuthorize && (
+          <Button
+            size="sm"
+            variant="secondary"
+            loading={isAuthorizing}
+            disabled={isBusy}
+            icon={<KeyRound {...ICON_PROPS} />}
+            onClick={onAuthorize}
+          >
+            {t(isAuthorizing ? 'settings.mcp.authorizing' : 'settings.mcp.authorize')}
+          </Button>
+        )}
         <IconButton
           icon={<Settings {...ICON_PROPS} />}
           label={t('settings.mcp.openServer', { name: server.name })}
@@ -530,7 +559,7 @@ function ServerRow({
 }
 
 export function McpSettings() {
-  const { servers, selectedServer, isLoading, error, fetchServersForKnownProjects, createServer, updateServer, deleteServer, toggleServer, reconnectServer, refreshServerStatus, selectServer } = useMcpStore()
+  const { servers, selectedServer, isLoading, error, fetchServersForKnownProjects, createServer, updateServer, saveProjectSharing, deleteServer, toggleServer, reconnectServer, refreshServerStatus, selectServer } = useMcpStore()
   const addToast = useUIStore((s) => s.addToast)
   const sessions = useSessionStore((s) => s.sessions)
   const activeSessionId = useSessionStore((s) => s.activeSessionId)
@@ -540,13 +569,39 @@ export function McpSettings() {
   const [isSaving, setIsSaving] = useState(false)
   const [isDeleting, setIsDeleting] = useState(false)
   const [busyServerKey, setBusyServerKey] = useState<string | null>(null)
+  const [authorizingServerKey, setAuthorizingServerKey] = useState<string | null>(null)
   const [pendingDeleteServer, setPendingDeleteServer] = useState<McpServerRecord | null>(null)
   const [isInitialLoading, setIsInitialLoading] = useState(true)
   const refreshInFlightRef = useRef(new Set<string>())
+  const authPollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (authPollTimerRef.current) {
+        clearTimeout(authPollTimerRef.current)
+        authPollTimerRef.current = null
+      }
+    }
+  }, [])
 
   const activeSession = sessions.find((session) => session.id === activeSessionId)
   const currentWorkDir = activeSession?.workDir || undefined
   const resolveOperationCwd = (server?: McpServerRecord) => server?.projectPath ?? currentWorkDir
+  const sharedSource = view.type === 'edit' && view.server.scope === 'project' ? view.server : undefined
+  const usesProjectSharing = draft.scope === 'project' && (view.type === 'create' || !!sharedSource)
+  const projectSharing = useMcpProjectSharing({
+    enabled: usesProjectSharing && isMcpServerNameValid(draft.name),
+    name: draft.name.trim(),
+    sourceCwd: sharedSource?.projectPath,
+    currentWorkDir,
+    onSourceConfig: config => {
+      if (!sharedSource) return
+      setDraft(current => ({ ...draftFromServer({ ...sharedSource, config }), scope: current.scope }))
+    },
+  })
 
   useEffect(() => {
     let cancelled = false
@@ -657,20 +712,28 @@ export function McpSettings() {
     }
   }, [servers, refreshServerStatus, currentWorkDir])
 
+  const describeSessionSync = (sessionSync: McpSessionSync | undefined, fallbackError: string) => {
+    return sessionSync?.reason === 'failed'
+      ? t('settings.mcp.toast.syncFailed', { error: sessionSync.error || fallbackError })
+      : sessionSync?.reason === 'not_running'
+        ? t('settings.mcp.toast.syncNotRunning')
+        : sessionSync?.reason === 'different_project'
+          ? t('settings.mcp.toast.syncDifferentProject')
+          : sessionSync?.reason === 'lean_profile'
+            ? t('settings.mcp.toast.syncLeanProfile')
+            : sessionSync?.reason === 'unsupported_runtime'
+              ? t('settings.mcp.toast.syncUnsupportedRuntime')
+              : sessionSync?.reason === 'no_session' || !activeSessionId
+                ? t('settings.mcp.toast.syncNoSession')
+                : t('settings.mcp.toast.syncUnconfirmed')
+  }
+
   const handleToggle = async (server: McpServerRecord) => {
     setBusyServerKey(getMcpServerIdentityKey(server))
     try {
       const { server: updated, sessionSync } = await toggleServer(server, resolveOperationCwd(server), activeSessionId ?? undefined)
       if (!sessionSync?.applied) {
-        const detail = sessionSync?.reason === 'failed'
-          ? t('settings.mcp.toast.syncFailed', { error: sessionSync.error || t('settings.mcp.toast.toggleFailed') })
-          : sessionSync?.reason === 'not_running'
-            ? t('settings.mcp.toast.syncNotRunning')
-            : sessionSync?.reason === 'different_project'
-              ? t('settings.mcp.toast.syncDifferentProject')
-              : sessionSync?.reason === 'no_session' || !activeSessionId
-                ? t('settings.mcp.toast.syncNoSession')
-                : t('settings.mcp.toast.syncUnconfirmed')
+        const detail = describeSessionSync(sessionSync, t('settings.mcp.toast.toggleFailed'))
         addToast({
           type: 'warning',
           message: `${t('settings.mcp.toast.saved', { name: server.name })}. ${detail}`,
@@ -710,13 +773,14 @@ export function McpSettings() {
       return { ...current, server: optimistic }
     })
     try {
-      const updated = await reconnectServer(server, resolveOperationCwd(server))
-      addToast({
-        type: updated.status === 'connected' ? 'success' : 'warning',
-        message: updated.status === 'connected'
-          ? t('settings.mcp.toast.reconnected', { name: server.name })
-          : updated.statusDetail || updated.statusLabel,
-      })
+      const { server: updated, sessionSync } = await reconnectServer(server, resolveOperationCwd(server), activeSessionId ?? undefined)
+      if (updated.status !== 'connected') {
+        addToast({ type: 'warning', message: updated.statusDetail || updated.statusLabel })
+      } else if (!sessionSync?.applied) {
+        addToast({ type: 'warning', message: describeSessionSync(sessionSync, t('settings.mcp.toast.reconnectFailed')) })
+      } else {
+        addToast({ type: 'success', message: t('settings.mcp.toast.reconnected', { name: server.name }) })
+      }
       if (view.type === 'edit') setView({ type: 'edit', server: updated })
       if (view.type === 'details') setView({ type: 'details', server: updated })
     } catch (error) {
@@ -731,6 +795,101 @@ export function McpSettings() {
       })
     } finally {
       setBusyServerKey(null)
+    }
+  }
+
+  const openExtensionsHub = () => {
+    useUIStore.getState().setPendingMarketTarget({ section: 'connectors' })
+    useTabStore.getState().openTab(MARKET_TAB_ID, t('sidebar.extensions'), 'market')
+  }
+
+  const handleAuthorize = async (server: McpServerRecord) => {
+    const key = getMcpServerIdentityKey(server)
+    const cwd = resolveOperationCwd(server)
+    if (authPollTimerRef.current) {
+      clearTimeout(authPollTimerRef.current)
+      authPollTimerRef.current = null
+    }
+    setAuthorizingServerKey(key)
+    let openedAuthUrl = false
+
+    const maybeOpenAuthUrl = async (url?: string) => {
+      if (!url || openedAuthUrl) return
+      const safe = safeConnectorUrl(url)
+      if (!safe) return
+      openedAuthUrl = true
+      try {
+        await getDesktopHost().shell.open(safe)
+        addToast({ type: 'info', message: t('settings.mcp.toast.authOpened', { name: server.name }) })
+      } catch {
+        // Ignore shell open error so polling still tracks manual completion.
+      }
+    }
+
+    const finishSuccess = async (updatedServer?: McpServerRecord) => {
+      if (!mountedRef.current) return
+      setAuthorizingServerKey(null)
+      addToast({ type: 'success', message: t('settings.mcp.toast.authorized', { name: server.name }) })
+      if (updatedServer) {
+        setView((current) => {
+          if (current.type !== 'details' && current.type !== 'edit') return current
+          if (getMcpServerIdentityKey(current.server) !== key) return current
+          return { ...current, server: updatedServer }
+        })
+      }
+      await fetchServersForKnownProjects(currentWorkDir)
+    }
+
+    const finishError = (message: string) => {
+      if (!mountedRef.current) return
+      setAuthorizingServerKey(null)
+      addToast({ type: 'error', message: t('settings.mcp.toast.authFailed', { name: server.name, error: message }) })
+    }
+
+    const pollStatus = (attemptsLeft: number) => {
+      if (!mountedRef.current || attemptsLeft <= 0) {
+        if (mountedRef.current) setAuthorizingServerKey(null)
+        return
+      }
+      authPollTimerRef.current = setTimeout(async () => {
+        try {
+          const status = await mcpApi.getMcpAuthorizeStatus(server.name, cwd)
+          if (!mountedRef.current) return
+          await maybeOpenAuthUrl(status.authUrl)
+          if (status.status === 'authorized' || status.status === 'connected') {
+            await finishSuccess(status.server)
+            return
+          }
+          if (status.status === 'failed' || status.status === 'error') {
+            finishError(status.error || t('settings.mcp.toast.reconnectFailed'))
+            return
+          }
+          if (status.status === 'idle') {
+            setAuthorizingServerKey(null)
+            return
+          }
+          pollStatus(attemptsLeft - 1)
+        } catch (err) {
+          finishError(err instanceof Error ? err.message : String(err))
+        }
+      }, 1500)
+    }
+
+    try {
+      const started = await mcpApi.startMcpAuthorize(server.name, cwd, activeSessionId ?? undefined)
+      if (!mountedRef.current) return
+      await maybeOpenAuthUrl(started.authUrl)
+      if (started.status === 'authorized' || started.status === 'connected') {
+        await finishSuccess(started.server)
+        return
+      }
+      if (started.status === 'failed' || started.status === 'error') {
+        finishError(started.error || t('settings.mcp.toast.reconnectFailed'))
+        return
+      }
+      pollStatus(80)
+    } catch (err) {
+      finishError(err instanceof Error ? err.message : String(err))
     }
   }
 
@@ -779,10 +938,27 @@ export function McpSettings() {
   )
 
   const handleSave = async () => {
-    if (!isDraftValid(draft)) return
+    if (!isDraftValid(draft, usesProjectSharing) || (usesProjectSharing && !projectSharing.canSave)) return
     setIsSaving(true)
     try {
       const payload = buildPayload(draft)
+      if (usesProjectSharing) {
+        const result = await saveProjectSharing(draft.name.trim(), {
+          config: payload.config,
+          ...(sharedSource?.projectPath ? { sourceCwd: sharedSource.projectPath } : {}),
+          ...(projectSharing.sourceConfig ? { sourceConfig: projectSharing.sourceConfig } : {}),
+          targets: projectSharing.targets,
+        }, currentWorkDir)
+        projectSharing.applyResults(result)
+        if (result.results.some(target => !target.success)) {
+          addToast({ type: 'error', message: t('settings.mcp.projects.partialFailure') })
+          return
+        }
+        addToast({ type: 'success', message: t('settings.mcp.toast.saved', { name: draft.name.trim() }) })
+        setView({ type: 'list' })
+        selectServer(null)
+        return
+      }
       const operationCwd = scopeRequiresProject(draft.scope) ? draft.projectPath.trim() : undefined
       const saved = view.type === 'edit'
         ? await updateServer(view.server, payload, operationCwd)
@@ -864,16 +1040,31 @@ export function McpSettings() {
                 <StatusLine server={server} t={t} />
               </>
             )}
-            action={server.canReconnect ? (
-              <Button
-                variant="secondary"
-                size="base"
-                onClick={() => handleReconnect(server)}
-                loading={busyServerKey === getMcpServerIdentityKey(server)}
-                icon={<RefreshCw {...ICON_PROPS} />}
-              >
-                {t('settings.mcp.form.reconnect')}
-              </Button>
+            action={(canAuthorizeServer(server) || server.canReconnect) ? (
+              <>
+                {canAuthorizeServer(server) && (
+                  <Button
+                    variant="primary"
+                    size="base"
+                    onClick={() => void handleAuthorize(server)}
+                    loading={authorizingServerKey === getMcpServerIdentityKey(server)}
+                    icon={<KeyRound {...ICON_PROPS} />}
+                  >
+                    {t(authorizingServerKey === getMcpServerIdentityKey(server) ? 'settings.mcp.authorizing' : 'settings.mcp.authorize')}
+                  </Button>
+                )}
+                {server.canReconnect && (
+                  <Button
+                    variant="secondary"
+                    size="base"
+                    onClick={() => handleReconnect(server)}
+                    loading={busyServerKey === getMcpServerIdentityKey(server)}
+                    icon={<RefreshCw {...ICON_PROPS} />}
+                  >
+                    {t('settings.mcp.form.reconnect')}
+                  </Button>
+                )}
+              </>
             ) : undefined}
           />
 
@@ -900,6 +1091,11 @@ export function McpSettings() {
     const targetServer = editing ? view.server : null
     const transportLocked = editing
     const isBusy = isSaving || isDeleting
+    const savedProjectTargets = projectSharing.projects.filter(project => project.selected)
+    const sharedScopeLocked = !!sharedSource && draft.scope === 'project' && (
+      !projectSharing.ready || savedProjectTargets.length !== 1 ||
+      mcpProjectPathKey(savedProjectTargets[0]?.projectPath) !== mcpProjectPathKey(sharedSource.projectPath)
+    )
     const targetProjectPath = draft.projectPath.trim()
     const needsProjectTarget = scopeRequiresProject(draft.scope)
     const targetProjectHint = draft.scope === 'local'
@@ -909,11 +1105,7 @@ export function McpSettings() {
             ? t('settings.mcp.targetProject.emptyWithCurrent', { path: currentWorkDir })
             : t('settings.mcp.targetProject.localEmpty'))
       : draft.scope === 'project'
-        ? (targetProjectPath
-            ? t('settings.mcp.targetProject.projectSelected', { path: targetProjectPath })
-            : currentWorkDir
-              ? t('settings.mcp.targetProject.emptyWithCurrent', { path: currentWorkDir })
-              : t('settings.mcp.targetProject.projectEmpty'))
+        ? undefined
         : t('settings.mcp.targetProject.globalHint')
 
     return (
@@ -935,8 +1127,19 @@ export function McpSettings() {
                 {editing && targetServer && <StatusLine server={targetServer} t={t} />}
               </>
             )}
-            action={editing && targetServer && (targetServer.canReconnect || targetServer.canRemove) ? (
+            action={editing && targetServer && (canAuthorizeServer(targetServer) || targetServer.canReconnect || targetServer.canRemove) ? (
               <>
+                {canAuthorizeServer(targetServer) && (
+                  <Button
+                    variant="primary"
+                    size="base"
+                    onClick={() => void handleAuthorize(targetServer)}
+                    loading={authorizingServerKey === getMcpServerIdentityKey(targetServer)}
+                    icon={<KeyRound {...ICON_PROPS} />}
+                  >
+                    {t(authorizingServerKey === getMcpServerIdentityKey(targetServer) ? 'settings.mcp.authorizing' : 'settings.mcp.authorize')}
+                  </Button>
+                )}
                 {targetServer.canReconnect && (
                   <Button
                     variant="secondary"
@@ -988,13 +1191,14 @@ export function McpSettings() {
                       key={scope}
                       type="button"
                       aria-pressed={active}
+                      disabled={isBusy || (sharedScopeLocked && scope !== 'project')}
                       onClick={() => setDraftField('scope', scope)}
                       className={cx(
-                        'flex flex-col justify-start rounded-[var(--radius-md)] border px-3 py-2.5 text-left transition-colors duration-150',
+                        'v6c-pressable flex flex-col justify-start rounded-[var(--radius-card-inner)] border px-3 py-2.5 text-left transition-[background-color,border-color,box-shadow,transform] duration-150',
                         'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]',
                         active
                           ? 'border-[var(--color-brand)] bg-[var(--color-brand-soft)]'
-                          : 'border-[var(--color-border)] hover:bg-[var(--color-surface-hover)]',
+                          : 'v6c-raised border-[var(--color-border)] hover:border-[var(--color-outline)]',
                       )}
                     >
                       <span className="block text-[13px] font-medium text-[var(--color-text-primary)]">
@@ -1007,13 +1211,18 @@ export function McpSettings() {
                   )
                 })}
               </div>
+              {sharedScopeLocked && projectSharing.ready && (
+                <p className="mt-2 text-xs text-[var(--color-text-tertiary)]">{t('settings.mcp.projects.scopeHint')}</p>
+              )}
             </SettingsBlock>
 
             <SettingsRow
-              title={needsProjectTarget ? t('settings.mcp.targetProject.title') : t('settings.mcp.targetProject.globalTitle')}
+              title={usesProjectSharing ? t('settings.mcp.projects.label') : needsProjectTarget ? t('settings.mcp.targetProject.title') : t('settings.mcp.targetProject.globalTitle')}
               description={targetProjectHint}
             >
-              {needsProjectTarget && (
+              {usesProjectSharing ? (
+                <McpProjectTargets sharing={projectSharing} disabled={isBusy} />
+              ) : needsProjectTarget && (
                 <DirectoryPicker
                   value={draft.projectPath}
                   onChange={(path) => setDraftField('projectPath', path)}
@@ -1039,111 +1248,113 @@ export function McpSettings() {
             </SettingsRow>
           </SettingsGroup>
 
-          {draft.transport === 'stdio' ? (
-            <>
-              <SettingsGroup className="mt-7">
-                <SettingsBlock className="py-3.5">
-                  <Input
-                    size="md"
-                    label={t('settings.mcp.form.command')}
-                    value={draft.command}
-                    onChange={(event) => setDraftField('command', event.target.value)}
-                    placeholder={t('settings.mcp.form.commandPlaceholder')}
-                    required
-                  />
-                  <p className="mt-2 text-xs leading-[1.5] text-[var(--color-text-tertiary)]">
-                    {t('settings.mcp.form.commandHostHint')}
-                  </p>
-                </SettingsBlock>
-              </SettingsGroup>
-
-              <ArraySection
-                title={t('settings.mcp.form.arguments')}
-                rows={draft.args}
-                onChange={(id, _field, value) => updateStringRows('args', id, value)}
-                onAdd={() => addRow('args')}
-                onRemove={(id) => removeRow('args', id)}
-                singleValue
-                displayValue={(_row, index) => displayMcpArgumentValue(draft.args, index)}
-                valuePlaceholder={t('settings.mcp.form.argumentPlaceholder')}
-                addLabel={t('settings.mcp.form.addArgument')}
-              />
-
-              <ArraySection
-                title={t('settings.mcp.form.environmentVariables')}
-                rows={draft.env}
-                onChange={(id, field, value) => updateKeyValueRows('env', id, field, value)}
-                onAdd={() => addRow('env')}
-                onRemove={(id) => removeRow('env', id)}
-                displayValue={(row) => ('key' in row ? displayMcpKeyValueRowValue(row) : row.value)}
-                keyPlaceholder={t('settings.mcp.form.keyPlaceholder')}
-                valuePlaceholder={t('settings.mcp.form.valuePlaceholder')}
-                addLabel={t('settings.mcp.form.addEnv')}
-              />
-            </>
-          ) : (
-            <>
-              <SettingsGroup className="mt-7">
-                <SettingsBlock className="py-3.5">
-                  <Input
-                    size="md"
-                    label={draft.transport === 'http' ? t('settings.mcp.form.url') : t('settings.mcp.form.sseUrl')}
-                    value={draft.url}
-                    onChange={(event) => setDraftField('url', event.target.value)}
-                    placeholder={t('settings.mcp.form.urlPlaceholder')}
-                    required
-                  />
-                </SettingsBlock>
-              </SettingsGroup>
-
-              <ArraySection
-                title={t('settings.mcp.form.headers')}
-                rows={draft.headers}
-                onChange={(id, field, value) => updateKeyValueRows('headers', id, field, value)}
-                onAdd={() => addRow('headers')}
-                onRemove={(id) => removeRow('headers', id)}
-                displayValue={(row) => ('key' in row ? displayMcpKeyValueRowValue(row) : row.value)}
-                keyPlaceholder={t('settings.mcp.form.keyPlaceholder')}
-                valuePlaceholder={t('settings.mcp.form.valuePlaceholder')}
-                addLabel={t('settings.mcp.form.addHeader')}
-              />
-
-              <SettingsGroup className="mt-7">
-                <SettingsBlock className="space-y-4 py-3.5">
-                  <div className="grid gap-4 md:grid-cols-2">
+          <fieldset className="min-w-0" disabled={isBusy || (!!sharedSource && draft.scope === 'project' && !projectSharing.ready)}>
+            {draft.transport === 'stdio' ? (
+              <>
+                <SettingsGroup className="mt-7">
+                  <SettingsBlock className="py-3.5">
                     <Input
                       size="md"
-                      label={t('settings.mcp.form.oauthClientId')}
-                      value={draft.oauthClientId}
-                      onChange={(event) => setDraftField('oauthClientId', event.target.value)}
-                      placeholder={t('settings.mcp.form.oauthClientIdPlaceholder')}
+                      label={t('settings.mcp.form.command')}
+                      value={draft.command}
+                      onChange={(event) => setDraftField('command', event.target.value)}
+                      placeholder={t('settings.mcp.form.commandPlaceholder')}
+                      required
                     />
+                    <p className="mt-2 text-xs leading-[1.5] text-[var(--color-text-tertiary)]">
+                      {t('settings.mcp.form.commandHostHint')}
+                    </p>
+                  </SettingsBlock>
+                </SettingsGroup>
+
+                <ArraySection
+                  title={t('settings.mcp.form.arguments')}
+                  rows={draft.args}
+                  onChange={(id, _field, value) => updateStringRows('args', id, value)}
+                  onAdd={() => addRow('args')}
+                  onRemove={(id) => removeRow('args', id)}
+                  singleValue
+                  displayValue={(_row, index) => displayMcpArgumentValue(draft.args, index)}
+                  valuePlaceholder={t('settings.mcp.form.argumentPlaceholder')}
+                  addLabel={t('settings.mcp.form.addArgument')}
+                />
+
+                <ArraySection
+                  title={t('settings.mcp.form.environmentVariables')}
+                  rows={draft.env}
+                  onChange={(id, field, value) => updateKeyValueRows('env', id, field, value)}
+                  onAdd={() => addRow('env')}
+                  onRemove={(id) => removeRow('env', id)}
+                  displayValue={(row) => ('key' in row ? displayMcpKeyValueRowValue(row) : row.value)}
+                  keyPlaceholder={t('settings.mcp.form.keyPlaceholder')}
+                  valuePlaceholder={t('settings.mcp.form.valuePlaceholder')}
+                  addLabel={t('settings.mcp.form.addEnv')}
+                />
+              </>
+            ) : (
+              <>
+                <SettingsGroup className="mt-7">
+                  <SettingsBlock className="py-3.5">
                     <Input
                       size="md"
-                      label={t('settings.mcp.form.oauthCallbackPort')}
-                      value={draft.oauthCallbackPort}
-                      onChange={(event) => setDraftField('oauthCallbackPort', event.target.value)}
-                      placeholder={t('settings.mcp.form.oauthCallbackPortPlaceholder')}
+                      label={draft.transport === 'http' ? t('settings.mcp.form.url') : t('settings.mcp.form.sseUrl')}
+                      value={draft.url}
+                      onChange={(event) => setDraftField('url', event.target.value)}
+                      placeholder={t('settings.mcp.form.urlPlaceholder')}
+                      required
                     />
-                  </div>
-                  <Input
-                    size="md"
-                    label={t('settings.mcp.form.headersHelper')}
-                    value={draft.headersHelper}
-                    onChange={(event) => setDraftField('headersHelper', event.target.value)}
-                    placeholder={t('settings.mcp.form.headersHelperPlaceholder')}
-                  />
-                </SettingsBlock>
-              </SettingsGroup>
-            </>
-          )}
+                  </SettingsBlock>
+                </SettingsGroup>
+
+                <ArraySection
+                  title={t('settings.mcp.form.headers')}
+                  rows={draft.headers}
+                  onChange={(id, field, value) => updateKeyValueRows('headers', id, field, value)}
+                  onAdd={() => addRow('headers')}
+                  onRemove={(id) => removeRow('headers', id)}
+                  displayValue={(row) => ('key' in row ? displayMcpKeyValueRowValue(row) : row.value)}
+                  keyPlaceholder={t('settings.mcp.form.keyPlaceholder')}
+                  valuePlaceholder={t('settings.mcp.form.valuePlaceholder')}
+                  addLabel={t('settings.mcp.form.addHeader')}
+                />
+
+                <SettingsGroup className="mt-7">
+                  <SettingsBlock className="space-y-4 py-3.5">
+                    <div className="grid gap-4 md:grid-cols-2">
+                      <Input
+                        size="md"
+                        label={t('settings.mcp.form.oauthClientId')}
+                        value={draft.oauthClientId}
+                        onChange={(event) => setDraftField('oauthClientId', event.target.value)}
+                        placeholder={t('settings.mcp.form.oauthClientIdPlaceholder')}
+                      />
+                      <Input
+                        size="md"
+                        label={t('settings.mcp.form.oauthCallbackPort')}
+                        value={draft.oauthCallbackPort}
+                        onChange={(event) => setDraftField('oauthCallbackPort', event.target.value)}
+                        placeholder={t('settings.mcp.form.oauthCallbackPortPlaceholder')}
+                      />
+                    </div>
+                    <Input
+                      size="md"
+                      label={t('settings.mcp.form.headersHelper')}
+                      value={draft.headersHelper}
+                      onChange={(event) => setDraftField('headersHelper', event.target.value)}
+                      placeholder={t('settings.mcp.form.headersHelperPlaceholder')}
+                    />
+                  </SettingsBlock>
+                </SettingsGroup>
+              </>
+            )}
+          </fieldset>
 
           <div className="mt-7 flex justify-end">
             <Button
               variant="primary"
               size="base"
               onClick={handleSave}
-              disabled={!isDraftValid(draft) || isBusy}
+              disabled={!isDraftValid(draft, usesProjectSharing) || isBusy || (usesProjectSharing && !projectSharing.canSave)}
               loading={isSaving}
             >
               {t('settings.mcp.form.save')}
@@ -1166,6 +1377,25 @@ export function McpSettings() {
           </Button>
         )}
       />
+
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-4 py-3">
+        <div className="min-w-0 flex-1">
+          <p className="text-[13px] font-medium text-[var(--color-text-primary)]">
+            {t('settings.mcp.hubBannerTitle')}
+          </p>
+          <p className="mt-0.5 text-xs text-[var(--color-text-tertiary)]">
+            {t('settings.mcp.hubBannerDesc')}
+          </p>
+        </div>
+        <Button
+          size="sm"
+          variant="secondary"
+          icon={<Compass {...ICON_PROPS} />}
+          onClick={openExtensionsHub}
+        >
+          {t('settings.mcp.openExtensionsHub')}
+        </Button>
+      </div>
 
       {showListLoading ? (
         <LoadingState label={t('common.loading')} variant="dashed" size="lg" className="mt-6" />
@@ -1216,8 +1446,10 @@ export function McpSettings() {
                         key={getMcpServerIdentityKey(server)}
                         server={server}
                         isBusy={busyServerKey === getMcpServerIdentityKey(server)}
+                        isAuthorizing={authorizingServerKey === getMcpServerIdentityKey(server)}
                         onOpen={() => beginEdit(server)}
                         onToggle={() => void handleToggle(server)}
+                        onAuthorize={() => void handleAuthorize(server)}
                         t={t}
                       />
                     ))}

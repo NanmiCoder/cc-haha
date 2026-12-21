@@ -32,6 +32,7 @@ describe('desktop host contract', () => {
     await expect(browserHost.runtime.getLocalAccessToken()).rejects.toThrow('desktop app runtime')
     await expect(browserHost.dialogs.open({ directory: true })).rejects.toThrow('desktop app runtime')
     await expect(browserHost.shell.openPath('/tmp/report.md')).rejects.toThrow('desktop app runtime')
+    await expect(browserHost.shell.showItemInFolder('/tmp/report.md')).rejects.toThrow('desktop app runtime')
     await expect(browserHost.terminal.spawn({ cwd: '/tmp', cols: 80, rows: 24 })).rejects.toThrow(
       'desktop app runtime',
     )
@@ -65,6 +66,13 @@ describe('desktop host contract', () => {
     await expect(browserHost.pets.focusMainWindow()).rejects.toThrow('desktop app runtime')
     await expect(browserHost.pets.focusSession('session-1')).rejects.toThrow('desktop app runtime')
     await expect(browserHost.pets.onNavigateSession(vi.fn())).resolves.toEqual(expect.any(Function))
+    await expect(browserHost.serverProfiles.getState()).rejects.toThrow('desktop app runtime')
+    await expect(browserHost.serverProfiles.save({ name: 'Cloud', baseUrl: 'https://code.example.com' })).rejects.toThrow('desktop app runtime')
+    await expect(browserHost.serverProfiles.delete('srv-1')).rejects.toThrow('desktop app runtime')
+    await expect(browserHost.serverProfiles.switchProfile({ profileId: 'srv-1' })).rejects.toThrow('desktop app runtime')
+    await expect(browserHost.serverProfiles.testConnection({ baseUrl: 'https://code.example.com' })).rejects.toThrow('desktop app runtime')
+    await expect(browserHost.serverProfiles.stopLocalSidecar()).rejects.toThrow('desktop app runtime')
+    await expect(browserHost.serverProfiles.onProfileChanged(vi.fn())).resolves.toEqual(expect.any(Function))
   })
 
   it('degrades the multi-page browser to resolved no-ops instead of throwing', async () => {

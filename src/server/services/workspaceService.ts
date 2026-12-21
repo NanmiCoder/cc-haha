@@ -1,6 +1,6 @@
 import { ApiError } from '../middleware/errorHandler.js'
 import * as fs from 'node:fs/promises'
-import { watch, type FSWatcher } from 'node:fs'
+import { constants as fsConstants, watch, type FSWatcher } from 'node:fs'
 import { execFile as execFileCallback } from 'node:child_process'
 import * as path from 'node:path'
 import { promisify } from 'node:util'
@@ -8,6 +8,9 @@ import { diffLines } from 'diff'
 import type { MessageEntry } from './sessionService.js'
 import type { FileHistorySnapshot } from '../../utils/fileHistory.js'
 import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
+import { expandTilde } from '../../utils/permissions/pathValidation.js'
+import { resolveRelocatedAttachmentPath } from '../../utils/storageRelocations.js'
+import { isAllowedFilesystemPath } from '../api/filesystem.js'
 import { isWithinRegisteredFilesystemRoot } from './filesystemAccessRoots.js'
 import {
   changedWorkspaceWatchEntries,
@@ -27,16 +30,68 @@ import {
   type WorkspaceDocumentFormat,
   type WorkspaceDocumentPreviewType,
 } from './workspaceDocumentPreview.js'
+import { issueWorkspaceMediaGrant } from './workspaceMediaGrant.js'
 
 const MAX_PREVIEW_BYTES = 1024 * 1024
+const MAX_IMAGE_PREVIEW_BYTES = 20 * 1024 * 1024
+const MAX_VIDEO_PREVIEW_BYTES = 2 * 1024 * 1024 * 1024
+export const MAX_WORKSPACE_DOWNLOAD_BYTES = 20 * 1024 * 1024
 const MAX_UNTRACKED_STAT_BYTES = 256 * 1024
+const MAX_UNTRACKED_STAT_CONCURRENCY = 16
+const MAX_UNTRACKED_LINE_COUNT_FILES = 500
+const MAX_STATUS_ENTRIES = 2_000
+const MAX_TREE_ENTRIES = 1_000
+const MAX_GIT_ERROR_DETAIL_CHARS = 1_024
 const GIT_TIMEOUT_MS = 5_000
 const MAX_GIT_BUFFER_BYTES = 2_000_000
 const VCS_METADATA_DIRECTORY_NAMES = new Set(['.git', '.svn', '.hg', '.bzr', '.jj', '.sl'])
 const execFile = promisify(execFileCallback)
 
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return []
+  const results = new Array<R>(items.length)
+  let nextIndex = 0
+  let failed = false
+  const workerCount = Math.min(Math.max(1, limit), items.length)
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (!failed) {
+        const index = nextIndex++
+        if (index >= items.length) return
+        try {
+          results[index] = await worker(items[index]!, index)
+        } catch (error) {
+          failed = true
+          throw error
+        }
+      }
+    }),
+  )
+  return results
+}
+
 function isVcsMetadataDirectoryName(name: string): boolean {
   return VCS_METADATA_DIRECTORY_NAMES.has(name.toLowerCase())
+}
+
+/** Downloads may include arbitrary binary artifacts, but never known credential stores. */
+function isProtectedDownloadPath(filePath: string): boolean {
+  const parts = filePath.toLowerCase().split(/[\\/]/)
+  return parts.some((name, index) => {
+    // These agents keep authorized source checkouts under their config home.
+    // Only that subtree is a workspace; sibling config/credential paths stay protected.
+    if ((name === '.codex' || name === '.claude') && parts[index + 1] === 'worktrees') return false
+    return isVcsMetadataDirectoryName(name) ||
+      ['.claude', '.codex', '.ssh', '.aws', '.azure', '.kube', '.gnupg', '.config',
+        '.npmrc', '.netrc', '.pypirc', '.git-credentials', 'credentials.json', '.credentials.json'].includes(name) ||
+      name === '.env' || name.startsWith('.env.') ||
+      /^id_(rsa|dsa|ecdsa|ed25519)(?:\.|$)/.test(name) ||
+      /\.(pem|key|p12|pfx|keystore)$/.test(name)
+  })
 }
 
 const LANGUAGE_MAP: Record<string, string> = {
@@ -65,12 +120,53 @@ const LANGUAGE_MAP: Record<string, string> = {
 const IMAGE_MIME_BY_EXTENSION: Record<string, string> = {
   apng: 'image/apng',
   avif: 'image/avif',
+  bmp: 'image/bmp',
   gif: 'image/gif',
+  ico: 'image/x-icon',
   jpeg: 'image/jpeg',
   jpg: 'image/jpeg',
   png: 'image/png',
   svg: 'image/svg+xml',
   webp: 'image/webp',
+}
+
+/**
+ * Video formats the workspace streams via HTTP byte-range routes (`/preview-fs`
+ * or `/local-file`) rather than buffering into JSON. Mirrors
+ * `WORKSPACE_VIDEO_EXTENSIONS` on the desktop and `CONTENT_TYPES` in `previewFs.ts`.
+ */
+const VIDEO_MIME_BY_EXTENSION: Record<string, string> = {
+  mp4: 'video/mp4',
+  webm: 'video/webm',
+  mov: 'video/quicktime',
+  m4v: 'video/x-m4v',
+}
+
+/**
+ * Audio formats the workspace streams via HTTP byte-range routes (`/preview-fs`
+ * or `/local-file`). Mirrors `WORKSPACE_AUDIO_EXTENSIONS` on the desktop and
+ * `CONTENT_TYPES` in `previewFs.ts`.
+ */
+const AUDIO_MIME_BY_EXTENSION: Record<string, string> = {
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  m4a: 'audio/mp4',
+  ogg: 'audio/ogg',
+  flac: 'audio/flac',
+  aac: 'audio/aac',
+  opus: 'audio/ogg',
+}
+
+export function workspaceImageExtensions(): string[] {
+  return Object.keys(IMAGE_MIME_BY_EXTENSION)
+}
+
+export function workspaceVideoExtensions(): string[] {
+  return Object.keys(VIDEO_MIME_BY_EXTENSION)
+}
+
+export function workspaceAudioExtensions(): string[] {
+  return Object.keys(AUDIO_MIME_BY_EXTENSION)
 }
 
 export type WorkspaceFileStatus =
@@ -98,7 +194,14 @@ export type WorkspaceStatusResult = {
   branch: string | null
   isGitRepo: boolean
   changedFiles: WorkspaceChangedFile[]
+  truncated?: boolean
+  totalChangedFiles?: number
   error?: string
+}
+
+export type WorkspaceStatusOptions = {
+  /** When false, return lightweight repository metadata without scanning git status or history. */
+  includeChangedFiles?: boolean
 }
 
 export type WorkspaceReadFileResult = {
@@ -108,8 +211,9 @@ export type WorkspaceReadFileResult = {
    * `text` and `image` carry their payload in this response. A document type
    * (`pdf`, `docx`, `xlsx`) carries metadata only — the bytes come from the `raw`
    * route, so a watcher-triggered reload never re-ships a large file as JSON.
+   * `video` and `audio` carry metadata only and stream via HTTP byte-range routes.
    */
-  previewType?: 'text' | 'image' | WorkspaceDocumentPreviewType
+  previewType?: 'text' | 'image' | 'video' | 'audio' | WorkspaceDocumentPreviewType
   content?: string
   dataUrl?: string
   mimeType?: string
@@ -117,8 +221,10 @@ export type WorkspaceReadFileResult = {
   size: number
   truncated?: boolean
   readBytes?: number
-  /** Document types only: changes whenever the bytes may have changed. */
+  /** Document/media types only: changes whenever the bytes may have changed. */
   version?: string
+  /** Video/audio only: short-lived single-file grant for HTTP byte-range streaming. */
+  mediaToken?: string
   error?: string
 }
 
@@ -148,6 +254,8 @@ export type WorkspaceTreeResult = {
   state: 'ok' | 'missing' | 'error'
   path: string
   entries: WorkspaceTreeEntry[]
+  truncated?: boolean
+  totalCount?: number
   error?: string
 }
 
@@ -185,6 +293,7 @@ type GitRepoInfo =
       kind: 'ok'
       repoRoot: string
       branch: string | null
+      diffBase: string
     }
   | {
       kind: 'error'
@@ -223,6 +332,9 @@ type GitCommandResult = {
   stdout: string
   stderr: string
   code: number
+  errorCode?: string
+  maxBufferExceeded?: boolean
+  timedOut?: boolean
 }
 
 type DiffStatsResult =
@@ -240,6 +352,7 @@ type DiffStatsByRepoPathResult =
   | {
       kind: 'ok'
       statsByRepoPath: Map<string, { additions: number; deletions: number }>
+      truncated?: boolean
     }
   | {
       kind: 'error'
@@ -290,7 +403,11 @@ export class WorkspaceService {
     ) => Promise<FileHistorySnapshot[]> = async () => [],
   ) {}
 
-  async getStatus(sessionId: string): Promise<WorkspaceStatusResult> {
+  async getStatus(
+    sessionId: string,
+    options?: WorkspaceStatusOptions,
+  ): Promise<WorkspaceStatusResult> {
+    const includeChangedFiles = options?.includeChangedFiles !== false
     const workDir = await this.requireWorkDir(sessionId)
     const workspaceInfo = await this.getWorkspaceRoot(workDir)
     if (workspaceInfo.kind === 'missing') {
@@ -316,6 +433,38 @@ export class WorkspaceService {
     }
 
     const repoInfo = await this.getGitRepoInfo(workDir)
+    if (!includeChangedFiles) {
+      if (repoInfo.kind === 'not_git_repo') {
+        return {
+          state: 'ok',
+          workDir,
+          repoName: path.basename(workspaceInfo.workspaceRoot),
+          branch: null,
+          isGitRepo: false,
+          changedFiles: [],
+        }
+      }
+      if (repoInfo.kind === 'error') {
+        return {
+          state: 'error',
+          workDir,
+          repoName: null,
+          branch: null,
+          isGitRepo: false,
+          changedFiles: [],
+          error: repoInfo.message,
+        }
+      }
+      return {
+        state: 'ok',
+        workDir,
+        repoName: path.basename(repoInfo.repoRoot),
+        branch: repoInfo.branch,
+        isGitRepo: true,
+        changedFiles: [],
+      }
+    }
+
     // Inside a repository git status is authoritative and recorded session
     // evidence only adds paths git cannot see, so evidence past its viewing
     // budget is dropped. Without git it is the only evidence, and an
@@ -360,7 +509,12 @@ export class WorkspaceService {
       }
     }
 
-    const statusEntries = await this.getStatusEntries(repoInfo.repoRoot)
+    const workspaceRepoRelPath = this.toRepoRelativePath(
+      repoInfo.repoRoot,
+      workspaceInfo.canonicalWorkspaceRoot,
+    )
+    const workspacePathspec = workspaceRepoRelPath ? `:(literal)${workspaceRepoRelPath}` : undefined
+    const statusEntries = await this.getStatusEntries(repoInfo.repoRoot, { pathspec: workspacePathspec })
     if (statusEntries.kind === 'error') {
       return {
         state: 'error',
@@ -377,7 +531,15 @@ export class WorkspaceService {
       repoInfo.repoRoot,
       workspaceInfo.canonicalWorkspaceRoot,
     )
-    const trackedStats = await this.getTrackedDiffStats(repoInfo.repoRoot, scopedEntries)
+    const totalScopedEntries = scopedEntries.length
+    const limitedEntries = scopedEntries.length > MAX_STATUS_ENTRIES
+      ? scopedEntries.slice(0, MAX_STATUS_ENTRIES)
+      : scopedEntries
+    // Both queries need the same scope: a rename across the workspace boundary
+    // appears as a full deletion or addition when viewed from either side.
+    const trackedStats = await this.getTrackedDiffStats(
+      repoInfo.repoRoot, limitedEntries, repoInfo.diffBase, workspacePathspec,
+    )
     if (trackedStats.kind === 'error') {
       return {
         state: 'error',
@@ -390,17 +552,32 @@ export class WorkspaceService {
       }
     }
 
-    const changedFiles = await Promise.all(
-      scopedEntries.map(async (entry) => {
-        const stats = entry.status === 'untracked'
-          ? await this.getDiffStats(repoInfo.repoRoot, entry)
-          : {
-              kind: 'ok' as const,
-              ...(trackedStats.statsByRepoPath.get(entry.repoPath) ?? {
-                additions: 0,
-                deletions: 0,
-              }),
-            }
+    let untrackedOrdinal = 0
+    const untrackedOrdinalByIndex = new Map<number, number>()
+    for (let index = 0; index < limitedEntries.length; index++) {
+      if (limitedEntries[index]?.status === 'untracked') {
+        untrackedOrdinalByIndex.set(index, untrackedOrdinal++)
+      }
+    }
+    const untrackedLineStatsTruncated = untrackedOrdinal > MAX_UNTRACKED_LINE_COUNT_FILES
+
+    const changedFiles = await mapWithConcurrency(
+      limitedEntries,
+      MAX_UNTRACKED_STAT_CONCURRENCY,
+      async (entry, index) => {
+        let stats: DiffStatsResult
+        if (entry.status === 'untracked') {
+          const countLines = (untrackedOrdinalByIndex.get(index) ?? 0) < MAX_UNTRACKED_LINE_COUNT_FILES
+          stats = await this.getUntrackedEntryStats(entry, countLines)
+        } else {
+          stats = {
+            kind: 'ok' as const,
+            ...(trackedStats.statsByRepoPath.get(entry.repoPath) ?? {
+              additions: 0,
+              deletions: 0,
+            }),
+          }
+        }
 
         if (stats.kind === 'error') {
           throw new Error(stats.message)
@@ -413,7 +590,7 @@ export class WorkspaceService {
           additions: stats.additions,
           deletions: stats.deletions,
         } satisfies WorkspaceChangedFile
-      }),
+      },
     ).catch((error) => error as Error)
 
     if (changedFiles instanceof Error) {
@@ -443,6 +620,12 @@ export class WorkspaceService {
     }
     const mergedChangedFiles = [...changedFileByPath.values()]
       .sort((a, b) => a.path.localeCompare(b.path))
+    const truncated = Boolean(
+      statusEntries.truncated
+      || scopedEntries.length > MAX_STATUS_ENTRIES
+      || trackedStats.truncated
+      || untrackedLineStatsTruncated,
+    )
 
     return {
       state: 'ok',
@@ -451,6 +634,7 @@ export class WorkspaceService {
       branch: repoInfo.branch,
       isGitRepo: true,
       changedFiles: mergedChangedFiles,
+      ...(truncated ? { truncated: true, totalChangedFiles: Math.max(totalScopedEntries, mergedChangedFiles.length) } : {}),
     }
   }
 
@@ -458,7 +642,9 @@ export class WorkspaceService {
     sessionId: string,
     filePath: string,
   ): Promise<WorkspaceReadFileResult> {
-    const resolvedPath = await this.resolveWorkspacePath(sessionId, filePath)
+    const resolvedPath = await this.resolveWorkspacePath(sessionId, filePath, {
+      allowAllowedLocalMedia: true,
+    })
 
     const stat = await this.safeStat(resolvedPath.absolutePath)
     if (stat.kind === 'error') {
@@ -496,6 +682,62 @@ export class WorkspaceService {
         language: documentFormat.previewType,
         size: stat.stat.size,
         version: workspaceFileVersion(stat.stat),
+      }
+    }
+
+    // Videos and audio stream via byte-range HTTP routes instead of buffering into JSON.
+    const videoMimeType = this.detectVideoMimeType(resolvedPath.absolutePath)
+    if (videoMimeType) {
+      const tooLarge = stat.stat.size > MAX_VIDEO_PREVIEW_BYTES
+      const isOutsideWorkDir = this.isRootedRequestPath(resolvedPath.relativePath)
+      return {
+        state: tooLarge ? 'too_large' : 'ok',
+        path: resolvedPath.relativePath,
+        previewType: 'video',
+        mimeType: videoMimeType,
+        language: 'video',
+        size: stat.stat.size,
+        version: workspaceFileVersion(stat.stat),
+        ...(tooLarge ? {} : {
+          mediaToken: issueWorkspaceMediaGrant({
+            route: isOutsideWorkDir ? 'local-file' : 'preview-fs',
+            canonicalPath: resolvedPath.canonicalTargetPath,
+            ...(isOutsideWorkDir ? {} : { sessionId }),
+          }),
+        }),
+      }
+    }
+
+    const audioMimeType = this.detectAudioMimeType(resolvedPath.absolutePath)
+    if (audioMimeType) {
+      const tooLarge = stat.stat.size > MAX_VIDEO_PREVIEW_BYTES
+      const isOutsideWorkDir = this.isRootedRequestPath(resolvedPath.relativePath)
+      return {
+        state: tooLarge ? 'too_large' : 'ok',
+        path: resolvedPath.relativePath,
+        previewType: 'audio',
+        mimeType: audioMimeType,
+        language: 'audio',
+        size: stat.stat.size,
+        version: workspaceFileVersion(stat.stat),
+        ...(tooLarge ? {} : {
+          mediaToken: issueWorkspaceMediaGrant({
+            route: isOutsideWorkDir ? 'local-file' : 'preview-fs',
+            canonicalPath: resolvedPath.canonicalTargetPath,
+            ...(isOutsideWorkDir ? {} : { sessionId }),
+          }),
+        }),
+      }
+    }
+
+    if (imageMimeType && stat.stat.size > MAX_IMAGE_PREVIEW_BYTES) {
+      return {
+        state: 'too_large',
+        path: resolvedPath.relativePath,
+        previewType: 'image',
+        mimeType: imageMimeType,
+        language: 'image',
+        size: stat.stat.size,
       }
     }
 
@@ -598,6 +840,68 @@ export class WorkspaceService {
       relativePath: resolvedPath.relativePath,
       size: stat.stat.size,
       format,
+    }
+  }
+
+  /** Explicit attachment download; independent of the document preview allowlist. */
+  async readDownloadFile(sessionId: string, requestedPath: string, signal?: AbortSignal) {
+    signal?.throwIfAborted()
+    const resolved = await this.resolveWorkspacePath(sessionId, requestedPath)
+    if (isProtectedDownloadPath(resolved.absolutePath) || isProtectedDownloadPath(resolved.canonicalTargetPath)) {
+      throw new ApiError(403, 'Credential and configuration files cannot be downloaded', 'FORBIDDEN')
+    }
+    const stat = await this.safeStat(resolved.canonicalTargetPath)
+    if (stat.kind === 'error') throw ApiError.internal(stat.message)
+    if (stat.kind === 'missing' || !stat.stat.isFile()) {
+      throw ApiError.notFound(`File not found: ${resolved.relativePath}`)
+    }
+    const tooLarge = () => new ApiError(413, 'File exceeds the 20 MiB download limit', 'PAYLOAD_TOO_LARGE')
+    if (stat.stat.size > MAX_WORKSPACE_DOWNLOAD_BYTES) throw tooLarge()
+
+    // Pin the checked inode. NOFOLLOW prevents a final-component symlink swap;
+    // fstat detects replacement through an ancestor while opening. NONBLOCK
+    // prevents a swapped FIFO from hanging before its file type can be checked.
+    const file = await fs.open(resolved.canonicalTargetPath,
+      fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK)
+    try {
+      const opened = await file.stat()
+      if (!opened.isFile() || opened.dev !== stat.stat.dev || opened.ino !== stat.stat.ino) {
+        throw ApiError.conflict('File changed while preparing the download; retry')
+      }
+      // Resolution preceded stat/open. Recheck the path against the workspace
+      // after opening too, so swapping an ancestor before stat cannot authorize
+      // an outside inode merely because stat and fstat then happen to agree.
+      const checked = await this.resolveWorkspacePath(sessionId, requestedPath)
+      if (checked.canonicalTargetPath !== resolved.canonicalTargetPath ||
+        isProtectedDownloadPath(checked.absolutePath) || isProtectedDownloadPath(checked.canonicalTargetPath)) {
+        throw ApiError.conflict('File changed while preparing the download; retry')
+      }
+      const checkedStat = await this.safeStat(checked.canonicalTargetPath)
+      if (checkedStat.kind !== 'ok' || checkedStat.stat.dev !== opened.dev || checkedStat.stat.ino !== opened.ino) {
+        throw ApiError.conflict('File changed while preparing the download; retry')
+      }
+      if (opened.size > MAX_WORKSPACE_DOWNLOAD_BYTES) throw tooLarge()
+      const chunks: Buffer[] = []
+      let total = 0
+      while (true) {
+        signal?.throwIfAborted()
+        const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, MAX_WORKSPACE_DOWNLOAD_BYTES + 1 - total))
+        const { bytesRead } = await file.read(chunk, 0, chunk.length, null)
+        if (bytesRead === 0) break
+        total += bytesRead
+        // Enforce the limit while reading too: the file may grow after stat.
+        if (total > MAX_WORKSPACE_DOWNLOAD_BYTES) throw tooLarge()
+        chunks.push(chunk.subarray(0, bytesRead))
+      }
+      const name = path.basename(resolved.absolutePath)
+      return {
+        bytes: Buffer.concat(chunks, total),
+        name,
+        mimeType: documentFormatForPath(name)?.mimeType ?? this.detectImageMimeType(name) ?? this.detectVideoMimeType(name) ?? this.detectAudioMimeType(name) ??
+          (path.extname(name).toLowerCase() === '.txt' ? 'text/plain' : 'application/octet-stream'),
+      }
+    } finally {
+      await file.close()
     }
   }
 
@@ -778,7 +1082,9 @@ export class WorkspaceService {
     }
     return Promise.all(filePaths.map(async (filePath): Promise<WorkspaceFileStat> => {
       try {
-        const resolvedPath = await this.resolveWorkspacePathIn(root, filePath)
+        const resolvedPath = await this.resolveWorkspacePathIn(root, filePath, {
+          allowAllowedLocalMedia: true,
+        })
         const stat = await this.safeStat(resolvedPath.absolutePath)
         if (stat.kind === 'error') return { path: filePath, state: 'unavailable' }
         if (stat.kind === 'missing' || !stat.stat.isFile()) return { path: filePath, state: 'missing' }
@@ -823,7 +1129,7 @@ export class WorkspaceService {
         ),
       }
     }
-    const visibleEntries = entries
+    const sortedEntries = entries
       .filter((entry) => !(entry.isDirectory() && isVcsMetadataDirectoryName(entry.name)))
       .sort((a, b) => {
         if (a.isDirectory() !== b.isDirectory()) {
@@ -831,21 +1137,25 @@ export class WorkspaceService {
         }
         return a.name.localeCompare(b.name)
       })
-      .map((entry) => ({
-        name: entry.name,
-        path: this.normalizeRelativePath(
-          path.relative(
-            resolvedPath.workspaceRoot,
-            path.join(resolvedPath.absolutePath, entry.name),
-          ),
+    const totalCount = sortedEntries.length
+    const truncated = totalCount > MAX_TREE_ENTRIES
+    const limitedEntries = truncated ? sortedEntries.slice(0, MAX_TREE_ENTRIES) : sortedEntries
+    const visibleEntries = limitedEntries.map((entry) => ({
+      name: entry.name,
+      path: this.normalizeRelativePath(
+        path.relative(
+          resolvedPath.workspaceRoot,
+          path.join(resolvedPath.absolutePath, entry.name),
         ),
-        isDirectory: entry.isDirectory(),
-      }))
+      ),
+      isDirectory: entry.isDirectory(),
+    }))
 
     return {
       state: 'ok',
       path: resolvedPath.relativePath,
       entries: visibleEntries,
+      ...(truncated ? { truncated: true, totalCount } : {}),
     }
   }
 
@@ -892,7 +1202,13 @@ export class WorkspaceService {
       }
     }
 
-    const statusEntries = await this.getStatusEntries(repoInfo.repoRoot)
+    const repoRelativePath = this.toRepoRelativePath(
+      repoInfo.repoRoot,
+      resolvedPath.canonicalTargetPath,
+    )
+    const statusEntries = await this.getStatusEntries(repoInfo.repoRoot, {
+      pathspec: repoRelativePath || undefined,
+    })
     if (statusEntries.kind === 'error') {
       const storedDiff = await this.getStoredWorkspaceDiff(
         sessionId,
@@ -912,10 +1228,6 @@ export class WorkspaceService {
       statusEntries.entries,
       repoInfo.repoRoot,
       resolvedPath.canonicalWorkspaceRoot,
-    )
-    const repoRelativePath = this.toRepoRelativePath(
-      repoInfo.repoRoot,
-      resolvedPath.canonicalTargetPath,
     )
 
     const statusEntry = scopedEntries.find(
@@ -955,7 +1267,7 @@ export class WorkspaceService {
     }
 
     const targetPath = statusEntry.repoPath
-    const diff = await this.runGitDiff(repoInfo.repoRoot, targetPath)
+    const diff = await this.runGitDiff(repoInfo.repoRoot, targetPath, repoInfo.diffBase)
     if (diff.kind === 'error') {
       return {
         state: 'error',
@@ -1389,8 +1701,9 @@ export class WorkspaceService {
   private async resolveWorkspacePath(
     sessionId: string,
     requestedPath: string,
+    options?: { allowAllowedLocalMedia?: boolean },
   ): Promise<WorkspacePathResolution> {
-    return this.resolveWorkspacePathIn(await this.resolveWorkspaceRoot(sessionId), requestedPath)
+    return this.resolveWorkspacePathIn(await this.resolveWorkspaceRoot(sessionId), requestedPath, options)
   }
 
   /** The session's workdir and its canonical root — the same for every path a request names. */
@@ -1409,16 +1722,34 @@ export class WorkspaceService {
   private async resolveWorkspacePathIn(
     { workDir, ...workspaceRoot }: ResolvedWorkspaceRoot,
     requestedPath: string,
+    options?: { allowAllowedLocalMedia?: boolean },
   ): Promise<WorkspacePathResolution> {
-    const requestedAbsolutePath = path.resolve(workDir, requestedPath || '.')
+    const isTildePath = this.isTildeRequestPath(requestedPath)
+    const requestedAbsolutePath = isTildePath
+      ? resolveRelocatedAttachmentPath(path.resolve(normalizeDriveRootPathForPlatform(expandTilde(requestedPath))))
+      : path.resolve(workDir, requestedPath || '.')
     if (!this.isWithinRoot(requestedAbsolutePath, workDir)) {
       // Files this session changed outside its workdir (the user pointed the
       // model at an absolute path elsewhere, possibly another drive) are
       // registered as access roots when the turn checkpoint is built. Preview
       // those by absolute path — they have no workspace-relative form — instead
       // of rejecting them as out-of-sandbox.
-      if (this.isAbsoluteRequestPath(requestedPath) && isWithinRegisteredFilesystemRoot(requestedAbsolutePath)) {
+      if (this.isRootedRequestPath(requestedPath) && isWithinRegisteredFilesystemRoot(requestedAbsolutePath)) {
         return this.resolveOutsideWorkspacePath(requestedAbsolutePath, requestedPath)
+      }
+      // Shell-generated media (ffmpeg / Remotion / screenshots saved under
+      // $HOME or /tmp) never go through the file-edit checkpoint that registers
+      // access roots, yet `/local-file/` and `/api/filesystem/file` already
+      // serve them. Allow read-only media preview & stat for rooted local media
+      // paths inside `isAllowedFilesystemPath`, while keeping text/code/config
+      // and relative traversals strictly confined to the workspace.
+      if (
+        options?.allowAllowedLocalMedia
+        && this.isRootedRequestPath(requestedPath)
+        && this.isLocalMediaPreviewPath(requestedAbsolutePath)
+        && isAllowedFilesystemPath(requestedAbsolutePath)
+      ) {
+        return this.resolveAllowedOutsideMediaPath(requestedAbsolutePath, requestedPath)
       }
       throw new Error(`Path is outside workspace: ${requestedPath}`)
     }
@@ -1487,9 +1818,9 @@ export class WorkspaceService {
     absolutePath: string,
     requestedPath: string,
   ): Promise<WorkspacePathResolution> {
-    let canonicalTargetPath = absolutePath
+    let canonicalTargetPath = normalizeDriveRootPathForPlatform(absolutePath)
     try {
-      canonicalTargetPath = await fs.realpath(absolutePath)
+      canonicalTargetPath = normalizeDriveRootPathForPlatform(await fs.realpath(absolutePath))
     } catch {
       // File may not exist yet, or realpath is unavailable — keep the raw path.
     }
@@ -1500,6 +1831,53 @@ export class WorkspaceService {
       canonicalWorkspaceRoot: path.dirname(canonicalTargetPath),
       canonicalTargetPath,
       relativePath: this.normalizeRequestedPath(requestedPath),
+    }
+  }
+
+  private async resolveAllowedOutsideMediaPath(
+    absolutePath: string,
+    requestedPath: string,
+  ): Promise<WorkspacePathResolution> {
+    const canonicalTargetPath = await this.resolveCanonicalPathAllowingMissingTail(absolutePath)
+    if (
+      !isAllowedFilesystemPath(canonicalTargetPath)
+      || !this.isLocalMediaPreviewPath(canonicalTargetPath)
+      || isProtectedDownloadPath(absolutePath)
+      || isProtectedDownloadPath(canonicalTargetPath)
+    ) {
+      throw new Error(`Path is outside workspace: ${requestedPath}`)
+    }
+    return {
+      absolutePath,
+      requestedPath,
+      workspaceRoot: path.dirname(absolutePath),
+      canonicalWorkspaceRoot: path.dirname(canonicalTargetPath),
+      canonicalTargetPath,
+      relativePath: this.normalizeRequestedPath(requestedPath),
+    }
+  }
+
+  private async resolveCanonicalPathAllowingMissingTail(absolutePath: string): Promise<string> {
+    let probePath = absolutePath
+    const missingSuffix: string[] = []
+
+    for (;;) {
+      try {
+        const canonicalBase = await fs.realpath(probePath)
+        return normalizeDriveRootPathForPlatform(path.resolve(canonicalBase, ...missingSuffix))
+      } catch (error) {
+        const err = error as NodeJS.ErrnoException
+        if (err.code === 'ENOENT' || err.code === 'ENOTDIR') {
+          missingSuffix.unshift(path.basename(probePath))
+          const parentPath = path.dirname(probePath)
+          if (parentPath === probePath) {
+            return normalizeDriveRootPathForPlatform(absolutePath)
+          }
+          probePath = parentPath
+          continue
+        }
+        throw error
+      }
     }
   }
 
@@ -1584,6 +1962,22 @@ export class WorkspaceService {
     return pathApi.isAbsolute(normalizeDriveRootPathForPlatform(requestedPath))
   }
 
+  private isTildeRequestPath(requestedPath: string): boolean {
+    return requestedPath === '~' || requestedPath.startsWith('~/') || requestedPath.startsWith('~\\')
+  }
+
+  private isRootedRequestPath(requestedPath: string): boolean {
+    return this.isTildeRequestPath(requestedPath) || this.isAbsoluteRequestPath(requestedPath)
+  }
+
+  private isLocalMediaPreviewPath(filePath: string): boolean {
+    return Boolean(
+      this.detectVideoMimeType(filePath)
+      || this.detectAudioMimeType(filePath)
+      || this.detectImageMimeType(filePath),
+    )
+  }
+
   private normalizeRelativePath(filePath: string): string {
     if (!filePath || filePath === '.') return ''
     return filePath.split(path.sep).join('/')
@@ -1662,6 +2056,16 @@ export class WorkspaceService {
     return IMAGE_MIME_BY_EXTENSION[ext] ?? null
   }
 
+  private detectVideoMimeType(filePath: string): string | null {
+    const ext = path.extname(filePath).slice(1).toLowerCase()
+    return VIDEO_MIME_BY_EXTENSION[ext] ?? null
+  }
+
+  private detectAudioMimeType(filePath: string): string | null {
+    const ext = path.extname(filePath).slice(1).toLowerCase()
+    return AUDIO_MIME_BY_EXTENSION[ext] ?? null
+  }
+
   private async safeStat(targetPath: string): Promise<WorkspaceStatResult> {
     try {
       return {
@@ -1712,15 +2116,38 @@ export class WorkspaceService {
         ),
       }
     }
-    const branchResult = await this.runGit(workDir, [
+    const branchArgs = [
       'rev-parse',
       '--abbrev-ref',
+      '--verify',
+      '--quiet',
       'HEAD',
-    ])
+    ]
+    const branchResult = await this.runGit(workDir, branchArgs)
+    if (branchResult.timedOut || branchResult.errorCode || branchResult.maxBufferExceeded) {
+      return {
+        kind: 'error',
+        message: this.formatGitError('Failed to inspect git HEAD', branchArgs, workDir, branchResult),
+      }
+    }
+
+    let diffBase = 'HEAD'
+    if (branchResult.code === 1) {
+      // An unborn HEAD has no commit. Git supplies the empty tree's id for
+      // this repository's object format without writing any object.
+      const emptyTreeArgs = ['hash-object', '-t', 'tree', '/dev/null']
+      const emptyTree = await this.runGit(workDir, emptyTreeArgs)
+      const emptyTreeSha = emptyTree.stdout.trim()
+      if (emptyTree.code !== 0 || !emptyTreeSha) {
+        return { kind: 'error', message: this.formatGitError('Failed to resolve empty tree', emptyTreeArgs, workDir, emptyTree) }
+      }
+      diffBase = emptyTreeSha
+    }
 
     return {
       kind: 'ok',
       repoRoot,
+      diffBase,
       branch:
         branchResult.code === 0
           ? branchResult.stdout.trim() || null
@@ -1728,41 +2155,45 @@ export class WorkspaceService {
     }
   }
 
-  private async getStatusEntries(
-    workDir: string,
-  ): Promise<{ kind: 'ok'; entries: StatusEntry[] } | { kind: 'error'; message: string }> {
-    const result = await this.runGit(workDir, [
-      'status',
-      '--porcelain=v1',
-      '-z',
-      '--untracked-files=all',
-    ])
-
-    if (result.code !== 0) {
-      return {
-        kind: 'error',
-        message: this.formatGitError(
-          'Failed to read git status',
-          ['status', '--porcelain=v1', '-z', '--untracked-files=all'],
-          workDir,
-          result,
-        ),
-      }
-    }
-
-    const parts = result.stdout.split('\0')
+  private parseStatusPorcelain(
+    stdout: string,
+    completeRecordsOnly: boolean,
+  ): { entries: StatusEntry[]; truncated: boolean } {
+    const safeStdout = completeRecordsOnly
+      ? (() => {
+          const lastTerminator = stdout.lastIndexOf('\0')
+          return lastTerminator >= 0 ? stdout.slice(0, lastTerminator + 1) : ''
+        })()
+      : stdout
+    const parts = safeStdout.split('\0')
     const entries: StatusEntry[] = []
+    let truncated = false
 
     for (let i = 0; i < parts.length; i++) {
       const record = parts[i]
       if (!record) continue
 
       const code = record.slice(0, 2)
-      const currentPath = this.normalizeRelativePath(record.slice(3))
+      const rawPath = record.slice(3)
       const status = parseStatus(code)
 
+      // `--untracked-files=normal` collapses untracked directories into `?? dir/` entries.
+      // Never emit collapsed directory markers as clickable file changes; mark truncated instead.
+      if (status === 'untracked' && rawPath.endsWith('/')) {
+        truncated = true
+        continue
+      }
+
+      const currentPath = this.normalizeRelativePath(rawPath)
+
       if (status === 'renamed' || status === 'copied') {
-        const oldPath = this.normalizeRelativePath(parts[++i] || '')
+        const rawOldPath = parts[++i]
+        if (!rawOldPath) {
+          // A buffered 2MB truncation can split between the new and old NUL records.
+          truncated = true
+          break
+        }
+        const oldPath = this.normalizeRelativePath(rawOldPath)
         entries.push({
           path: currentPath,
           oldPath,
@@ -1779,121 +2210,133 @@ export class WorkspaceService {
       })
     }
 
-    return { kind: 'ok', entries }
+    return { entries, truncated }
   }
 
-  private async getDiffStats(
+  private async getStatusEntries(
     workDir: string,
-    entry: ScopedStatusEntry,
-  ): Promise<DiffStatsResult> {
-    if (entry.status === 'untracked') {
-      const validatedPath = await this.validateCanonicalWorkspacePath(
-        entry.canonicalWorkspaceRoot,
-        entry.absolutePath,
-        entry.path,
-      )
-      if (validatedPath.kind === 'error') {
-        return { kind: 'error', message: validatedPath.message }
-      }
+    options?: { pathspec?: string },
+  ): Promise<{ kind: 'ok'; entries: StatusEntry[]; truncated?: boolean } | { kind: 'error'; message: string }> {
+    const pathspecArgs = options?.pathspec ? ['--', options.pathspec] : []
+    const args = ['status', '--porcelain=v1', '-z', '--untracked-files=all', ...pathspecArgs]
+    const result = await this.runGit(workDir, args)
 
-      return this.getUntrackedStats(validatedPath.canonicalTargetPath)
+    if (result.code === 0) {
+      const parsed = this.parseStatusPorcelain(result.stdout, false)
+      return { kind: 'ok', entries: parsed.entries, truncated: parsed.truncated }
     }
 
-    const result = await this.runGit(workDir, [
-      'diff',
-      '--numstat',
-      '--find-renames',
-      '--find-copies',
-      'HEAD',
-      '--',
-      entry.repoPath,
-    ])
-
-    if (result.code !== 0) {
+    // Huge untracked trees can exceed MAX_GIT_BUFFER_BYTES (2MB) or timeout under
+    // `--untracked-files=all`. Retry with `--untracked-files=normal` (collapsing
+    // untracked directories) before gracefully falling back to buffered records.
+    if (result.maxBufferExceeded || result.timedOut) {
+      const fallbackArgs = ['status', '--porcelain=v1', '-z', '--untracked-files=normal', ...pathspecArgs]
+      const fallback = await this.runGit(workDir, fallbackArgs)
+      if (fallback.code === 0) {
+        const parsed = this.parseStatusPorcelain(fallback.stdout, false)
+        return { kind: 'ok', entries: parsed.entries, truncated: true }
+      }
+      if (fallback.maxBufferExceeded || fallback.timedOut) {
+        const parsed = this.parseStatusPorcelain(fallback.stdout, true)
+        return { kind: 'ok', entries: parsed.entries, truncated: true }
+      }
       return {
         kind: 'error',
         message: this.formatGitError(
-          'Failed to read git diff stats',
-          [
-            'diff',
-            '--numstat',
-            '--find-renames',
-            '--find-copies',
-            'HEAD',
-            '--',
-            entry.repoPath,
-          ],
+          'Failed to read git status',
+          fallbackArgs,
           workDir,
-          result,
+          fallback,
         ),
       }
     }
 
-    const line = result.stdout.trim().split('\n').find(Boolean)
-    if (!line) {
-      return {
-        kind: 'ok',
-        additions: 0,
-        deletions: 0,
-      }
-    }
-
-    const [additions, deletions] = line.split('\t')
     return {
-      kind: 'ok',
-      additions: additions === '-' ? 0 : parseInt(additions || '0', 10) || 0,
-      deletions: deletions === '-' ? 0 : parseInt(deletions || '0', 10) || 0,
+      kind: 'error',
+      message: this.formatGitError(
+        'Failed to read git status',
+        args,
+        workDir,
+        result,
+      ),
     }
+  }
+
+  private async getUntrackedEntryStats(
+    entry: ScopedStatusEntry,
+    countLines: boolean,
+  ): Promise<DiffStatsResult> {
+    const validatedPath = await this.validateCanonicalWorkspacePath(
+      entry.canonicalWorkspaceRoot,
+      entry.absolutePath,
+      entry.path,
+    )
+    if (validatedPath.kind === 'error') {
+      return { kind: 'error', message: validatedPath.message }
+    }
+    if (!countLines) {
+      return { kind: 'ok', additions: 0, deletions: 0 }
+    }
+    return this.getUntrackedStats(validatedPath.canonicalTargetPath)
   }
 
   private async getTrackedDiffStats(
     workDir: string,
     entries: ScopedStatusEntry[],
+    diffBase: string,
+    pathspec?: string,
   ): Promise<DiffStatsByRepoPathResult> {
     if (!entries.some((entry) => entry.status !== 'untracked')) {
       return { kind: 'ok', statsByRepoPath: new Map() }
     }
 
-    const result = await this.runGit(workDir, [
+    const args = [
       'diff',
+      '-z',
       '--numstat',
       '--find-renames',
       '--find-copies',
-      'HEAD',
+      diffBase,
       '--',
-    ])
+      ...(pathspec ? [pathspec] : []),
+    ]
+    const result = await this.runGit(workDir, args)
 
-    if (result.code !== 0) {
+    if (result.code !== 0 && !result.maxBufferExceeded && !result.timedOut) {
       return {
         kind: 'error',
-        message: this.formatGitError(
-          'Failed to read git diff stats',
-          [
-            'diff',
-            '--numstat',
-            '--find-renames',
-            '--find-copies',
-            'HEAD',
-            '--',
-          ],
-          workDir,
-          result,
-        ),
+        message: this.formatGitError('Failed to read git diff stats', args, workDir, result),
       }
     }
 
     const statsByRepoPath = new Map<string, { additions: number; deletions: number }>()
-    for (const line of result.stdout.trim().split('\n')) {
-      if (!line) continue
-      const [additions, deletions, repoPath] = line.split('\t')
+    const records = result.stdout.split('\0')
+    // Even a timeout can contain complete records. The final split fragment
+    // has no terminator and must never be treated as a filename.
+    records.pop()
+    for (let index = 0; index < records.length; index++) {
+      const fields = /^(\d+|-)\t(\d+|-)\t([\s\S]*)$/.exec(records[index]!)
+      if (!fields) continue
+      const [, additions, deletions, inlinePath] = fields
+      // Renames and copies store the old and new names in two more records.
+      // Status identifies the file by its destination.
+      let repoPath = inlinePath
+      if (!repoPath) {
+        index += 2
+        repoPath = records[index]
+      }
       if (!repoPath) continue
       statsByRepoPath.set(this.normalizeRelativePath(repoPath), {
-        additions: additions === '-' ? 0 : parseInt(additions || '0', 10) || 0,
-        deletions: deletions === '-' ? 0 : parseInt(deletions || '0', 10) || 0,
+        additions: additions === '-' ? 0 : Number(additions),
+        deletions: deletions === '-' ? 0 : Number(deletions),
       })
     }
 
-    return { kind: 'ok', statsByRepoPath }
+    return {
+      kind: 'ok',
+      statsByRepoPath,
+      ...(result.code !== 0 ? { truncated: true } : {}),
+    }
   }
 
   private async getUntrackedStats(
@@ -1938,6 +2381,7 @@ export class WorkspaceService {
   private async runGitDiff(
     workDir: string,
     relativePath: string,
+    diffBase: string,
   ): Promise<{ kind: 'ok'; diff: string } | { kind: 'error'; message: string }> {
     const result = await this.runGit(workDir, [
       'diff',
@@ -1945,7 +2389,7 @@ export class WorkspaceService {
       '--binary',
       '--find-renames',
       '--find-copies',
-      'HEAD',
+      diffBase,
       '--',
       relativePath,
     ])
@@ -1961,7 +2405,7 @@ export class WorkspaceService {
             '--binary',
             '--find-renames',
             '--find-copies',
-            'HEAD',
+            diffBase,
             '--',
             relativePath,
           ],
@@ -1997,7 +2441,10 @@ export class WorkspaceService {
         stdout?: string | Buffer
         stderr?: string | Buffer
         code?: number | string
+        killed?: boolean
+        signal?: string | null
       }
+      const errorCode = typeof err.code === 'string' ? err.code : undefined
 
       return {
         stdout:
@@ -2013,6 +2460,9 @@ export class WorkspaceService {
               ? err.stderr.toString('utf8')
               : '',
         code: typeof err.code === 'number' ? err.code : 1,
+        errorCode,
+        maxBufferExceeded: errorCode === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
+        timedOut: Boolean(err.killed && err.signal),
       }
     }
   }
@@ -2089,13 +2539,29 @@ export class WorkspaceService {
     return `${prefix} (${targetPath}): ${code}${err.message || 'unknown error'}`
   }
 
+  private sanitizeGitErrorDetail(raw: string): string {
+    const cleaned = raw.replace(/\0/g, ' ').trim()
+    if (!cleaned) return ''
+    if (cleaned.length <= MAX_GIT_ERROR_DETAIL_CHARS) return cleaned
+    return `${cleaned.slice(0, MAX_GIT_ERROR_DETAIL_CHARS - 1)}…`
+  }
+
   private formatGitError(
     prefix: string,
     args: string[],
     workDir: string,
     result: GitCommandResult,
   ): string {
-    const stderr = result.stderr.trim() || result.stdout.trim() || 'unknown git failure'
-    return `${prefix} (git ${args.join(' ')} in ${workDir}): ${stderr}`
+    let detail: string
+    if (result.maxBufferExceeded || result.errorCode === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+      detail = `git output exceeded buffer limit (${MAX_GIT_BUFFER_BYTES} bytes)`
+    } else if (result.timedOut) {
+      detail = `git command timed out after ${GIT_TIMEOUT_MS}ms`
+    } else {
+      detail = this.sanitizeGitErrorDetail(result.stderr)
+        || this.sanitizeGitErrorDetail(result.stdout)
+        || 'unknown git failure'
+    }
+    return `${prefix} (git ${args.join(' ')} in ${workDir}): ${detail}`
   }
 }

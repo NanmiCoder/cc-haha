@@ -3,9 +3,11 @@ import {
   DEEPSEEK_AUTH_HEADER,
   DEEPSEEK_OAUTH_DUMMY_KEY,
 } from '../../services/deepseekAuth/client.js'
+import type { CatalogResolution } from '../../services/modelCatalogCache.js'
 import {
   DEEPSEEK_ACCOUNT_MODEL_CATALOG,
   getDeepSeekAccountModelCatalog,
+  resolveDeepSeekAccountModelCatalog,
   type DeepSeekAccountModel,
 } from '../../services/deepseekAuth/modelCatalog.js'
 import {
@@ -31,24 +33,23 @@ export function isDeepSeekAccountProviderId(id: string | null | undefined): bool
   return id === DEEPSEEK_ACCOUNT_PROVIDER_ID
 }
 
-// The account route keeps the DeepSeek preset's request shape (endpoint
-// format, capability flags), but its `/models` listing names its own models:
-// V4.1 Flash is `deepseek-flash`, and the API-key route's `deepseek-v4-flash`
-// (V4 Flash) is not listed. The default mapping therefore names listed ids,
-// and the account catalog adds its context windows over the preset's.
+// The account route shares the API-key preset's Flash defaults and request
+// capabilities. Its live catalog supplies account-specific model availability
+// and context windows.
 const deepseekPreset = PROVIDER_PRESETS.find((preset) => preset.id === 'deepseek')
 if (!deepseekPreset) {
   throw new Error('DeepSeek account provider requires the bundled deepseek preset')
 }
 
 export const DEEPSEEK_ACCOUNT_FLASH_MODEL = 'deepseek-flash'
-const DEEPSEEK_ACCOUNT_PRO_MODEL = 'deepseek-v4-pro[1m]'
+const DEEPSEEK_ACCOUNT_DEFAULT_MODEL = `${DEEPSEEK_ACCOUNT_FLASH_MODEL}[1m]`
 
 export const DEEPSEEK_ACCOUNT_DEFAULT_MODELS: ModelMapping = {
-  main: DEEPSEEK_ACCOUNT_PRO_MODEL,
-  haiku: DEEPSEEK_ACCOUNT_FLASH_MODEL,
-  sonnet: DEEPSEEK_ACCOUNT_PRO_MODEL,
-  opus: DEEPSEEK_ACCOUNT_PRO_MODEL,
+  main: DEEPSEEK_ACCOUNT_DEFAULT_MODEL,
+  fable: DEEPSEEK_ACCOUNT_DEFAULT_MODEL,
+  haiku: DEEPSEEK_ACCOUNT_DEFAULT_MODEL,
+  sonnet: DEEPSEEK_ACCOUNT_DEFAULT_MODEL,
+  opus: DEEPSEEK_ACCOUNT_DEFAULT_MODEL,
 }
 
 export const DEEPSEEK_ACCOUNT_PROVIDER: SavedProvider = {
@@ -132,13 +133,29 @@ export async function resolveDeepSeekAccountRequestHeaders(): Promise<
  * `forceRefresh` waits for a fresh listing (the settings card); without it the
  * cached listing answers at once, since `/api/models` gates the first paint.
  */
+export async function resolveDeepSeekAccountModels(
+  options?: { forceRefresh?: boolean; waitForInitial?: boolean; throwOnError?: boolean },
+): Promise<CatalogResolution<readonly DeepSeekAccountModel[]>> {
+  const tokens = await hahaDeepSeekOAuthService.loadTokens()
+  return resolveDeepSeekAccountModelCatalog({
+    token: tokens && isInferenceEligibleGrant(tokens) ? tokens.token : null,
+    ...(options?.forceRefresh && { forceRefresh: true }),
+    ...(options?.waitForInitial && { waitForInitial: true }),
+    ...(options?.throwOnError && { throwOnError: true }),
+    // Same network proxy as the account's sign-in and status requests.
+    resolveProxyUrl: async () => (await hahaDeepSeekOAuthService.getRequestOptions()).proxyUrl,
+  })
+}
+
 export async function listDeepSeekAccountModels(
-  options?: { forceRefresh?: boolean },
+  options?: Parameters<typeof resolveDeepSeekAccountModels>[0],
 ): Promise<readonly DeepSeekAccountModel[]> {
   const tokens = await hahaDeepSeekOAuthService.loadTokens()
   return getDeepSeekAccountModelCatalog({
     token: tokens && isInferenceEligibleGrant(tokens) ? tokens.token : null,
     ...(options?.forceRefresh && { forceRefresh: true }),
+    ...(options?.waitForInitial && { waitForInitial: true }),
+    ...(options?.throwOnError && { throwOnError: true }),
     // Same network proxy as the account's sign-in and status requests.
     resolveProxyUrl: async () => (await hahaDeepSeekOAuthService.getRequestOptions()).proxyUrl,
   })

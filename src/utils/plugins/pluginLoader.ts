@@ -32,8 +32,10 @@
  * - Error collection and reporting
  */
 
+import { lstatSync, realpathSync } from 'fs'
 import {
   copyFile,
+  lstat,
   readdir,
   readFile,
   readlink,
@@ -979,101 +981,16 @@ export async function cachePlugin(
     throw error
   }
 
-  const manifestPath = join(tempPath, '.claude-plugin', 'plugin.json')
-  const legacyManifestPath = join(tempPath, 'plugin.json')
+  const resolvedManifest = await resolvePluginManifestPath(tempPath)
   let manifest: PluginManifest
 
-  if (await pathExists(manifestPath)) {
-    try {
-      const content = await readFile(manifestPath, { encoding: 'utf-8' })
-      const parsed = jsonParse(content)
-      const result = PluginManifestSchema().safeParse(parsed)
-
-      if (result.success) {
-        manifest = result.data
-      } else {
-        // Manifest exists but is invalid - throw error
-        const errors = result.error.issues
-          .map(err => `${err.path.join('.')}: ${err.message}`)
-          .join(', ')
-
-        logForDebugging(`Invalid manifest at ${manifestPath}: ${errors}`, {
-          level: 'error',
-        })
-
-        throw new Error(
-          `Plugin has an invalid manifest file at ${manifestPath}. Validation errors: ${errors}`,
-        )
-      }
-    } catch (error) {
-      // Check if this is a validation error we just threw
-      if (
-        error instanceof Error &&
-        error.message.includes('invalid manifest file')
-      ) {
-        throw error
-      }
-
-      // JSON parse error
-      const errorMsg = errorMessage(error)
-      logForDebugging(
-        `Failed to parse manifest at ${manifestPath}: ${errorMsg}`,
-        {
-          level: 'error',
-        },
-      )
-
-      throw new Error(
-        `Plugin has a corrupt manifest file at ${manifestPath}. JSON parse error: ${errorMsg}`,
-      )
-    }
-  } else if (await pathExists(legacyManifestPath)) {
-    try {
-      const content = await readFile(legacyManifestPath, {
-        encoding: 'utf-8',
-      })
-      const parsed = jsonParse(content)
-      const result = PluginManifestSchema().safeParse(parsed)
-
-      if (result.success) {
-        manifest = result.data
-      } else {
-        // Manifest exists but is invalid - throw error
-        const errors = result.error.issues
-          .map(err => `${err.path.join('.')}: ${err.message}`)
-          .join(', ')
-
-        logForDebugging(
-          `Invalid legacy manifest at ${legacyManifestPath}: ${errors}`,
-          { level: 'error' },
-        )
-
-        throw new Error(
-          `Plugin has an invalid manifest file at ${legacyManifestPath}. Validation errors: ${errors}`,
-        )
-      }
-    } catch (error) {
-      // Check if this is a validation error we just threw
-      if (
-        error instanceof Error &&
-        error.message.includes('invalid manifest file')
-      ) {
-        throw error
-      }
-
-      // JSON parse error
-      const errorMsg = errorMessage(error)
-      logForDebugging(
-        `Failed to parse legacy manifest at ${legacyManifestPath}: ${errorMsg}`,
-        {
-          level: 'error',
-        },
-      )
-
-      throw new Error(
-        `Plugin has a corrupt manifest file at ${legacyManifestPath}. JSON parse error: ${errorMsg}`,
-      )
-    }
+  if (resolvedManifest) {
+    manifest = await loadPluginManifest(
+      resolvedManifest.manifestPath,
+      tempName,
+      typeof source === 'string' ? source : source.source,
+      resolvedManifest.format,
+    )
   } else {
     manifest = options?.manifest || {
       name: tempName,
@@ -1147,10 +1064,324 @@ export async function cachePlugin(
  * @returns A valid PluginManifest object (either loaded or default)
  * @throws Error if manifest exists but is invalid (corrupt JSON or schema validation failure)
  */
+export type PluginManifestFormat = 'claude' | 'agent-plugins' | 'codex' | 'cursor'
+
+const PORTABLE_MANIFEST_CANDIDATES: ReadonlyArray<{
+  rel: string
+  format: PluginManifestFormat
+}> = [
+  { rel: join('.claude-plugin', 'plugin.json'), format: 'claude' },
+  { rel: 'plugin.json', format: 'agent-plugins' },
+  { rel: join('.codex-plugin', 'plugin.json'), format: 'codex' },
+  { rel: join('.cursor-plugin', 'plugin.json'), format: 'cursor' },
+]
+
+function inferManifestFormatFromPath(manifestPath: string): PluginManifestFormat {
+  const normalized = manifestPath.replace(/\\/g, '/')
+  if (normalized.endsWith('/.claude-plugin/plugin.json')) return 'claude'
+  if (normalized.endsWith('/.codex-plugin/plugin.json')) return 'codex'
+  if (normalized.endsWith('/.cursor-plugin/plugin.json')) return 'cursor'
+  return 'agent-plugins'
+}
+
+async function assertFileWithinPluginRoot(
+  pluginPath: string,
+  relPath: string,
+  label: string,
+): Promise<string | null> {
+  const candidate = validatePathWithinBase(pluginPath, relPath)
+  let entryStat
+  try {
+    entryStat = await lstat(candidate)
+  } catch (error) {
+    if (isENOENT(error)) return null
+    throw error
+  }
+
+  const realRoot = await realpath(pluginPath)
+  let realCandidate: string
+  try {
+    realCandidate = await realpath(candidate)
+  } catch (error) {
+    if (entryStat.isSymbolicLink()) {
+      throw new Error(
+        `Security error: ${label} "${relPath}" is a broken or unsafe symlink outside plugin directory`,
+      )
+    }
+    throw error
+  }
+
+  const relFromRoot = relative(realRoot, realCandidate)
+  if (
+    !relFromRoot ||
+    relFromRoot === '.' ||
+    relFromRoot.startsWith('..') ||
+    !realCandidate.startsWith(realRoot + sep)
+  ) {
+    throw new Error(
+      `Security error: ${label} "${relPath}" escapes plugin directory via symlink`,
+    )
+  }
+
+  return candidate
+}
+
+function assertFileWithinPluginRootSync(
+  pluginPath: string,
+  relPath: string,
+  label: string,
+): string | null {
+  const candidate = validatePathWithinBase(pluginPath, relPath)
+  let entryStat
+  try {
+    entryStat = lstatSync(candidate)
+  } catch (error) {
+    if (isENOENT(error)) return null
+    throw error
+  }
+
+  const realRoot = realpathSync(pluginPath)
+  let realCandidate: string
+  try {
+    realCandidate = realpathSync(candidate)
+  } catch (error) {
+    if (entryStat.isSymbolicLink()) {
+      throw new Error(
+        `Security error: ${label} "${relPath}" is a broken or unsafe symlink outside plugin directory`,
+      )
+    }
+    throw error
+  }
+
+  const relFromRoot = relative(realRoot, realCandidate)
+  if (
+    !relFromRoot ||
+    relFromRoot === '.' ||
+    relFromRoot.startsWith('..') ||
+    !realCandidate.startsWith(realRoot + sep)
+  ) {
+    throw new Error(
+      `Security error: ${label} "${relPath}" escapes plugin directory via symlink`,
+    )
+  }
+
+  return candidate
+}
+
+/**
+ * Synchronous variant of `resolvePluginManifestPath` with identical priority
+ * order and lexical + realpath symlink containment enforcement.
+ */
+export function resolvePluginManifestPathSync(
+  pluginPath: string,
+): { manifestPath: string; format: PluginManifestFormat } | null {
+  for (const candidate of PORTABLE_MANIFEST_CANDIDATES) {
+    const safePath = assertFileWithinPluginRootSync(
+      pluginPath,
+      candidate.rel,
+      'plugin manifest',
+    )
+    if (safePath) {
+      return { manifestPath: safePath, format: candidate.format }
+    }
+  }
+  return null
+}
+
+/**
+ * Resolve a plugin's manifest path in priority order:
+ * 1. `.claude-plugin/plugin.json` (canonical Claude Code format)
+ * 2. `plugin.json` (portable agent-plugins.org v1 root format)
+ * 3. `.codex-plugin/plugin.json` (OpenAI Codex format)
+ * 4. `.cursor-plugin/plugin.json` (Cursor format)
+ *
+ * Enforces strict lexical + symlink realpath containment within `pluginPath`.
+ */
+export async function resolvePluginManifestPath(
+  pluginPath: string,
+): Promise<{ manifestPath: string; format: PluginManifestFormat } | null> {
+  for (const candidate of PORTABLE_MANIFEST_CANDIDATES) {
+    const safePath = await assertFileWithinPluginRoot(
+      pluginPath,
+      candidate.rel,
+      'plugin manifest',
+    )
+    if (safePath) {
+      return { manifestPath: safePath, format: candidate.format }
+    }
+  }
+  return null
+}
+
+function normalizePortableRelativePath(value: string): string {
+  const trimmed = value.trim()
+  if (
+    !trimmed ||
+    trimmed.startsWith('./') ||
+    trimmed.startsWith('/') ||
+    /^https?:\/\//i.test(trimmed) ||
+    trimmed.includes('..')
+  ) {
+    return value
+  }
+  return `./${trimmed}`
+}
+
+function normalizePortablePathSpec(spec: unknown): unknown {
+  if (typeof spec === 'string') {
+    return normalizePortableRelativePath(spec)
+  }
+  if (Array.isArray(spec)) {
+    return spec.map(item =>
+      typeof item === 'string' ? normalizePortableRelativePath(item) : item,
+    )
+  }
+  return spec
+}
+
+function normalizeInlineMcpServerMap(
+  value: unknown,
+): Record<string, unknown> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined
+  }
+  const source =
+    'mcpServers' in value &&
+    value.mcpServers &&
+    typeof value.mcpServers === 'object' &&
+    !Array.isArray(value.mcpServers)
+      ? (value.mcpServers as Record<string, unknown>)
+      : (value as Record<string, unknown>)
+
+  const out: Record<string, unknown> = {}
+  for (const [serverName, rawCfg] of Object.entries(source)) {
+    if (!rawCfg || typeof rawCfg !== 'object' || Array.isArray(rawCfg)) {
+      out[serverName] = rawCfg
+      continue
+    }
+    const cfg = { ...(rawCfg as Record<string, unknown>) }
+    if (cfg.type === 'streamable-http' || cfg.type === 'streamableHttp') {
+      cfg.type = 'http'
+    }
+    out[serverName] = cfg
+  }
+  return out
+}
+
+/**
+ * Normalize portable plugin manifests (`agent-plugins.org` v1 root `plugin.json`,
+ * `.codex-plugin/plugin.json`, `.cursor-plugin/plugin.json`) into the canonical
+ * `PluginManifestSchema` shape. Canonical `.claude-plugin/plugin.json` manifests
+ * are returned untouched.
+ */
+export function normalizePortablePluginManifest(
+  raw: unknown,
+  options: { fallbackName: string; format: PluginManifestFormat },
+): unknown {
+  if (
+    options.format === 'claude' ||
+    !raw ||
+    typeof raw !== 'object' ||
+    Array.isArray(raw)
+  ) {
+    return raw
+  }
+
+  const input = raw as Record<string, unknown>
+  const normalized: Record<string, unknown> = { ...input }
+
+  if (typeof normalized.name !== 'string' || !normalized.name.trim()) {
+    normalized.name = options.fallbackName
+  }
+
+  if (typeof normalized.author === 'string') {
+    const trimmed = normalized.author.trim()
+    if (trimmed) {
+      normalized.author = { name: trimmed }
+    } else {
+      delete normalized.author
+    }
+  }
+
+  for (const pathKey of [
+    'skills',
+    'commands',
+    'agents',
+    'hooks',
+    'outputStyles',
+    'workflows',
+    'lspServers',
+  ] as const) {
+    if (normalized[pathKey] !== undefined) {
+      normalized[pathKey] = normalizePortablePathSpec(normalized[pathKey])
+    }
+  }
+
+  if (normalized.mcpServers === undefined) {
+    const alias =
+      normalized.mcp ?? normalized.mcpConfig ?? normalized.mcp_servers
+    if (alias !== undefined) {
+      normalized.mcpServers = alias
+    }
+  }
+
+  if (typeof normalized.mcpServers === 'string') {
+    normalized.mcpServers = normalizePortableRelativePath(normalized.mcpServers)
+  } else if (Array.isArray(normalized.mcpServers)) {
+    normalized.mcpServers = normalized.mcpServers.map(entry => {
+      if (typeof entry === 'string') {
+        return normalizePortableRelativePath(entry)
+      }
+      return normalizeInlineMcpServerMap(entry) ?? entry
+    })
+  } else if (
+    normalized.mcpServers &&
+    typeof normalized.mcpServers === 'object'
+  ) {
+    normalized.mcpServers = normalizeInlineMcpServerMap(normalized.mcpServers)
+  }
+
+  if (
+    normalized.userConfig &&
+    typeof normalized.userConfig === 'object' &&
+    !Array.isArray(normalized.userConfig)
+  ) {
+    const cleanConfig: Record<string, unknown> = {}
+    for (const [key, rawField] of Object.entries(
+      normalized.userConfig as Record<string, unknown>,
+    )) {
+      if (!rawField || typeof rawField !== 'object' || Array.isArray(rawField)) {
+        cleanConfig[key] = rawField
+        continue
+      }
+      const field = rawField as Record<string, unknown>
+      const entry: Record<string, unknown> = {
+        type: field.type,
+        title: typeof field.title === 'string' && field.title ? field.title : key,
+        description:
+          typeof field.description === 'string' ? field.description : '',
+      }
+      if (field.required !== undefined) entry.required = field.required
+      if (field.default !== undefined) entry.default = field.default
+      if (field.multiple !== undefined) entry.multiple = field.multiple
+      if (field.sensitive !== undefined) entry.sensitive = field.sensitive
+      if (field.min !== undefined) entry.min = field.min
+      if (field.max !== undefined) entry.max = field.max
+      if (field.options !== undefined) entry.options = field.options
+      if (field.placeholder !== undefined) entry.placeholder = field.placeholder
+      cleanConfig[key] = entry
+    }
+    normalized.userConfig = cleanConfig
+  }
+
+  return normalized
+}
+
 export async function loadPluginManifest(
   manifestPath: string,
   pluginName: string,
   source: string,
+  format?: PluginManifestFormat,
 ): Promise<PluginManifest> {
   // Check if manifest file exists
   // If not, create a minimal manifest to allow plugin to function
@@ -1166,9 +1397,14 @@ export async function loadPluginManifest(
     // Read and parse the manifest JSON file
     const content = await readFile(manifestPath, { encoding: 'utf-8' })
     const parsedJson = jsonParse(content)
+    const effectiveFormat = format ?? inferManifestFormatFromPath(manifestPath)
+    const normalizedJson = normalizePortablePluginManifest(parsedJson, {
+      fallbackName: pluginName,
+      format: effectiveFormat,
+    })
 
     // Validate against the PluginManifest schema
-    const result = PluginManifestSchema().safeParse(parsedJson)
+    const result = PluginManifestSchema().safeParse(normalizedJson)
 
     if (result.success) {
       // Valid manifest - return the validated data
@@ -1265,6 +1501,17 @@ async function loadPluginHooks(
  * @param errors - Error array to push path-not-found errors into (mutated)
  * @returns Array of full paths that exist on disk, in original order
  */
+function resolveSafePluginComponentPath(
+  pluginPath: string,
+  relPath: string,
+): string | null {
+  try {
+    return validatePathWithinBase(pluginPath, relPath)
+  } catch {
+    return null
+  }
+}
+
 async function validatePluginPaths(
   relPaths: string[],
   pluginPath: string,
@@ -1278,13 +1525,29 @@ async function validatePluginPaths(
   // Parallelize the async pathExists checks
   const checks = await Promise.all(
     relPaths.map(async relPath => {
-      const fullPath = join(pluginPath, relPath)
+      const fullPath = resolveSafePluginComponentPath(pluginPath, relPath)
+      if (!fullPath) {
+        return { relPath, fullPath: null, exists: false }
+      }
       return { relPath, fullPath, exists: await pathExists(fullPath) }
     }),
   )
   // Process results in original order to keep error/log ordering deterministic
   const validPaths: string[] = []
   for (const { relPath, fullPath, exists } of checks) {
+    if (!fullPath) {
+      logForDebugging(
+        `${componentLabel} path ${relPath} ${contextLabel} escapes plugin directory ${pluginPath} for ${pluginName}`,
+        { level: 'warn' },
+      )
+      errors.push({
+        type: 'generic-error',
+        source,
+        plugin: pluginName,
+        error: `Path traversal detected in ${component}: "${relPath}" escapes plugin directory`,
+      })
+      continue
+    }
     if (exists) {
       validPaths.push(fullPath)
     } else {
@@ -1358,9 +1621,50 @@ export async function createPluginFromPath(
   const errors: PluginError[] = []
 
   // Step 1: Load or create the plugin manifest
-  // This provides metadata about the plugin (name, version, etc.)
-  const manifestPath = join(pluginPath, '.claude-plugin', 'plugin.json')
-  const manifest = await loadPluginManifest(manifestPath, fallbackName, source)
+  // Supports .claude-plugin/plugin.json, portable agent-plugins.org v1 root
+  // plugin.json, .codex-plugin/plugin.json, and .cursor-plugin/plugin.json
+  // with strict symlink/path-containment enforcement.
+  const resolvedManifest = await resolvePluginManifestPath(pluginPath)
+  const manifestPath =
+    resolvedManifest?.manifestPath ??
+    join(pluginPath, '.claude-plugin', 'plugin.json')
+  const manifest = await loadPluginManifest(
+    manifestPath,
+    fallbackName,
+    source,
+    resolvedManifest?.format,
+  )
+
+  // Portable agent-plugins.org v1 / Codex / Cursor plugins may place MCP
+  // servers in root `mcp.json` rather than `.mcp.json`. Detect with strict
+  // symlink/path-containment checks when manifest.mcpServers is not set.
+  if (!manifest.mcpServers && !(await pathExists(join(pluginPath, '.mcp.json')))) {
+    const rootMcpPath = await assertFileWithinPluginRoot(
+      pluginPath,
+      'mcp.json',
+      'root mcp.json',
+    )
+    if (rootMcpPath) {
+      try {
+        const rawMcpContent = await readFile(rootMcpPath, { encoding: 'utf-8' })
+        const parsedMcp = jsonParse(rawMcpContent)
+        const normalizedServers = normalizeInlineMcpServerMap(parsedMcp)
+        const needsInlineNormalization = Boolean(
+          normalizedServers &&
+            Object.keys(normalizedServers).length > 0 &&
+            (rawMcpContent.includes('streamable-http') ||
+              rawMcpContent.includes('streamableHttp')),
+        )
+        if (needsInlineNormalization && normalizedServers) {
+          manifest.mcpServers = normalizedServers as PluginManifest['mcpServers']
+        } else {
+          manifest.mcpServers = './mcp.json'
+        }
+      } catch {
+        manifest.mcpServers = './mcp.json'
+      }
+    }
+  }
 
   // Step 2: Create the base plugin object
   // Start with required fields from manifest and parameters
@@ -1417,7 +1721,17 @@ export async function createPluginFromPath(
             return { commandName, metadata, kind: 'skip' as const }
           }
           if (metadata.source) {
-            const fullPath = join(pluginPath, metadata.source)
+            const fullPath = resolveSafePluginComponentPath(
+              pluginPath,
+              metadata.source,
+            )
+            if (!fullPath) {
+              return {
+                commandName,
+                metadata,
+                kind: 'escaped' as const,
+              }
+            }
             return {
               commandName,
               metadata,
@@ -1434,6 +1748,19 @@ export async function createPluginFromPath(
       )
       for (const check of checks) {
         if (check.kind === 'skip') continue
+        if (check.kind === 'escaped') {
+          logForDebugging(
+            `Command ${check.commandName} path ${check.metadata.source} in manifest escapes plugin directory for ${manifest.name}`,
+            { level: 'warn' },
+          )
+          errors.push({
+            type: 'generic-error',
+            source,
+            plugin: manifest.name,
+            error: `Path traversal detected in commands: "${check.metadata.source}" escapes plugin directory`,
+          })
+          continue
+        }
         if (check.kind === 'content') {
           // For inline content commands, add metadata without path
           commandsMetadata[check.commandName] = check.metadata
@@ -1483,7 +1810,10 @@ export async function createPluginFromPath(
           if (typeof cmdPath !== 'string') {
             return { cmdPath, kind: 'invalid' as const }
           }
-          const fullPath = join(pluginPath, cmdPath)
+          const fullPath = resolveSafePluginComponentPath(pluginPath, cmdPath)
+          if (!fullPath) {
+            return { cmdPath, kind: 'escaped' as const }
+          }
           return {
             cmdPath,
             kind: 'path' as const,
@@ -1499,6 +1829,19 @@ export async function createPluginFromPath(
             `Unexpected command format in manifest for ${manifest.name}`,
             { level: 'error' },
           )
+          continue
+        }
+        if (check.kind === 'escaped') {
+          logForDebugging(
+            `Command path ${check.cmdPath} specified in manifest escapes plugin directory for ${manifest.name}`,
+            { level: 'warn' },
+          )
+          errors.push({
+            type: 'generic-error',
+            source,
+            plugin: manifest.name,
+            error: `Path traversal detected in commands: "${check.cmdPath}" escapes plugin directory`,
+          })
           continue
         }
         if (check.exists) {
@@ -1916,9 +2259,11 @@ function mergeHooksSettings(
 async function loadPluginsFromMarketplaces({
   cacheOnly,
   projectRoot,
+  allowUnrecordedInstallations = false,
 }: {
   cacheOnly: boolean
   projectRoot?: string
+  allowUnrecordedInstallations?: boolean
 }): Promise<{
   plugins: LoadedPlugin[]
   errors: PluginError[]
@@ -2092,13 +2437,21 @@ async function loadPluginsFromMarketplaces({
       // (version for the full loader's first-pass probe, installPath for
       // the cache-only loader's direct read).
       const installations = installedPluginsData.plugins[pluginId] ?? []
-      const installEntry = projectRoot
-        ? installations.find(entry => entry.scope === 'local' && entry.projectPath && resolve(entry.projectPath) === resolve(projectRoot))
-          ?? installations.find(entry => entry.scope === 'project' && entry.projectPath && resolve(entry.projectPath) === resolve(projectRoot))
+      const resolvedProjectRoot = projectRoot ? resolve(projectRoot) : undefined
+      const installEntry = resolvedProjectRoot
+        ? installations.find(entry => entry.scope === 'managed')
+          ?? installations.find(entry => entry.scope === 'local' && entry.projectPath && resolve(entry.projectPath) === resolvedProjectRoot)
+          ?? installations.find(entry => entry.scope === 'project' && entry.projectPath && resolve(entry.projectPath) === resolvedProjectRoot)
           ?? installations.find(entry => entry.scope === 'user')
         : installations[0]
       // A different project's cached installation is not an installed capability here.
-      if (projectRoot && !installEntry) return null
+      if (
+        projectRoot &&
+        (!allowUnrecordedInstallations || installations.length > 0) &&
+        !installEntry
+      ) {
+        return null
+      }
       const enabled = isEnabledPluginSettingValue(enabledValue)
       return cacheOnly
         ? loadPluginFromMarketplaceEntryCacheOnly(
@@ -2108,6 +2461,7 @@ async function loadPluginsFromMarketplaces({
             enabled,
             errors,
             installEntry?.installPath,
+            allowUnrecordedInstallations,
           )
         : loadPluginFromMarketplaceEntry(
             result.entry,
@@ -2153,6 +2507,7 @@ async function loadPluginFromMarketplaceEntryCacheOnly(
   enabled: boolean,
   errorsOut: PluginError[],
   installPath: string | undefined,
+  allowFallbackCacheProbe = false,
 ): Promise<LoadedPlugin | null> {
   let pluginPath: string
 
@@ -2173,21 +2528,45 @@ async function loadPluginFromMarketplaceEntryCacheOnly(
       })
       return null
     }
-    pluginPath = join(marketplaceDir, entry.source)
+    const safeSourcePath = resolveSafePluginComponentPath(
+      marketplaceDir,
+      entry.source,
+    )
+    if (!safeSourcePath) {
+      errorsOut.push({
+        type: 'generic-error',
+        source: pluginId,
+        plugin: entry.name,
+        error: `Path traversal detected in marketplace source: "${entry.source}" escapes marketplace directory`,
+      })
+      return null
+    }
+    pluginPath = safeSourcePath
     // finishLoadingPluginFromPath reads pluginPath — its error handling
     // surfaces ENOENT as a load failure, no need to pre-check here.
   } else {
-    // External source (npm/github/url/git-subdir) — use recorded installPath.
-    if (!installPath || !(await pathExists(installPath))) {
+    // External source (npm/github/url/git-subdir) — use recorded installPath,
+    // with an optional local disk cache fallback when installed_plugins.json has not synced yet.
+    let resolvedInstallPath = installPath
+    if (
+      (!resolvedInstallPath || !(await pathExists(resolvedInstallPath))) &&
+      allowFallbackCacheProbe
+    ) {
+      const candidatePath = await resolvePluginPath(pluginId, entry.version)
+      if (await pathExists(candidatePath)) {
+        resolvedInstallPath = candidatePath
+      }
+    }
+    if (!resolvedInstallPath || !(await pathExists(resolvedInstallPath))) {
       errorsOut.push({
         type: 'plugin-cache-miss',
         source: pluginId,
         plugin: entry.name,
-        installPath: installPath ?? '(not recorded)',
+        installPath: resolvedInstallPath ?? '(not recorded)',
       })
       return null
     }
-    pluginPath = installPath
+    pluginPath = resolvedInstallPath
   }
 
   // Zip cache extraction — must still happen in cacheOnly mode (invariant 4)
@@ -2278,17 +2657,17 @@ async function loadPluginFromMarketplaceEntry(
     // Always copy local plugins to versioned cache
     try {
       // Try to load manifest from plugin directory to check for version field first
-      const manifestPath = join(
-        sourcePluginPath,
-        '.claude-plugin',
-        'plugin.json',
-      )
+      const resolvedSourceManifest = await resolvePluginManifestPath(sourcePluginPath)
+      const manifestPath =
+        resolvedSourceManifest?.manifestPath ??
+        join(sourcePluginPath, '.claude-plugin', 'plugin.json')
       let pluginManifest: PluginManifest | undefined
       try {
         pluginManifest = await loadPluginManifest(
           manifestPath,
           entry.name,
           entry.source,
+          resolvedSourceManifest?.format,
         )
       } catch {
         // Manifest loading failed - will fall back to provided version or git SHA
@@ -2477,9 +2856,11 @@ async function finishLoadingPluginFromPath(
 ): Promise<LoadedPlugin | null> {
   const errors: PluginError[] = []
 
-  // Check if plugin.json exists to determine if we should use marketplace manifest
-  const manifestPath = join(pluginPath, '.claude-plugin', 'plugin.json')
-  const hasManifest = await pathExists(manifestPath)
+  // Check if a supported plugin manifest exists (.claude-plugin/plugin.json,
+  // root plugin.json, .codex-plugin/plugin.json, .cursor-plugin/plugin.json)
+  // to determine if we should use marketplace manifest
+  const resolvedManifest = await resolvePluginManifestPath(pluginPath)
+  const hasManifest = resolvedManifest !== null
 
   const { plugin, errors: pluginErrors } = await createPluginFromPath(
     pluginPath,
@@ -2528,21 +2909,50 @@ async function finishLoadingPluginFromPath(
         const entries = Object.entries(entry.commands)
         const checks = await Promise.all(
           entries.map(async ([commandName, metadata]) => {
-            if (!metadata || typeof metadata !== 'object' || !metadata.source) {
-              return { commandName, metadata, skip: true as const }
+            if (!metadata || typeof metadata !== 'object') {
+              return { commandName, metadata, kind: 'skip' as const }
             }
-            const fullPath = join(pluginPath, metadata.source)
-            return {
-              commandName,
-              metadata,
-              skip: false as const,
-              fullPath,
-              exists: await pathExists(fullPath),
+            if (metadata.source) {
+              const fullPath = resolveSafePluginComponentPath(
+                pluginPath,
+                metadata.source,
+              )
+              if (!fullPath) {
+                return { commandName, metadata, kind: 'escaped' as const }
+              }
+              return {
+                commandName,
+                metadata,
+                kind: 'source' as const,
+                fullPath,
+                exists: await pathExists(fullPath),
+              }
             }
+            if (metadata.content) {
+              return { commandName, metadata, kind: 'content' as const }
+            }
+            return { commandName, metadata, kind: 'skip' as const }
           }),
         )
         for (const check of checks) {
-          if (check.skip) continue
+          if (check.kind === 'skip') continue
+          if (check.kind === 'escaped') {
+            logForDebugging(
+              `Command ${check.commandName} path ${check.metadata.source} from marketplace entry escapes plugin directory for ${entry.name}`,
+              { level: 'warn' },
+            )
+            errors.push({
+              type: 'generic-error',
+              source: pluginId,
+              plugin: entry.name,
+              error: `Path traversal detected in commands: "${check.metadata.source}" escapes plugin directory`,
+            })
+            continue
+          }
+          if (check.kind === 'content') {
+            commandsMetadata[check.commandName] = check.metadata
+            continue
+          }
           if (check.exists) {
             validPaths.push(check.fullPath)
             commandsMetadata[check.commandName] = check.metadata
@@ -2568,6 +2978,8 @@ async function finishLoadingPluginFromPath(
 
         if (validPaths.length > 0) {
           plugin.commandsPaths = validPaths
+        }
+        if (Object.keys(commandsMetadata).length > 0) {
           plugin.commandsMetadata = commandsMetadata
         }
       } else {
@@ -2582,7 +2994,10 @@ async function finishLoadingPluginFromPath(
             if (typeof cmdPath !== 'string') {
               return { cmdPath, kind: 'invalid' as const }
             }
-            const fullPath = join(pluginPath, cmdPath)
+            const fullPath = resolveSafePluginComponentPath(pluginPath, cmdPath)
+            if (!fullPath) {
+              return { cmdPath, kind: 'escaped' as const }
+            }
             return {
               cmdPath,
               kind: 'path' as const,
@@ -2598,6 +3013,19 @@ async function finishLoadingPluginFromPath(
               `Unexpected command format in marketplace entry for ${entry.name}`,
               { level: 'error' },
             )
+            continue
+          }
+          if (check.kind === 'escaped') {
+            logForDebugging(
+              `Command path ${check.cmdPath} from marketplace entry escapes plugin directory for ${entry.name}`,
+              { level: 'warn' },
+            )
+            errors.push({
+              type: 'generic-error',
+              source: pluginId,
+              plugin: entry.name,
+              error: `Path traversal detected in commands: "${check.cmdPath}" escapes plugin directory`,
+            })
             continue
           }
           if (check.exists) {
@@ -2659,41 +3087,16 @@ async function finishLoadingPluginFromPath(
         ? entry.skills
         : [entry.skills]
 
-      // Parallelize pathExists checks; process results in order.
-      // Note: previously this loop called pathExists() TWICE per iteration
-      // (once in a debug log template, once in the if) — now called once.
-      const checks = await Promise.all(
-        skillPaths.map(async skillPath => {
-          const fullPath = join(pluginPath, skillPath)
-          return { skillPath, fullPath, exists: await pathExists(fullPath) }
-        }),
+      const validPaths = await validatePluginPaths(
+        skillPaths,
+        pluginPath,
+        entry.name,
+        pluginId,
+        'skills',
+        'Skill',
+        'from marketplace entry',
+        errors,
       )
-      const validPaths: string[] = []
-      for (const { skillPath, fullPath, exists } of checks) {
-        logForDebugging(
-          `Checking skill path: ${skillPath} -> ${fullPath} (exists: ${exists})`,
-        )
-        if (exists) {
-          validPaths.push(fullPath)
-        } else {
-          logForDebugging(
-            `Skill path ${skillPath} from marketplace entry not found at ${fullPath} for ${entry.name}`,
-            { level: 'warn' },
-          )
-          logError(
-            new Error(
-              `Plugin component file not found: ${fullPath} for ${entry.name}`,
-            ),
-          )
-          errors.push({
-            type: 'path-not-found',
-            source: pluginId,
-            plugin: entry.name,
-            path: fullPath,
-            component: 'skills',
-          })
-        }
-      }
 
       logForDebugging(
         `Found ${validPaths.length} valid skill paths for plugin ${entry.name}, setting skillsPaths`,
@@ -2779,24 +3182,56 @@ async function finishLoadingPluginFromPath(
         const entries = Object.entries(entry.commands)
         const checks = await Promise.all(
           entries.map(async ([commandName, metadata]) => {
-            if (!metadata || typeof metadata !== 'object' || !metadata.source) {
-              return { commandName, metadata, skip: true as const }
+            if (!metadata || typeof metadata !== 'object') {
+              return { commandName, metadata, kind: 'skip' as const }
             }
-            const fullPath = join(pluginPath, metadata.source)
-            return {
-              commandName,
-              metadata,
-              skip: false as const,
-              fullPath,
-              exists: await pathExists(fullPath),
+            if (metadata.source) {
+              const fullPath = resolveSafePluginComponentPath(
+                pluginPath,
+                metadata.source,
+              )
+              if (!fullPath) {
+                return { commandName, metadata, kind: 'escaped' as const }
+              }
+              return {
+                commandName,
+                metadata,
+                kind: 'source' as const,
+                fullPath,
+                exists: await pathExists(fullPath),
+              }
             }
+            if (metadata.content) {
+              return { commandName, metadata, kind: 'content' as const }
+            }
+            return { commandName, metadata, kind: 'skip' as const }
           }),
         )
+        let hasNewMetadata = false
         for (const check of checks) {
-          if (check.skip) continue
+          if (check.kind === 'skip') continue
+          if (check.kind === 'escaped') {
+            logForDebugging(
+              `Command ${check.commandName} path ${check.metadata.source} from marketplace entry escapes plugin directory for ${entry.name}`,
+              { level: 'warn' },
+            )
+            errors.push({
+              type: 'generic-error',
+              source: pluginId,
+              plugin: entry.name,
+              error: `Path traversal detected in commands: "${check.metadata.source}" escapes plugin directory`,
+            })
+            continue
+          }
+          if (check.kind === 'content') {
+            commandsMetadata[check.commandName] = check.metadata
+            hasNewMetadata = true
+            continue
+          }
           if (check.exists) {
             validPaths.push(check.fullPath)
             commandsMetadata[check.commandName] = check.metadata
+            hasNewMetadata = true
           } else {
             logForDebugging(
               `Command ${check.commandName} path ${check.metadata.source} from marketplace entry not found at ${check.fullPath} for ${entry.name}`,
@@ -2822,6 +3257,8 @@ async function finishLoadingPluginFromPath(
             ...(plugin.commandsPaths || []),
             ...validPaths,
           ]
+        }
+        if (hasNewMetadata) {
           plugin.commandsMetadata = commandsMetadata
         }
       } else {
@@ -2836,7 +3273,10 @@ async function finishLoadingPluginFromPath(
             if (typeof cmdPath !== 'string') {
               return { cmdPath, kind: 'invalid' as const }
             }
-            const fullPath = join(pluginPath, cmdPath)
+            const fullPath = resolveSafePluginComponentPath(pluginPath, cmdPath)
+            if (!fullPath) {
+              return { cmdPath, kind: 'escaped' as const }
+            }
             return {
               cmdPath,
               kind: 'path' as const,
@@ -2852,6 +3292,19 @@ async function finishLoadingPluginFromPath(
               `Unexpected command format in marketplace entry for ${entry.name}`,
               { level: 'error' },
             )
+            continue
+          }
+          if (check.kind === 'escaped') {
+            logForDebugging(
+              `Command path ${check.cmdPath} from marketplace entry escapes plugin directory for ${entry.name}`,
+              { level: 'warn' },
+            )
+            errors.push({
+              type: 'generic-error',
+              source: pluginId,
+              plugin: entry.name,
+              error: `Path traversal detected in commands: "${check.cmdPath}" escapes plugin directory`,
+            })
             continue
           }
           if (check.exists) {
@@ -3202,6 +3655,43 @@ export async function loadInstalledPluginsForProject(projectRoot: string): Promi
   const { demoted, errors } = verifyAndDemote(result.plugins)
   const enabled = result.plugins.filter(plugin => plugin.enabled && !demoted.has(plugin.source))
   return { enabled, disabled: result.plugins.filter(plugin => !enabled.includes(plugin)), errors: [...result.errors, ...errors] }
+}
+
+/**
+ * Resolve active plugins for a specific project directory without mutating
+ * global process/session settings or hitting the network.
+ */
+export async function loadActivePluginsForProject(projectRoot: string): Promise<PluginLoadResult> {
+  const inlinePlugins = getInlinePlugins()
+  const [marketplaceResult, sessionResult] = await Promise.all([
+    loadPluginsFromMarketplaces({
+      cacheOnly: true,
+      projectRoot: resolve(projectRoot),
+      allowUnrecordedInstallations: true,
+    }),
+    inlinePlugins.length > 0
+      ? loadSessionOnlyPlugins(inlinePlugins)
+      : Promise.resolve({ plugins: [], errors: [] }),
+  ])
+  const builtinResult = getBuiltinPlugins()
+  const { plugins: allPlugins, errors: mergeErrors } = mergePluginSources({
+    session: sessionResult.plugins,
+    marketplace: marketplaceResult.plugins,
+    builtin: [...builtinResult.enabled, ...builtinResult.disabled],
+    managedNames: getManagedPluginNames(),
+  })
+  const { demoted, errors: depErrors } = verifyAndDemote(allPlugins)
+  const enabled = allPlugins.filter(plugin => plugin.enabled && !demoted.has(plugin.source))
+  return {
+    enabled,
+    disabled: allPlugins.filter(plugin => !enabled.includes(plugin)),
+    errors: [
+      ...marketplaceResult.errors,
+      ...sessionResult.errors,
+      ...mergeErrors,
+      ...depErrors,
+    ],
+  }
 }
 
 /**

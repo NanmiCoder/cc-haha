@@ -195,6 +195,16 @@ describe('MarketHome', () => {
     expect(useTabStore.getState().activeTabId).toBe(SETTINGS_TAB_ID)
     expect(useTabStore.getState().tabs.map((tab) => tab.type)).toEqual(['settings'])
   })
+
+  it('invokes onOpenInstalled inside the unified hub instead of bouncing to Settings', () => {
+    const onOpenInstalled = vi.fn()
+    render(<MarketHome onRequestInstall={vi.fn()} onOpenInstalled={onOpenInstalled} />)
+
+    fireEvent.click(screen.getByTestId('market-installed-entry'))
+
+    expect(onOpenInstalled).toHaveBeenCalledTimes(1)
+    expect(useTabStore.getState().activeTabId).not.toBe(SETTINGS_TAB_ID)
+  })
 })
 
 describe('MarketHome infinite scroll', () => {

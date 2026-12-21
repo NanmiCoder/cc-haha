@@ -15,7 +15,9 @@
  */
 
 import { createHash } from 'crypto'
-import { userInfo } from 'os'
+import { existsSync } from 'fs'
+import { homedir, userInfo } from 'os'
+import { join } from 'path'
 import { getOauthConfig } from 'src/constants/oauth.js'
 import { getClaudeConfigHomeDir } from '../envUtils.js'
 import type { SecureStorageData } from './types.js'
@@ -25,6 +27,13 @@ import type { SecureStorageData } from './types.js'
 // DO NOT change this value — it's part of the keychain lookup key and would
 // orphan existing stored credentials.
 export const CREDENTIALS_SERVICE_SUFFIX = '-credentials'
+
+export function isMacOsKeychainAvailable(): boolean {
+  if (process.platform !== 'darwin') return false
+  const home = process.env.HOME || homedir()
+  if (!home) return false
+  return existsSync(join(home, 'Library', 'Keychains'))
+}
 
 export function getMacOsKeychainStorageServiceName(
   serviceSuffix: string = '',

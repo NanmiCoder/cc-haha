@@ -7,6 +7,14 @@ import { skillsApi } from '../api/skills'
 import { mcpApi } from '../api/mcp'
 import { sessionsApi } from '../api/sessions'
 import { useUIStore } from '../stores/uiStore'
+import { useContextUsageStore } from '../stores/contextUsageStore'
+
+vi.mock('@/api/promptHistory', () => ({
+  promptHistoryApi: {
+    list: vi.fn(async () => ({ entries: [] })),
+    append: vi.fn(async () => ({ ok: true })),
+  },
+}))
 
 vi.mock('../api/skills', () => ({
   skillsApi: {
@@ -74,6 +82,7 @@ vi.mock('../api/sessions', async (importOriginal) => {
 
 // Import all pages
 import { EmptySession } from '../pages/EmptySession'
+import { clearComposerPromptHistoryCacheForTesting } from '@/hooks/useComposerPromptHistory'
 import { getComposerElement, setComposerText } from '../components/chat/composerTestUtils'
 import { ActiveSession } from '../pages/ActiveSession'
 import { ScheduledTasks } from '../pages/ScheduledTasks'
@@ -91,6 +100,8 @@ import { useTabStore } from '../stores/tabStore'
 import { useTaskStore } from '../stores/taskStore'
 
 beforeEach(() => {
+  clearComposerPromptHistoryCacheForTesting()
+  useContextUsageStore.setState({ bySession: {} })
   useSettingsStore.setState({ locale: 'en' })
   useProviderStore.setState({
     providers: [],
@@ -190,11 +201,13 @@ describe('Content-only pages render without errors', () => {
     expect(container.innerHTML).toContain('Ask anything')
   })
 
-  it('EmptySession shows draft context usage before a session is created', async () => {
+  it('EmptySession draws no context usage before a session is created', async () => {
     render(<EmptySession />)
 
-    const indicator = await screen.findByLabelText('Context usage not calculated')
-    expect(indicator).toHaveTextContent('--')
+    // A draft has no reading: no "--" ring on the toolbar, and nothing is inspected.
+    expect(await screen.findByRole('button', { name: /^Run$/ })).toBeInTheDocument()
+    expect(screen.queryByTestId('context-usage-indicator')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('Context usage not calculated')).not.toBeInTheDocument()
     expect(vi.mocked(sessionsApi.getInspection)).not.toHaveBeenCalled()
   })
 
@@ -244,8 +257,8 @@ describe('Content-only pages render without errors', () => {
       await Promise.resolve()
     })
     expect(screen.getByText('Add files or photos')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('option', { name: 'More tools' }))
-    expect(screen.getByText('Slash commands')).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: /Slash commands/ })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'More tools' })).not.toBeInTheDocument()
   })
 
   it('ActiveSession renders with chat components', () => {
@@ -637,10 +650,10 @@ describe('Content-only pages render without errors', () => {
     expect(screen.getByText('Slash commands')).toBeInTheDocument()
     expect(screen.getByText('/compact')).toBeInTheDocument()
     expect(screen.getByText('/cost')).toBeInTheDocument()
-    // 14 extras + 8 ungrouped fallback commands, minus `/btw` (a blank session
+    // 14 extras + 9 ungrouped fallback commands, minus `/btw` (a blank session
     // has nothing to fork) and the 12 listed under "More".
     expect(screen.queryByText('/btw')).not.toBeInTheDocument()
-    expect(screen.getByText('9 more commands available. Type / to search the full command list.')).toBeInTheDocument()
+    expect(screen.getByText('10 more commands available. Type / to search the full command list.')).toBeInTheDocument()
 
     resetPageStores()
   })
@@ -696,11 +709,14 @@ describe('Content-only pages render without errors', () => {
 
     expect(sendMessage).not.toHaveBeenCalled()
     expect(await screen.findByText('Session inspector')).toBeInTheDocument()
-    expect(vi.mocked(sessionsApi.getInspection)).toHaveBeenCalledWith(SESSION_ID, { includeContext: false })
-    // The inspector is a token-colored popover card, not the old hex-tinted sheet.
+    expect(vi.mocked(sessionsApi.getInspection)).toHaveBeenCalledWith(SESSION_ID, {
+      statusOnly: true,
+      signal: expect.any(AbortSignal),
+    })
+    // The inspector is a token-colored frosted glass popover card, not the old hex-tinted sheet.
     expect(screen.getByText('Session inspector').closest('.absolute')).toHaveClass(
-      'bg-[var(--color-surface-container-lowest)]',
-      'shadow-[var(--shadow-dropdown)]',
+      'dropdown-glass',
+      'popover-motion',
     )
     expect(container.innerHTML).not.toContain('bg-[#fbfaf6]')
     expect(container.innerHTML).not.toContain('bg-[#f4f2ed]')
@@ -782,6 +798,13 @@ describe('Content-only pages render without errors', () => {
 
     const indicator = await screen.findByLabelText('Context usage 42%')
     expect(indicator).toBeInTheDocument()
+    expect(vi.mocked(sessionsApi.getInspection)).toHaveBeenCalledWith(SESSION_ID, {
+      includeContext: true,
+      contextOnly: true,
+      summaryOnly: true,
+      timeout: 6_000,
+      signal: expect.any(AbortSignal),
+    })
     fireEvent.click(indicator)
     // Desktop non-compact: details live in a body portal, not the chat column.
     const popover = await screen.findByTestId('context-usage-popover')
@@ -789,7 +812,9 @@ describe('Content-only pages render without errors', () => {
     expect(vi.mocked(sessionsApi.getInspection)).toHaveBeenCalledWith(SESSION_ID, {
       includeContext: true,
       contextOnly: true,
+      summaryOnly: false,
       timeout: 30_000,
+      signal: expect.any(AbortSignal),
     })
 
     resetPageStores()

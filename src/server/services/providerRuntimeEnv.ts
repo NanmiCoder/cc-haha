@@ -1,15 +1,16 @@
 import * as fs from 'fs'
 import * as path from 'path'
+import { isEnvTruthy } from '../../utils/envUtils.js'
 
 import {
   getClaudeCodeModelCapabilities,
   type ModelReasoningProviderKind,
 } from '../../shared/modelReasoning.js'
+import type { ModelApiFormatRule } from '../../shared/modelApiFormats.js'
 import {
-  resolveModelApiFormat,
-  type ModelApiFormatRule,
-} from '../../shared/modelApiFormats.js'
-import { MODEL_CONTEXT_WINDOWS_ENV_KEY } from '../../utils/model/modelContextWindows.js'
+  MODEL_CONTEXT_WINDOWS_ENV_KEY,
+  MODEL_MAX_OUTPUT_TOKENS_ENV_KEY,
+} from '../../utils/model/modelContextWindows.js'
 import { PROVIDER_MAX_OUTPUT_TOKENS_ENV_KEY } from '../../utils/managedEnvConstants.js'
 import {
   IMAGE_GENERATION_API_KEY_ENV_KEY,
@@ -22,7 +23,9 @@ import {
 import { PROVIDER_PRESETS } from '../config/providerPresets.js'
 import type {
   ApiFormat,
+  ModelApiFormat,
   ProviderAuthStrategy,
+  ProviderProxyConfig,
   ProvidersIndex,
   SavedProvider,
 } from '../types/provider.js'
@@ -30,8 +33,10 @@ import {
   BUILT_IN_PROVIDER_IDS,
   DEEPSEEK_ACCOUNT_PROVIDER_ID,
   GROK_OFFICIAL_PROVIDER_ID,
+  ModelContextWindowsSchema,
   OPENAI_OFFICIAL_PROVIDER_ID,
   PROVIDER_DEEPSEEK_ACCOUNT_MODEL_IDS_SCHEMA_VERSION,
+  PROVIDER_ENV_OWNER_SCHEMA_VERSION,
   PROVIDER_TOOL_SEARCH_OPT_IN_SCHEMA_VERSION,
 } from '../types/provider.js'
 import {
@@ -45,6 +50,7 @@ import {
   isOpenAIOfficialProviderId,
 } from './openaiOfficialProvider.js'
 import {
+  GROK_MODEL_CATALOG_ENV_KEY,
   GROK_OAUTH_FILE_ENV_KEY,
   GROK_OAUTH_PROVIDER_ENV_KEY,
   buildGrokOfficialRuntimeEnv,
@@ -77,13 +83,16 @@ export const MANAGED_PROVIDER_ENV_KEYS = [
   'ANTHROPIC_DEFAULT_OPUS_MODEL',
   'ANTHROPIC_DEFAULT_OPUS_MODEL_SUPPORTED_CAPABILITIES',
   'CLAUDE_CODE_AUTO_COMPACT_WINDOW',
+  'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE',
   ATTRIBUTION_HEADER_ENV_KEY,
   MODEL_CONTEXT_WINDOWS_ENV_KEY,
+  MODEL_MAX_OUTPUT_TOKENS_ENV_KEY,
   PROVIDER_MAX_OUTPUT_TOKENS_ENV_KEY,
   OPENAI_OAUTH_PROVIDER_ENV_KEY,
   OPENAI_CODEX_OAUTH_FILE_ENV_KEY,
   GROK_OAUTH_PROVIDER_ENV_KEY,
   GROK_OAUTH_FILE_ENV_KEY,
+  GROK_MODEL_CATALOG_ENV_KEY,
   DEEPSEEK_OAUTH_PROVIDER_ENV_KEY,
   DEEPSEEK_OAUTH_FILE_ENV_KEY,
   IMAGE_GENERATION_PROVIDER_KIND_ENV_KEY,
@@ -148,7 +157,16 @@ function isSavedProvider(value: unknown): value is SavedProvider {
     ) &&
     isProviderModels(value.models) &&
     (value.model1mSupport === undefined || isProviderModel1mSupport(value.model1mSupport)) &&
-    (value.imageGeneration === undefined || isImageGenerationConfig(value.imageGeneration))
+    (value.imageGeneration === undefined || isImageGenerationConfig(value.imageGeneration)) &&
+    (value.proxy === undefined || isProviderProxyConfig(value.proxy))
+  )
+}
+
+function isProviderProxyConfig(value: unknown): value is ProviderProxyConfig {
+  if (!isRecord(value)) return false
+  return (
+    (value.mode === 'follow_global' || value.mode === 'direct' || value.mode === 'manual') &&
+    (value.url === undefined || typeof value.url === 'string')
   )
 }
 
@@ -239,22 +257,40 @@ function applyModel1mSupportMapping(
   }
 }
 
+/**
+ * Load-time guard for the per-provider proxy override. Invalid shapes and
+ * `manual` without a URL degrade to absent (follow global) rather than
+ * blocking the whole index from loading.
+ */
+export function normalizeProviderProxyConfig(value: unknown): ProviderProxyConfig | undefined {
+  if (!isProviderProxyConfig(value)) return undefined
+  if (value.mode === 'manual') {
+    const url = value.url?.trim()
+    if (!url) return undefined
+    return { mode: 'manual', url }
+  }
+  return { mode: value.mode }
+}
+
 export function normalizeSavedProvider(provider: SavedProvider): SavedProvider {
   const {
     disableExperimentalBetas: rawDisableExperimentalBetas,
     imageGeneration: rawImageGeneration,
     model1mSupport: rawModel1mSupport,
+    proxy: rawProxy,
     supportsNestedToolResultMedia: rawSupportsNestedToolResultMedia,
     ...rest
-  } = provider
+  } = provider as SavedProvider & { proxy?: unknown }
   const rawProvider = provider as SavedProvider & Record<string, unknown>
   const model1mSupport = normalizeModel1mSupport(rawModel1mSupport)
   const imageGeneration = normalizeImageGeneration(rawImageGeneration)
+  const proxy = normalizeProviderProxyConfig(rawProxy)
   return {
     ...rest,
     apiFormat: provider.apiFormat ?? 'anthropic',
     runtimeKind: provider.runtimeKind ?? 'anthropic_compatible',
     models: normalizeModelMapping(provider.models),
+    ...(proxy !== undefined && { proxy }),
     toolSearchEnabled: normalizeToolSearchEnabled(rawProvider.toolSearchEnabled),
     ...(typeof rawSupportsNestedToolResultMedia === 'boolean'
       ? { supportsNestedToolResultMedia: rawSupportsNestedToolResultMedia }
@@ -315,6 +351,27 @@ function normalizeProviderOrder(value: unknown, providers: SavedProvider[]): str
   return order
 }
 
+/**
+ * Keep each built-in provider's valid per-model window overrides. One bad
+ * value drops only itself, so a hand-edited index never loses the rest.
+ */
+export function normalizeOfficialProviderContextWindows(
+  value: unknown,
+): Record<string, Record<string, number>> {
+  if (!isRecord(value)) return {}
+  const normalized: Record<string, Record<string, number>> = {}
+  for (const [providerId, windows] of Object.entries(value)) {
+    if (!isRecord(windows)) continue
+    const valid = Object.fromEntries(
+      Object.entries(windows).filter(([model, window]) =>
+        model.trim() !== '' &&
+        ModelContextWindowsSchema.safeParse({ [model]: window }).success),
+    ) as Record<string, number>
+    if (Object.keys(valid).length > 0) normalized[providerId] = valid
+  }
+  return normalized
+}
+
 export function normalizeProvidersIndex(value: unknown): ProvidersIndex | null {
   if (!isRecord(value) || !Array.isArray(value.providers)) {
     return null
@@ -324,6 +381,7 @@ export function normalizeProvidersIndex(value: unknown): ProvidersIndex | null {
     activeProviderId: legacyActiveProviderId,
     providerOrder: rawProviderOrder,
     officialProviderModels: rawOfficialProviderModels,
+    officialProviderContextWindows: rawOfficialProviderContextWindows,
     ...rest
   } = value
   const schemaVersion = typeof value.schemaVersion === 'number' ? value.schemaVersion : 1
@@ -374,6 +432,8 @@ export function normalizeProvidersIndex(value: unknown): ProvidersIndex | null {
     providers,
     providerOrder: normalizeProviderOrder(rawProviderOrder, providers),
     officialProviderModels,
+    officialProviderContextWindows:
+      normalizeOfficialProviderContextWindows(rawOfficialProviderContextWindows),
   }
 }
 
@@ -402,7 +462,7 @@ export function getPresetAuthStrategy(presetId: string): ProviderAuthStrategy {
  * rather than the saved provider on purpose: the rules ship with the app version,
  * so they need neither persistence nor a migration nor an edit-form control.
  */
-export function getPresetModelApiFormats(presetId: string): ModelApiFormatRule<ApiFormat>[] {
+export function getPresetModelApiFormats(presetId: string): ModelApiFormatRule<ModelApiFormat>[] {
   return PROVIDER_PRESETS.find((preset) => preset.id === presetId)?.modelApiFormats ?? []
 }
 
@@ -426,15 +486,6 @@ export function resolveProviderApiFormat(
   const providerFormat = provider.apiFormat ?? 'anthropic'
   if (getPresetModelApiFormats(provider.presetId).length === 0) return providerFormat
   return PROVIDER_PRESETS.find((preset) => preset.id === provider.presetId)?.apiFormat ?? providerFormat
-}
-
-/** The protocol a request for this model actually uses, provider format otherwise. */
-export function resolveProviderModelApiFormat(
-  provider: Pick<SavedProvider, 'presetId' | 'apiFormat'>,
-  modelId: string | null | undefined,
-): ApiFormat {
-  return resolveModelApiFormat(getPresetModelApiFormats(provider.presetId), modelId)
-    ?? resolveProviderApiFormat(provider)
 }
 
 function getPresetModelContextWindows(presetId: string): Record<string, number> {
@@ -523,10 +574,10 @@ export function buildProviderManagedEnv(
   options?: { proxyPath?: string; serverPort?: number },
 ): Record<string, string> {
   if (provider.runtimeKind === 'openai_oauth') {
-    return buildOpenAIOfficialRuntimeEnv(provider.models)
+    return buildOpenAIOfficialRuntimeEnv(provider.models, provider.modelContextWindows)
   }
   if (provider.runtimeKind === 'grok_oauth') {
-    return buildGrokOfficialRuntimeEnv(provider.models)
+    return buildGrokOfficialRuntimeEnv(provider.models, provider.modelContextWindows)
   }
   if (provider.runtimeKind === 'deepseek_oauth') {
     // Same request shape as the DeepSeek API provider; only the credential
@@ -572,8 +623,14 @@ export function buildProviderManagedEnv(
     ...(provider.autoCompactWindow !== undefined && {
       CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(provider.autoCompactWindow),
     }),
+    ...(provider.autoCompactPercent !== undefined && {
+      CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: String(provider.autoCompactPercent),
+    }),
     ...(Object.keys(modelContextWindows).length > 0 && {
       [MODEL_CONTEXT_WINDOWS_ENV_KEY]: JSON.stringify(modelContextWindows),
+    }),
+    ...(provider.modelMaxOutputTokens && Object.keys(provider.modelMaxOutputTokens).length > 0 && {
+      [MODEL_MAX_OUTPUT_TOKENS_ENV_KEY]: JSON.stringify(provider.modelMaxOutputTokens),
     }),
     ...(apiFormat === 'anthropic' && {
       ENABLE_TOOL_SEARCH: provider.toolSearchEnabled === true ? 'true' : 'false',
@@ -595,35 +652,82 @@ export function buildProviderManagedEnv(
   }
 }
 
+function readActiveProviderSnapshot(
+  configDir: string,
+  options?: { serverPort?: number },
+): { providerId: string; schemaVersion: number; env: Record<string, string> } | null {
+  try {
+    const raw = fs.readFileSync(path.join(configDir, 'cc-haha', 'providers.json'), 'utf-8')
+    const value = JSON.parse(raw)
+    const index = normalizeProvidersIndex(value)
+    if (!index?.activeId) return null
+
+    let env: Record<string, string>
+    if (isOpenAIOfficialProviderId(index.activeId)) {
+      env = buildOpenAIOfficialRuntimeEnv(
+        index.officialProviderModels[OPENAI_OFFICIAL_PROVIDER_ID],
+        index.officialProviderContextWindows[OPENAI_OFFICIAL_PROVIDER_ID],
+      )
+    } else if (isGrokOfficialProviderId(index.activeId)) {
+      env = buildGrokOfficialRuntimeEnv(
+        index.officialProviderModels[GROK_OFFICIAL_PROVIDER_ID],
+        index.officialProviderContextWindows[GROK_OFFICIAL_PROVIDER_ID],
+      )
+    } else if (isDeepSeekAccountProviderId(index.activeId)) {
+      const models = index.officialProviderModels[DEEPSEEK_ACCOUNT_PROVIDER_ID]
+      env = buildProviderManagedEnv(
+        { ...DEEPSEEK_ACCOUNT_PROVIDER, ...(models && { models }) },
+        { serverPort: options?.serverPort },
+      )
+    } else {
+      const provider = index.providers.find((entry) => entry.id === index.activeId)
+      if (!provider) return null
+      env = buildProviderManagedEnv(provider, { serverPort: options?.serverPort })
+    }
+    return { providerId: index.activeId, schemaVersion: typeof value.schemaVersion === 'number' ? value.schemaVersion : 1, env }
+  } catch {
+    return null
+  }
+}
+
 export function readActiveProviderManagedEnv(
   configDir: string,
   options?: { serverPort?: number },
 ): Record<string, string> | null {
+  return readActiveProviderSnapshot(configDir, options)?.env ?? null
+}
+
+export type SavedProviderRuntime = {
+  provider: SavedProvider
+  needsProxy: boolean
+}
+
+/**
+ * Read one saved API provider by id for a per-Agent route. Account sign-ins
+ * (OpenAI/Grok/DeepSeek) and Claude Official carry their credential in the
+ * process-wide transport, so they cannot serve a single request in a process
+ * that runs another provider; they are reported as missing here.
+ */
+export function readSavedProviderRuntime(
+  configDir: string,
+  providerId: string,
+): SavedProviderRuntime | null {
   try {
     const raw = fs.readFileSync(path.join(configDir, 'cc-haha', 'providers.json'), 'utf-8')
     const index = normalizeProvidersIndex(JSON.parse(raw))
-    if (!index?.activeId) return null
-
-    if (isOpenAIOfficialProviderId(index.activeId)) {
-      return buildOpenAIOfficialRuntimeEnv(index.officialProviderModels[OPENAI_OFFICIAL_PROVIDER_ID])
+    const provider = index?.providers.find((entry) => entry.id === providerId)
+    if (
+      !provider ||
+      provider.runtimeKind !== 'anthropic_compatible' ||
+      provider.presetId === 'official'
+    ) return null
+    return {
+      provider,
+      needsProxy: providerNeedsProxy(
+        resolveProviderApiFormat(provider),
+        provider.supportsNestedToolResultMedia,
+      ),
     }
-    if (isGrokOfficialProviderId(index.activeId)) {
-      return buildGrokOfficialRuntimeEnv(index.officialProviderModels[GROK_OFFICIAL_PROVIDER_ID])
-    }
-    if (isDeepSeekAccountProviderId(index.activeId)) {
-      const models = index.officialProviderModels[DEEPSEEK_ACCOUNT_PROVIDER_ID]
-      return buildProviderManagedEnv(
-        { ...DEEPSEEK_ACCOUNT_PROVIDER, ...(models && { models }) },
-        { serverPort: options?.serverPort },
-      )
-    }
-
-    const provider = index.providers.find((entry) => entry.id === index.activeId)
-    if (!provider) return null
-
-    return buildProviderManagedEnv(provider, {
-      serverPort: options?.serverPort,
-    })
   } catch {
     return null
   }
@@ -657,22 +761,74 @@ export function activeProviderNeedsProxy(configDir: string): boolean {
   }
 }
 
+export function resolveManagedSettingsModelForActiveProvider(
+  settings: Record<string, unknown>,
+  activeProviderId: string,
+  activeProvider?: SavedProvider | null,
+): { model?: string; modelContext?: string; envModel?: string } {
+  if (settings.providerEnvOwner !== activeProviderId) {
+    return {}
+  }
+  const env = (settings.env as Record<string, unknown> | undefined) ?? {}
+  const envModel = typeof env.ANTHROPIC_MODEL === 'string' && env.ANTHROPIC_MODEL.trim()
+    ? env.ANTHROPIC_MODEL.trim()
+    : undefined
+  if (activeProvider) {
+    const expectedMain = applyModel1mSupportMapping(
+      normalizeModelMapping(activeProvider.models),
+      activeProvider.model1mSupport,
+    ).main
+    // When providers.json is updated externally (for example Magpie switches the
+    // active model without rewriting cc-haha/settings.json), env.ANTHROPIC_MODEL
+    // still reflects the previous main model. Ignore stale settings overrides so
+    // the updated providers.json entry wins.
+    if (envModel && expectedMain && envModel !== expectedMain) {
+      return {}
+    }
+  }
+  const model = typeof settings.model === 'string' && settings.model.trim()
+    ? settings.model.trim()
+    : undefined
+  const modelContext = typeof settings.modelContext === 'string' && settings.modelContext.trim()
+    ? settings.modelContext.trim()
+    : undefined
+  return { model, modelContext, envModel }
+}
+
 export function mergeActiveProviderManagedEnv(
   settingsEnv: Record<string, string>,
   configDir: string,
-  options?: { serverPort?: number },
+  options?: { serverPort?: number; settingsProviderId?: unknown },
 ): Record<string, string> {
-  const activeProviderEnv = readActiveProviderManagedEnv(configDir, options)
-  if (!activeProviderEnv) {
-    return settingsEnv
+  // Official desktop OAuth gets its preferences from original user settings,
+  // never the active custom/built-in provider's shared Haha env (#2054).
+  if (
+    process.env.CLAUDE_CODE_ENTRYPOINT === 'claude-desktop' &&
+    !isEnvTruthy(process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST)
+  ) {
+    return {}
   }
-
+  const active = readActiveProviderSnapshot(configDir, options)
   const cleanedEnv = { ...settingsEnv }
-  for (const key of getManagedEnvKeys()) {
-    delete cleanedEnv[key]
+  if (active) {
+    for (const key of getManagedEnvKeys()) {
+      delete cleanedEnv[key]
+    }
+    Object.assign(cleanedEnv, active.env)
+    // The active provider's JSON can override a preset with any explicit
+    // string, including empty/inherit. Standalone CLI reloads keep that choice.
+    const ownsSettings = options?.settingsProviderId === active.providerId ||
+      (options?.settingsProviderId === undefined && active.schemaVersion < PROVIDER_ENV_OWNER_SCHEMA_VERSION)
+    if (ownsSettings && typeof settingsEnv.CLAUDE_CODE_SUBAGENT_MODEL === 'string') {
+      cleanedEnv.CLAUDE_CODE_SUBAGENT_MODEL = settingsEnv.CLAUDE_CODE_SUBAGENT_MODEL
+    }
+  } else if (typeof options?.settingsProviderId === 'string') {
+    // A failed switch to Official or an external Disconnect back to activeId: null
+    // may leave the previous provider's managed env behind in cc-haha/settings.json.
+    for (const key of getManagedEnvKeys()) {
+      delete cleanedEnv[key]
+    }
+    delete cleanedEnv.CLAUDE_CODE_SUBAGENT_MODEL
   }
-  return {
-    ...cleanedEnv,
-    ...activeProviderEnv,
-  }
+  return cleanedEnv
 }

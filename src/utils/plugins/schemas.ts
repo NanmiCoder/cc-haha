@@ -639,6 +639,14 @@ const PluginUserConfigOptionSchema = lazySchema(() =>
         ),
       min: z.number().optional().describe('Minimum value (number type only)'),
       max: z.number().optional().describe('Maximum value (number type only)'),
+      options: z
+        .array(z.string().min(1))
+        .optional()
+        .describe('Allowed enum values (renders as a dropdown select)'),
+      placeholder: z
+        .string()
+        .optional()
+        .describe('Placeholder hint shown in the config dialog'),
     })
     .strict(),
 )
@@ -648,7 +656,8 @@ const PluginUserConfigOptionSchema = lazySchema(() =>
  *
  * Declares user-configurable values the plugin needs. Users are prompted at
  * enable time. Non-sensitive values go to settings.json
- * pluginConfigs[pluginId].options; sensitive values go to secure storage.
+ * pluginConfigs[pluginId].options; sensitive values go to the per-plugin
+ * encrypted secret vault (with legacy secureStorage fallback).
  * Values are available as ${user_config.KEY} in MCP/LSP server config, hook
  * commands, and (non-sensitive only) skill/agent content.
  */
@@ -667,11 +676,10 @@ const PluginManifestUserConfigSchema = lazySchema(() =>
       .optional()
       .describe(
         'User-configurable values this plugin needs. Prompted at enable time. ' +
-          'Non-sensitive values saved to settings.json; sensitive values to secure storage ' +
-          '(macOS keychain or .credentials.json). Available as ${user_config.KEY} in ' +
-          'MCP/LSP server config, hook commands, and (non-sensitive only) skill/agent content. ' +
-          'Note: sensitive values share a single keychain entry with OAuth tokens — keep ' +
-          'secret counts small to stay under the ~2KB stdin-safe limit (see INC-3028).',
+          'Non-sensitive values saved to settings.json; sensitive values to per-plugin ' +
+          'encrypted vault storage (with legacy keychain/.credentials.json fallback). ' +
+          'Available as ${user_config.KEY} in MCP/LSP server config, hook commands, ' +
+          'and (non-sensitive only) skill/agent content.',
       ),
   }),
 )

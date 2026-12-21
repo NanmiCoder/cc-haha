@@ -1,15 +1,19 @@
+import { useUIStore } from '@/stores/uiStore'
 import { getComposerViewForTesting } from './MentionComposer'
 import { useTeamPlanStore } from '@/stores/teamPlanStore'
 import { useTeamStore } from '@/stores/teamStore'
 import type { TeamDetail, TeamMember } from '@/types/team'
 import type { TeamPlanRecord } from '../../../../src/shared/teamPlan'
 import { useSideChatStore } from '@/stores/sideChatStore'
+import { registerSideChatSession, unregisterSideChatSession } from '@/lib/sideChatSessions'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom'
 import { withAgentTeamRequest } from '@/lib/agentTeamRequest'
+import { withBrowserUseRequest } from '@/lib/browserUseRequest'
 import { COMPUTER_USE_ENABLE_REQUEST } from '@/lib/computerUseEnable'
 import { AGENT_TEAMS_NOTICE_STORAGE_KEY, dismissAgentTeamsNotice } from '@/lib/agentTeamsNotice'
+import { clearDesktopImagePreviewCache } from '@/lib/composerAttachments'
 import { readRecentSkills, RECENT_SKILLS_STORAGE_KEY } from '@/lib/recentSkills'
 import { act, StrictMode } from 'react'
 
@@ -26,6 +30,7 @@ const mocks = vi.hoisted(() => ({
   create: vi.fn(),
   delete: vi.fn(),
   list: vi.fn(),
+  setPinned: vi.fn(),
   getMessages: vi.fn(),
   getGitInfo: vi.fn(),
   getSlashCommands: vi.fn(),
@@ -35,6 +40,8 @@ const mocks = vi.hoisted(() => ({
   getRepositoryContext: vi.fn(),
   createRepositoryBranch: vi.fn(),
   getRecentProjects: vi.fn(),
+  optimizePrompt: vi.fn(),
+  cancelOptimizePrompt: vi.fn(),
   search: vi.fn(),
   browse: vi.fn(),
   wsSend: vi.fn(),
@@ -47,24 +54,36 @@ const mocks = vi.hoisted(() => ({
   voiceCatalog: vi.fn(async () => ({
     supported: false,
     providers: [],
-    preferences: { enabled: false, providerId: 'sensevoice-local', language: 'auto', downloadSource: 'auto' },
+    preferences: { enabled: false, providerId: 'sensevoice-local', language: 'auto', downloadSource: 'auto', correctionEnabled: false, correctionProviderId: null, correctionModelId: null },
     limits: { maxAudioSeconds: 60, maxAudioBytes: 1_000_000 },
+    correction: { defaultTarget: null, target: null },
   })),
 }))
 
 vi.mock('@/lib/workspace/openSideChat', () => ({ openSideChat: mocks.sideOpen }))
+
+vi.mock('@/api/promptHistory', () => ({
+  promptHistoryApi: {
+    list: vi.fn(async () => ({ entries: [] })),
+    append: vi.fn(async () => ({ ok: true })),
+  },
+}))
 
 vi.mock('../../api/sessions', () => ({
   sessionsApi: {
     create: mocks.create,
     delete: mocks.delete,
     list: mocks.list,
+    setPinned: mocks.setPinned,
     getMessages: mocks.getMessages,
     getGitInfo: mocks.getGitInfo,
+    invalidateGitInfo: vi.fn(),
     getSlashCommands: mocks.getSlashCommands,
     getRepositoryContext: mocks.getRepositoryContext,
     createRepositoryBranch: mocks.createRepositoryBranch,
     getRecentProjects: mocks.getRecentProjects,
+    optimizePrompt: mocks.optimizePrompt,
+    cancelOptimizePrompt: mocks.cancelOptimizePrompt,
   },
 }))
 
@@ -128,8 +147,8 @@ vi.mock('../controls/PermissionModeSelector', () => ({
   // Surfaces `compact` because that prop is the difference between the labelled
   // pill and the bare icon the real selector renders, and the composer decides
   // it from the column width.
-  PermissionModeSelector: ({ compact, sessionId }: { compact?: boolean; sessionId?: string }) => (
-    <button type="button" data-testid="permission-mode-selector" data-session={sessionId} data-compact={compact ? 'true' : 'false'}>
+  PermissionModeSelector: ({ compact, sessionId, trigger, menuAlign, allowedModes }: { compact?: boolean; sessionId?: string; trigger?: string; menuAlign?: string; allowedModes?: readonly string[] }) => (
+    <button type="button" data-testid="permission-mode-selector" data-session={sessionId} data-compact={compact ? 'true' : 'false'} data-trigger={trigger} data-menu-align={menuAlign} data-allowed-modes={allowedModes ? allowedModes.join(',') : ''}>
       Permissions
     </button>
   ),
@@ -138,13 +157,13 @@ vi.mock('../controls/PermissionModeSelector', () => ({
 vi.mock('../controls/ModelSelector', async () => {
   const React = await vi.importActual<typeof import('react')>('react')
   return {
-    ModelSelector: React.forwardRef<{ open: () => void }, { fluid?: boolean; runtimeKey?: string }>(({ fluid, runtimeKey }, ref) => {
+    ModelSelector: React.forwardRef<{ open: () => void }, { fluid?: boolean; runtimeKey?: string; lockedProviderId?: string | null; onSelectComplete?: () => void }>(({ fluid, runtimeKey, lockedProviderId, onSelectComplete }, ref) => {
       const [open, setOpen] = React.useState(false)
       React.useImperativeHandle(ref, () => ({ open: () => setOpen(true) }), [])
       return (
-        <div data-testid="model-selector-shell" data-session={runtimeKey} className={fluid ? 'min-w-0 flex-1' : 'shrink-0'}>
-          <button type="button">Model</button>
-          {open && <div data-testid="model-selector-dropdown">Model selector opened</div>}
+        <div data-testid="model-selector-shell" data-session={runtimeKey} data-locked-provider-id={lockedProviderId ?? ''} className={fluid ? 'min-w-0 flex-1' : 'shrink-0'}>
+          <button type="button" onClick={() => setOpen(true)}>Model</button>
+          {open && <button type="button" data-testid="model-selector-dropdown" onClick={() => { setOpen(false); onSelectComplete?.() }}>Model selector opened</button>}
         </div>
       )
     }),
@@ -152,9 +171,10 @@ vi.mock('../controls/ModelSelector', async () => {
 })
 
 import { ChatInput } from './ChatInput'
+import { clearComposerPromptHistoryCacheForTesting } from '@/hooks/useComposerPromptHistory'
 import { getComposerElement, getComposerText, getComposerView, setComposerSelection, setComposerText } from './composerTestUtils'
 import { useVoiceInputStore } from '../../stores/voiceInputStore'
-import { useChatStore } from '../../stores/chatStore'
+import { useChatStore, type RepositoryLaunchDraftState } from '../../stores/chatStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -163,13 +183,14 @@ import { useWorkspaceChatContextStore } from '../../stores/workspaceChatContextS
 import { useWorkflowStore } from '../../stores/workflowStore'
 import { workflowsApi } from '../../api/workflows'
 import { computerUseApi } from '../../api/computerUse'
+import { browserUseApi } from '../../api/browserUse'
+import { useBrowserUseStore } from '../../stores/browserUseStore'
+import { useServerConnectionStore } from '../../stores/serverConnectionStore'
 import { browserHost } from '../../lib/desktopHost/browserHost'
 import { settingsApi } from '../../api/settings'
 import { useCapabilityCatalogStore } from '../../stores/capabilityCatalogStore'
-import {
-  captureProjectDisplayNameHydrationRevision,
-  hydrateProjectDisplayNames,
-} from '../../stores/projectDisplayNameStore'
+import type { SlashCommandOption } from '../../types/slashCommand'
+import { hydrateProjectDisplayNames } from '../../stores/projectDisplayNameStore'
 
 /**
  * Opens the run-location pill's menu. Directory, branch and worktree all live
@@ -228,6 +249,37 @@ describe('ChatInput file mentions', () => {
   const initialTabState = useTabStore.getInitialState()
   const initialWorkspaceContextState = useWorkspaceChatContextStore.getInitialState()
 
+  it('leaves the composer alone after a model pick on touch H5 (#2106)', async () => {
+    document.documentElement.setAttribute('data-touch-h5', '')
+    try {
+      render(<ChatInput sessionId={sessionId} compact />)
+      const editor = screen.getByTestId('chat-input-shell').querySelector('[data-composer-editor]') as HTMLElement
+      const trigger = screen.getByRole('button', { name: 'Model' })
+      trigger.focus()
+      fireEvent.click(trigger)
+      expect(editor).not.toHaveFocus()
+      fireEvent.click(screen.getByTestId('model-selector-dropdown'))
+
+      await waitFor(() => expect(screen.queryByTestId('model-selector-dropdown')).not.toBeInTheDocument())
+      expect(editor).not.toHaveFocus()
+    } finally {
+      document.documentElement.removeAttribute('data-touch-h5')
+    }
+  })
+
+  it('returns focus to the composer after selecting a model (#2106)', async () => {
+    render(<ChatInput sessionId={sessionId} compact />)
+    const editor = screen.getByTestId('chat-input-shell').querySelector('[data-composer-editor]') as HTMLElement
+
+    const trigger = screen.getByRole('button', { name: 'Model' })
+    trigger.focus()
+    fireEvent.click(trigger)
+    expect(editor).not.toHaveFocus()
+    fireEvent.click(screen.getByTestId('model-selector-dropdown'))
+
+    await waitFor(() => expect(editor).toHaveFocus())
+  })
+
   const installElectronFileHost = () => {
     window.desktopHost = {
       ...browserHost,
@@ -253,6 +305,7 @@ describe('ChatInput file mentions', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
+    clearComposerPromptHistoryCacheForTesting()
     localStorage.removeItem(RECENT_SKILLS_STORAGE_KEY)
     localStorage.removeItem(AGENT_TEAMS_NOTICE_STORAGE_KEY)
     useSideChatStore.setState({ entries: {} })
@@ -466,6 +519,29 @@ describe('ChatInput file mentions', () => {
     expect(screen.queryByTestId('diff-comment-card')).not.toBeInTheDocument()
   })
 
+  it('holds a long run of selected-text references in a capped tray above the editor (#1838)', () => {
+    act(() => {
+      for (let index = 0; index < 20; index += 1) {
+        useWorkspaceChatContextStore.getState().addReference(sessionId, {
+          kind: 'chat-selection',
+          path: 'chat://assistant/reply-1',
+          name: 'AI reply',
+          quote: `selected passage ${index}`,
+          sourceRole: 'assistant',
+          messageId: 'reply-1',
+        })
+      }
+    })
+
+    render(<ChatInput />)
+
+    const tray = within(screen.getByTestId('chat-input-panel')).getByTestId('composer-attachment-tray')
+    expect(within(tray).getAllByRole('button', { name: 'Remove AI reply' })).toHaveLength(20)
+    expect(tray.className).toMatch(/(^|\s)max-h-\[/)
+    expect(tray).toHaveClass('overflow-y-auto')
+    expect(tray).not.toContainElement(screen.getByRole('textbox'))
+  })
+
   it('keeps unsent composer drafts isolated when switching between session tabs', async () => {
     const historySessionId = 'history-session'
     useTabStore.setState({
@@ -596,7 +672,7 @@ describe('ChatInput file mentions', () => {
     expect(getComposerText()).toBe('keep this draft')
   })
 
-  it('keeps the unsent draft when switching project on an empty active session', async () => {
+  it.each(['standard', 'lean'] as const)('keeps the unsent draft and %s profile when switching project on an empty active session', async (agentProfile) => {
     installElectronFileHost()
     mocks.dialogOpen.mockResolvedValueOnce('/other')
     mocks.create.mockResolvedValueOnce({ sessionId: 'session-project-switch', workDir: '/other' })
@@ -609,6 +685,7 @@ describe('ChatInput file mentions', () => {
     useSessionStore.setState({
       sessions: [{
         id: sessionId,
+        agentProfile,
         title: 'Project',
         createdAt: '2026-05-01T00:00:00.000Z',
         modifiedAt: '2026-05-01T00:00:00.000Z',
@@ -654,7 +731,7 @@ describe('ChatInput file mentions', () => {
     fireEvent.click(await screen.findByRole('button', { name: /Choose a different folder/ }))
 
     await waitFor(() => {
-      expect(mocks.create).toHaveBeenCalledWith({ workDir: '/other' })
+      expect(mocks.create).toHaveBeenCalledWith({ workDir: '/other', ...(agentProfile === 'lean' ? { agentProfile } : {}) })
     })
     await waitFor(() => {
       expect(useTabStore.getState().activeTabId).toBe('session-project-switch')
@@ -682,6 +759,89 @@ describe('ChatInput file mentions', () => {
     }))
   })
 
+  // History attachments carry no thumbnail; restoring one must not fall back to
+  // the server path (403 outside `$HOME`) and turn into a filename chip.
+  it('fills a desktop thumbnail for a path-only image restored from an edit fallback', async () => {
+    const previousHost = window.desktopHost
+    const readImagePreview = vi.fn().mockResolvedValue('data:image/png;base64,PREVIEW')
+    window.desktopHost = {
+      ...browserHost,
+      ...(previousHost ?? {}),
+      kind: 'electron',
+      isDesktop: true,
+      files: { ...(previousHost ?? browserHost).files, readImagePreview },
+    }
+    try {
+      render(<ChatInput compact />)
+      act(() => useChatStore.getState().queueComposerPrefill(sessionId, {
+        text: 'edited prompt',
+        attachments: [{ type: 'image', name: 'shot.png', path: 'E:\\Tool\\Temp\\shot.png', mimeType: 'image/png' }],
+      }))
+
+      await waitFor(() => {
+        expect(screen.getByAltText('shot.png')).toHaveAttribute('src', 'data:image/png;base64,PREVIEW')
+      })
+      expect(readImagePreview).toHaveBeenCalledWith('E:\\Tool\\Temp\\shot.png')
+
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, expect.objectContaining({
+        content: expect.stringContaining('edited prompt'),
+        attachments: [expect.not.objectContaining({ previewUrl: expect.anything() })],
+      }))
+      const sentMessage = useChatStore.getState().sessions[sessionId]?.messages.findLast((m) => m.type === 'user_text')
+      expect(sentMessage?.type === 'user_text' ? sentMessage.attachments?.[0] : undefined).toEqual(
+        expect.objectContaining({
+          type: 'image',
+          path: 'E:\\Tool\\Temp\\shot.png',
+          previewUrl: 'data:image/png;base64,PREVIEW',
+        }),
+      )
+    } finally {
+      clearDesktopImagePreviewCache()
+      window.desktopHost = previousHost
+    }
+  })
+
+  it('retains a delayed prefill thumbnail in composerDraft when switching tabs before IPC finishes', async () => {
+    const previousHost = window.desktopHost
+    let resolvePreview!: (value: string | null) => void
+    const readImagePreview = vi.fn(() => new Promise<string | null>((resolve) => {
+      resolvePreview = resolve
+    }))
+    window.desktopHost = {
+      ...browserHost,
+      ...(previousHost ?? {}),
+      kind: 'electron',
+      isDesktop: true,
+      files: { ...(previousHost ?? browserHost).files, readImagePreview },
+    }
+    const otherTabId = 'session-other'
+    try {
+      useTabStore.getState().openTab(otherTabId, 'Other')
+      useTabStore.getState().setActiveTab(sessionId)
+      render(<ChatInput compact />)
+
+      act(() => useChatStore.getState().queueComposerPrefill(sessionId, {
+        text: 'draft prompt',
+        attachments: [{ type: 'image', name: 'delayed.png', path: 'E:\\Tool\\Temp\\delayed.png', mimeType: 'image/png' }],
+      }))
+
+      // Switch away before the desktop host finishes decoding the thumbnail.
+      act(() => useTabStore.getState().setActiveTab(otherTabId))
+      await act(async () => {
+        resolvePreview('data:image/png;base64,DELAYED_THUMB')
+      })
+
+      act(() => useTabStore.getState().setActiveTab(sessionId))
+      await waitFor(() => {
+        expect(screen.getByAltText('delayed.png')).toHaveAttribute('src', 'data:image/png;base64,DELAYED_THUMB')
+      })
+    } finally {
+      clearDesktopImagePreviewCache()
+      window.desktopHost = previousHost
+    }
+  })
+
   it('restores removable workspace and session references from an edit fallback', async () => {
     render(<ChatInput compact />)
     act(() => useChatStore.getState().queueComposerPrefill(sessionId, {
@@ -700,6 +860,30 @@ describe('ChatInput file mentions', () => {
     }))
     const message = useChatStore.getState().sessions[sessionId]!.messages.findLast((row) => row.type === 'user_text')
     expect(message).toMatchObject({ attachments: [expect.objectContaining({ diffSide: 'new', hunkId: 'hunk-1' })] })
+  })
+
+  it('restores file mention pills from a draft prefill', async () => {
+    render(<ChatInput compact />)
+    act(() => useChatStore.getState().queueComposerPrefill(sessionId, {
+      text: 'review @README.md please',
+      mentions: [{
+        label: 'README.md',
+        path: '/repo/README.md',
+        isDirectory: false,
+        tokenOrdinal: 0,
+      }],
+    }))
+
+    await waitFor(() => expect(getComposerText()).toBe('review @README.md please'))
+    expect(getComposerElement().querySelector('.composer-mention')).toHaveAttribute(
+      'data-mention-path',
+      '/repo/README.md',
+    )
+
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+    expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, expect.objectContaining({
+      content: 'review @"/repo/README.md" please',
+    }))
   })
 
   it('restores an unsent composer draft after the composer unmounts', async () => {
@@ -779,6 +963,41 @@ describe('ChatInput file mentions', () => {
     })
   })
 
+  it('restores a refused side question through the real composer without replacing its existing draft', async () => {
+    useSideChatStore.setState({ entries: { [sessionId]: {
+      sessionId, parentSessionId: 'side-parent', workDir: '/repo', title: 'Side chat', ephemeral: true,
+    } } })
+    render(<ChatInput compact />)
+    setComposerText('existing draft', 14)
+    const send = vi.spyOn(useChatStore.getState(), 'sendMessage').mockReturnValue(false)
+    try {
+      await act(async () => useSideChatStore.getState().open('side-parent', { question: 'recovered question', submit: true }))
+      await waitFor(() => expect(getComposerText()).toBe('existing draft\n\nrecovered question'))
+      expect(useChatStore.getState().sessions[sessionId]?.composerPrefill).toBeNull()
+    } finally {
+      send.mockRestore()
+    }
+  })
+
+  it('appends recovered browser text and screenshot while preserving existing mention pills', async () => {
+    useChatStore.getState().setComposerDraft(sessionId, {
+      input: 'review @README.md', attachments: [],
+      mentions: [{ label: 'README.md', path: '/repo/README.md', isDirectory: false, tokenOrdinal: 0 }],
+    })
+    render(<ChatInput compact />)
+    act(() => useChatStore.getState().queueComposerPrefill(sessionId, {
+      text: 'recovered selection', mode: 'append',
+      attachments: [{ type: 'image', name: 'recovered.png', mimeType: 'image/png', data: 'data:image/png;base64,AAAA' }],
+    }))
+    await waitFor(() => expect(getComposerText()).toBe('review @README.md\n\nrecovered selection'))
+    expect(screen.getByAltText('recovered.png')).toBeInTheDocument()
+    expect(document.querySelector('.composer-mention')).toHaveTextContent('@README.md')
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+    expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, expect.objectContaining({
+      type: 'user_message', content: 'review @"/repo/README.md"\n\nrecovered selection',
+    }))
+  })
+
   it('two composers isolate child send, references, controls and focus from the parent', async () => {
     const child = 'side-scoped'
     useSideChatStore.setState({ entries: { [child]: { sessionId: child, parentSessionId: sessionId, workDir: '/child', title: 'Side chat', ephemeral: true } } })
@@ -803,7 +1022,7 @@ describe('ChatInput file mentions', () => {
     expect(parentEditor.textContent).toBe('parent draft')
     expect(mocks.wsSend).not.toHaveBeenCalledWith(sessionId, expect.objectContaining({ type: 'user_message' }))
     expect(container.querySelector('[data-session-id="side-scoped"]')).toBeInTheDocument()
-    expect(mocks.listReferences).toHaveBeenCalledWith('/child', undefined)
+    expect(mocks.listReferences).toHaveBeenCalledWith('/child', undefined, undefined)
   })
 
   it('accepts asynchronous image paste in an explicit child while the global tab stays on its parent', async () => {
@@ -816,6 +1035,259 @@ describe('ChatInput file mentions', () => {
     fireEvent.paste(editor, { clipboardData: { files: [], getData: () => '', items: [{ kind: 'file', type: 'image/png', getAsFile: () => file }] } })
     await waitFor(() => expect(within(shells[1] as HTMLElement).getByRole('img')).toBeInTheDocument())
     expect(within(shells[0] as HTMLElement).queryByRole('img')).not.toBeInTheDocument()
+  })
+
+  it('keeps the draft and says why when pasted screenshots push the frame over the server budget', async () => {
+    // Two 4K screenshots pasted as bitmaps are ~13 MB of base64 each. The
+    // server closes the socket (1009) for a frame over 16 MiB and the composer
+    // only reconnected, so the turn vanished with nothing on screen.
+    const pastedScreenshot = (index: number) => {
+      const data = `data:image/png;base64,${'A'.repeat(9 * 1024 * 1024)}`
+      return { id: `paste-${index}`, name: `shot-${index}.png`, type: 'image' as const, mimeType: 'image/png', previewUrl: data, data }
+    }
+    useChatStore.getState().setComposerDraft(sessionId, { input: '', attachments: [pastedScreenshot(1), pastedScreenshot(2)] })
+    render(<ChatInput compact />)
+    expect(await screen.findByRole('img', { name: 'shot-1.png' })).toBeInTheDocument()
+    setComposerText('what is wrong here', 18)
+    act(() => fireEvent.keyDown(getComposerElement(), { key: 'Enter' }))
+
+    expect(mocks.wsSend).not.toHaveBeenCalledWith(sessionId, expect.objectContaining({ type: 'user_message' }))
+    expect(useUIStore.getState().toasts.at(-1)).toMatchObject({
+      type: 'error',
+      message: expect.stringContaining('over the 16 MB limit'),
+    })
+    expect(getComposerText()).toBe('what is wrong here')
+    expect(screen.getByRole('img', { name: 'shot-2.png' })).toBeInTheDocument()
+    expect(useChatStore.getState().sessions[sessionId]?.messages.map((message) => message.type)).toEqual(['assistant_text'])
+  })
+
+  it('requires a permission change before sending a restored lean plan session', () => {
+    useSessionStore.setState(state => ({ sessions: state.sessions.map(session => ({ ...session, agentProfile: 'lean' as const, permissionMode: 'plan' })) }))
+    render(<ChatInput compact />)
+    setComposerText('Fix the calculation', 19)
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+    expect(mocks.wsSend).not.toHaveBeenCalledWith(sessionId, expect.objectContaining({ type: 'user_message' }))
+    expect(getComposerText()).toBe('Fix the calculation')
+    expect(useUIStore.getState().toasts.at(-1)?.message).toContain('Choose another permission mode')
+    expect(useSessionStore.getState().sessions[0]?.permissionMode).toBe('plan')
+  })
+
+  it('sends an absolute file path as ordinary input in lean mode', async () => {
+    useSessionStore.setState(state => ({ sessions: state.sessions.map(session => ({ ...session, agentProfile: 'lean' as const })) }))
+    render(<ChatInput compact />)
+    setComposerText('/tmp/cart.js fix the total', 26)
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+    await waitFor(() => expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, expect.objectContaining({ type: 'user_message' })))
+  })
+
+  it('restores the immutable lean badge with lean creation disabled and rejects the typed side-chat shortcut', () => {
+    useSettingsStore.setState({ leanModeEnabled: false })
+    useSessionStore.setState(state => ({ sessions: state.sessions.map(session => ({ ...session, agentProfile: 'lean' as const })) }))
+    render(<ChatInput compact />)
+    expect(screen.getByText('Lean')).toHaveAttribute('title', 'Mode is fixed for this conversation. Start a new chat to change it.')
+    expect(mocks.listReferences).toHaveBeenCalledWith('/repo', undefined, 'lean')
+    expect(screen.queryByRole('button', { name: /^Agent mode:/ })).not.toBeInTheDocument()
+    setComposerText('/btw Why this change?', 21)
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+    expect(mocks.sideOpen).not.toHaveBeenCalled()
+    expect(mocks.wsSend).not.toHaveBeenCalledWith(sessionId, expect.objectContaining({ type: 'user_message' }))
+    expect(getComposerText()).toBe('/btw Why this change?')
+    expect(useUIStore.getState().toasts.some(toast => toast.message === 'This command is unavailable in lean mode. Start a standard chat to use it.')).toBe(true)
+  })
+
+  // The badge used to read "Lean · experimental" next to an info button. On a
+  // phone that pair squeezed the model beside it down to a single letter
+  // ("e  Low"), and on desktop it pushed the trailing controls onto a second
+  // line. The toolbar now carries a short, locked chip, and the "+" menu has
+  // the Agent mode row with the explanation; the phone has it in its + sheet.
+  it('marks a lean conversation with a locked chip and explains the mode in the + menu', () => {
+    useSessionStore.setState(state => ({ sessions: state.sessions.map(session => ({ ...session, agentProfile: 'lean' as const })) }))
+    render(<ChatInput compact />)
+    expect(screen.queryByText('Lean · experimental')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'About lean mode' })).not.toBeInTheDocument()
+    const chip = screen.getByTestId('agent-profile-chip')
+    expect(chip).toHaveTextContent('Lean')
+    expect(within(chip).queryByRole('button')).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open composer tools' }))
+    const row = screen.getByRole('radiogroup', { name: 'Agent mode' })
+    expect(within(row).getByRole('radio', { name: 'Lean' })).toBeChecked()
+    expect(within(row).getByRole('radio', { name: 'Standard' })).toBeDisabled()
+    const detail = screen.getByTestId('agent-profile-detail')
+    expect(detail).toHaveTextContent('Mode is fixed for this conversation')
+    expect(detail).toHaveTextContent('Unavailable')
+  })
+
+  it('shows a standard conversation no mode chip and no mode row', () => {
+    render(<ChatInput compact />)
+    expect(screen.queryByTestId('agent-profile-chip')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Open composer tools' }))
+    expect(screen.queryByRole('radiogroup', { name: 'Agent mode' })).not.toBeInTheDocument()
+  })
+
+  it('moves the locked lean badge off the phone toolbar into the + sheet, leaving the model its room', async () => {
+    viewportMocks.isMobile = true
+    useSessionStore.setState(state => ({ sessions: state.sessions.map(session => ({ ...session, agentProfile: 'lean' as const })) }))
+    render(<ChatInput />)
+    await waitFor(() => {
+      expect(mocks.getGitInfo).toHaveBeenCalledWith(sessionId)
+    })
+    expect(screen.queryByText('Lean')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'About lean mode' })).not.toBeInTheDocument()
+    expect(screen.queryByTestId('agent-profile-control')).not.toBeInTheDocument()
+    expect(screen.getByTestId('model-selector-shell')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open composer tools' }))
+    const row = within(screen.getByTestId('mobile-composer-sheet')).getByRole('button', { name: /^Agent mode/ })
+    expect(row).toHaveTextContent('Lean · experimental')
+    fireEvent.click(row)
+
+    // One sheet at a time, and a locked mode has nothing to choose, only to read.
+    const modeSheet = await screen.findByTestId('agent-profile-sheet')
+    expect(screen.queryByTestId('mobile-composer-sheet')).not.toBeInTheDocument()
+    expect(within(modeSheet).queryByRole('radio')).not.toBeInTheDocument()
+    expect(modeSheet).toHaveTextContent('Mode is fixed for this conversation')
+    expect(modeSheet).toHaveTextContent('Unavailable')
+  })
+
+  // On desktop the run location lives in the bare under-card context strip, so
+  // the leading group stays `shrink-0` (protecting "+" from ever colliding with
+  // trailing controls in narrow split-pane columns) while the trailing group
+  // (`min-w-0 flex-1`) gives up model-name width cleanly without wrapping.
+  it.each([false, true])('keeps the desktop toolbar to one row without crushing the leading controls (lean session %s)', (lean) => {
+    stubComposerColumnWidth(640)
+    if (lean) useSessionStore.setState(state => ({ sessions: state.sessions.map(session => ({ ...session, agentProfile: 'lean' as const })) }))
+    render(<ChatInput compact />)
+    const toolbar = screen.getByTestId('chat-input-toolbar')
+    const leading = screen.getByTestId('chat-input-toolbar-leading')
+    const trailing = screen.getByTestId('chat-input-toolbar-trailing')
+
+    expect(toolbar).not.toHaveClass('flex-wrap')
+    expect(leading).toHaveClass('shrink-0')
+    expect(trailing).toHaveClass('min-w-0', 'flex-1')
+    expect(trailing).not.toHaveClass('min-w-max')
+    expect(trailing).toContainElement(screen.getByTestId('model-selector-shell'))
+    expect(screen.queryByTestId('agent-profile-control')).not.toBeInTheDocument()
+    if (lean) expect(leading).toContainElement(screen.getByTestId('agent-profile-chip'))
+    // Permission leads the trailing group as a quiet glyph; it is not in the leading one.
+    const permission = screen.getByTestId('permission-mode-selector')
+    expect(permission).toHaveAttribute('data-trigger', 'quiet')
+    // The trigger is at the card's right: its menu opens leftwards, inside the card.
+    expect(permission).toHaveAttribute('data-menu-align', 'right')
+    expect(trailing.firstElementChild).toContainElement(permission)
+    expect(leading).not.toContainElement(permission)
+  })
+
+  // A phone keeps the row it always had; its mode lives in the + sheet.
+  it.each([
+    { label: 'a standard session on a phone', phone: true, lean: false },
+    { label: 'a lean session on a phone, whose badge moved to the + sheet', phone: true, lean: true },
+  ])('leaves the toolbar as it always was for $label', async ({ phone, lean }) => {
+    viewportMocks.isMobile = phone
+    if (!phone) stubComposerColumnWidth(640)
+    if (lean) useSessionStore.setState(state => ({ sessions: state.sessions.map(session => ({ ...session, agentProfile: 'lean' as const })) }))
+    render(<ChatInput compact={!phone} />)
+    await waitFor(() => {
+      expect(mocks.getGitInfo).toHaveBeenCalledWith(sessionId)
+    })
+    const toolbar = screen.getByTestId('chat-input-toolbar')
+    const trailing = screen.getByTestId('chat-input-toolbar-trailing')
+    const model = screen.getByTestId('model-selector-shell')
+
+    expect(phone).toBe(true)
+    expect(toolbar).not.toHaveClass('flex-wrap')
+    expect(toolbar).toHaveClass('gap-1')
+    expect(trailing).toHaveClass('min-w-0', 'flex-1')
+    expect(trailing).not.toHaveClass('min-w-max')
+    // No slot around the picker: it is a direct child of the trailing group.
+    expect(model.parentElement).toBe(trailing)
+  })
+
+  it('offers no mode row on a standard phone session', async () => {
+    viewportMocks.isMobile = true
+    render(<ChatInput />)
+    await waitFor(() => {
+      expect(mocks.getGitInfo).toHaveBeenCalledWith(sessionId)
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Open composer tools' }))
+    const sheet = screen.getByTestId('mobile-composer-sheet')
+    expect(within(sheet).getByRole('button', { name: /Execution Permissions/ })).toBeInTheDocument()
+    expect(within(sheet).queryByRole('button', { name: /^Agent mode/ })).not.toBeInTheDocument()
+  })
+
+  describe('lean slash commands', () => {
+    const leanUnavailable = 'This command is unavailable in lean mode. Start a standard chat to use it.'
+    // `.claude/commands/foo.md` as the server lists it for a lean session: a
+    // sourceless command that already passed the lean runtime rule.
+    const legacyCommand = { name: 'foo', description: 'Project legacy command', argumentHint: '<topic>', kind: 'command' as const }
+    const openLeanSession = (slashCommands: SlashCommandOption[]) => {
+      useUIStore.setState({ toasts: [] })
+      useSessionStore.setState(state => ({ sessions: state.sessions.map(session => ({ ...session, agentProfile: 'lean' as const })) }))
+      useChatStore.setState({ sessions: { [sessionId]: { ...useChatStore.getState().sessions[sessionId]!, slashCommands } } })
+    }
+
+    it('offers and sends a legacy custom command the lean session list includes', async () => {
+      openLeanSession([legacyCommand])
+      // The lean mention list carries the same file as a skill identity.
+      mocks.listReferences.mockResolvedValue({ plugins: [], skills: [{ kind: 'skill', id: 'foo', name: 'foo', displayName: 'foo', description: 'Project legacy command', source: 'projectSettings', modelText: 'Use the Skill tool with skill: "foo" for this request.' }] })
+      render(<ChatInput compact />)
+      setComposerText('/fo', 3)
+      expect(await screen.findByRole('option', { name: '/foo' })).toBeInTheDocument()
+      setComposerText('/foo bar', 8)
+      act(() => fireEvent.keyDown(getComposerElement(), { key: 'Enter' }))
+      expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, { type: 'user_message', content: '/foo bar', attachments: [] })
+      expect(useUIStore.getState().toasts.map(toast => toast.message)).not.toContain(leanUnavailable)
+    })
+
+    it.each(['/agent debug this', '/plan', '/team build it', '/workflow run', '/btw why'])('keeps rejecting %s next to a listed custom command', (text) => {
+      openLeanSession([legacyCommand])
+      render(<ChatInput compact />)
+      setComposerText(text, text.length)
+      act(() => fireEvent.keyDown(getComposerElement(), { key: 'Enter' }))
+      expect(mocks.wsSend).not.toHaveBeenCalledWith(sessionId, expect.objectContaining({ type: 'user_message' }))
+      expect(mocks.sideOpen).not.toHaveBeenCalled()
+      expect(getComposerText()).toBe(text)
+      expect(useUIStore.getState().toasts.at(-1)?.message).toBe(leanUnavailable)
+    })
+
+    it.each([
+      ['a listed command of that name', '/btw why', [legacyCommand, { name: 'btw', description: 'Project note command', kind: 'command' as const }]],
+      ['uppercase input', '/BTW why', [legacyCommand]],
+    ])('keeps /btw unavailable with %s', (_case, text, slashCommands) => {
+      // The desktop turns /btw into a side chat before any runtime sees it, and
+      // lean offers no side chat — so no list entry can make it available.
+      openLeanSession(slashCommands)
+      render(<ChatInput compact />)
+      setComposerText(text, text.length)
+      act(() => fireEvent.keyDown(getComposerElement(), { key: 'Enter' }))
+      expect(mocks.sideOpen).not.toHaveBeenCalled()
+      expect(mocks.wsSend).not.toHaveBeenCalledWith(sessionId, expect.objectContaining({ type: 'user_message' }))
+      expect(useUIStore.getState().toasts.at(-1)?.message).toBe(leanUnavailable)
+    })
+
+    it('runs a listed command that shares a desktop built-in name, as the runtime would', () => {
+      // A project `review.md` shadows the built-in /review in the CLI loader, and
+      // the server listed it for this lean session.
+      openLeanSession([{ name: 'review', description: 'Project review command', kind: 'command' }])
+      render(<ChatInput compact />)
+      setComposerText('/review src', 11)
+      act(() => fireEvent.keyDown(getComposerElement(), { key: 'Enter' }))
+      expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, { type: 'user_message', content: '/review src', attachments: [] })
+    })
+
+    it('keeps lean built-ins and leaves unlisted names to the runtime while the session list is unavailable', async () => {
+      // Empty while the request is in flight, and after it failed.
+      openLeanSession([])
+      render(<ChatInput compact />)
+      setComposerText('/co', 3)
+      expect(await screen.findByRole('option', { name: '/compact' })).toBeInTheDocument()
+      expect(screen.getByRole('option', { name: '/context' })).toBeInTheDocument()
+      expect(screen.queryByRole('option', { name: '/config' })).not.toBeInTheDocument()
+      setComposerText('/foo bar', 8)
+      act(() => fireEvent.keyDown(getComposerElement(), { key: 'Enter' }))
+      expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, { type: 'user_message', content: '/foo bar', attachments: [] })
+      expect(useUIStore.getState().toasts.map(toast => toast.message)).not.toContain(leanUnavailable)
+    })
   })
 
   it.each(['idle', 'streaming'] as const)('routes /btw immediately while %s without main send or queue', async (chatState) => {
@@ -1156,16 +1628,19 @@ describe('ChatInput file mentions', () => {
     render(<ChatInput variant="hero" />)
 
     const panel = screen.getByTestId('chat-input-panel')
-    // The floating card (「素」): `--radius-xl` + the composer step of the
-    // shadow scale, the same shell EmptySession renders.
-    expect(panel).toHaveClass('rounded-[var(--radius-xl)]', 'glass-panel--composer')
+    // Floating frosted-glass composer shell: `.composer-glass` + `--radius-2xl`.
+    expect(panel).toHaveClass('rounded-[var(--radius-2xl)]', 'composer-glass')
     expect(panel).not.toHaveClass('rounded-b-none')
 
-    // One pill in the toolbar instead of a three-button bar welded to the
-    // panel's bottom edge — which is what used to square off that edge.
+    // Repository launch pill lives in the bare under-card strip cleanly below
+    // the rounded composer card without overlapping its bottom corners.
+    const strip = screen.getByTestId('composer-context-strip')
+    expect(strip).toHaveClass('pt-2')
+    expect(strip).not.toHaveClass('surface-glass')
+    expect(strip).not.toHaveClass('composer-seam-below', '-mt-4')
     const pill = await screen.findByRole('button', { name: 'Location: repo / main' })
-    expect(panel).toContainElement(pill)
-    // A 28px toolbar control like its neighbours, not a bordered pill.
+    expect(strip).toContainElement(pill)
+    expect(panel).not.toContainElement(pill)
     expect(pill).toHaveClass('h-7')
     expect(screen.queryByText('Select a project...')).not.toBeInTheDocument()
 
@@ -1176,115 +1651,106 @@ describe('ChatInput file mentions', () => {
     expect(within(menu).getByRole('menuitemradio', { name: /Isolated worktree/ })).toBeInTheDocument()
   })
 
-  // Sending the first message used to move the run location from inside the
-  // panel to a chip below it. It stays in the toolbar now and only loses its
-  // affordances, so nothing shifts under the cursor.
-  //
-  // The variant here is `default` on purpose: ActiveSession renders the hero
-  // composer only while the session is empty, so a live session is always the
-  // default one. Asserting this against `hero` passed while the shipped
-  // composer still dropped the chip below the panel.
-  it('swaps the pill for a read-only chip in the same row once the session has messages', async () => {
+  it('omits the under-card context strip once the session has messages, leaving shell bottom padding', async () => {
     // beforeEach seeds one message, so this is a live session, not a draft.
     render(<ChatInput variant="default" />)
 
-    const chip = await screen.findByTestId('run-location-readonly')
-    expect(chip).toHaveTextContent('repo')
-    expect(chip).toHaveTextContent('main')
-
-    expect(screen.getByTestId('chat-input-toolbar')).toContainElement(chip)
-    expect(screen.getByTestId('chat-input-panel')).toContainElement(chip)
-    expect(screen.queryByTestId('run-location-outside')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('composer-context-strip')).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /^Location/ })).not.toBeInTheDocument()
+    expect(screen.getByTestId('chat-input-shell')).toHaveClass('pb-5')
   })
 
-  it('reactively uses the active session project root display name while retaining the active worktree path in context', async () => {
-    const worktreePath = '/repo/.claude/worktrees/desktop-main-12345678'
-    useSessionStore.setState({
-      sessions: [{
-        id: sessionId,
-        title: 'Project',
-        createdAt: '2026-05-01T00:00:00.000Z',
-        modifiedAt: '2026-05-01T00:00:00.000Z',
-        messageCount: 1,
-        projectPath: '/repo',
-        projectRoot: '/repo',
-        workDir: worktreePath,
-        workDirExists: true,
-      }],
-      activeSessionId: sessionId,
-    })
-    mocks.getGitInfo.mockResolvedValue({
-      branch: 'main',
+  it('keeps compact shell bottom padding when the under-card context strip is omitted', () => {
+    render(<ChatInput compact />)
+
+    expect(screen.queryByTestId('composer-context-strip')).not.toBeInTheDocument()
+    expect(screen.getByTestId('chat-input-shell')).toHaveClass('pb-4')
+  })
+
+  it('refreshes session git info on window focus, visibility return, and focus returning from the terminal', async () => {
+    let currentBranch = 'master'
+    mocks.getGitInfo.mockImplementation(async () => ({
+      branch: currentBranch,
       repoName: 'repo',
-      workDir: worktreePath,
+      workDir: '/repo',
       changedFiles: 0,
-      worktree: {
-        enabled: true,
-        path: worktreePath,
-        plannedPath: null,
-        sourceWorkDir: '/repo',
-        slug: 'desktop-main-12345678',
-        branch: 'main',
-      },
+      worktree: null,
+    }))
+
+    const { rerender } = render(
+      <div>
+        <button data-testid="prior-tab-button" type="button">Tab</button>
+        <textarea data-testid="docked-terminal-input" aria-label="Terminal" />
+        <ChatInput visible />
+      </div>,
+    )
+
+    await waitFor(() => expect(mocks.getGitInfo).toHaveBeenCalledTimes(1))
+    // Programmatic mount auto-focus does not trigger a back-to-back duplicate /git-info fetch.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20))
     })
+    expect(mocks.getGitInfo).toHaveBeenCalledTimes(1)
 
-    render(<ChatInput />)
-
-    const chip = await screen.findByTestId('run-location-readonly')
-    expect(chip).toHaveTextContent('repo')
-
+    currentBranch = 'dev_xxxx'
     act(() => {
-      hydrateProjectDisplayNames(
-        { '/repo': 'Personal repo' },
-        captureProjectDisplayNameHydrationRevision(),
-      )
+      window.dispatchEvent(new Event('focus'))
+    })
+    await waitFor(() => {
+      expect(mocks.getGitInfo).toHaveBeenCalledTimes(2)
     })
 
-    expect(chip).toHaveTextContent('Personal repo')
+    // Switching branches in the docked bottom terminal and focusing back into the composer refreshes shared git info.
+    const terminalInput = screen.getByTestId('docked-terminal-input')
+    fireEvent.focus(terminalInput)
+    currentBranch = 'feat/from-terminal'
+    fireEvent.focus(getComposerElement(), { relatedTarget: terminalInput })
+    await waitFor(() => {
+      expect(mocks.getGitInfo).toHaveBeenCalledTimes(3)
+    })
 
-    // Once the alias takes over the label, the worktree details tooltip is the
-    // only place still naming the real project root and the active worktree
-    // path — the toolbar variant carries no `title` for a worktree.
-    expect(chip).not.toHaveAttribute('title')
-    fireEvent.mouseEnter(screen.getByTestId('worktree-details-trigger'))
-
-    const tooltip = await screen.findByRole('tooltip')
-    // Exact-text lookups: '/repo' is a prefix of the worktree path, so a
-    // substring assertion would pass even if the project root row went missing.
-    expect(within(tooltip).getByText('/repo')).toBeInTheDocument()
-    expect(within(tooltip).getByText(worktreePath)).toBeInTheDocument()
+    // Returning from a hidden state (e.g. Trajectory view) also refreshes live git info once.
+    rerender(
+      <div>
+        <button data-testid="prior-tab-button" type="button">Tab</button>
+        <textarea data-testid="docked-terminal-input" aria-label="Terminal" />
+        <ChatInput visible={false} />
+      </div>,
+    )
+    screen.getByTestId('prior-tab-button').focus()
+    currentBranch = 'hotfix/after-trajectory'
+    const callsBeforeVisibleReturn = mocks.getGitInfo.mock.calls.length
+    rerender(
+      <div>
+        <button data-testid="prior-tab-button" type="button">Tab</button>
+        <textarea data-testid="docked-terminal-input" aria-label="Terminal" />
+        <ChatInput visible />
+      </div>,
+    )
+    await waitFor(() => {
+      expect(mocks.getGitInfo).toHaveBeenCalledTimes(callsBeforeVisibleReturn + 1)
+    })
   })
 
-  // The narrow layouts never adopted the in-toolbar pill: there is no room for
-  // it beside the model selector, so they keep the location on its own line
-  // below the panel.
-  it('keeps the run location below the panel when the composer column is narrow', async () => {
+  it('uses compact permission controls when the composer column is narrow', () => {
     stubComposerColumnWidth(360)
 
     render(<ChatInput compact />)
 
-    const chip = await screen.findByTestId('run-location-outside')
-    expect(chip).toHaveTextContent('repo')
-    expect(screen.getByTestId('chat-input-panel')).not.toContainElement(chip)
-    expect(screen.queryByTestId('run-location-readonly')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('composer-context-strip')).not.toBeInTheDocument()
+    expect(screen.getByTestId('permission-mode-selector')).toHaveAttribute('data-compact', 'true')
   })
 
   // The bug this replaces: `compact` is wired to "is the workspace panel open",
-  // so opening the panel dropped the location to a second line and shrank the
-  // permission mode to a bare icon even on a column with room to spare — the
-  // panel is resizable and the window is not fixed, so its open state says
-  // nothing about the width the composer actually got.
-  it('keeps the run location in the toolbar when a workspace panel leaves the column wide', async () => {
+  // so opening the panel shrank the permission mode to a bare icon even on a
+  // column with room to spare — the panel is resizable and the window is not
+  // fixed, so its open state says nothing about the width the composer got.
+  it('keeps the labelled permission pill when a workspace panel leaves the column wide', () => {
     stubComposerColumnWidth(580)
 
     render(<ChatInput compact />)
 
-    const chip = await screen.findByTestId('run-location-readonly')
-    expect(screen.getByTestId('chat-input-toolbar')).toContainElement(chip)
-    expect(screen.queryByTestId('run-location-outside')).not.toBeInTheDocument()
-
-    // The same width buys back the labelled permission pill.
+    expect(screen.queryByTestId('composer-context-strip')).not.toBeInTheDocument()
     expect(screen.getByTestId('permission-mode-selector')).toHaveAttribute('data-compact', 'false')
   })
 
@@ -1302,7 +1768,7 @@ describe('ChatInput file mentions', () => {
     render(<ChatInput compact />)
 
     const send = screen.getByRole('button', { name: 'Run' })
-    expect(send).toHaveClass('rounded-full', 'h-8', 'w-8')
+    expect(send).toHaveClass('rounded-[var(--radius-key)]', 'h-9', 'w-9', 'v6c-send-btn')
     // Terracotta is the send key's alone.
     expect(send).toHaveClass('bg-[var(--color-brand)]')
     expect(send.querySelector('[data-icon="send"]')).toBeInTheDocument()
@@ -1317,7 +1783,7 @@ describe('ChatInput file mentions', () => {
     })
 
     const stop = screen.getByRole('button', { name: 'Stop' })
-    expect(stop).toHaveClass('rounded-full', 'h-8', 'w-8')
+    expect(stop).toHaveClass('rounded-[var(--radius-key)]', 'h-9', 'w-9')
     // Mid-turn the same circle turns ink with a filled square — a running turn
     // must not read as the error-red danger button.
     expect(stop).toHaveClass('bg-[var(--color-btn-primary-bg)]')
@@ -1326,7 +1792,7 @@ describe('ChatInput file mentions', () => {
     expect(stop).not.toBeDisabled()
   })
 
-  it.each(['local_agent', 'remote_agent'])('keeps Run available alongside Stop for an idle session with a running %s', (taskType) => {
+  it.each(['local_agent', 'remote_agent'])('switches between Stop and Run in place for an idle session with a running %s', (taskType) => {
     useChatStore.setState({
       sessions: {
         ...useChatStore.getState().sessions,
@@ -1348,17 +1814,23 @@ describe('ChatInput file mentions', () => {
 
     render(<ChatInput compact />)
 
+    // Empty draft while a background agent runs: single Stop key (no second button beside it).
+    const stop = screen.getByRole('button', { name: 'Stop' })
+    expect(stop).not.toBeDisabled()
+    expect(screen.queryByRole('button', { name: 'Run' })).not.toBeInTheDocument()
+
+    fireEvent.click(stop)
+    expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, { type: 'stop_generation' })
+
+    // Typing swaps the single key to Run instead of showing both Stop and Run side by side.
     setComposerText('continue while the agent runs', 29)
 
     const run = screen.getByRole('button', { name: 'Run' })
-    const stop = screen.getByRole('button', { name: 'Stop' })
     expect(run).not.toBeDisabled()
-    expect(stop).not.toBeDisabled()
+    expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
 
-    fireEvent.click(stop)
     fireEvent.click(run)
 
-    expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, { type: 'stop_generation' })
     expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, {
       type: 'user_message',
       content: 'continue while the agent runs',
@@ -1381,12 +1853,13 @@ describe('ChatInput file mentions', () => {
     expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
 
     act(() => { useTeamPlanStore.setState({ bySession: { [sessionId]: entry } }) })
-    expect(screen.getByRole('button', { name: 'Run' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Run' })).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
     expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, { type: 'stop_generation' })
 
     act(() => { useTeamPlanStore.setState({ bySession: { [sessionId]: { ...entry, plan: { ...plan, state: 'interrupted' } } } }) })
     expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Run' })).toBeInTheDocument()
   })
 
   it('stops offering Stop once Stop has paused every member of a running team', () => {
@@ -1453,62 +1926,52 @@ describe('ChatInput file mentions', () => {
     expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
   })
 
-  // This used to assert that the run button shed its label before the location
-  // moved. The button has no label to shed any more — it is one round icon at
-  // every width — so what needs pinning is that it does *not* change with the
-  // column, leaving the location as the only thing that degrades (next test).
-  it('keeps the send button a fixed circle as the column narrows', async () => {
+  it('keeps the send button a fixed circle as the column narrows', () => {
     const column = stubComposerColumnWidth(700)
 
     render(<ChatInput compact />)
 
-    expect(await screen.findByTestId('run-location-readonly')).toBeInTheDocument()
     const wide = screen.getByRole('button', { name: 'Run' })
     expect(wide).not.toHaveTextContent('Run')
-    expect(wide).toHaveClass('rounded-full', 'h-8', 'w-8')
+    expect(wide).toHaveClass('rounded-[var(--radius-key)]', 'h-9', 'w-9', 'v6c-send-btn')
 
     column.resizeTo(580)
 
-    expect(screen.getByTestId('run-location-readonly')).toBeInTheDocument()
     const narrow = screen.getByRole('button', { name: 'Run' })
     expect(narrow).not.toHaveTextContent('Run')
-    expect(narrow).toHaveClass('rounded-full', 'h-8', 'w-8')
+    expect(narrow).toHaveClass('rounded-[var(--radius-key)]', 'h-9', 'w-9', 'v6c-send-btn')
   })
 
-  it('moves the run location out of the toolbar as the column is dragged narrow', async () => {
+  it('switches toolbar controls to compact density as the column is dragged narrow', () => {
     const column = stubComposerColumnWidth(580)
 
     render(<ChatInput compact />)
 
-    expect(await screen.findByTestId('run-location-readonly')).toBeInTheDocument()
+    expect(screen.getByTestId('permission-mode-selector')).toHaveAttribute('data-compact', 'false')
 
     column.resizeTo(360)
 
-    expect(await screen.findByTestId('run-location-outside')).toBeInTheDocument()
-    expect(screen.queryByTestId('run-location-readonly')).not.toBeInTheDocument()
     expect(screen.getByTestId('permission-mode-selector')).toHaveAttribute('data-compact', 'true')
 
     column.resizeTo(580)
 
-    expect(await screen.findByTestId('run-location-readonly')).toBeInTheDocument()
-    expect(screen.queryByTestId('run-location-outside')).not.toBeInTheDocument()
+    expect(screen.getByTestId('permission-mode-selector')).toHaveAttribute('data-compact', 'false')
   })
 
   // The card has one geometry at every width: the old narrow-layout band
   // (`-mx-3` cancelling a `p-3` panel) is gone with the divider it drew, so a
   // wide column beside a panel and a full-width column render the same card.
-  it('keeps one card geometry when a wide column sits beside a panel', async () => {
+  it('keeps one card geometry when a wide column sits beside a panel', () => {
     stubComposerColumnWidth(580)
 
     render(<ChatInput compact />)
 
-    await screen.findByTestId('run-location-readonly')
     expect(screen.getByTestId('chat-input-panel')).toHaveClass('p-2')
     expect(screen.getByTestId('chat-input-toolbar')).toHaveClass('pt-1.5')
     expect(screen.getByTestId('chat-input-toolbar').className).not.toMatch(/-m[xy]-\d/)
   })
 
-  it('uses the persisted message count to keep reopened sessions in context mode while history loads', async () => {
+  it('uses the persisted message count to omit draft launch controls while reopened session history loads', async () => {
     useSessionStore.setState({
       sessions: [{
         id: sessionId,
@@ -1548,8 +2011,7 @@ describe('ChatInput file mentions', () => {
 
     render(<ChatInput variant="hero" />)
 
-    expect(await screen.findByText('repo')).toBeInTheDocument()
-    expect(screen.getByText('main')).toBeInTheDocument()
+    expect(screen.queryByTestId('composer-context-strip')).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /Select branch:/ })).not.toBeInTheDocument()
     expect(screen.queryByText('Current worktree')).not.toBeInTheDocument()
   })
@@ -1792,6 +2254,414 @@ describe('ChatInput file mentions', () => {
     })
   })
 
+  // An empty chat can wait for its first message while the checkout moves (a
+  // `git switch` in a terminal), and the server switches the checkout to any
+  // launch branch that is not the current one. A branch the controls chose on
+  // their own has to follow the repository, not be launched as it was.
+  describe('a launch branch chosen for the user while the chat waited', () => {
+    function seedEmptySession(repositoryLaunchDraft?: RepositoryLaunchDraftState) {
+      useSessionStore.setState({
+        sessions: [{
+          id: sessionId,
+          title: 'Project',
+          createdAt: '2026-05-01T00:00:00.000Z',
+          modifiedAt: '2026-05-01T00:00:00.000Z',
+          messageCount: 0,
+          projectPath: '/repo',
+          workDir: '/repo',
+          workDirExists: true,
+        }],
+        activeSessionId: sessionId,
+      })
+      useChatStore.setState({
+        sessions: {
+          [sessionId]: {
+            messages: [],
+            chatState: 'idle',
+            connectionState: 'connected',
+            streamingText: '',
+            streamingToolInput: '',
+            activeToolUseId: null,
+            activeToolName: null,
+            activeThinkingId: null,
+            pendingPermission: null,
+            pendingComputerUsePermission: null,
+            tokenUsage: { input_tokens: 0, output_tokens: 0 },
+            streamingResponseChars: 0,
+            elapsedSeconds: 0,
+            statusVerb: '',
+            slashCommands: [],
+            agentTaskNotifications: {},
+            elapsedTimer: null,
+            ...(repositoryLaunchDraft ? { repositoryLaunchDraft } : {}),
+          },
+        },
+      })
+    }
+
+    /** The repository after `git switch feature/a` in a terminal. */
+    function movedToFeatureA() {
+      const context = okRepositoryContext()
+      return {
+        ...context,
+        currentBranch: 'feature/a',
+        branches: context.branches.map((branch) => ({
+          ...branch,
+          current: branch.name === 'feature/a',
+          checkedOut: branch.name === 'feature/a',
+        })),
+      }
+    }
+
+    it('launches on the checkout as it is at send time', async () => {
+      mocks.create.mockResolvedValueOnce({ sessionId: 'created-fresh-branch', workDir: '/repo' })
+      seedEmptySession()
+      render(<ChatInput variant="hero" />)
+      expect(await screen.findByRole('button', { name: 'Location: repo / main' })).toBeInTheDocument()
+
+      mocks.getRepositoryContext.mockResolvedValue(movedToFeatureA())
+      setComposerText('continue here', 13)
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+
+      await waitFor(() => {
+        expect(mocks.create).toHaveBeenCalledWith({
+          workDir: '/repo',
+          repository: { branch: 'feature/a', worktree: false },
+        })
+      })
+    })
+
+    it('says in the store which branch the controls chose, and that a pick is the user\'s', async () => {
+      seedEmptySession()
+      render(<ChatInput variant="hero" />)
+      expect(await screen.findByRole('button', { name: 'Location: repo / main' })).toBeInTheDocument()
+      await waitFor(() => {
+        expect(useChatStore.getState().sessions[sessionId]?.repositoryLaunchDraft?.branchAutomatic).toBe(true)
+      })
+
+      await openBranchList()
+      fireEvent.click(await screen.findByRole('option', { name: /feature\/a/ }))
+      await waitFor(() => {
+        expect(useChatStore.getState().sessions[sessionId]?.repositoryLaunchDraft).toMatchObject({
+          branch: 'feature/a',
+          branchAutomatic: false,
+        })
+      })
+    })
+
+    // The controls sit on the toolbar when the column is wide enough and below the
+    // composer when it is not: two instances in ChatInput, both of which carry
+    // the same wiring.
+    const PLACEMENTS = [
+      { width: 640, where: 'on the toolbar' },
+      { width: 320, where: 'below the composer' },
+    ]
+
+    /** A second empty chat in the same project, next to the one `seedEmptySession` made. */
+    function addEmptySession(
+      id: string,
+      repositoryLaunchDraft: RepositoryLaunchDraftState,
+      composerDraft?: { input: string; attachments: never[]; mentions: never[] },
+    ) {
+      useSessionStore.setState(state => ({
+        sessions: [...state.sessions, {
+          id,
+          title: 'Project',
+          createdAt: '2026-05-01T00:00:00.000Z',
+          modifiedAt: '2026-05-01T00:00:00.000Z',
+          messageCount: 0,
+          projectPath: '/repo',
+          workDir: '/repo',
+          workDirExists: true,
+        }],
+      }))
+      useChatStore.setState(state => ({
+        sessions: {
+          ...state.sessions,
+          [id]: {
+            ...state.sessions[sessionId]!,
+            repositoryLaunchDraft,
+            ...(composerDraft ? { composerDraft } : {}),
+          },
+        },
+      }))
+    }
+
+    // ChatInput is reused as the user moves between empty chats, so what the
+    // controls hold about *which* branch they chose themselves must follow the
+    // chat, not stay with the one shown before.
+    it.each(PLACEMENTS)('judges each empty chat by its own record of who chose its branch, with the controls $where', async ({ width }) => {
+      stubComposerColumnWidth(width)
+      mocks.getRepositoryContext.mockResolvedValue(movedToFeatureA())
+      seedEmptySession({ workDir: '/repo', branch: 'main', useWorktree: false, branchAutomatic: false })
+      addEmptySession('session-second', { workDir: '/repo', branch: 'main', useWorktree: false, branchAutomatic: true })
+      render(<ChatInput variant="hero" />)
+      // The first chat's `main` was picked by the user, so it stays.
+      expect(await screen.findByRole('button', { name: 'Location: repo / main' })).toBeInTheDocument()
+
+      act(() => { useTabStore.setState({ activeTabId: 'session-second' }) })
+
+      // The second chat's `main` was chosen for the user, so it follows the checkout.
+      expect(await screen.findByRole('button', { name: 'Location: repo / feature/a' })).toBeInTheDocument()
+      await waitFor(() => {
+        expect(useChatStore.getState().sessions['session-second']?.repositoryLaunchDraft?.branch).toBe('feature/a')
+      })
+      expect(useChatStore.getState().sessions[sessionId]?.repositoryLaunchDraft).toMatchObject({ branch: 'main', branchAutomatic: false })
+    })
+
+    // The send waits for the launch branch to be read again. A user who moves to
+    // another chat in that moment must not lose that chat's draft to the clear
+    // that follows the send.
+    it('leaves another chat\'s draft alone when the user moves to it while the send waits', async () => {
+      seedEmptySession({ workDir: '/repo', branch: 'main', useWorktree: false, branchAutomatic: true })
+      addEmptySession(
+        'session-second',
+        { workDir: '/repo', branch: 'main', useWorktree: false, branchAutomatic: true },
+        { input: 'half-written reply in the second chat', attachments: [], mentions: [] },
+      )
+      render(<ChatInput variant="hero" />)
+      expect(await screen.findByRole('button', { name: 'Location: repo / main' })).toBeInTheDocument()
+
+      let finishRead!: (context: ReturnType<typeof okRepositoryContext>) => void
+      mocks.getRepositoryContext.mockImplementationOnce(() => new Promise((resolve) => { finishRead = resolve as typeof finishRead }))
+      setComposerText('send me from the first chat', 27)
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      await waitFor(() => expect(finishRead).toBeTypeOf('function'))
+
+      act(() => { useTabStore.setState({ activeTabId: 'session-second' }) })
+      await waitFor(() => expect(getComposerText()).toBe('half-written reply in the second chat'))
+
+      await act(async () => { finishRead(okRepositoryContext()) })
+
+      await waitFor(() => {
+        expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, expect.objectContaining({ type: 'user_message', content: 'send me from the first chat' }))
+      })
+      // The first chat's saved draft went with the send; the second chat's did not.
+      expect(getComposerText()).toBe('half-written reply in the second chat')
+      expect(useChatStore.getState().sessions[sessionId]?.composerDraft).toBeFalsy()
+    })
+
+    it.each(PLACEMENTS)('does not read the repository on a window focus while the chat is hidden, with the controls $where', async ({ width }) => {
+      stubComposerColumnWidth(width)
+      seedEmptySession()
+      const { rerender } = render(<ChatInput variant="hero" />)
+      expect(await screen.findByRole('button', { name: 'Location: repo / main' })).toBeInTheDocument()
+      rerender(<ChatInput variant="hero" visible={false} />)
+      const reads = mocks.getRepositoryContext.mock.calls.length
+
+      act(() => { window.dispatchEvent(new Event('focus')) })
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)) })
+
+      expect(mocks.getRepositoryContext).toHaveBeenCalledTimes(reads)
+    })
+
+    it.each([
+      { branchAutomatic: true, expected: 'feature/a' },
+      { branchAutomatic: false, expected: 'main' },
+    ])('after the controls are mounted again, a stored branch follows the checkout only when it was chosen for the user (%j)', async ({ branchAutomatic, expected }) => {
+      mocks.getRepositoryContext.mockResolvedValue(movedToFeatureA())
+      seedEmptySession({ workDir: '/repo', branch: 'main', useWorktree: false, branchAutomatic })
+      render(<ChatInput variant="hero" />)
+
+      expect(await screen.findByRole('button', { name: `Location: repo / ${expected}` })).toBeInTheDocument()
+      await waitFor(() => {
+        expect(useChatStore.getState().sessions[sessionId]?.repositoryLaunchDraft?.branch).toBe(expected)
+      })
+    })
+
+    it('replaces the empty session to switch back to an explicitly chosen branch when the checkout moved externally without a focus event', async () => {
+      let liveGitBranch = 'main'
+      mocks.getGitInfo.mockImplementation(async () => ({
+        branch: liveGitBranch,
+        repoName: 'repo',
+        workDir: '/repo',
+        changedFiles: 0,
+        worktree: null,
+      }))
+      mocks.create.mockResolvedValueOnce({ sessionId: 'created-explicit-branch', workDir: '/repo' })
+      seedEmptySession({ workDir: '/repo', branch: 'main', useWorktree: false, branchAutomatic: false })
+      render(<ChatInput variant="hero" />)
+
+      expect(await screen.findByRole('button', { name: 'Location: repo / main' })).toBeInTheDocument()
+
+      // Checkout moves to dev_xxxx while the composer never lost focus (so gitInfo in state is still 'main').
+      liveGitBranch = 'dev_xxxx'
+      setComposerText('edit on main only', 17)
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+
+      await waitFor(() => {
+        expect(mocks.create).toHaveBeenCalledWith({
+          workDir: '/repo',
+          repository: { branch: 'main', worktree: false },
+        })
+      })
+      expect(mocks.wsSend).toHaveBeenCalledWith('created-explicit-branch', {
+        type: 'user_message',
+        content: 'edit on main only',
+        attachments: [],
+      })
+    })
+
+    it('refreshes the empty-session launch branch pill when focus returns from the docked terminal', async () => {
+      let liveBranch = 'main'
+      mocks.getGitInfo.mockImplementation(async () => ({
+        branch: liveBranch,
+        repoName: 'repo',
+        workDir: '/repo',
+        changedFiles: 0,
+        worktree: null,
+      }))
+      seedEmptySession()
+
+      render(
+        <div>
+          <textarea data-testid="docked-terminal-input" aria-label="Terminal" />
+          <ChatInput variant="hero" visible />
+        </div>,
+      )
+
+      expect(await screen.findByRole('button', { name: 'Location: repo / main' })).toBeInTheDocument()
+
+      const terminalInput = screen.getByTestId('docked-terminal-input')
+      fireEvent.focus(terminalInput)
+      liveBranch = 'feature/a'
+      mocks.getRepositoryContext.mockResolvedValue(movedToFeatureA())
+      fireEvent.focus(getComposerElement(), { relatedTarget: terminalInput })
+
+      expect(await screen.findByRole('button', { name: 'Location: repo / feature/a' })).toBeInTheDocument()
+      expect(useChatStore.getState().sessions[sessionId]?.repositoryLaunchDraft).toMatchObject({
+        branch: 'feature/a',
+        branchAutomatic: true,
+      })
+    })
+
+    it('sends directly without replacing the empty session when an automatic branch moved externally on disk', async () => {
+      let liveGitBranch = 'main'
+      mocks.getGitInfo.mockImplementation(async () => ({
+        branch: liveGitBranch,
+        repoName: 'repo',
+        workDir: '/repo',
+        changedFiles: 0,
+        worktree: null,
+      }))
+      seedEmptySession()
+      render(<ChatInput variant="hero" />)
+
+      expect(await screen.findByRole('button', { name: 'Location: repo / main' })).toBeInTheDocument()
+
+      // Checkout moves on disk without a focus event: both repository-context and git-info now report feature/a.
+      liveGitBranch = 'feature/a'
+      mocks.getRepositoryContext.mockResolvedValue(movedToFeatureA())
+      setComposerText('run in current checkout', 23)
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+
+      await waitFor(() => {
+        expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, {
+          type: 'user_message',
+          content: 'run in current checkout',
+          attachments: [],
+        })
+      })
+      expect(mocks.create).not.toHaveBeenCalled()
+    })
+
+    it('replaces an empty session that holds a stale pending branch switch when the checkout is in a detached rebase conflict', async () => {
+      mocks.getRepositoryContext.mockResolvedValue({
+        ...okRepositoryContext(),
+        currentBranch: null,
+        headCommit: '54d2efa1bd2360c256f4881d828f60d1b6f4c526',
+        dirty: true,
+        branches: okRepositoryContext().branches.map((candidate) => ({ ...candidate, current: false })),
+      })
+      mocks.getGitInfo.mockResolvedValue({
+        branch: null,
+        repoName: 'repo',
+        workDir: '/repo',
+        changedFiles: 4,
+        worktree: null,
+        pendingLaunch: { branch: 'main', worktree: false },
+      })
+      mocks.create.mockResolvedValueOnce({ sessionId: 'clean-detached-session', workDir: '/repo' })
+      seedEmptySession()
+      render(<ChatInput variant="hero" />)
+
+      expect(await screen.findByRole('button', { name: 'Location: repo / HEAD 54d2efa' })).toBeInTheDocument()
+
+      setComposerText('resolve this rebase conflict', 28)
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+
+      await waitFor(() => {
+        expect(mocks.create).toHaveBeenCalledWith({
+          workDir: '/repo',
+        })
+      })
+      expect(mocks.wsSend).toHaveBeenCalledWith('clean-detached-session', {
+        type: 'user_message',
+        content: 'resolve this rebase conflict',
+        attachments: [],
+      })
+    })
+
+    it('replaces an empty session whose stale pending launch branch disagrees with a moved checkout', async () => {
+      mocks.getRepositoryContext.mockResolvedValue(movedToFeatureA())
+      mocks.getGitInfo.mockResolvedValue({
+        branch: 'feature/a',
+        repoName: 'repo',
+        workDir: '/repo',
+        changedFiles: 0,
+        worktree: null,
+        pendingLaunch: { branch: 'main', worktree: false },
+      })
+      mocks.create.mockResolvedValueOnce({ sessionId: 'moved-feature-session', workDir: '/repo' })
+      seedEmptySession()
+      render(<ChatInput variant="hero" />)
+
+      expect(await screen.findByRole('button', { name: 'Location: repo / feature/a' })).toBeInTheDocument()
+
+      setComposerText('stay on feature/a', 17)
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+
+      await waitFor(() => {
+        expect(mocks.create).toHaveBeenCalledWith({
+          workDir: '/repo',
+          repository: { branch: 'feature/a', worktree: false },
+        })
+      })
+      expect(mocks.wsSend).toHaveBeenCalledWith('moved-feature-session', {
+        type: 'user_message',
+        content: 'stay on feature/a',
+        attachments: [],
+      })
+    })
+
+    it('reuses an empty session directly when its pending launch already matches the requested branch', async () => {
+      mocks.getGitInfo.mockResolvedValue({
+        branch: 'main',
+        repoName: 'repo',
+        workDir: '/repo',
+        changedFiles: 0,
+        worktree: null,
+        pendingLaunch: { branch: 'feature/a', worktree: false },
+      })
+      seedEmptySession({ workDir: '/repo', branch: 'feature/a', useWorktree: false, branchAutomatic: false })
+      render(<ChatInput variant="hero" />)
+
+      expect(await screen.findByRole('button', { name: 'Location: repo / feature/a' })).toBeInTheDocument()
+
+      setComposerText('launch on pending feature/a', 27)
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+
+      await waitFor(() => {
+        expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, {
+          type: 'user_message',
+          content: 'launch on pending feature/a',
+          attachments: [],
+        })
+      })
+      expect(mocks.create).not.toHaveBeenCalled()
+    })
+  })
+
   it('seeds the launch draft from the project root when the empty session sits in a stale worktree', async () => {
     useSessionStore.setState({
       sessions: [{
@@ -1906,6 +2776,71 @@ describe('ChatInput file mentions', () => {
     })
     expect(useSessionStore.getState().sessions[0]?.workDir)
       .toBe('/repo/.claude/worktrees/desktop-feature-a-12345678')
+  })
+
+  it('starts an empty Antigravity session inside an isolated worktree without stripping worktree=true', async () => {
+    mocks.create.mockResolvedValueOnce({
+      sessionId: 'created-agy-worktree',
+      workDir: '/repo',
+    })
+    mocks.list.mockImplementationOnce(() => new Promise(() => {}))
+    useSessionStore.setState({
+      sessions: [{
+        id: sessionId,
+        title: 'Project',
+        createdAt: '2026-05-01T00:00:00.000Z',
+        modifiedAt: '2026-05-01T00:00:00.000Z',
+        messageCount: 0,
+        projectPath: '/repo',
+        workDir: '/repo',
+        workDirExists: true,
+        runtimeProviderId: 'antigravity-acp',
+        runtimeModelId: 'gemini-3.8-pro',
+      }],
+      activeSessionId: sessionId,
+    })
+    useChatStore.setState({
+      sessions: {
+        [sessionId]: {
+          messages: [],
+          chatState: 'idle',
+          connectionState: 'connected',
+          streamingText: '',
+          streamingToolInput: '',
+          activeToolUseId: null,
+          activeToolName: null,
+          activeThinkingId: null,
+          pendingPermission: null,
+          pendingComputerUsePermission: null,
+          tokenUsage: { input_tokens: 0, output_tokens: 0 },
+          streamingResponseChars: 0,
+          elapsedSeconds: 0,
+          statusVerb: '',
+          slashCommands: [],
+          agentTaskNotifications: {},
+          elapsedTimer: null,
+        },
+      },
+    })
+
+    render(<ChatInput variant="hero" />)
+
+    await openBranchList()
+    fireEvent.click(await screen.findByRole('option', { name: /feature\/a/ }))
+    fireEvent.click(await screen.findByRole('menuitemradio', { name: /Isolated worktree/ }))
+    expect(await screen.findByText('Isolated')).toBeInTheDocument()
+    setComposerText('run agy in worktree', 19)
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+
+    await waitFor(() => {
+      expect(mocks.create).toHaveBeenCalledWith(expect.objectContaining({
+        workDir: '/repo',
+        repository: { branch: 'feature/a', worktree: true },
+        launchProviderId: 'antigravity-acp',
+        providerId: 'antigravity-acp',
+        modelId: 'gemini-3.8-pro',
+      }))
+    })
   })
 
   it('keeps an isolated worktree choice scoped to its empty session across tab switches and remounts', async () => {
@@ -2135,9 +3070,9 @@ describe('ChatInput file mentions', () => {
     act(() => useSessionRuntimeStore.getState().setSelection(sessionId, { providerId: null, modelId: 'opus' }))
     try {
       render(<ChatInput compact />)
-      await waitFor(() => expect(mocks.listReferences).toHaveBeenLastCalledWith(expect.anything(), 'claude-official'))
+      await waitFor(() => expect(mocks.listReferences).toHaveBeenLastCalledWith(expect.anything(), 'claude-official', undefined))
       act(() => useSessionRuntimeStore.getState().setSelection(sessionId, { providerId: 'grok-official', modelId: 'grok-4.7' }))
-      await waitFor(() => expect(mocks.listReferences).toHaveBeenLastCalledWith(expect.anything(), 'grok-official'))
+      await waitFor(() => expect(mocks.listReferences).toHaveBeenLastCalledWith(expect.anything(), 'grok-official', undefined))
       setComposerText('@imagegen', 9)
       fireEvent.click(await screen.findByRole('option', { name: /imagegen/i }))
       await waitFor(() => expect(document.querySelector('[data-mention-kind="skill"]')).toBeInTheDocument())
@@ -2283,7 +3218,8 @@ describe('ChatInput file mentions', () => {
     render(<ChatInput compact />)
 
     fireEvent.click(screen.getByLabelText('Open composer tools'))
-    fireEvent.click(screen.getByRole('option', { name: 'More tools' }))
+    // Agents sit on the menu's first level; there is no More row to open first.
+    expect(screen.queryByRole('option', { name: 'More tools' })).not.toBeInTheDocument()
     fireEvent.click(await screen.findByRole('option', { name: /^Agents/ }))
     fireEvent.click(await screen.findByRole('option', { name: /debugger/ }))
 
@@ -2401,6 +3337,174 @@ describe('ChatInput file mentions', () => {
     setComposerText('Just me', 7)
     fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
     expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, { type: 'user_message', content: 'Just me', attachments: [] })
+  })
+
+  it('sends one message with Browser Use armed, clears the pill from the composer, and keeps global config enabled', async () => {
+    const previousHost = window.desktopHost
+    window.desktopHost = { ...browserHost, kind: 'electron', isDesktop: true }
+    useBrowserUseStore.getState().reset()
+    let configState = {
+      enabled: false,
+      preferredTarget: 'auto' as 'auto' | 'workspace' | 'chrome',
+      showCursorOverlay: true,
+      autoOpenWorkspacePanel: true,
+      managedChromeHeadless: false,
+    }
+    vi.spyOn(browserUseApi, 'getConfig').mockImplementation(async () => ({ ...configState }))
+    const updateConfig = vi.spyOn(browserUseApi, 'updateConfig').mockImplementation(async (patch) => {
+      configState = { ...configState, ...patch }
+      return { ...configState }
+    })
+
+    try {
+      render(<ChatInput compact />)
+      setComposerText('Open modeldial.com', 18)
+
+      fireEvent.click(screen.getByLabelText('Open composer tools'))
+      const row = await screen.findByRole('option', { name: /Browser Use/ })
+      await waitFor(() => expect(row.querySelector('input[type="checkbox"]')).not.toBeNull())
+      fireEvent.click(row.querySelector('input[type="checkbox"]')!)
+
+      const dialog = await screen.findByRole('dialog')
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Enable Browser Use' }))
+
+      const pill = await screen.findByTestId('browser-use-target-pill')
+      expect(pill).toHaveTextContent('Browser')
+      expect(pill).toHaveTextContent('Auto')
+
+      // Switch target from Auto -> Workspace on the composer pill before sending.
+      fireEvent.click(within(pill).getByRole('button', { name: /Browser target: Auto/i }))
+      await waitFor(() => expect(screen.getByTestId('browser-use-target-pill')).toHaveTextContent('Workspace'))
+
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, {
+        type: 'user_message',
+        content: withBrowserUseRequest('Open modeldial.com', 'workspace'),
+        attachments: [],
+      })
+      const messages = useChatStore.getState().sessions[sessionId]?.messages ?? []
+      expect(messages[messages.length - 1]).toMatchObject({
+        type: 'user_text',
+        content: 'Open modeldial.com',
+        modelContent: withBrowserUseRequest('Open modeldial.com', 'workspace'),
+      })
+      // Pill follows the sent message out and leaves the composer clean.
+      expect(screen.queryByTestId('browser-use-target-pill')).not.toBeInTheDocument()
+      // Global config stays enabled so the running browser turn can call Browser* tools.
+      expect(useBrowserUseStore.getState().config?.enabled).toBe(true)
+
+      // Next message goes out plain unless Browser Use is armed again.
+      act(() => {
+        useChatStore.setState(state => ({ sessions: { ...state.sessions, [sessionId]: { ...state.sessions[sessionId]!, chatState: 'idle' } } }))
+      })
+      setComposerText('Follow-up', 9)
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      expect(mocks.wsSend).toHaveBeenLastCalledWith(sessionId, { type: 'user_message', content: 'Follow-up', attachments: [] })
+
+      // Re-arming now skips the consent dialog and clicking remove disarms without disabling global config.
+      updateConfig.mockClear()
+      fireEvent.click(screen.getByLabelText('Open composer tools'))
+      const rowAgain = await screen.findByRole('option', { name: /Browser Use/ })
+      fireEvent.click(rowAgain.querySelector('input[type="checkbox"]')!)
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+      fireEvent.click(within(await screen.findByTestId('browser-use-target-pill')).getByRole('button', { name: 'Remove Browser Use' }))
+      expect(screen.queryByTestId('browser-use-target-pill')).not.toBeInTheDocument()
+      expect(updateConfig).not.toHaveBeenCalled()
+    } finally {
+      window.desktopHost = previousHost
+      useBrowserUseStore.getState().reset()
+    }
+  })
+
+  it('falls back to RemoteBrowserLiveViewModal when clicking remote Browser Use pill inside a SideChat', async () => {
+    const previousHost = window.desktopHost
+    const previousConn = useServerConnectionStore.getState()
+    const originalWs = globalThis.WebSocket
+    class StubWs {
+      static OPEN = 1
+      static CLOSED = 3
+      readyState = 1
+      onopen: (() => void) | null = null
+      onmessage: ((e: { data: string }) => void) | null = null
+      onerror: (() => void) | null = null
+      onclose: (() => void) | null = null
+      send() {}
+      close() { this.readyState = 3 }
+    }
+    const sideSessionId = 'side-chat-remote-1'
+    window.desktopHost = { ...browserHost, kind: 'electron', isDesktop: true }
+    vi.stubGlobal('WebSocket', StubWs)
+    useBrowserUseStore.getState().reset()
+    useBrowserUseStore.setState({
+      config: {
+        enabled: true,
+        preferredTarget: 'chrome',
+        showCursorOverlay: true,
+        autoOpenWorkspacePanel: true,
+        managedChromeHeadless: false,
+      },
+      loaded: true,
+    })
+    useServerConnectionStore.setState({
+      activeMode: 'remote',
+      hostInfo: { hostname: 'Mac-mini', platform: 'darwin', arch: 'arm64' } as never,
+      capabilities: { ...previousConn.capabilities, workspaceBrowserBridge: false },
+    })
+    registerSideChatSession(sideSessionId, sessionId, '/repo')
+    useSideChatStore.setState({
+      entries: {
+        [sideSessionId]: {
+          sessionId: sideSessionId,
+          parentSessionId: sessionId,
+          title: 'Side question',
+          workDir: '/repo',
+          ephemeral: true,
+        },
+      },
+    })
+    const getConfigSpy = vi.spyOn(browserUseApi, 'getConfig').mockResolvedValue({
+      enabled: true,
+      preferredTarget: 'chrome',
+      showCursorOverlay: true,
+      autoOpenWorkspacePanel: true,
+      managedChromeHeadless: false,
+    })
+    const resolveSpy = vi.spyOn(browserUseApi, 'resolveLiveViewWsUrl').mockResolvedValue(
+      'ws://mac-mini.local:3456/ws/browser-use-live/active?ticket=wst_side',
+    )
+
+    try {
+      render(<ChatInput sessionId={sideSessionId} compact />)
+      fireEvent.click(screen.getByLabelText('Open composer tools'))
+      const row = await screen.findByRole('option', { name: /Browser Use/ })
+      await waitFor(() => expect(row.querySelector('input[type="checkbox"]')).not.toBeNull())
+      fireEvent.click(row.querySelector('input[type="checkbox"]')!)
+
+      const pill = await screen.findByTestId('browser-use-target-pill')
+      expect(pill).toHaveTextContent('Remote (Mac-mini)')
+
+      // SideChat cannot open a remote-browser workspace tab (openTarget returns null),
+      // so clicking the pill falls back cleanly to opening the modal.
+      fireEvent.click(within(pill).getByRole('button', { name: /Open remote browser live view on Mac-mini/i }))
+      expect(await screen.findByRole('dialog')).toHaveTextContent(/Remote Browser Live View/i)
+      await waitFor(() => {
+        expect(resolveSpy).toHaveBeenCalled()
+      })
+    } finally {
+      window.desktopHost = previousHost
+      vi.unstubAllGlobals()
+      globalThis.WebSocket = originalWs
+      resolveSpy.mockRestore()
+      getConfigSpy.mockRestore()
+      useBrowserUseStore.getState().reset()
+      unregisterSideChatSession(sideSessionId)
+      useSideChatStore.setState({ entries: {} })
+      useServerConnectionStore.setState({
+        activeMode: previousConn.activeMode,
+        hostInfo: previousConn.hostInfo,
+        capabilities: previousConn.capabilities,
+      })
+    }
   })
 
   it('lists a skill under Recently used after it was sent', async () => {
@@ -2874,16 +3978,12 @@ describe('ChatInput file mentions', () => {
     expect(panel).not.toHaveClass('overflow-hidden')
   })
 
-  it.each([320, 400, 529, 530, 640])('lets the model yield space without compressing toolbar actions in a %ipx desktop column', (width) => {
+  it.each([320, 400, 529, 530, 640])('protects leading "+" and lets trailing controls flex cleanly in a %ipx desktop column', (width) => {
     stubComposerColumnWidth(width)
     render(<ChatInput compact />)
     expect(screen.getByTestId('chat-input-toolbar-leading')).toHaveClass('shrink-0')
-    if (width >= 530) {
-      expect(screen.getByTestId('chat-input-toolbar-leading')).toHaveClass('max-w-[55%]')
-      expect(screen.getByTestId('chat-input-toolbar-location')).toHaveClass('min-w-0', 'flex-1')
-    }
+    expect(screen.queryByTestId('composer-context-strip')).not.toBeInTheDocument()
     expect(screen.getByTestId('chat-input-toolbar-trailing')).toHaveClass('min-w-0', 'flex-1', 'justify-end')
-    expect(screen.getByTestId('model-selector-shell')).toHaveClass('min-w-0', 'flex-1')
     expect(screen.getByRole('button', { name: 'Run' })).toHaveClass('shrink-0')
   })
 
@@ -2915,8 +4015,8 @@ describe('ChatInput file mentions', () => {
     // The phone branch used to swap it for a `shadow-[…]` utility, which loses
     // to `.glass-panel`'s own `box-shadow` on stylesheet order — so the phone
     // composer silently rendered the floating-overlay shadow instead.
-    expect(screen.getByTestId('chat-input-panel')).toHaveClass('glass-panel--composer')
-    expect(screen.getByTestId('chat-input-panel')).toHaveClass('rounded-[var(--radius-xl)]')
+    expect(screen.getByTestId('chat-input-panel')).toHaveClass('composer-glass')
+    expect(screen.getByTestId('chat-input-panel')).toHaveClass('rounded-[var(--radius-2xl)]')
     expect(screen.getByTestId('chat-input-panel')).not.toHaveClass('rounded-b-none')
     expect(screen.getByTestId('chat-input-toolbar-leading')).toHaveClass('shrink-0', 'gap-1')
     expect(screen.getByTestId('chat-input-toolbar-trailing')).toHaveClass('min-w-0', 'flex-1', 'justify-end', 'gap-1')
@@ -3517,6 +4617,106 @@ describe('ChatInput file mentions', () => {
     }
   })
 
+  describe('prompt suggestions', () => {
+    const ghost = () => getComposerElement().querySelector('[data-prompt-suggestion]')
+
+    function offerSuggestion(suggestion: string) {
+      act(() => {
+        useSettingsStore.setState({ nextPromptSuggestionsEnabled: true })
+        useChatStore.getState().handleServerMessage(sessionId, { type: 'prompt_suggestion', suggestion })
+      })
+    }
+
+    beforeEach(() => {
+      useSettingsStore.setState({ chatSendBehavior: 'enter' })
+    })
+
+    afterEach(() => {
+      useSettingsStore.setState({ nextPromptSuggestionsEnabled: false })
+    })
+
+    it('shows the predicted prompt as ghost text and Tab fills the draft without sending it', () => {
+      render(<ChatInput />)
+      offerSuggestion('run the tests')
+
+      expect(ghost()).toHaveTextContent('run the tests')
+      expect(ghost()?.querySelector('kbd')).toHaveTextContent('Tab')
+      expect(ghost()).toHaveAttribute('aria-hidden', 'true')
+      // The ghost takes the placeholder's line instead of overlapping it.
+      expect(getComposerElement()).toHaveAttribute('data-placeholder', '')
+
+      fireEvent.keyDown(getComposerElement(), { key: 'Tab' })
+
+      expect(getComposerText()).toBe('run the tests')
+      expect(ghost()).toBeNull()
+      expect(mocks.wsSend).not.toHaveBeenCalled()
+
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, {
+        type: 'user_message',
+        content: 'run the tests',
+        attachments: [],
+      })
+      expect(useChatStore.getState().sessions[sessionId]?.promptSuggestion).toBeNull()
+    })
+
+    it('accepts with ArrowRight, hides while typing, comes back on an empty draft, and Esc dismisses it', () => {
+      render(<ChatInput />)
+      offerSuggestion('commit this')
+
+      fireEvent.keyDown(getComposerElement(), { key: 'ArrowRight' })
+      expect(getComposerText()).toBe('commit this')
+      expect(ghost()).toBeNull()
+
+      setComposerText('')
+      expect(ghost()).toHaveTextContent('commit this')
+      setComposerText('n')
+      expect(ghost()).toBeNull()
+      // Tab on a non-empty draft is not an accept.
+      fireEvent.keyDown(getComposerElement(), { key: 'Tab' })
+      expect(getComposerText()).toBe('n')
+      setComposerText('')
+      expect(ghost()).toHaveTextContent('commit this')
+
+      fireEvent.keyDown(getComposerElement(), { key: 'Escape' })
+      expect(ghost()).toBeNull()
+      expect(useChatStore.getState().sessions[sessionId]?.promptSuggestion).toBeNull()
+      fireEvent.keyDown(getComposerElement(), { key: 'Tab' })
+      expect(getComposerText()).toBe('')
+      expect(mocks.wsSend).not.toHaveBeenCalled()
+    })
+
+    it('never sends the suggestion from Enter on an empty draft', () => {
+      render(<ChatInput />)
+      offerSuggestion('push it')
+
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+
+      expect(mocks.wsSend).not.toHaveBeenCalled()
+      expect(getComposerText()).toBe('')
+      expect(ghost()).toHaveTextContent('push it')
+    })
+
+    it('stays hidden while the setting is off, a modifier is held, or the composer tools menu owns Tab', () => {
+      render(<ChatInput />)
+      offerSuggestion('run the tests')
+      act(() => useSettingsStore.setState({ nextPromptSuggestionsEnabled: false }))
+      expect(ghost()).toBeNull()
+      fireEvent.keyDown(getComposerElement(), { key: 'Tab' })
+      expect(getComposerText()).toBe('')
+
+      act(() => useSettingsStore.setState({ nextPromptSuggestionsEnabled: true }))
+      expect(ghost()).toHaveTextContent('run the tests')
+      fireEvent.keyDown(getComposerElement(), { key: 'Tab', shiftKey: true })
+      expect(getComposerText()).toBe('')
+
+      fireEvent.click(screen.getByLabelText('Open composer tools'))
+      expect(ghost()).toBeNull()
+      fireEvent.keyDown(getComposerElement(), { key: 'Tab' })
+      expect(getComposerText()).toBe('')
+    })
+  })
+
   describe('voice input', () => {
     let finishTranscription: (text: string) => void
     const recording = () => ({
@@ -3534,8 +4734,9 @@ describe('ChatInput file mentions', () => {
             info: { id: 'sensevoice-local', name: 'SenseVoice', location: 'local', languages: ['auto', 'zh'] },
             preparation: { phase: 'ready' },
           }],
-          preferences: { enabled: true, providerId: 'sensevoice-local', language: 'zh', downloadSource: 'auto' },
+          preferences: { enabled: true, providerId: 'sensevoice-local', language: 'zh', downloadSource: 'auto', correctionEnabled: false, correctionProviderId: null, correctionModelId: null },
           limits: { maxAudioSeconds: 60, maxAudioBytes: 1_000_000 },
+          correction: { defaultTarget: null, target: null },
         },
       })
       mocks.voiceStartRecording.mockImplementation(async () => activeRecording)
@@ -3577,9 +4778,33 @@ describe('ChatInput file mentions', () => {
       expect(trailing.lastElementChild).toBe(screen.getByRole('button', { name: 'Run' }))
     })
 
+    it('hides the predicted prompt while recording so Tab cannot mix it into the transcript', async () => {
+      const ghost = () => getComposerElement().querySelector('[data-prompt-suggestion]')
+      render(<ChatInput />)
+      act(() => {
+        useSettingsStore.setState({ nextPromptSuggestionsEnabled: true })
+        useChatStore.getState().handleServerMessage(sessionId, { type: 'prompt_suggestion', suggestion: '跑一下测试' })
+      })
+      try {
+        expect(ghost()).not.toBeNull()
+
+        await act(async () => {
+          fireEvent.click(screen.getByRole('button', { name: /^Dictate( \(.+\))?$/ }))
+        })
+        expect(ghost()).toBeNull()
+        fireEvent.keyDown(getComposerElement(), { key: 'Tab' })
+        expect(getComposerText()).toBe('')
+
+        fireEvent.click(screen.getByRole('button', { name: 'Cancel recording (Esc)' }))
+        expect(ghost()).not.toBeNull()
+      } finally {
+        useSettingsStore.setState({ nextPromptSuggestionsEnabled: false })
+      }
+    })
+
     it('does not render the microphone until dictation is ready', () => {
       useVoiceInputStore.setState({
-        catalog: { ...useVoiceInputStore.getState().catalog!, preferences: { enabled: false, providerId: 'sensevoice-local', language: 'zh', downloadSource: 'auto' } },
+        catalog: { ...useVoiceInputStore.getState().catalog!, preferences: { enabled: false, providerId: 'sensevoice-local', language: 'zh', downloadSource: 'auto', correctionEnabled: false, correctionProviderId: null, correctionModelId: null } },
       })
       render(<ChatInput />)
       expect(screen.queryByTestId('voice-input')).toBeNull()
@@ -3678,6 +4903,21 @@ describe('ChatInput file mentions', () => {
       expect(screen.getByTestId('voice-input-pending-text')).toHaveTextContent('你好')
     })
 
+    it('yields the microphone to a pending question and restores it afterwards', () => {
+      render(<ChatInput />)
+      expect(screen.getByTestId('voice-input')).toBeVisible()
+      const session = useChatStore.getState().sessions[sessionId]!
+      act(() => useChatStore.setState({ sessions: {
+        [sessionId]: {
+          ...session, chatState: 'permission_pending',
+          pendingPermission: { requestId: 'ask', toolUseId: 'tool', toolName: 'AskUserQuestion', input: {} },
+        },
+      } }))
+      expect(screen.queryByTestId('voice-input')).toBeNull()
+      act(() => useChatStore.setState({ sessions: { [sessionId]: session } }))
+      expect(screen.getByTestId('voice-input')).toBeVisible()
+    })
+
     it('abandons the recording when the composer is hidden', async () => {
       const { rerender } = render(<ChatInput sessionId={sessionId} />)
       await act(async () => {
@@ -3689,6 +4929,1041 @@ describe('ChatInput file mentions', () => {
 
       expect(activeRecording.cancel).toHaveBeenCalledTimes(1)
     })
+  })
+
+  it('docks queued messages as a top seam banner and morphs the circular CTA when drafting mid-turn', async () => {
+    useChatStore.setState({
+      sessions: {
+        [sessionId]: {
+          ...useChatStore.getState().sessions[sessionId]!,
+          chatState: 'streaming',
+        },
+      },
+    })
+
+    render(<ChatInput />)
+
+    // Empty draft while streaming: single Stop key.
+    const stopOnly = screen.getByRole('button', { name: 'Stop' })
+    expect(stopOnly).toHaveClass('control-bevel-cta', 'h-9', 'w-9', 'rounded-[var(--radius-key)]')
+    expect(screen.queryByRole('button', { name: 'Run' })).not.toBeInTheDocument()
+
+    // Typing mid-turn morphs the single key into Queue/Send instead of showing two buttons.
+    setComposerText('follow-up steer', 15)
+    const queueBtn = screen.getByRole('button', { name: 'Run' })
+    expect(queueBtn).toHaveClass('control-bevel-cta', 'v6c-send-btn', 'h-9', 'w-9', 'rounded-[var(--radius-key)]')
+    expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
+
+    // Clearing the draft switches the single key straight back to Stop.
+    setComposerText('', 0)
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Run' })).not.toBeInTheDocument()
+
+    // Re-typing and clicking Queue docks the message into the top `.composer-seam-above` banner
+    // and returns the single key to Stop once the draft clears.
+    setComposerText('follow-up steer', 15)
+    fireEvent.click(screen.getByRole('button', { name: 'Run' }))
+    const banner = await screen.findByTestId('pending-user-message-list')
+    expect(banner).toHaveClass('surface-glass', 'composer-seam-above', 'rounded-t-[var(--radius-2xl)]')
+    expect(screen.getByTestId('chat-input-panel')).not.toContainElement(banner)
+    expect(banner).toHaveTextContent('follow-up steer')
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Run' })).not.toBeInTheDocument()
+  })
+
+  it('locks ModelSelector to Antigravity, limits permission modes, and uses authoritative slashCommands on Antigravity sessions', async () => {
+    useSessionStore.setState({
+      sessions: [{
+        id: sessionId,
+        title: 'AG Session',
+        createdAt: '2026-11-26T00:00:00.000Z',
+        modifiedAt: '2026-11-26T00:00:00.000Z',
+        messageCount: 1,
+        projectPath: '/repo',
+        projectRoot: '/repo',
+        workDir: '/repo',
+        workDirExists: true,
+        runtimeProviderId: 'antigravity-acp',
+        runtimeModelId: 'gemini-3.8-pro',
+      }],
+    })
+    useSessionRuntimeStore.getState().setSelection(sessionId, {
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-3.8-pro',
+      effortLevel: 'high',
+    })
+    useChatStore.setState({
+      sessions: {
+        [sessionId]: {
+          ...useChatStore.getState().sessions[sessionId]!,
+          slashCommands: [
+            { name: 'plan', description: 'Plan mode' },
+            { name: 'swarm', description: 'Run swarm' },
+          ],
+        },
+      },
+    })
+
+    render(<ChatInput sessionId={sessionId} />)
+
+    expect(screen.getByTestId('model-selector-shell')).toHaveAttribute('data-locked-provider-id', 'antigravity-acp')
+    expect(screen.getByTestId('permission-mode-selector')).toHaveAttribute('data-allowed-modes', 'default,acceptEdits,auto,plan,bypassPermissions')
+
+    setComposerText('/', 1)
+    await waitFor(() => {
+      expect(screen.getByText('/swarm')).toBeInTheDocument()
+      expect(screen.getByText('/plan')).toBeInTheDocument()
+      expect(screen.getByText('/btw')).toBeInTheDocument()
+    })
+    expect(screen.queryByText('/doctor')).not.toBeInTheDocument()
+  })
+
+  it('lists /btw in non-empty Antigravity sessions, hides it when empty, and routes /btw to side chat without interrupting main turns', async () => {
+    useSessionStore.setState({
+      sessions: [{
+        id: sessionId,
+        title: 'Antigravity Session',
+        createdAt: '2026-11-27T00:00:00.000Z',
+        modifiedAt: '2026-11-27T00:00:00.000Z',
+        messageCount: 0,
+        projectPath: '/repo',
+        projectRoot: '/repo',
+        workDir: '/repo',
+        workDirExists: true,
+        runtimeProviderId: 'antigravity-acp',
+        runtimeModelId: 'gemini-4-neon',
+      }],
+    })
+    useSessionRuntimeStore.getState().setSelection(sessionId, {
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-4-neon',
+      effortLevel: 'high',
+    })
+    useChatStore.setState({
+      sessions: {
+        [sessionId]: {
+          ...useChatStore.getState().sessions[sessionId]!,
+          messages: [],
+          chatState: 'idle',
+          slashCommands: [],
+        },
+      },
+    })
+
+    render(<ChatInput sessionId={sessionId} />)
+
+    const btwOptions = () => screen.queryAllByRole('option').filter(option => option.textContent?.startsWith('/btw'))
+    setComposerText('/bt', 3)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
+    expect(btwOptions()).toEqual([])
+
+    act(() => {
+      useChatStore.setState(state => ({
+        sessions: {
+          [sessionId]: {
+            ...state.sessions[sessionId]!,
+            chatState: 'streaming',
+            messages: [{ id: 'agy-1', type: 'user_text', content: 'build auth', timestamp: 1 }],
+          },
+        },
+      }))
+    })
+    setComposerText('', 0)
+    setComposerText('/bt', 3)
+    await waitFor(() => expect(btwOptions()).toHaveLength(1))
+    expect(btwOptions()[0]!.textContent).toContain('[question]')
+
+    setComposerText('/btw Why did we choose JWT?', 27)
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+    await waitFor(() => expect(mocks.sideOpen).toHaveBeenCalledWith(sessionId, { question: 'Why did we choose JWT?', submit: true }))
+    expect(mocks.wsSend).not.toHaveBeenCalledWith(sessionId, expect.objectContaining({ type: 'user_message' }))
+    expect(useChatStore.getState().sessions[sessionId]?.queuedUserMessages ?? []).toEqual([])
+    expect(getComposerText()).toBe('')
+  })
+
+  it('locks ModelSelector to Antigravity and limits permission modes inside an Antigravity side chat composer', async () => {
+    const childId = 'side-agy-composer'
+    useSideChatStore.setState({
+      entries: {
+        [childId]: {
+          sessionId: childId,
+          parentSessionId: sessionId,
+          workDir: '/repo',
+          title: 'Side chat',
+          ephemeral: true,
+          runtimeProviderId: 'antigravity-acp',
+          runtimeModelId: 'gemini-4-neon',
+          effortLevel: 'high',
+        },
+      },
+    })
+    useChatStore.setState(state => ({
+      sessions: {
+        ...state.sessions,
+        [childId]: {
+          ...useChatStore.getState().getSession(childId),
+          messages: [{ id: 'side-m1', type: 'user_text', content: 'Side Q1', timestamp: 1 }],
+        },
+      },
+    }))
+
+    render(<ChatInput sessionId={childId} compact />)
+
+    expect(screen.getByTestId('model-selector-shell')).toHaveAttribute('data-locked-provider-id', 'antigravity-acp')
+    expect(screen.getByTestId('permission-mode-selector')).toHaveAttribute('data-allowed-modes', 'default,acceptEdits,auto,plan,bypassPermissions')
+
+    // Typing /btw inside a side chat stays aligned with Claude Code and targets the parent session (reusing this side chat)
+    setComposerText('/btw Follow-up', 14)
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+    await waitFor(() => expect(mocks.sideOpen).toHaveBeenCalledWith(sessionId, { question: 'Follow-up', submit: true }))
+  })
+
+  it('merges Antigravity built-in commands with cold-start AGY skills and inserts plain /skill text instead of Claude mentions', async () => {
+    mocks.listReferences.mockResolvedValue({
+      skills: [{
+        kind: 'skill',
+        id: 'skill-vetter',
+        name: 'skill-vetter',
+        displayName: 'Skill Vetter',
+        description: 'Claude mention version',
+        source: 'user',
+        modelText: 'Use the Skill tool with skill: "skill-vetter" for this request.',
+      }],
+      plugins: [],
+    })
+    useSessionStore.setState({
+      sessions: [{
+        id: sessionId,
+        title: 'AG Cold Start',
+        createdAt: '2026-11-26T00:00:00.000Z',
+        modifiedAt: '2026-11-26T00:00:00.000Z',
+        messageCount: 1,
+        projectPath: '/repo',
+        projectRoot: '/repo',
+        workDir: '/repo',
+        workDirExists: true,
+        runtimeProviderId: 'antigravity-acp',
+        runtimeModelId: 'gemini-3.8-pro',
+      }],
+    })
+    useSessionRuntimeStore.getState().setSelection(sessionId, {
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-3.8-pro',
+      effortLevel: 'high',
+    })
+    useChatStore.setState({
+      sessions: {
+        [sessionId]: {
+          ...useChatStore.getState().sessions[sessionId]!,
+          slashCommands: [
+            { name: 'skill-vetter', description: 'Vet skills for AGY', kind: 'skill', source: 'user' },
+          ],
+        },
+      },
+    })
+
+    render(<ChatInput sessionId={sessionId} />)
+
+    setComposerText('/skill', 6)
+    const option = await screen.findByRole('option', { name: 'skill-vetter' })
+    expect(option).toBeInTheDocument()
+    fireEvent.click(option)
+
+    await waitFor(() => {
+      expect(getComposerText()).toBe('/skill-vetter ')
+    })
+    expect(document.querySelector('.composer-mention')).toBeNull()
+  })
+
+  it('passes modelId and effortLevel from sessionRuntimeStore to createSession when replacing an empty Antigravity session', async () => {
+    installElectronFileHost()
+    mocks.dialogOpen.mockResolvedValueOnce('/other')
+    mocks.create.mockResolvedValueOnce({ sessionId: 'session-ag-project-switch', workDir: '/other' })
+    mocks.getRepositoryContext.mockImplementation(async (workDir: string) => ({
+      ...okRepositoryContext(),
+      workDir,
+      repoRoot: workDir,
+      repoName: workDir.split('/').filter(Boolean).pop() ?? 'repo',
+    }))
+    useSessionStore.setState({
+      sessions: [{
+        id: sessionId,
+        title: 'AG Project',
+        createdAt: '2026-11-26T00:00:00.000Z',
+        modifiedAt: '2026-11-26T00:00:00.000Z',
+        messageCount: 0,
+        projectPath: '/repo',
+        workDir: '/repo',
+        workDirExists: true,
+        runtimeProviderId: 'antigravity-acp',
+        permissionMode: 'bypassPermissions',
+      }],
+      activeSessionId: sessionId,
+    })
+    useSessionRuntimeStore.getState().setSelection(sessionId, {
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-3.8-pro',
+      effortLevel: 'high',
+    })
+    useChatStore.setState({
+      sessions: {
+        [sessionId]: {
+          ...useChatStore.getState().sessions[sessionId]!,
+          messages: [],
+          chatState: 'idle',
+          connectionState: 'connected',
+        },
+      },
+    })
+
+    render(<ChatInput variant="hero" />)
+
+    await openLocationMenu()
+    fireEvent.click(screen.getAllByTitle('/repo')[0]!)
+    fireEvent.click(await screen.findByRole('button', { name: /Choose a different folder/ }))
+
+    await waitFor(() => {
+      expect(mocks.create).toHaveBeenCalledWith({
+        workDir: '/other',
+        permissionMode: 'bypassPermissions',
+        launchProviderId: 'antigravity-acp',
+        providerId: 'antigravity-acp',
+        modelId: 'gemini-3.8-pro',
+        effortLevel: 'high',
+      })
+    })
+    await waitFor(() => {
+      expect(useTabStore.getState().activeTabId).toBe('session-ag-project-switch')
+    })
+    expect(useSessionRuntimeStore.getState().selections['session-ag-project-switch']).toEqual({
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-3.8-pro',
+      effortLevel: 'high',
+    })
+  })
+
+  it('migrates a pinned empty session ID in place before deleting the old session on folder switch', async () => {
+    installElectronFileHost()
+    mocks.dialogOpen.mockResolvedValueOnce('/other')
+    mocks.create.mockResolvedValueOnce({ sessionId: 'session-migrated-pin', workDir: '/other' })
+    mocks.setPinned.mockResolvedValueOnce({
+      success: true,
+      pinned: true,
+      pinnedSessionIds: ['existing-pin', 'session-migrated-pin'],
+    })
+    mocks.delete.mockResolvedValueOnce(undefined)
+    mocks.getRepositoryContext.mockImplementation(async (workDir: string) => ({
+      ...okRepositoryContext(),
+      workDir,
+      repoRoot: workDir,
+      repoName: workDir.split('/').filter(Boolean).pop() ?? 'repo',
+    }))
+    useSessionStore.getState().setPinnedSessionIds(['existing-pin', sessionId])
+    useSessionStore.setState({
+      sessions: [{
+        id: sessionId,
+        title: 'New Session',
+        createdAt: '2026-11-26T00:00:00.000Z',
+        modifiedAt: '2026-11-26T00:00:00.000Z',
+        messageCount: 0,
+        projectPath: '/repo',
+        workDir: '/repo',
+        workDirExists: true,
+      }],
+      activeSessionId: sessionId,
+    })
+    useChatStore.setState({
+      sessions: {
+        [sessionId]: {
+          ...useChatStore.getState().sessions[sessionId]!,
+          messages: [],
+          chatState: 'idle',
+          connectionState: 'connected',
+        },
+      },
+    })
+
+    render(<ChatInput variant="hero" />)
+
+    await openLocationMenu()
+    fireEvent.click(screen.getAllByTitle('/repo')[0]!)
+    fireEvent.click(await screen.findByRole('button', { name: /Choose a different folder/ }))
+
+    await waitFor(() => {
+      expect(mocks.setPinned).toHaveBeenCalledWith('session-migrated-pin', true, {
+        replaceSessionId: sessionId,
+      })
+    })
+    await waitFor(() => {
+      expect(mocks.delete).toHaveBeenCalledWith(sessionId)
+    })
+    expect(useSessionStore.getState().pinnedSessionIds).toEqual(['existing-pin', 'session-migrated-pin'])
+    useSessionStore.getState().setPinnedSessionIds([])
+  })
+
+  it('surfaces an error toast when migrating a pinned empty session fails on folder switch', async () => {
+    installElectronFileHost()
+    mocks.dialogOpen.mockResolvedValueOnce('/other')
+    mocks.create.mockResolvedValueOnce({ sessionId: 'session-migrated-fail', workDir: '/other' })
+    mocks.setPinned.mockRejectedValueOnce(new Error('pin write failed'))
+    mocks.delete.mockResolvedValueOnce(undefined)
+    mocks.getRepositoryContext.mockImplementation(async (workDir: string) => ({
+      ...okRepositoryContext(),
+      workDir,
+      repoRoot: workDir,
+      repoName: workDir.split('/').filter(Boolean).pop() ?? 'repo',
+    }))
+    useUIStore.setState({ toasts: [] })
+    useSessionStore.getState().setPinnedSessionIds([sessionId])
+    useSessionStore.setState({
+      sessions: [{
+        id: sessionId,
+        title: 'New Session',
+        createdAt: '2026-11-26T00:00:00.000Z',
+        modifiedAt: '2026-11-26T00:00:00.000Z',
+        messageCount: 0,
+        projectPath: '/repo',
+        workDir: '/repo',
+        workDirExists: true,
+      }],
+      activeSessionId: sessionId,
+    })
+    useChatStore.setState({
+      sessions: {
+        [sessionId]: {
+          ...useChatStore.getState().sessions[sessionId]!,
+          messages: [],
+          chatState: 'idle',
+          connectionState: 'connected',
+        },
+      },
+    })
+
+    render(<ChatInput variant="hero" />)
+
+    await openLocationMenu()
+    fireEvent.click(screen.getAllByTitle('/repo')[0]!)
+    fireEvent.click(await screen.findByRole('button', { name: /Choose a different folder/ }))
+
+    await waitFor(() => {
+      expect(useUIStore.getState().toasts).toContainEqual(expect.objectContaining({
+        type: 'error',
+      }))
+    })
+    await waitFor(() => {
+      expect(mocks.delete).toHaveBeenCalledWith(sessionId)
+    })
+    useSessionStore.getState().setPinnedSessionIds([])
+  })
+
+  it('arms Agent Teams from the + menu in an Antigravity session and sends /swarm idempotently', async () => {
+    dismissAgentTeamsNotice()
+    useSettingsStore.setState({ agentTeamsEnabled: false })
+    useSessionStore.setState({
+      sessions: [{
+        id: sessionId,
+        title: 'Antigravity Swarm Session',
+        createdAt: '2026-11-26T00:00:00.000Z',
+        modifiedAt: '2026-11-26T00:00:00.000Z',
+        messageCount: 1,
+        projectPath: '/repo',
+        projectRoot: '/repo',
+        workDir: '/repo',
+        workDirExists: true,
+        runtimeProviderId: 'antigravity-acp',
+        runtimeModelId: 'gemini-3.8-pro',
+      }],
+      activeSessionId: sessionId,
+    })
+    useSessionRuntimeStore.getState().setSelection(sessionId, {
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-3.8-pro',
+      effortLevel: 'high',
+    })
+
+    render(<ChatInput sessionId={sessionId} compact />)
+    setComposerText('Audit security and performance', 30)
+
+    fireEvent.click(screen.getByLabelText('Open composer tools'))
+    fireEvent.click((await screen.findByRole('option', { name: /Agent Teams/ })).querySelector('input[type="checkbox"]')!)
+    expect(await screen.findByTestId('agent-team-chip')).toBeInTheDocument()
+
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+    expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, {
+      type: 'user_message',
+      content: '/swarm Audit security and performance',
+      attachments: [],
+    })
+    const messages = useChatStore.getState().sessions[sessionId]?.messages ?? []
+    expect(messages[messages.length - 1]).toMatchObject({
+      type: 'user_text',
+      content: 'Audit security and performance',
+      modelContent: '/swarm Audit security and performance',
+    })
+    expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+
+    // Arming Agent Teams AND typing /swarm explicitly must not double-prefix.
+    act(() => {
+      useChatStore.setState(state => ({ sessions: { ...state.sessions, [sessionId]: { ...state.sessions[sessionId]!, chatState: 'idle' } } }))
+    })
+    fireEvent.click(screen.getByLabelText('Open composer tools'))
+    fireEvent.click((await screen.findByRole('option', { name: /Agent Teams/ })).querySelector('input[type="checkbox"]')!)
+    setComposerText('/swarm Already prefixed', 23)
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+    expect(mocks.wsSend).toHaveBeenLastCalledWith(sessionId, {
+      type: 'user_message',
+      content: '/swarm Already prefixed',
+      attachments: [],
+    })
+  })
+
+  it('does not auto-arm Agent Teams on follow-up turns in an existing session even when agentTeamsDefaultForNewSessions is enabled', () => {
+    useSettingsStore.setState({
+      agentTeamsEnabled: true,
+      agentTeamsDefaultForNewSessions: true,
+    })
+    useSessionStore.setState({
+      sessions: [{
+        id: sessionId,
+        title: 'Existing Session',
+        createdAt: '2026-11-26T00:00:00.000Z',
+        modifiedAt: '2026-11-26T00:00:00.000Z',
+        messageCount: 1,
+        projectPath: '/repo',
+        projectRoot: '/repo',
+        workDir: '/repo',
+        workDirExists: true,
+      }],
+      activeSessionId: sessionId,
+    })
+    try {
+      render(<ChatInput sessionId={sessionId} compact />)
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+
+      setComposerText('Follow-up question', 18)
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+
+      expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, {
+        type: 'user_message',
+        content: 'Follow-up question',
+        attachments: [],
+      })
+    } finally {
+      useSettingsStore.setState({ agentTeamsDefaultForNewSessions: false })
+    }
+  })
+
+  it('auto-arms 0-message new sessions in ChatInput per tab, preserves manual disarm across tab switches and prefill, and never re-arms turn 2', async () => {
+    useSettingsStore.setState({
+      agentTeamsEnabled: true,
+      agentTeamsDefaultForNewSessions: true,
+    })
+    const emptyA = 'session-empty-a'
+    const emptyB = 'session-empty-b'
+    const existingC = 'session-existing-c'
+    const subagentD = 'session-subagent-d'
+    const makeSessionItem = (id: string, messageCount: number) => ({
+      id,
+      title: id,
+      createdAt: '2026-12-03T00:00:00.000Z',
+      modifiedAt: '2026-12-03T00:00:00.000Z',
+      messageCount,
+      projectPath: '/repo',
+      projectRoot: '/repo',
+      workDir: '/repo',
+      workDirExists: true,
+    })
+    useSessionStore.setState({
+      sessions: [
+        makeSessionItem(emptyA, 0),
+        makeSessionItem(emptyB, 0),
+        makeSessionItem(existingC, 2),
+        makeSessionItem(subagentD, 0),
+      ],
+      activeSessionId: emptyA,
+    })
+    useTabStore.setState((state) => ({
+      tabs: [
+        ...state.tabs,
+        { sessionId: emptyA, title: emptyA, type: 'session', status: 'idle' },
+        { sessionId: emptyB, title: emptyB, type: 'session', status: 'idle' },
+        { sessionId: existingC, title: existingC, type: 'session', status: 'idle' },
+        { sessionId: subagentD, title: subagentD, type: 'subagent', status: 'idle' },
+      ],
+    }))
+    const baseSession = useChatStore.getState().sessions[sessionId]!
+    const loadingE = 'session-loading-e'
+    useSessionStore.setState((state) => ({
+      sessions: [...state.sessions, makeSessionItem(loadingE, 0)],
+    }))
+    useTabStore.setState((state) => ({
+      tabs: [...state.tabs, { sessionId: loadingE, title: loadingE, type: 'session', status: 'idle' }],
+    }))
+    useChatStore.setState(state => ({
+      sessions: {
+        ...state.sessions,
+        [emptyA]: { ...baseSession, messages: [], chatState: 'idle', historyHydrated: true, historyStatus: 'ready' },
+        [emptyB]: { ...baseSession, messages: [], chatState: 'idle', historyHydrated: true, historyStatus: 'ready' },
+        [existingC]: { ...baseSession, messages: [], chatState: 'idle', historyHydrated: true, historyStatus: 'ready' },
+        [subagentD]: { ...baseSession, messages: [], chatState: 'idle', historyHydrated: true, historyStatus: 'ready' },
+        [loadingE]: { ...baseSession, messages: [], chatState: 'idle', historyHydrated: false, historyStatus: 'loading' },
+      },
+    }))
+    try {
+      // 0. Session with stale messageCount: 0 while loadHistory is still in flight must NOT auto-arm.
+      const { rerender } = render(<ChatInput sessionId={loadingE} compact />)
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+      // Once history hydrates with existing messages, it stays disarmed.
+      act(() => {
+        useChatStore.setState(state => ({
+          sessions: {
+            ...state.sessions,
+            [loadingE]: {
+              ...state.sessions[loadingE]!,
+              historyHydrated: true,
+              historyStatus: 'ready',
+              messages: [{ id: 'prev-1', type: 'assistant_text', content: 'Earlier turn', timestamp: 1 }],
+            },
+          },
+        }))
+      })
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+
+      // 1. Fresh hydrated 0-message session emptyA auto-arms.
+      rerender(<ChatInput sessionId={emptyA} compact />)
+      expect(screen.getByTestId('agent-team-chip')).toBeInTheDocument()
+
+      // Manual × disarm on emptyA sticks across switching to existingC (disarmed) and emptyB (auto-armed).
+      fireEvent.click(within(screen.getByTestId('agent-team-chip')).getByRole('button'))
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+
+      rerender(<ChatInput sessionId={existingC} compact />)
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+
+      // Subagent 0-message tab must never auto-arm.
+      rerender(<ChatInput sessionId={subagentD} compact />)
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+
+      rerender(<ChatInput sessionId={emptyB} compact />)
+      expect(screen.getByTestId('agent-team-chip')).toBeInTheDocument()
+
+      rerender(<ChatInput sessionId={emptyA} compact />)
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+
+      // 2. Leading slash command (/clear) on auto-armed emptyB is sent verbatim without wrapping or locking disarm.
+      rerender(<ChatInput sessionId={emptyB} compact />)
+      expect(screen.getByTestId('agent-team-chip')).toBeInTheDocument()
+      expect(await screen.findByRole('button', { name: 'Location: repo / main' })).toBeInTheDocument()
+      setComposerText('/clear', 6)
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      await waitFor(() => {
+        expect(mocks.wsSend).toHaveBeenCalledWith(emptyB, expect.objectContaining({
+          type: 'user_message',
+          content: '/clear',
+        }))
+      })
+
+      // Once /clear settles back to an empty idle session, Agent Teams remains armed (never locked disarmed).
+      act(() => {
+        useChatStore.setState(state => ({
+          sessions: {
+            ...state.sessions,
+            [emptyB]: { ...state.sessions[emptyB]!, messages: [], chatState: 'idle', historyHydrated: true, historyStatus: 'ready' },
+          },
+        }))
+      })
+      expect(screen.getByTestId('agent-team-chip')).toBeInTheDocument()
+      expect(await screen.findByRole('button', { name: 'Location: repo / main' })).toBeInTheDocument()
+      mocks.wsSend.mockClear()
+      setComposerText('Parallel refactor', 17)
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      await waitFor(() => {
+        expect(mocks.wsSend).toHaveBeenCalledWith(emptyB, expect.objectContaining({
+          type: 'user_message',
+          content: expect.stringContaining('<agent-team-request>'),
+        }))
+      })
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+
+      // Even after turn 1 completes and returns to idle, turn 2 stays disarmed.
+      act(() => {
+        useChatStore.setState(state => ({
+          sessions: {
+            ...state.sessions,
+            [emptyB]: { ...state.sessions[emptyB]!, chatState: 'idle' },
+          },
+        }))
+      })
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+
+      // 3. Prefill with agentTeamArmed: false (carried from EmptySession materialization) keeps a fresh 0-message session disarmed,
+      //    even when empty text prefill arrives before listedSession & historyHydrated settle.
+      const materialized = 'session-materialized-disarmed'
+      useChatStore.setState(state => ({
+        sessions: {
+          ...state.sessions,
+          [materialized]: { ...baseSession, messages: [], chatState: 'idle', historyHydrated: false, historyStatus: 'loading' },
+        },
+      }))
+      useChatStore.getState().queueComposerPrefill(materialized, {
+        text: '',
+        mode: 'replace',
+        agentTeamArmed: false,
+      })
+      rerender(<ChatInput sessionId={materialized} compact />)
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+      act(() => {
+        useSessionStore.setState(state => ({
+          sessions: [...state.sessions, makeSessionItem(materialized, 0)],
+        }))
+        useChatStore.setState(state => ({
+          sessions: {
+            ...state.sessions,
+            [materialized]: { ...state.sessions[materialized]!, historyHydrated: true, historyStatus: 'ready' },
+          },
+        }))
+      })
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+    } finally {
+      useSettingsStore.setState({ agentTeamsDefaultForNewSessions: false })
+    }
+  })
+
+  it('preserves manual Agent Teams disarm when changing project folder in an empty session and disarms the replacement session on branch send', async () => {
+    installElectronFileHost()
+    useSessionRuntimeStore.getState().clearSelection(sessionId)
+    useSettingsStore.setState({
+      agentTeamsEnabled: true,
+      agentTeamsDefaultForNewSessions: true,
+    })
+    mocks.dialogOpen.mockResolvedValueOnce('/other')
+    mocks.create
+      .mockResolvedValueOnce({ sessionId: 'session-workDir-replaced', workDir: '/other' })
+      .mockResolvedValueOnce({ sessionId: 'session-branch-replaced', workDir: '/other' })
+    mocks.getRepositoryContext.mockImplementation(async (workDir: string) => ({
+      ...okRepositoryContext(),
+      workDir,
+      repoRoot: workDir,
+      repoName: workDir.split('/').filter(Boolean).pop() ?? 'repo',
+    }))
+    useSessionStore.setState({
+      sessions: [{
+        id: sessionId,
+        title: 'Empty Project',
+        createdAt: '2026-12-03T00:00:00.000Z',
+        modifiedAt: '2026-12-03T00:00:00.000Z',
+        messageCount: 0,
+        projectPath: '/repo',
+        projectRoot: '/repo',
+        workDir: '/repo',
+        workDirExists: true,
+      }],
+      activeSessionId: sessionId,
+    })
+    const baseSession = useChatStore.getState().sessions[sessionId]!
+    useChatStore.setState({
+      sessions: {
+        [sessionId]: { ...baseSession, messages: [], chatState: 'idle', historyHydrated: true, historyStatus: 'ready' },
+      },
+    })
+    try {
+      render(<ChatInput variant="hero" />)
+      expect(screen.getByTestId('agent-team-chip')).toBeInTheDocument()
+
+      // Manually disarm Agent Teams, then switch project folder (replaceEmptySession).
+      fireEvent.click(within(screen.getByTestId('agent-team-chip')).getByRole('button'))
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+      setComposerText('stay single-agent', 17)
+
+      await openLocationMenu()
+      fireEvent.click(screen.getAllByTitle('/repo')[0]!)
+      fireEvent.click(await screen.findByRole('button', { name: /Choose a different folder/ }))
+
+      await waitFor(() => {
+        expect(useTabStore.getState().activeTabId).toBe('session-workDir-replaced')
+      })
+      act(() => {
+        useChatStore.setState(state => ({
+          sessions: {
+            ...state.sessions,
+            'session-workDir-replaced': {
+              ...state.sessions['session-workDir-replaced']!,
+              historyHydrated: true,
+              historyStatus: 'ready',
+            },
+          },
+        }))
+      })
+      // Manual disarm must survive replaceEmptySession onto the new session ID.
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+
+      // Re-arm Agent Teams, trigger a branch mismatch so handleSend awaits replaceEmptySession,
+      // and verify the replacement session sends wrapped once and is disarmed cleanly.
+      dismissAgentTeamsNotice()
+      fireEvent.click(screen.getByLabelText('Open composer tools'))
+      fireEvent.click((await screen.findByRole('option', { name: /Agent Teams/ })).querySelector('input[type="checkbox"]')!)
+      expect(screen.getByTestId('agent-team-chip')).toBeInTheDocument()
+      expect(await screen.findByRole('button', { name: 'Location: other / main' })).toBeInTheDocument()
+
+      const movedContext = okRepositoryContext()
+      mocks.getRepositoryContext.mockResolvedValue({
+        ...movedContext,
+        workDir: '/other',
+        repoRoot: '/other',
+        repoName: 'other',
+        currentBranch: 'feature/a',
+        branches: movedContext.branches.map((branch) => ({
+          ...branch,
+          isCurrent: branch.name === 'feature/a',
+        })),
+      })
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+
+      await waitFor(() => {
+        expect(mocks.wsSend).toHaveBeenCalledWith('session-branch-replaced', expect.objectContaining({
+          type: 'user_message',
+          content: expect.stringContaining('<agent-team-request>'),
+        }))
+      })
+      expect(useTabStore.getState().activeTabId).toBe('session-branch-replaced')
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+    } finally {
+      useSettingsStore.setState({ agentTeamsDefaultForNewSessions: false })
+    }
+  })
+
+  it('does not wrap Antigravity leading slash commands (/plan) with /swarm when auto-armed in ChatInput', async () => {
+    useSettingsStore.setState({
+      agentTeamsEnabled: true,
+      agentTeamsDefaultForNewSessions: true,
+    })
+    const agyEmpty = 'session-agy-empty'
+    useSessionStore.setState({
+      sessions: [{
+        id: agyEmpty,
+        title: 'Antigravity Empty',
+        createdAt: '2026-12-03T00:00:00.000Z',
+        modifiedAt: '2026-12-03T00:00:00.000Z',
+        messageCount: 0,
+        projectPath: '/repo',
+        projectRoot: '/repo',
+        workDir: '/repo',
+        workDirExists: true,
+        runtimeProviderId: 'antigravity-acp',
+        runtimeModelId: 'gemini-3.8-pro',
+      }],
+      activeSessionId: agyEmpty,
+    })
+    useSessionRuntimeStore.getState().setSelection(agyEmpty, {
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-3.8-pro',
+    })
+    const baseSession = useChatStore.getState().sessions[sessionId]!
+    useChatStore.setState(state => ({
+      sessions: {
+        ...state.sessions,
+        [agyEmpty]: { ...baseSession, messages: [], chatState: 'idle', historyHydrated: true, historyStatus: 'ready' },
+      },
+    }))
+    try {
+      render(<ChatInput sessionId={agyEmpty} compact />)
+      expect(screen.getByTestId('agent-team-chip')).toBeInTheDocument()
+      expect(await screen.findByRole('button', { name: 'Location: repo / main' })).toBeInTheDocument()
+
+      setComposerText('/plan audit', 11)
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      await waitFor(() => {
+        expect(mocks.wsSend).toHaveBeenCalledWith(agyEmpty, expect.objectContaining({
+          type: 'user_message',
+          content: '/plan audit',
+        }))
+      })
+      expect(mocks.wsSend).not.toHaveBeenCalledWith(agyEmpty, expect.objectContaining({
+        content: expect.stringContaining('/swarm'),
+      }))
+    } finally {
+      useSessionRuntimeStore.getState().clearSelection(agyEmpty)
+      useSettingsStore.setState({ agentTeamsDefaultForNewSessions: false })
+    }
+  })
+
+  it('wraps and disarms Unix file-path prompts in ChatInput even on manually armed existing sessions', async () => {
+    dismissAgentTeamsNotice()
+    useSessionRuntimeStore.getState().clearSelection(sessionId)
+    useSettingsStore.setState({
+      agentTeamsEnabled: true,
+      agentTeamsDefaultForNewSessions: false,
+    })
+    useSessionStore.setState({
+      sessions: [{
+        id: sessionId,
+        title: 'Existing Path Session',
+        createdAt: '2026-12-03T00:00:00.000Z',
+        modifiedAt: '2026-12-03T00:00:00.000Z',
+        messageCount: 1,
+        projectPath: '/repo',
+        projectRoot: '/repo',
+        workDir: '/repo',
+        workDirExists: true,
+      }],
+      activeSessionId: sessionId,
+    })
+    render(<ChatInput sessionId={sessionId} compact />)
+    fireEvent.click(screen.getByLabelText('Open composer tools'))
+    fireEvent.click((await screen.findByRole('option', { name: /Agent Teams/ })).querySelector('input[type="checkbox"]')!)
+    expect(screen.getByTestId('agent-team-chip')).toBeInTheDocument()
+
+    setComposerText('/Users/alice/spec.md review', 27)
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+
+    expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, expect.objectContaining({
+      type: 'user_message',
+      content: expect.stringContaining('<agent-team-request>'),
+    }))
+    // Must disarm cleanly instead of staying stuck armed for the next turn.
+    expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+  })
+
+  it('auto-arms freshly created sessions before loadHistory finishes, survives transient WS reconnect, and re-arms after /clear (session_cleared)', async () => {
+    useSessionRuntimeStore.getState().clearSelection(sessionId)
+    useSettingsStore.setState({
+      agentTeamsEnabled: true,
+      agentTeamsDefaultForNewSessions: true,
+    })
+    const freshId = 'session-locally-created-1'
+    mocks.create.mockResolvedValueOnce({ sessionId: freshId, workDir: '/repo' })
+    const createdId = await useSessionStore.getState().createSession('/repo')
+    expect(createdId).toBe(freshId)
+
+    const baseSession = useChatStore.getState().sessions[sessionId]!
+    useChatStore.setState(state => ({
+      sessions: {
+        ...state.sessions,
+        // Pre-hydration state immediately after connectToSession(freshId) before loadHistory returns.
+        [freshId]: {
+          ...baseSession,
+          messages: [],
+          chatState: 'idle',
+          historyHydrated: false,
+          historyStatus: 'loading',
+          confirmedEmptyHistory: false,
+          clearGeneration: 0,
+        },
+      },
+    }))
+    useTabStore.setState((state) => ({
+      tabs: [...state.tabs, { sessionId: freshId, title: 'New Session', type: 'session', status: 'idle' }],
+      activeTabId: freshId,
+    }))
+    try {
+      render(<ChatInput sessionId={freshId} compact />)
+      // 1. Fresh locally created empty session auto-arms immediately before loadHistory finishes.
+      expect(screen.getByTestId('agent-team-chip')).toBeInTheDocument()
+
+      // 2. Confirmed-empty session survives a transient WS auto-reconnect (historyHydrated -> false, awaitingReconnectSync -> true).
+      act(() => {
+        useSessionStore.getState().clearLocallyCreatedEmptySession(freshId)
+        useChatStore.setState(state => ({
+          sessions: {
+            ...state.sessions,
+            [freshId]: {
+              ...state.sessions[freshId]!,
+              historyHydrated: false,
+              historyStatus: 'idle',
+              awaitingReconnectSync: true,
+              confirmedEmptyHistory: true,
+            },
+          },
+        }))
+      })
+      expect(screen.getByTestId('agent-team-chip')).toBeInTheDocument()
+
+      // Restore ready history and send turn 1 with Agent Teams armed -> wraps and disarms.
+      act(() => {
+        useChatStore.setState(state => ({
+          sessions: {
+            ...state.sessions,
+            [freshId]: {
+              ...state.sessions[freshId]!,
+              historyHydrated: true,
+              historyStatus: 'ready',
+              awaitingReconnectSync: false,
+            },
+          },
+        }))
+      })
+      expect(await screen.findByRole('button', { name: 'Location: repo / main' })).toBeInTheDocument()
+      setComposerText('Build feature in parallel', 25)
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      await waitFor(() => {
+        expect(mocks.wsSend).toHaveBeenCalledWith(freshId, expect.objectContaining({
+          type: 'user_message',
+          content: expect.stringContaining('<agent-team-request>'),
+        }))
+      })
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+
+      // 3. Running /clear (session_cleared) bumps clearGeneration and automatically re-arms default Agent Teams.
+      act(() => {
+        useChatStore.getState().handleServerMessage(freshId, {
+          type: 'system_notification',
+          subtype: 'session_cleared',
+        })
+      })
+      expect(screen.getByTestId('agent-team-chip')).toBeInTheDocument()
+
+      // 4. Failed history load (historyStatus: 'error') never treats an unverified 0-message session as confirmed empty.
+      act(() => {
+        useChatStore.setState(state => ({
+          sessions: {
+            ...state.sessions,
+            [freshId]: {
+              ...state.sessions[freshId]!,
+              historyStatus: 'error',
+              confirmedEmptyHistory: false,
+            },
+          },
+        }))
+      })
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+    } finally {
+      useSessionStore.getState().clearLocallyCreatedEmptySession(freshId)
+      useSettingsStore.setState({ agentTeamsDefaultForNewSessions: false })
+    }
+  })
+
+  it('supports prompt optimization in Antigravity sessions', async () => {
+    mocks.optimizePrompt.mockReset()
+    mocks.optimizePrompt.mockResolvedValueOnce({
+      requestId: 'agy-opt-1',
+      optimizedPrompt: 'Inspect the Antigravity ACP handler and add regression tests.',
+    })
+    const sessionId = 'session-antigravity-optimize'
+    useTabStore.setState({
+      tabs: [{ sessionId, title: 'AGY', type: 'session', status: 'idle' }],
+      activeTabId: sessionId,
+    })
+    useSessionRuntimeStore.getState().setSelection(sessionId, {
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-3.8-pro',
+    })
+
+    render(<ChatInput sessionId={sessionId} />)
+    const button = screen.getByTestId('prompt-optimize-button')
+    expect(button).toBeDisabled()
+
+    setComposerText('fix acp handler', 'fix acp handler'.length)
+    expect(button).toBeEnabled()
+    fireEvent.click(button)
+
+    await waitFor(() => {
+      expect(getComposerText()).toBe('Inspect the Antigravity ACP handler and add regression tests.')
+    })
+    expect(mocks.optimizePrompt).toHaveBeenCalledWith(
+      sessionId,
+      { requestId: expect.any(String), prompt: 'fix acp handler' },
+      expect.any(AbortSignal),
+    )
   })
 
 })

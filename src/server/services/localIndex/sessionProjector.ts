@@ -45,7 +45,18 @@ import type {
 //    persisted per-model dollars.
 // 10: project the explicit per-session ChatGPT OAuth Fast selection.
 // 11: Haiku 5.5 gained (prompt-length tiered) pricing; rebuild the persisted per-model dollars.
-export const SESSION_SUMMARY_PARSER_VERSION = 11
+// 12: project the immutable conversation agent profile; legacy sessions use standard.
+// 13: a reply's usage is the per-field maximum over its content-block lines, not its first line;
+//     rebuild the persisted per-model tokens and dollars that under-counted zero-first replies.
+// 14: Fable 5.2 gained its own pricing ($8/$40, not the Fable 5 prefix's $10/$50); rebuild the
+//     persisted per-model dollars of sessions that already ran it.
+// 15: conversation entries whose nested message.role is omitted or blank fall back to entry.type;
+//     rebuild already-indexed sessions so messageCount, modifiedAt, and firstUserTitle refresh.
+// 16: exclude pure Antigravity ACP wrapper transcripts from Claude activity projections so they
+//     are counted once via Antigravity's native SQLite databases without double-counting.
+// 17: persist per-reply activity_usage_records so usage can be deduplicated across transcripts
+//     (e.g. `agent-acompact-*.jsonl` inheriting parent history) before daily/model aggregation.
+export const SESSION_SUMMARY_PARSER_VERSION = 17
 
 export type SessionSourceCandidate = {
   path: string
@@ -164,7 +175,7 @@ const UNPARSEABLE_RECORD_TEXT = '{'
 // are skipped while the parser still validates them.
 const SKELETON_ROOT_SCALARS = new Set([
   'type', 'subtype', 'content', 'isMeta', 'isSidechain', 'entrypoint', 'timestamp',
-  'cwd', 'workDir', 'permissionMode', 'runtimeProviderId', 'runtimeModelId',
+  'cwd', 'workDir', 'permissionMode', 'agentProfile', 'runtimeProviderId', 'runtimeModelId',
   'effortLevel', 'openAIFastMode', 'customTitle', 'aiTitle', 'uuid', 'parentUuid', 'messageId',
   'parent_tool_use_id', 'requestId', 'version', 'sessionId', 'timeSavedMs',
 ])
@@ -721,6 +732,17 @@ export function createSessionProjector(options: SessionProjectorOptions): Sessio
   ): void => {
     const sourceCount = progress ? progress.indexed : options.index.countSources()
     const resolved = resolvedProgress(progress, sourceCount)
+    const existingState = options.index.getBackfillState(options.scope)
+    if (
+      existingState &&
+      existingState.state === resolved.state &&
+      existingState.discovered === resolved.discovered &&
+      existingState.indexed === resolved.indexed &&
+      existingState.degraded === resolved.degraded &&
+      existingState.lastErrorCode === resolved.lastErrorCode
+    ) {
+      return
+    }
     options.database.transaction(writer => {
       assertActive()
       writeBackfillState(writer, options.scope, watermark, resolved, now())
@@ -845,8 +867,8 @@ export function createSessionProjector(options: SessionProjectorOptions): Sessio
           transcript_path, session_id, project_path, title, created_at,
           modified_at, modified_at_ms, message_count, work_dir, repository_json,
           worktree_session_json, permission_mode, runtime_provider_id,
-          runtime_provider_present, runtime_model_id, effort_level, is_team_worker, openai_fast_mode
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          runtime_provider_present, runtime_model_id, effort_level, is_team_worker, openai_fast_mode, agent_profile
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(transcript_path) DO UPDATE SET
           session_id = excluded.session_id,
           project_path = excluded.project_path,
@@ -864,7 +886,8 @@ export function createSessionProjector(options: SessionProjectorOptions): Sessio
           runtime_model_id = excluded.runtime_model_id,
           effort_level = excluded.effort_level,
           is_team_worker = excluded.is_team_worker,
-          openai_fast_mode = excluded.openai_fast_mode
+          openai_fast_mode = excluded.openai_fast_mode,
+          agent_profile = excluded.agent_profile
       `,
       bundle.candidate.path,
       bundle.candidate.sessionId,
@@ -885,7 +908,8 @@ export function createSessionProjector(options: SessionProjectorOptions): Sessio
       summary.runtimeModelId ?? null,
       summary.effortLevel ?? null,
       summary.isTeamWorker ? 1 : 0,
-      summary.openAIFastMode === undefined ? null : Number(summary.openAIFastMode))
+      summary.openAIFastMode === undefined ? null : Number(summary.openAIFastMode),
+      summary.agentProfile ?? 'standard')
 
       writeBackfillState(
         writer,

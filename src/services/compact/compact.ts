@@ -10,6 +10,7 @@ const sessionTranscriptModule = feature('KAIROS')
 import { APIUserAbortError } from '@anthropic-ai/sdk'
 import { markPostCompaction } from 'src/bootstrap/state.js'
 import { getInvokedSkillsForAgent, getSdkBetas } from '../../bootstrap/state.js'
+import { BUSINESS_ERROR_CODES } from '../../constants/businessErrors.js'
 import type { QuerySource } from '../../constants/querySource.js'
 import type { CanUseToolFn } from '../../hooks/useCanUseTool.js'
 import type { Tool, ToolUseContext } from '../../Tool.js'
@@ -39,10 +40,13 @@ import {
   getDeferredToolsDeltaAttachment,
   getMcpInstructionsDeltaAttachment,
 } from '../../utils/attachments.js'
+import { getAgentProfile } from '../../utils/agentProfile.js'
 import { getMemoryPath } from '../../utils/config.js'
 import {
   COMPACT_MAX_OUTPUT_TOKENS,
   getContextWindowForModel,
+  getEffectiveModelContextWindow,
+  getProviderReportedContextLimit,
 } from '../../utils/context.js'
 import {
   analyzeContext,
@@ -65,7 +69,6 @@ import {
   createCompactBoundaryMessage,
   createUserMessage,
   getAssistantMessageText,
-  getLastAssistantMessage,
   getMessagesAfterCompactBoundary,
   isCompactBoundaryMessage,
   normalizeMessagesForAPI,
@@ -88,7 +91,9 @@ import { jsonStringify } from '../../utils/slowOperations.js'
 import { asSystemPrompt } from '../../utils/systemPromptType.js'
 import { getTaskOutputPath } from '../../utils/task/diskOutput.js'
 import {
+  getTokenCountFromUsage,
   getTokenUsage,
+  isUsableContextUsage,
   tokenCountFromLastAPIResponse,
   tokenCountWithEstimation,
 } from '../../utils/tokens.js'
@@ -178,7 +183,12 @@ export function getCompactForkMaxOutputTokens(
   if (defaultMaxTokens <= COMPACT_MAX_OUTPUT_TOKENS) {
     return undefined
   }
-  const contextWindow = getContextWindowForModel(model, getSdkBetas())
+  // A limit the provider stated is the real cap when it is below the
+  // registered window (a relay serving the model with less context).
+  const contextWindow = Math.min(
+    getContextWindowForModel(model, getSdkBetas()),
+    getProviderReportedContextLimit(model) ?? Number.POSITIVE_INFINITY,
+  )
   const fits =
     preCompactTokenCount +
       COMPACT_REQUEST_OVERHEAD_TOKENS +
@@ -236,13 +246,63 @@ export const ERROR_MESSAGE_NOT_ENOUGH_MESSAGES =
 const MAX_PTL_RETRIES = 3
 const PTL_RETRY_MARKER = '[earlier conversation truncated for compaction retry]'
 
+export type CompactRequestCounts = {
+  actualTokens: number
+  limitTokens: number
+}
+
+/**
+ * The provider refused the summary request for its size: a context overflow,
+ * or a relay's 413 (the summary request carries no media, so its text is what
+ * is too large). Both are fixed by trimming the oldest rounds.
+ */
+function isCompactRequestTooLarge(message: AssistantMessage): boolean {
+  return (
+    isPromptTooLongMessage(message) ||
+    (message.isApiErrorMessage === true &&
+      message.businessErrorCode === BUSINESS_ERROR_CODES.REQUEST_TOO_LARGE)
+  )
+}
+
+/**
+ * When the provider's rejection states no counts, the conversation still
+ * holds two: how large the request being summarized is, and the largest size
+ * the provider is known to accept — the request it last answered (its usage)
+ * or a limit it stated before. Undefined when neither is below the request.
+ */
+export function inferCompactRequestCounts(
+  messages: readonly Message[],
+  preCompactTokenCount: number,
+  model: string,
+): CompactRequestCounts | undefined {
+  let acceptedTokens: number | undefined
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const usage = getTokenUsage(messages[i]!)
+    if (usage && isUsableContextUsage(usage)) {
+      acceptedTokens = getTokenCountFromUsage({ ...usage, output_tokens: 0 })
+      break
+    }
+  }
+  const knownLimits = [acceptedTokens, getEffectiveModelContextWindow(model)]
+    .filter((tokens): tokens is number =>
+      tokens !== undefined && tokens > 0 && tokens < preCompactTokenCount,
+    )
+  if (knownLimits.length === 0) return undefined
+  return {
+    actualTokens: preCompactTokenCount,
+    limitTokens: Math.max(...knownLimits),
+  }
+}
+
 /**
  * Drops the oldest API-round groups to fit the provider's reported budget.
  * Local token estimates only weight the groups: their absolute scale can be
  * very different from the provider's tokenizer, especially for large logs.
- * Falls back to dropping 20% of groups when the gap is unparseable (some
- * Vertex/Bedrock error formats). Returns null when nothing can be dropped
- * without leaving an empty summarize set.
+ * When the error states no counts (MiniMax, Zhipu, a relay's 413), the counts
+ * the conversation knows stand in (see inferCompactRequestCounts), never
+ * cutting less than the plain fallback of 20% of groups, which applies when
+ * nothing is known. Returns null when nothing can be dropped without leaving
+ * an empty summarize set.
  *
  * This is the last-resort escape hatch for CC-1180 — when the compact request
  * itself hits prompt-too-long, the user is otherwise stuck. Dropping the
@@ -254,6 +314,7 @@ const PTL_RETRY_MARKER = '[earlier conversation truncated for compaction retry]'
 export function truncateHeadForPTLRetry(
   messages: Message[],
   ptlResponse: AssistantMessage,
+  inferredCounts?: CompactRequestCounts,
 ): Message[] | null {
   // Strip our own synthetic marker from a previous retry before grouping.
   // Otherwise it becomes its own group 0 and the 20% fallback stalls
@@ -268,10 +329,16 @@ export function truncateHeadForPTLRetry(
   const groups = groupMessagesByApiRound(input)
   if (groups.length < 2) return null
 
-  const { actualTokens, limitTokens } = parsePromptTooLongTokenCounts(ptlResponse.errorDetails ?? '')
+  const stated = isPromptTooLongMessage(ptlResponse)
+    ? parsePromptTooLongTokenCounts(ptlResponse.errorDetails ?? '')
+    : { actualTokens: undefined, limitTokens: undefined }
+  const statesBoth =
+    stated.actualTokens !== undefined && stated.limitTokens !== undefined
+  const actualTokens = stated.actualTokens ?? inferredCounts?.actualTokens
+  const limitTokens = stated.limitTokens ?? inferredCounts?.limitTokens
+  const fallbackDropCount = Math.max(1, Math.floor(groups.length * 0.2))
   let dropCount: number
   if (
-    isPromptTooLongMessage(ptlResponse) &&
     actualTokens !== undefined &&
     limitTokens !== undefined &&
     actualTokens > limitTokens
@@ -289,8 +356,9 @@ export function truncateHeadForPTLRetry(
       dropCount++
       if (acc >= tokensToDrop) break
     }
+    if (!statesBoth) dropCount = Math.max(dropCount, fallbackDropCount)
   } else {
-    dropCount = Math.max(1, Math.floor(groups.length * 0.2))
+    dropCount = fallbackDropCount
   }
 
   // Keep at least one group so there's something to summarize.
@@ -513,14 +581,27 @@ export async function compactConversation(
         apiAttemptBudget,
       })
       summary = getAssistantMessageText(summaryResponse)
-      if (!summary?.startsWith(PROMPT_TOO_LONG_ERROR_MESSAGE)) break
+      if (
+        !summary?.startsWith(PROMPT_TOO_LONG_ERROR_MESSAGE) &&
+        !isCompactRequestTooLarge(summaryResponse)
+      ) {
+        break
+      }
 
       // CC-1180: compact request itself hit prompt-too-long. Truncate the
       // oldest API-round groups and retry rather than leaving the user stuck.
       ptlAttempts++
       const truncated =
         ptlAttempts <= MAX_PTL_RETRIES && hasApiAttemptsLeft(apiAttemptBudget)
-          ? truncateHeadForPTLRetry(messagesToSummarize, summaryResponse)
+          ? truncateHeadForPTLRetry(
+              messagesToSummarize,
+              summaryResponse,
+              inferCompactRequestCounts(
+                messages,
+                preCompactTokenCount,
+                context.options.mainLoopModel,
+              ),
+            )
           : null
       if (!truncated) {
         logEvent('tengu_compact_failed', {
@@ -560,7 +641,10 @@ export async function compactConversation(
       throw new Error(
         `Failed to generate conversation summary - response did not contain valid text content`,
       )
-    } else if (startsWithApiErrorPrefix(summary)) {
+    } else if (
+      startsWithApiErrorPrefix(summary) ||
+      summaryResponse.isApiErrorMessage
+    ) {
       logEvent('tengu_compact_failed', {
         reason:
           'api_error' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -620,25 +704,9 @@ export async function compactConversation(
     // state so the model has tool/instruction context on the first
     // post-compact turn. Empty message history → diff against nothing →
     // announces the full set.
-    for (const att of getDeferredToolsDeltaAttachment(
-      context.options.tools,
-      context.options.mainLoopModel,
-      [],
-      { callSite: 'compact_full' },
-    )) {
-      postCompactFileAttachments.push(createAttachmentMessage(att))
-    }
-    for (const att of getAgentListingDeltaAttachment(context, [])) {
-      postCompactFileAttachments.push(createAttachmentMessage(att))
-    }
-    for (const att of getMcpInstructionsDeltaAttachment(
-      context.options.mcpClients,
-      context.options.tools,
-      context.options.mainLoopModel,
-      [],
-    )) {
-      postCompactFileAttachments.push(createAttachmentMessage(att))
-    }
+    postCompactFileAttachments.push(
+      ...createPostCompactDeltaAttachments(context, [], 'compact_full'),
+    )
 
     context.onCompactProgress?.({
       type: 'hooks_start',
@@ -927,12 +995,25 @@ export async function partialCompactConversation(
         apiAttemptBudget,
       })
       summary = getAssistantMessageText(summaryResponse)
-      if (!summary?.startsWith(PROMPT_TOO_LONG_ERROR_MESSAGE)) break
+      if (
+        !summary?.startsWith(PROMPT_TOO_LONG_ERROR_MESSAGE) &&
+        !isCompactRequestTooLarge(summaryResponse)
+      ) {
+        break
+      }
 
       ptlAttempts++
       const truncated =
         ptlAttempts <= MAX_PTL_RETRIES && hasApiAttemptsLeft(apiAttemptBudget)
-          ? truncateHeadForPTLRetry(apiMessages, summaryResponse)
+          ? truncateHeadForPTLRetry(
+              apiMessages,
+              summaryResponse,
+              inferCompactRequestCounts(
+                allMessages,
+                preCompactTokenCount,
+                context.options.mainLoopModel,
+              ),
+            )
           : null
       if (!truncated) {
         logEvent('tengu_partial_compact_failed', {
@@ -964,7 +1045,10 @@ export async function partialCompactConversation(
       throw new Error(
         'Failed to generate conversation summary - response did not contain valid text content',
       )
-    } else if (startsWithApiErrorPrefix(summary)) {
+    } else if (
+      startsWithApiErrorPrefix(summary) ||
+      summaryResponse.isApiErrorMessage
+    ) {
       logEvent('tengu_partial_compact_failed', {
         reason:
           'api_error' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -1012,25 +1096,9 @@ export async function partialCompactConversation(
 
     // Re-announce only what was in the summarized portion — messagesToKeep
     // is scanned, so anything already announced there is skipped.
-    for (const att of getDeferredToolsDeltaAttachment(
-      context.options.tools,
-      context.options.mainLoopModel,
-      messagesToKeep,
-      { callSite: 'compact_partial' },
-    )) {
-      postCompactFileAttachments.push(createAttachmentMessage(att))
-    }
-    for (const att of getAgentListingDeltaAttachment(context, messagesToKeep)) {
-      postCompactFileAttachments.push(createAttachmentMessage(att))
-    }
-    for (const att of getMcpInstructionsDeltaAttachment(
-      context.options.mcpClients,
-      context.options.tools,
-      context.options.mainLoopModel,
-      messagesToKeep,
-    )) {
-      postCompactFileAttachments.push(createAttachmentMessage(att))
-    }
+    postCompactFileAttachments.push(
+      ...createPostCompactDeltaAttachments(context, messagesToKeep, 'compact_partial'),
+    )
 
     context.onCompactProgress?.({
       type: 'hooks_start',
@@ -1226,6 +1294,23 @@ export function createCompactProgressReporter(
   }
 }
 
+// Each completed content block becomes an assistant message. Skip empty text
+// only within the same response: a blank continuation must not revive text
+// from an earlier, possibly truncated API attempt.
+function selectCompactSummaryResponse(
+  current: AssistantMessage | undefined,
+  next: AssistantMessage,
+): AssistantMessage {
+  if (!current || next.isApiErrorMessage || next.message.content.some(
+    block => block.type !== 'text' || block.text.trim() !== '',
+  )) return next
+  if (current.isApiErrorMessage) return current
+  if (current.message.id !== next.message.id || current.requestId !== next.requestId) return next
+  // message_delta updates only the last block. Keep its terminal metadata with
+  // the selected text, without changing the fork's messages or transcript.
+  return { ...current, message: { ...next.message, content: current.message.content } }
+}
+
 export async function streamCompactSummary({
   messages,
   summaryRequest,
@@ -1303,7 +1388,12 @@ export async function streamCompactSummary({
             apiAttemptBudget,
           },
         })
-        const assistantMsg = getLastAssistantMessage(result.messages)
+        if (context.abortController.signal.aborted) throw new APIUserAbortError()
+        const assistantMsg = result.messages.reduce<AssistantMessage | undefined>(
+          (current, message) => message.type === 'assistant'
+            ? selectCompactSummaryResponse(current, message) : current,
+          undefined,
+        )
         const assistantText = assistantMsg
           ? getAssistantMessageText(assistantMsg)
           : null
@@ -1333,6 +1423,12 @@ export async function streamCompactSummary({
           }
           return assistantMsg
         }
+        // Refused for its size: the uncached fallback carries the same
+        // conversation and would be refused the same way. Hand the rejection
+        // back so the caller trims the oldest rounds instead.
+        if (assistantMsg && isCompactRequestTooLarge(assistantMsg)) {
+          return assistantMsg
+        }
         // The fork's retries already spent the shared budget: a fallback would
         // only re-send the full context again. Surface the fork's error.
         if (assistantMsg && !hasApiAttemptsLeft(apiAttemptBudget)) {
@@ -1352,6 +1448,7 @@ export async function streamCompactSummary({
           preCompactTokenCount,
         })
       } catch (error) {
+        if (context.abortController.signal.aborted) throw new APIUserAbortError()
         logError(error)
         logEvent('tengu_compact_cache_sharing_fallback', {
           reason:
@@ -1467,12 +1564,13 @@ export async function streamCompactSummary({
         }
 
         if (event.type === 'assistant') {
-          response = event
+          response = selectCompactSummaryResponse(response, event)
         }
 
         next = await streamIter.next()
       }
 
+      if (context.abortController.signal.aborted) throw new APIUserAbortError()
       if (response) {
         return response
       }
@@ -1510,6 +1608,34 @@ export async function streamCompactSummary({
   } finally {
     clearInterval(activityInterval)
   }
+}
+
+/**
+ * Re-announce deferred tools, agent listings and MCP instructions after
+ * compaction. These are the same producers the per-turn attachment pipeline
+ * skips for lean, so a lean session never gains them through compaction.
+ */
+export function createPostCompactDeltaAttachments(
+  context: ToolUseContext,
+  messagesToKeep: Message[],
+  callSite: 'compact_full' | 'compact_partial',
+): AttachmentMessage[] {
+  if (getAgentProfile() === 'lean') return []
+  return [
+    ...getDeferredToolsDeltaAttachment(
+      context.options.tools,
+      context.options.mainLoopModel,
+      messagesToKeep,
+      { callSite },
+    ),
+    ...getAgentListingDeltaAttachment(context, messagesToKeep),
+    ...getMcpInstructionsDeltaAttachment(
+      context.options.mcpClients,
+      context.options.tools,
+      context.options.mainLoopModel,
+      messagesToKeep,
+    ),
+  ].map(attachment => createAttachmentMessage(attachment))
 }
 
 /**

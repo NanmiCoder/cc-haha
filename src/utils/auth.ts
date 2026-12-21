@@ -72,6 +72,7 @@ import {
   clearKeychainCache,
   getMacOsKeychainStorageServiceName,
   getUsername,
+  isMacOsKeychainAvailable,
 } from './secureStorage/macOsKeychainHelpers.js'
 import {
   getSettings_DEPRECATED,
@@ -80,6 +81,7 @@ import {
 import { sleep } from './sleep.js'
 import { jsonParse } from './slowOperations.js'
 import { clearToolSchemaCache } from './toolSchemaCache.js'
+import { getRequestProviderRoute } from './model/providerEnvScope.js'
 
 /** Default TTL for API key helper cache in milliseconds (5 minutes) */
 const DEFAULT_API_KEY_HELPER_TTL = 5 * 60 * 1000
@@ -1064,7 +1066,7 @@ export const getApiKeyFromConfigOrMacOSKeychain = memoize(
   (): { key: string; source: ApiKeySource } | null => {
     if (isBareMode()) return null
     // TODO: migrate to SecureStorage
-    if (process.platform === 'darwin') {
+    if (isMacOsKeychainAvailable()) {
       // keychainPrefetch.ts fires this read at main.tsx top-level in parallel
       // with module imports. If it completed, use that instead of spawning a
       // sync `security` subprocess here (~33ms).
@@ -1113,7 +1115,7 @@ export async function saveApiKey(apiKey: string): Promise<void> {
   // Store as primary API key
   await maybeRemoveApiKeyFromMacOSKeychain()
   let savedToKeychain = false
-  if (process.platform === 'darwin') {
+  if (isMacOsKeychainAvailable()) {
     try {
       // TODO: migrate to SecureStorage
       const storageServiceName = getMacOsKeychainStorageServiceName()
@@ -1595,6 +1597,9 @@ async function checkAndRefreshOAuthTokenIfNeededImpl(
 }
 
 export function isClaudeAISubscriber(): boolean {
+  // An Agent's request routed to a saved API provider never rides the Claude
+  // subscription, so subscriber-only request shapes must not reach it.
+  if (getRequestProviderRoute()) return false
   let anthropicAuthEnabled = false
   try {
     anthropicAuthEnabled = isAnthropicAuthEnabled()

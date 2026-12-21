@@ -1,12 +1,23 @@
+import type { BrowserPreferredTarget } from '@/api/browserUse'
 import { stripAgentTeamRequest, withAgentTeamRequest } from '@/lib/agentTeamRequest'
+import { stripBrowserUseRequest, withBrowserUseRequest } from '@/lib/browserUseRequest'
 import { splitSessionReferenceContext } from '@/lib/sessionReferences'
 import { parseUserMessageSegments } from '@/lib/userMessageCapabilities'
+import {
+  findMentionRanges,
+  mentionModelText,
+  mentionToken,
+  tokenOccurrences,
+  type ComposerMention,
+  type NewComposerMention,
+} from '@/lib/composerMentions'
 import { capabilityKey, useCapabilityCatalogStore } from '../../stores/capabilityCatalogStore'
 import {
   extractLeadingFileReferences,
   extractRestoredUserDisplay,
   pathsReferToSameFile,
   stripGeneratedImageMetadataLines,
+  type DisplayAttachmentRef,
 } from '../../stores/chatStore'
 import {
   formatWorkspaceReferencePrompt,
@@ -28,11 +39,11 @@ export type UserMessageEditDraft = {
   sessionReferences: Array<{ sessionId: string }>
   /** The message was sent with the composer's Agent Team switch on. */
   agentTeam?: boolean
-  /** Skill/plugin pills shown as `@label` in `text`, with the model text each one sends. */
-  mentions?: CapabilityDraftMention[]
+  /** The message was sent with the composer's Browser Use switch armed. */
+  browserUse?: BrowserPreferredTarget
+  /** Skill/plugin pills shown as `@label` in `text`, in the shape the composer keeps them. */
+  mentions?: ComposerMention[]
 }
-
-export type CapabilityDraftMention = { label: string, modelText: string }
 
 export type UserMessageResendPayload = {
   content: string
@@ -40,7 +51,7 @@ export type UserMessageResendPayload = {
   options: {
     sessionReferences?: Array<{ sessionId: string }>
     displayContent: string
-    displayAttachments: AttachmentRef[]
+    displayAttachments: DisplayAttachmentRef[]
   }
   droppedAttachmentCount: number
 }
@@ -159,41 +170,63 @@ export function createUserMessageEditDraft(
   const body = capabilities.text
   const text = attachments.length > 0 && ATTACHMENT_ONLY_PLACEHOLDERS.has(body) ? '' : body
 
+  const browserRequest = stripBrowserUseRequest(source)
+
   return {
     text,
     attachments,
     sessionReferences: message.sessionReferences ?? referenceContext.sessionReferences,
     ...(stripAgentTeamRequest(source).requested ? { agentTeam: true } : {}),
+    ...(browserRequest.requested ? { browserUse: browserRequest.target ?? 'auto' } : {}),
     ...(capabilities.mentions.length > 0 ? { mentions: capabilities.mentions } : {}),
   }
 }
 
 /** Show skill/plugin sentences as the `@label` the user picked, remembering what each sends. */
-function projectCapabilityPills(body: string): { text: string, mentions: CapabilityDraftMention[] } {
-  const mentions: CapabilityDraftMention[] = []
+function projectCapabilityPills(body: string): { text: string, mentions: ComposerMention[] } {
   const catalog = useCapabilityCatalogStore.getState().entries
-  const text = parseUserMessageSegments(body).map((segment) => {
-    if (segment.type === 'text') return segment.text
-    if (segment.type === 'command') return segment.name
-    if (!segment.modelText) return `Skill(${segment.id})`
-    const label = `@${catalog[capabilityKey(segment.type, segment.id)]?.label ?? segment.label}`
-    mentions.push({ label, modelText: segment.modelText })
-    return label
-  }).join('')
+  const pending: Array<{ mention: NewComposerMention, start: number }> = []
+  let text = ''
+  for (const segment of parseUserMessageSegments(body)) {
+    if (segment.type === 'text') {
+      text += segment.text
+    } else if (segment.type === 'command') {
+      text += segment.name
+    } else if (!segment.modelText) {
+      text += `Skill(${segment.id})`
+    } else {
+      const known = catalog[capabilityKey(segment.type, segment.id)]
+      const mention: NewComposerMention = {
+        kind: segment.type,
+        id: segment.id,
+        label: known?.label ?? segment.label,
+        ...(known?.icon ? { icon: known.icon } : {}),
+        modelText: segment.modelText,
+        path: '',
+        isDirectory: false,
+      }
+      pending.push({ mention, start: text.length })
+      text += mentionToken(mention)
+    }
+  }
+  // The ordinal says which occurrence of the token is the pill, so a literal
+  // `@label` typed earlier in the prompt cannot take its place.
+  const mentions = pending.map(({ mention, start }) => ({
+    ...mention,
+    tokenOrdinal: tokenOccurrences(text, mentionToken(mention)).filter((position) => position < start).length,
+  }))
   return { text, mentions }
 }
 
-/** Put back the model text of every pill the user kept; a deleted `@label` sends nothing. */
-function expandCapabilityPills(text: string, mentions: CapabilityDraftMention[]): string {
-  let result = text
-  let searchFrom = 0
-  for (const mention of mentions) {
-    const index = result.indexOf(mention.label, searchFrom)
-    if (index < 0) continue
-    result = result.slice(0, index) + mention.modelText + result.slice(index + mention.label.length)
-    searchFrom = index + mention.modelText.length
+/** Put back the model text of every pill still in the draft; a deleted pill sends nothing. */
+function expandCapabilityPills(text: string, mentions: ComposerMention[]): string {
+  let result = ''
+  let cursor = 0
+  for (const range of findMentionRanges(text, mentions)) {
+    result += text.slice(cursor, range.start) + mentionModelText(range.mention)
+    cursor = range.end
   }
-  return result
+  return result + text.slice(cursor)
 }
 
 function hasReferenceContext(attachment: UIAttachment): boolean {
@@ -246,8 +279,9 @@ export function buildUserMessageResendPayload(
       .map(toWorkspaceReference),
   )
   const joined = [referencePrompt, expandCapabilityPills(text, draft.mentions ?? [])].filter(Boolean).join('\n\n')
-  // Same order as the composer: the team block wraps everything else.
-  const content = draft.agentTeam ? withAgentTeamRequest(joined) : joined
+  // Same order as the composer: Browser Use wraps the body, then Agent Team wraps everything.
+  const withBrowser = draft.browserUse ? withBrowserUseRequest(joined, draft.browserUse) : joined
+  const content = draft.agentTeam ? withAgentTeamRequest(withBrowser) : withBrowser
 
   const attachments: AttachmentRef[] = sendable.map((attachment) =>
     attachment.type === 'image'
@@ -271,7 +305,7 @@ export function buildUserMessageResendPayload(
         },
   )
 
-  const displayAttachments: AttachmentRef[] = sendable.map(({ id: _id, sendable: _sendable, ...attachment }) => attachment)
+  const displayAttachments: DisplayAttachmentRef[] = sendable.map(({ id: _id, sendable: _sendable, ...attachment }) => attachment)
 
   return {
     content,

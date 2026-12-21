@@ -145,9 +145,11 @@ describe('DirectoryPicker', () => {
     const trigger = screen.getByRole('button')
     expect(trigger).toHaveTextContent('project')
     // The workbar trigger is a form field in ProjectEditorModal, where it stands
-    // in for a secondary button: the same h-9 hairline-bordered 8px block.
-    expect(trigger.className).toContain('rounded-[var(--radius-md)]')
-    expect(trigger.className).toContain('border-[var(--color-border)]')
+    // in for a secondary button: the same h-9 V6C raised-glass 9px block, with
+    // the glass hairline the secondary `Button` uses.
+    expect(trigger.className).toContain('rounded-[var(--radius-control)]')
+    expect(trigger.className).toContain('border-[var(--color-surface-glass-border)]')
+    expect(trigger.className).toContain('v6c-raised')
     expect(trigger.className).not.toContain('rounded-full')
   })
 
@@ -214,6 +216,32 @@ describe('DirectoryPicker', () => {
 
     const menu = await screen.findByTestId('directory-picker-menu')
     expect(menu).toHaveStyle({ left: '612px', width: '400px' })
+  })
+
+  it('caps the menu at the room left below the trigger in a short window', async () => {
+    const originalInnerHeight = window.innerHeight
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 620 })
+    vi.mocked(sessionsApi.getRecentProjects).mockResolvedValue({ projects: [] })
+
+    try {
+      render(<DirectoryPicker value="/workspace/project" onChange={vi.fn()} />)
+
+      const trigger = screen.getByRole('button')
+      vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue({
+        x: 40, y: 260, top: 260, left: 40, right: 130, bottom: 290, width: 90, height: 30,
+        toJSON: () => ({}),
+      } as DOMRect)
+
+      fireEvent.click(trigger)
+
+      // 620 - 290 (trigger bottom) - 4 (gap) - 12 (viewport margin): more room
+      // below than above, yet less than the menu wants. It used to run off the
+      // bottom edge of a window this short.
+      const menu = await screen.findByTestId('directory-picker-menu')
+      expect(menu).toHaveStyle({ top: '294px', maxHeight: '314px' })
+    } finally {
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: originalInnerHeight })
+    }
   })
 
   it('renders browse entries without nesting interactive buttons', async () => {

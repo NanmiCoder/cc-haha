@@ -9,6 +9,7 @@ import { useUIStore } from '../stores/uiStore'
 import { useMcpStore } from '../stores/mcpStore'
 import { useSessionStore } from '../stores/sessionStore'
 import { useSettingsStore } from '../stores/settingsStore'
+import type { McpReconnectResult, McpSessionSync } from '../types/mcp'
 
 vi.mock('../api/sessions', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../api/sessions')>()
@@ -28,6 +29,9 @@ vi.mock('../api/mcp', async (importOriginal) => {
     mcpApi: {
       ...actual.mcpApi,
       projectPaths: vi.fn(),
+      projectSharing: vi.fn(),
+      startMcpAuthorize: vi.fn(),
+      getMcpAuthorizeStatus: vi.fn(),
     },
   }
 })
@@ -60,6 +64,9 @@ describe('McpSettings', () => {
     vi.mocked(mcpApi.projectPaths).mockResolvedValue({
       projectPaths: ['/workspace/config-project'],
     })
+    vi.mocked(mcpApi.projectSharing).mockImplementation(async (_name, paths, sourceCwd) => ({
+      projects: paths.map(projectPath => ({ projectPath, revision: null, selected: projectPath === sourceCwd })),
+    }))
     useSettingsStore.setState({ locale: 'en' })
     useSessionStore.setState({
       sessions: [
@@ -632,6 +639,8 @@ describe('McpSettings', () => {
     [{ applied: false, reason: 'not_running' }, 'warning', 'chat is not running'],
     [{ applied: false, reason: 'different_project' }, 'warning', 'different project'],
     [{ applied: false, reason: 'no_session' }, 'warning', 'No chat was selected'],
+    [{ applied: false, reason: 'lean_profile' }, 'warning', 'Lean mode, which does not use MCP servers'],
+    [{ applied: false, reason: 'unsupported_runtime' }, 'warning', 'another runtime that does not use Claude Code MCP servers'],
     [undefined, 'warning', 'not confirmed'],
     [{ applied: true }, 'success', 'Disabled MCP server'],
   ] as const)('reports the runtime receipt after a saved toggle: %j', async (sessionSync, type, message) => {
@@ -778,7 +787,7 @@ describe('McpSettings', () => {
     )
   })
 
-  it('updates project MCP servers using the explicitly selected target project', async () => {
+  it('moves local MCP servers to the explicitly selected shared project', async () => {
     vi.mocked(sessionsApi.getRecentProjects).mockResolvedValue({
       projects: [{
         projectPath: '/workspace/moved-project',
@@ -809,7 +818,7 @@ describe('McpSettings', () => {
     })
     const server = {
       name: 'shared-tools',
-      scope: 'project',
+      scope: 'local',
       transport: 'stdio',
       enabled: true,
       status: 'connected',
@@ -834,6 +843,8 @@ describe('McpSettings', () => {
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Open shared-tools' }))
     })
+
+    fireEvent.click(screen.getByRole('button', { name: /^Project Shared/ }))
 
     expect(screen.getByText('project')).toBeInTheDocument()
 
@@ -865,7 +876,7 @@ describe('McpSettings', () => {
   })
 
   it('shows reconnecting status immediately in the detail view', async () => {
-    let resolveReconnect: ((value: typeof server) => void) | null = null
+    let resolveReconnect: ((value: McpReconnectResult) => void) | null = null
     const server = {
       name: 'plugin:telegram:telegram',
       scope: 'dynamic',
@@ -882,7 +893,7 @@ describe('McpSettings', () => {
       canToggle: true,
       config: { type: 'stdio' as const, command: 'bun', args: ['run', 'start'], env: {} },
     }
-    const reconnectServer = vi.fn().mockImplementation(() => new Promise<typeof server>((resolve) => {
+    const reconnectServer = vi.fn().mockImplementation(() => new Promise<McpReconnectResult>((resolve) => {
       resolveReconnect = resolve
     }))
 
@@ -902,15 +913,83 @@ describe('McpSettings', () => {
     })
 
     expect(screen.getAllByText('Reconnecting...').length).toBeGreaterThan(0)
-    expect(reconnectServer).toHaveBeenCalledWith(server, '/workspace/project')
+    expect(reconnectServer).toHaveBeenCalledWith(server, '/workspace/project', 'session-1')
 
     await act(async () => {
       resolveReconnect?.({
-        ...server,
-        status: 'connected',
-        statusLabel: 'Connected',
-        statusDetail: undefined,
+        server: { ...server, status: 'connected', statusLabel: 'Connected', statusDetail: undefined },
+        sessionSync: { applied: true },
       })
     })
   })
+  it.each([
+    [{ applied: true }, 'success', 'Reconnected MCP server "late-server"'],
+    [{ applied: false, reason: 'failed', error: 'CLI reconnect failed' }, 'warning', 'Chat synchronization failed: CLI reconnect failed'],
+    [{ applied: false, reason: 'different_project' }, 'warning', 'The current chat uses a different project'],
+    [{ applied: false, reason: 'not_running' }, 'warning', 'The current chat is not running'],
+    [{ applied: false, reason: 'no_session' }, 'warning', 'No chat was selected'],
+    [{ applied: false, reason: 'lean_profile' }, 'warning', 'The current chat uses Lean mode'],
+    [{ applied: false, reason: 'unsupported_runtime' }, 'warning', 'another runtime that does not use Claude Code MCP servers'],
+    [undefined, 'warning', 'The current chat update was not confirmed'],
+  ] as Array<[McpSessionSync | undefined, string, string]>)('reports reconnect receipt %j without mistaking the settings probe for chat success', async (sessionSync, type, message) => {
+    const addToast = vi.fn()
+    useUIStore.setState({ addToast })
+    const server = {
+      name: 'late-server', scope: 'local', transport: 'http', enabled: true,
+      status: 'connected' as const, statusLabel: 'Connected', configLocation: '/tmp/config',
+      summary: 'http://127.0.0.1/mcp', canEdit: true, canRemove: true, canReconnect: true, canToggle: true,
+      projectPath: '/workspace/project', config: { type: 'http' as const, url: 'http://127.0.0.1/mcp', headers: {} },
+    }
+    const reconnectServer = vi.fn().mockResolvedValue({ server, sessionSync })
+    useMcpStore.setState({ servers: [server], reconnectServer })
+    await renderLoadedMcpSettings()
+    fireEvent.click(screen.getByRole('button', { name: 'Open late-server' }))
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /reconnect/i })) })
+    expect(reconnectServer).toHaveBeenCalledWith(server, '/workspace/project', 'session-1')
+    expect(addToast).toHaveBeenCalledWith({ type, message: expect.stringContaining(message) })
+    expect(screen.queryByText('Reconnecting...')).not.toBeInTheDocument()
+  })
+
+  it('shows an Authorize button for remote HTTP/SSE servers in needs-auth state and runs OAuth flow', async () => {
+    const addToast = vi.fn()
+    useUIStore.setState({ addToast })
+    const server = {
+      name: 'remote-oauth',
+      scope: 'user',
+      transport: 'http',
+      enabled: true,
+      status: 'needs-auth' as const,
+      statusLabel: 'Needs authentication',
+      configLocation: '/tmp/config',
+      summary: 'https://mcp.example.test/mcp',
+      canEdit: true,
+      canRemove: true,
+      canReconnect: true,
+      canToggle: true,
+      config: { type: 'http' as const, url: 'https://mcp.example.test/mcp', headers: {} },
+    }
+    vi.mocked(mcpApi.startMcpAuthorize).mockResolvedValue({
+      status: 'authorized',
+      server: { ...server, status: 'connected', statusLabel: 'Connected' },
+    })
+    useMcpStore.setState({ servers: [server] })
+
+    await renderLoadedMcpSettings()
+
+    const openPluginsButton = screen.getByRole('button', { name: 'Open Plugins' })
+    expect(openPluginsButton).toBeInTheDocument()
+    const authorizeButton = screen.getByRole('button', { name: 'Authorize' })
+    expect(authorizeButton).toBeInTheDocument()
+
+    await act(async () => {
+      fireEvent.click(authorizeButton)
+    })
+
+    expect(mcpApi.startMcpAuthorize).toHaveBeenCalledWith('remote-oauth', '/workspace/project', 'session-1')
+    expect(addToast).toHaveBeenCalledWith({ type: 'success', message: 'Authorized remote-oauth.' })
+
+    fireEvent.click(openPluginsButton)
+    expect(useUIStore.getState().pendingMarketTarget).toEqual({ section: 'connectors' })
+  })
+
 })

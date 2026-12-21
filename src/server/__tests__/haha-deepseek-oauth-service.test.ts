@@ -183,7 +183,10 @@ describe('HahaDeepSeekOAuthService', () => {
     callback.searchParams.set('state', session.state)
     const response = await fetch(callback, { redirect: 'manual' })
     expect(response.status).toBe(200)
-    expect(await response.text()).toContain('DeepSeek Login Failed')
+    const html = await response.text()
+    expect(html).toContain('DeepSeek Login Failed')
+    expect(html).toContain('try again in cc-haha.')
+    expect(html).not.toContain('Claude Code Haha')
     await expect(service.getStatus()).resolves.toEqual({ loggedIn: false })
   })
 
@@ -241,7 +244,10 @@ describe('HahaDeepSeekOAuthService', () => {
     const response = await fetch(callback, { redirect: 'manual' })
 
     expect(response.status).toBe(200)
-    expect(await response.text()).toContain('DeepSeek Login Failed')
+    const html = await response.text()
+    expect(html).toContain('DeepSeek Login Failed')
+    expect(html).toContain('try again in cc-haha.')
+    expect(html).not.toContain('Claude Code Haha')
     await waitFor(() => recorded.some((r) => r.path === '/auth-api/v0/users/logout'))
   })
 

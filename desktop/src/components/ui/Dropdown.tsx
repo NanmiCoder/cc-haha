@@ -11,20 +11,25 @@ import {
   type ReactNode,
 } from 'react'
 
+import { createPortal } from 'react-dom'
+import { useAnchoredPosition } from '@/hooks/useAnchoredPosition'
+
 import { Check } from 'lucide-react'
 
 import { useDismissable } from '@/hooks/useDismissable'
 import { cx } from '@/lib/cx'
 
-type DropdownItem<T extends string> = {
+export type DropdownItem<T extends string> = {
   value: T
   label: string
   description?: string
   icon?: ReactNode
+  /** Optional right-aligned keyboard shortcut hint (e.g. `<Kbd>⌘1</Kbd>`). */
+  shortcut?: ReactNode
   disabled?: boolean
 }
 
-type DropdownProps<T extends string> = {
+export type DropdownProps<T extends string> = {
   items: DropdownItem<T>[]
   value: T
   onChange: (value: T) => void
@@ -40,6 +45,8 @@ type DropdownProps<T extends string> = {
   align?: 'left' | 'right'
   placement?: 'bottom' | 'top'
   className?: string
+  /** Keep the menu inside the viewport and outside clipping containers. */
+  portal?: boolean
 }
 
 /**
@@ -72,6 +79,7 @@ export function Dropdown<T extends string>({
   align = 'left',
   placement = 'bottom',
   className = '',
+  portal = false,
 }: DropdownProps<T>) {
   const [open, setOpen] = useState(false)
   const [activeIndex, setActiveIndex] = useState(-1)
@@ -79,19 +87,28 @@ export function Dropdown<T extends string>({
   const triggerRef = useRef<HTMLDivElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const listId = useId()
+  const anchored = useAnchoredPosition({
+    open: open && portal,
+    anchorRef: triggerRef,
+    floatingRef: listRef,
+    placement: `${placement}-${align === 'right' ? 'end' : 'start'}`,
+    clampHeight: true,
+  })
 
   const close = useCallback(() => {
     setOpen(false)
     setActiveIndex(-1)
     // Return focus to the trigger. Of the 28 hand-rolled dropdowns, exactly one
     // did this; everywhere else closing a menu dropped the keyboard user back
-    // at the top of the document.
-    triggerRef.current?.focus()
+    // at the top of the document. `preventScroll` keeps a trigger near the edge
+    // of a scrollable modal from jumping the viewport.
+    triggerRef.current?.focus({ preventScroll: true })
   }, [])
 
   useDismissable({
     open,
-    refs: [containerRef],
+    refs: [containerRef, listRef],
+    closeOnViewportChange: portal,
     onDismiss: close,
     // Dropdowns routinely open inside a Modal. Without this, one Escape closes
     // the dropdown and the dialog behind it.
@@ -104,7 +121,7 @@ export function Dropdown<T extends string>({
     if (!open) return
     const selected = items.findIndex((item) => item.value === value)
     setActiveIndex(selected >= 0 ? selected : 0)
-    listRef.current?.focus()
+    listRef.current?.focus({ preventScroll: true })
     // Only on open: re-running on every `items` identity change would steal
     // focus back from a user who tabbed away.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -125,10 +142,17 @@ export function Dropdown<T extends string>({
 
   useEffect(() => {
     if (!open || activeIndex < 0) return
-    const options = listRef.current?.querySelectorAll<HTMLElement>('[role="option"]')
-    // Optional call: scrollIntoView's options argument is not universally
-    // supported, and jsdom omits the method entirely.
-    options?.[activeIndex]?.scrollIntoView?.({ block: 'nearest' })
+    const list = listRef.current
+    if (!list || list.scrollHeight <= list.clientHeight) return
+    const options = list.querySelectorAll<HTMLElement>('[role="option"]')
+    const option = options[activeIndex]
+    if (!option) return
+    // Scroll only the listbox itself: `scrollIntoView()` can also nudge an
+    // outer modal's scroll container, which then dismisses a portaled menu.
+    const top = option.offsetTop
+    const bottom = top + option.offsetHeight
+    if (top < list.scrollTop) list.scrollTop = top
+    else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight
   }, [open, activeIndex])
 
   const step = (delta: number) => {
@@ -140,6 +164,7 @@ export function Dropdown<T extends string>({
   }
 
   const handleTriggerKeyDown = (event: React.KeyboardEvent) => {
+    if (event.key === 'Tab' && portal && open) close()
     if (event.key === 'Enter' || event.key === ' ' || event.key === 'ArrowDown') {
       event.preventDefault()
       setOpen(true)
@@ -153,6 +178,10 @@ export function Dropdown<T extends string>({
 
   const handleListKeyDown = (event: React.KeyboardEvent) => {
     switch (event.key) {
+      case 'Tab':
+        // Continue the browser tab order from the trigger, not the body portal.
+        if (portal) close()
+        break
       case 'ArrowDown':
         event.preventDefault()
         step(1)
@@ -218,68 +247,86 @@ export function Dropdown<T extends string>({
       </div>
     )
 
+  const menuStyle: CSSProperties = portal
+    ? {
+      ...anchored.style,
+      width,
+      maxHeight: maxHeight == null ? anchored.style.maxHeight
+        : anchored.style.maxHeight == null ? maxHeight
+        : `min(${typeof maxHeight === 'number' ? `${maxHeight}px` : maxHeight}, ${anchored.style.maxHeight}px)`,
+    }
+    : { width, maxHeight }
+  const menu = open ? (
+    <div
+      ref={listRef}
+      id={listId}
+      role="listbox"
+      aria-label={label}
+      aria-activedescendant={activeIndex >= 0 ? `${listId}-${activeIndex}` : undefined}
+      tabIndex={-1}
+      onKeyDown={handleListKeyDown}
+      className={cx(
+        // Menus are frosted V6C popovers (14px, 5px inset) with 9px rows, so
+        // row and sheet corners stay concentric; one recipe here settles the
+        // corner, glass rim, and motion for every Dropdown menu in the app.
+        'dropdown-glass popover-motion z-[var(--z-dropdown)] rounded-[var(--radius-xl)] p-[5px] focus:outline-none',
+        portal || maxHeight ? 'overflow-y-auto scrollbar-autohide' : 'overflow-hidden',
+        !portal && '[-webkit-app-region:no-drag]',
+        !portal && (align === 'right' ? 'right-0' : 'left-0'),
+        !portal && 'absolute',
+        !portal && (placement === 'top' ? 'bottom-full mb-1' : 'top-full mt-1'),
+      )}
+      style={menuStyle}
+    >
+      {items.map((item, index) => (
+        <div
+          key={item.value}
+          id={`${listId}-${index}`}
+          role="option"
+          aria-selected={item.value === value}
+          aria-disabled={item.disabled || undefined}
+          onClick={() => {
+            if (item.disabled) return
+            onChange(item.value)
+            close()
+          }}
+          onMouseEnter={() => setActiveIndex(index)}
+          className={cx(
+            'flex w-full items-center gap-2.5 rounded-[var(--radius-control)] px-2.5 py-2 text-left transition-[background-color,box-shadow] duration-150 ease-out',
+            item.disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer',
+            // The keyboard/pointer row is lifted glass; the chosen value keeps
+            // only a quiet fill so the two never read as the same state.
+            index === activeIndex && !item.disabled
+              ? 'v6c-row-highlight'
+              : item.value === value && !item.disabled && 'bg-[var(--color-surface-hover)]',
+          )}
+        >
+          {item.icon && (
+            <span className="flex h-5 w-5 flex-shrink-0 items-center justify-center text-[var(--color-text-secondary)]">
+              {item.icon}
+            </span>
+          )}
+          <div className="min-w-0 flex-1">
+            <div className="text-[13px] font-medium text-[var(--color-text-primary)]">{item.label}</div>
+            {item.description && (
+              <div className="mt-0.5 text-xs text-[var(--color-text-tertiary)]">{item.description}</div>
+            )}
+          </div>
+          {item.shortcut && (
+            <span className="flex shrink-0 items-center">{item.shortcut}</span>
+          )}
+          {item.value === value && (
+            <Check size={15} strokeWidth={1.75} aria-hidden="true" className="flex-shrink-0 text-[var(--color-brand)]" />
+          )}
+        </div>
+      ))}
+    </div>
+  ) : null
+
   return (
     <div ref={containerRef} className={cx('relative', className || 'inline-block')}>
       {triggerNode}
-
-      {open && (
-        <div
-          ref={listRef}
-          id={listId}
-          role="listbox"
-          aria-label={label}
-          aria-activedescendant={activeIndex >= 0 ? `${listId}-${activeIndex}` : undefined}
-          tabIndex={-1}
-          onKeyDown={handleListKeyDown}
-          className={cx(
-            // Menus are cards (12px) with padded rows; one value here settles
-            // the corner for every Dropdown menu in the app.
-            'absolute z-[var(--z-dropdown)] rounded-[var(--radius-lg)] p-1',
-            'bg-[var(--color-surface-container-lowest)] border border-[var(--color-border)]',
-            'shadow-[var(--shadow-dropdown)] focus:outline-none',
-            maxHeight ? 'overflow-y-auto' : 'overflow-hidden',
-            align === 'right' ? 'right-0' : 'left-0',
-            placement === 'top' ? 'bottom-full mb-1 animate-overlay-in-bottom' : 'top-full mt-1 animate-overlay-in-top',
-          )}
-          style={{ width, maxHeight }}
-        >
-          {items.map((item, index) => (
-            <div
-              key={item.value}
-              id={`${listId}-${index}`}
-              role="option"
-              aria-selected={item.value === value}
-              aria-disabled={item.disabled || undefined}
-              onClick={() => {
-                if (item.disabled) return
-                onChange(item.value)
-                close()
-              }}
-              onMouseEnter={() => setActiveIndex(index)}
-              className={cx(
-                'flex w-full items-center gap-2.5 rounded-[var(--radius-sm)] px-2.5 py-2 text-left transition-colors',
-                item.disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer',
-                (index === activeIndex || item.value === value) && !item.disabled && 'bg-[var(--color-surface-hover)]',
-              )}
-            >
-              {item.icon && (
-                <span className="flex h-5 w-5 flex-shrink-0 items-center justify-center text-[var(--color-text-secondary)]">
-                  {item.icon}
-                </span>
-              )}
-              <div className="min-w-0 flex-1">
-                <div className="text-[13px] font-medium text-[var(--color-text-primary)]">{item.label}</div>
-                {item.description && (
-                  <div className="mt-0.5 text-xs text-[var(--color-text-tertiary)]">{item.description}</div>
-                )}
-              </div>
-              {item.value === value && (
-                <Check size={15} strokeWidth={2} aria-hidden="true" className="flex-shrink-0 text-[var(--color-brand)]" />
-              )}
-            </div>
-          ))}
-        </div>
-      )}
+      {portal && menu ? createPortal(menu, document.body) : menu}
     </div>
   )
 }

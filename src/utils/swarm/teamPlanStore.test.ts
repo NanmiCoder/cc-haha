@@ -2,9 +2,9 @@ import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { approveTeamPlan, ensureTeamDraft, findTeamPlanForSession, readTeamPlan, replaceTeamPlan, stageMember, submitTeamPlan } from './teamPlanStore.js'
+import { approveTeamPlan, cancelTeamPlan, ensureTeamDraft, findTeamPlanForSession, isTeamExecutionApproved, listTeamPlansAwaitingReview, mutateTeamPlan, readTeamPlan, replaceTeamPlan, setRunningMemberRuntime, stageMember, submitTeamPlan } from './teamPlanStore.js'
 import { getTeamDir, writeTeamFileAsync } from './teamHelpers.js'
-import type { TeamPlanRecord } from '../../shared/teamPlan.js'
+import { canRecoverTeamPlan, TEAM_PLAN_OWNER_LOST, type TeamPlanRecord } from '../../shared/teamPlan.js'
 let root: string
 const saved = { home: process.env.HOME, config: process.env.CLAUDE_CONFIG_DIR }
 beforeEach(async () => {
@@ -37,6 +37,20 @@ test('legacy team has no inferred plan or approval; additive plan preserves unkn
   expect(JSON.parse(await readFile(path, 'utf8')).schemaVersion).toBe(1)
   expect((await findTeamPlanForSession('session'))?.planId).toBe(plan.planId)
 })
+test('only a previously launched team with its original member sessions can recover', async () => {
+  const original = await draft()
+  const pending = await submitTeamPlan('review', identity(original))
+  const { plan } = await approveTeamPlan('review', identity(pending), 'approve', pending)
+  const interrupted: TeamPlanRecord = {
+    ...plan, state: 'interrupted', launch: { status: 'failed', error: TEAM_PLAN_OWNER_LOST, memberIds: { worker: 'original-worker' } },
+  }
+  await writeFile(join(getTeamDir('review'), 'plan.json'), JSON.stringify(interrupted))
+  expect(canRecoverTeamPlan((await readTeamPlan('review'))!)).toBe(true)
+  expect(canRecoverTeamPlan({ ...interrupted, state: 'cancelled' })).toBe(false)
+  expect(canRecoverTeamPlan({ ...interrupted, launch: { ...interrupted.launch, status: 'failed', memberIds: {} } })).toBe(false)
+  expect(canRecoverTeamPlan({ ...interrupted, launch: { ...interrupted.launch, status: 'failed', error: 'Launch ownership was lost.' } })).toBe(false)
+})
+
 test('staged edits reject stale revisions and graph corruption without partial writes', async () => {
   const plan = await draft()
   await expect(replaceTeamPlan('review', identity(plan), { tasks: [{ id: 't', subject: 'cycle', dependencies: ['t'] }] })).rejects.toThrow('cycle')
@@ -144,4 +158,48 @@ test('draft permits unfinished allocation but submission rejects extra unassigne
   expect((await readTeamPlan('review'))?.revision).toBe(unassigned.revision)
   const complete = await submitTeamPlan('review', identity(unassigned), { tasks: unassigned.tasks.map(task => ({ ...task, ownerId: 'worker' })) })
   expect(complete.state).toBe('review_pending')
+})
+
+test('only submitted plans of the current team incarnation wait for review, corrupt ones are skipped', async () => {
+  const plan = await draft()
+  expect(await listTeamPlansAwaitingReview()).toEqual([])
+  const submitted = await submitTeamPlan('review', identity(plan))
+  await writeTeamFileAsync('broken', { name: 'broken', createdAt: 1, leadAgentId: 'other', leadSessionId: 'other-session', members: [] })
+  await writeFile(join(getTeamDir('broken'), 'plan.json'), '{broken')
+  expect((await listTeamPlansAwaitingReview()).map(item => [item.sessionId, item.planId])).toEqual([['session', submitted.planId]])
+  await approveTeamPlan('review', identity(submitted), 'request', submitted)
+  expect(await listTeamPlansAwaitingReview()).toEqual([])
+})
+
+test('cancelling an unapproved child draft restores the archived running parent plan and preserves runtime edits (#2158)', async () => {
+  const plan = await draft()
+  const submitted = await submitTeamPlan('review', identity(plan))
+  const approved = (await approveTeamPlan('review', identity(submitted), 'req-parent', submitted)).plan
+  const running = await mutateTeamPlan('review', identity(approved), current => ({ ...current, state: 'running' }))
+
+  // Create a child draft by staging an extra member.
+  const childDraft = await stageMember('review', { id: 'extra', name: 'Extra', agentType: 'general-purpose', prompt: 'Extra work', runtime })
+  expect(childDraft.parentPlanId).toBe(running.planId)
+  expect(childDraft.state).toBe('draft')
+
+  // Edit the archived running parent's member runtime while the child draft exists.
+  await setRunningMemberRuntime('review', running.planId, 'worker', { providerId: 'upgraded', modelId: 'strong' }, 'Upgraded')
+
+  const cancelled = await cancelTeamPlan('review', identity(childDraft))
+  expect(cancelled.restoredParent).toBe(true)
+  expect(cancelled.cancelledPlan.state).toBe('cancelled')
+  expect(cancelled.plan.planId).toBe(running.planId)
+  expect(cancelled.plan.state).toBe('running')
+  expect(cancelled.plan.members[0]?.runtime).toEqual({ providerId: 'upgraded', modelId: 'strong' })
+  expect(cancelled.plan.approvedSnapshot?.members[0]?.runtime).toEqual({ providerId: 'upgraded', modelId: 'strong' })
+
+  const persisted = await readTeamPlan('review')
+  expect(persisted?.planId).toBe(running.planId)
+  expect(persisted?.state).toBe('running')
+  expect(await isTeamExecutionApproved('review', 'Worker')).toBe(true)
+
+  // Future incremental staging still works cleanly after restoration.
+  const nextChild = await stageMember('review', { id: 'next', name: 'Next', agentType: 'general-purpose', prompt: 'Next work', runtime })
+  expect(nextChild.parentPlanId).toBe(running.planId)
+  expect(nextChild.state).toBe('draft')
 })

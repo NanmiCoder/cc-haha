@@ -174,10 +174,115 @@ describe('Dropdown', () => {
     warn.mockRestore()
   })
 
-  it('sits on the shared dropdown layer', () => {
+  it('sits on the shared dropdown layer with frosted glass and popover motion', () => {
     render(<Dropdown items={ITEMS} value="sonnet" onChange={() => {}} trigger={<button type="button">Model</button>} label="Model" />)
     open()
 
-    expect(screen.getByRole('listbox').className).toContain('z-[var(--z-dropdown)]')
+    const list = screen.getByRole('listbox')
+    expect(list.className).toContain('z-[var(--z-dropdown)]')
+    expect(list.className).toContain('dropdown-glass')
+    expect(list.className).toContain('popover-motion')
   })
+
+  it('uses concentric V6C corners and lifts only the active row as glass', () => {
+    // V6C: a 14px sheet with a 5px inset holds 9px rows, so the corners nest.
+    // The pointer/keyboard row is lifted glass; the chosen value keeps a quiet
+    // fill, so "selected" and "under the pointer" never read as the same state.
+    render(<Dropdown items={ITEMS} value="sonnet" onChange={() => {}} trigger={<button type="button">Model</button>} label="Model" />)
+    open()
+
+    const list = screen.getByRole('listbox')
+    expect(list.className).toContain('rounded-[var(--radius-xl)]')
+    const [sonnet, opus] = screen.getAllByRole('option')
+    fireEvent.mouseEnter(opus!)
+    expect(opus!.className).toContain('rounded-[var(--radius-control)]')
+    expect(opus!.className).toContain('v6c-row-highlight')
+    expect(sonnet!.className).not.toContain('v6c-row-highlight')
+    expect(sonnet!.className).toContain('bg-[var(--color-surface-hover)]')
+  })
+
+  it('renders optional shortcut adornments on items', () => {
+    render(
+      <Dropdown
+        items={[{ value: 'sonnet', label: 'Sonnet', shortcut: <kbd>⌘1</kbd> }]}
+        value="sonnet"
+        onChange={() => {}}
+        trigger={<button type="button">Model</button>}
+        label="Model"
+      />,
+    )
+    open()
+    expect(screen.getByText('⌘1')).toBeInTheDocument()
+  })
+})
+
+it('portals a viewport-clamped menu while preserving selection and outside dismissal', () => {
+  const originalWidth = window.innerWidth
+  const rect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+    return (this.getAttribute('role') === 'listbox'
+      ? { width: 300, height: 120, top: 0, bottom: 120, left: 0, right: 300 }
+      : { width: 60, height: 28, top: 400, bottom: 428, left: 80, right: 140 }) as DOMRect
+  })
+  Object.defineProperty(window, 'innerWidth', { configurable: true, value: 375 })
+  try {
+    const change = vi.fn()
+    const { container, unmount } = render(<Dropdown portal placement="top" align="right" width={300}
+      items={ITEMS} value="sonnet" onChange={change} label="Model" trigger={<Button>Model</Button>} />)
+    open()
+    const menu = screen.getByRole('listbox')
+    expect(container).not.toContainElement(menu)
+    expect(menu).toHaveStyle({ position: 'fixed', left: '8px', visibility: 'visible' })
+    fireEvent.pointerDown(screen.getByRole('option', { name: /Opus/ }))
+    expect(screen.getByRole('listbox')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('option', { name: /Opus/ }))
+    expect(change).toHaveBeenCalledWith('opus')
+    expect(screen.getByRole('button', { name: 'Model' })).toHaveFocus()
+    open()
+    fireEvent.pointerDown(document.body)
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument()
+    open()
+    fireEvent.scroll(screen.getByRole('listbox'))
+    expect(screen.getByRole('listbox')).toBeInTheDocument()
+    fireEvent.scroll(window)
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument()
+    open()
+    fireEvent(window, new Event('resize'))
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument()
+    unmount()
+  } finally {
+    rect.mockRestore()
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalWidth })
+  }
+})
+
+it.each([
+  [false, 'listbox'], [true, 'listbox'], [false, 'button'], [true, 'button'],
+] as const)('closes a portal on Tab (shift=%s, target=%s) without preventing native focus navigation', (shiftKey, target) => {
+  render(<Dropdown portal items={ITEMS} value="sonnet" onChange={() => {}} label="Model" trigger={<Button>Model</Button>} />)
+  open()
+  const allowed = fireEvent.keyDown(screen.getByRole(target), { key: 'Tab', shiftKey })
+  expect(allowed).toBe(true)
+  expect(screen.queryByRole('listbox')).not.toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Model' })).toHaveFocus()
+})
+
+it('does not self-dismiss a portaled menu on a stale ancestor scroll, but dismisses when the ancestor actually scrolls', () => {
+  render(
+    <div data-testid="modal-body">
+      <Dropdown portal items={ITEMS} value="sonnet" onChange={() => {}} label="Model" trigger={<Button>Model</Button>} />
+    </div>,
+  )
+  const scroller = screen.getByTestId('modal-body')
+  scroller.scrollTop = 120
+  open()
+  expect(screen.getByRole('listbox')).toBeInTheDocument()
+
+  // Stale scroll event with unchanged scrollTop (queued by pointerdown/focus).
+  fireEvent.scroll(scroller)
+  expect(screen.getByRole('listbox')).toBeInTheDocument()
+
+  // Genuine user scroll moves the anchor container and dismisses the portaled menu.
+  scroller.scrollTop = 180
+  fireEvent.scroll(scroller)
+  expect(screen.queryByRole('listbox')).not.toBeInTheDocument()
 })

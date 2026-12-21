@@ -27,6 +27,7 @@ describe('General settings automatic answers', () => {
 
   it('starts disabled and saves the enabled wait duration', async () => {
     render(<GeneralSettings />)
+    fireEvent.click(screen.getByRole('tab', { name: 'Agent 行为' }))
 
     const toggle = screen.getByRole('switch', { name: '等待超时后自动选择答案' })
     expect(toggle).not.toBeChecked()

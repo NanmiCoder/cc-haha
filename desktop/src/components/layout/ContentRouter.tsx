@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react'
+import { useUIStore } from '@/stores/uiStore'
 import { useTabStore } from '../../stores/tabStore'
 import { EmptySession } from '../../pages/EmptySession'
 import { ActiveSession } from '../../pages/ActiveSession'
@@ -9,6 +10,10 @@ import { TerminalSettings } from '../../pages/TerminalSettings'
 import { SubagentRunPage, TeamMemberRunPage } from '../../pages/SubagentRunPage'
 import { AgentTeamsWorkbenchTab } from '../agentTeams/AgentTeamsWorkbenchTab'
 import { WorkspaceBrowserGuestLayer } from '../workbench/WorkspaceBrowserGuestLayer'
+import {
+  useBrowserUseEventBridge,
+  useWorkspaceBrowserEventBridge,
+} from '../workbench/WorkspaceSurface'
 
 type ContentRouterProps = {
   /**
@@ -19,6 +24,9 @@ type ContentRouterProps = {
 }
 
 export function ContentRouter({ homePage }: ContentRouterProps = {}) {
+  useBrowserUseEventBridge()
+  useWorkspaceBrowserEventBridge(!homePage)
+  const newSessionDraft = useUIStore(s => s.newSessionDraft)
   const activeTabId = useTabStore((s) => s.activeTabId)
   const tabs = useTabStore((s) => s.tabs)
   const activeTabType = tabs.find((t) => t.sessionId === activeTabId)?.type
@@ -47,9 +55,23 @@ export function ContentRouter({ homePage }: ContentRouterProps = {}) {
     store.closeTab(legacy.sessionId)
   }, [activeTabId, activeTabType, tabs])
 
+  const draftVisible = !activeTabId || !activeTabType
+  // The retained draft is the desktop's new-session page. A shell with a home
+  // of its own (the phone's session list, the tablet's new-task page) starts
+  // tasks its own way, and a desktop draft left over from a wider window must
+  // not cover that home.
+  const retainsDraft = !homePage
+  const draft = retainsDraft ? newSessionDraft : null
+  useEffect(() => {
+    // The initial desktop composer needs the same retained draft as Cmd+N.
+    if (draftVisible && retainsDraft && !newSessionDraft) {
+      useUIStore.getState().startNewSessionDraft()
+    }
+  }, [draftVisible, retainsDraft, newSessionDraft])
+
   let page: ReactNode = null
   if (!activeTabId || !activeTabType) {
-    page = homePage ?? <EmptySession />
+    page = draft ? null : homePage ?? <EmptySession />
   } else if (activeTabType === 'settings') {
     page = <Settings />
   } else if (activeTabType === 'scheduled') {
@@ -105,7 +127,7 @@ export function ContentRouter({ homePage }: ContentRouterProps = {}) {
         {...(activeSessionId ? {} : { inert: '' })}
         data-testid="session-tab-panel"
         className={`absolute inset-0 flex min-h-0 flex-col overflow-hidden ${
-          activeSessionId ? 'z-10 opacity-100' : 'pointer-events-none z-0 opacity-0'
+          activeSessionId ? 'z-[var(--z-raised)] opacity-100' : 'pointer-events-none z-0 opacity-0'
         }`}
       >
         {retainedSessionId ? (
@@ -113,8 +135,21 @@ export function ContentRouter({ homePage }: ContentRouterProps = {}) {
         ) : null}
         <WorkspaceBrowserGuestLayer />
       </div>
+      {draft && (
+        <div
+          hidden={!draftVisible}
+          aria-hidden={!draftVisible}
+          {...(draftVisible ? {} : { inert: '' })}
+          data-testid="new-session-draft-panel"
+          className={draftVisible ? 'absolute inset-0 z-[var(--z-raised)] flex min-h-0 flex-col overflow-hidden' : 'hidden'}
+        >
+          {/* Keyed by revision only: moving an empty draft to another project
+              changes `initialWorkDir` and the composer follows it in place. */}
+          <EmptySession key={draft.revision} draftRevision={draft.revision} initialWorkDir={draft.workDir} visible={draftVisible} />
+        </div>
+      )}
       {page && (
-        <div className="absolute inset-0 z-10 flex min-h-0 flex-col overflow-hidden">
+        <div className="absolute inset-0 z-[var(--z-raised)] flex min-h-0 flex-col overflow-hidden">
           {page}
         </div>
       )}
@@ -125,9 +160,10 @@ export function ContentRouter({ homePage }: ContentRouterProps = {}) {
           <div
             key={tab.sessionId}
             aria-hidden={!visible}
+            {...(visible ? {} : { inert: '' })}
             data-testid={`terminal-tab-panel-${tab.sessionId}`}
             className={`absolute inset-0 flex min-h-0 flex-col overflow-hidden ${
-              visible ? 'z-20 opacity-100' : 'pointer-events-none z-0 opacity-0'
+              visible ? 'z-[var(--z-sticky)] opacity-100' : 'pointer-events-none z-0 opacity-0'
             }`}
           >
             <TerminalSettings

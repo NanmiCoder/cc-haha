@@ -68,11 +68,13 @@ enum SnapshotProcessGuard {
 @MainActor
 public final class CommandRouter {
     typealias PasteExecutor = @MainActor (pid_t, String, ClipboardPasteFormat) async throws -> Void
+    typealias TargetObserver = @MainActor (ProvenProcessTarget, CGWindowID?) -> Void
     private let cursor: VirtualCursor
     private let capabilities: Capabilities
     private let inputMonitor: PhysicalInputEpochMonitor
     private let foregroundRuntime: ForegroundLeaseRuntime
     private let windowCaptureProvider: (any WindowCaptureProviding)?
+    private let onResolvedTarget: TargetObserver?
     private let pasteExecutor: PasteExecutor
 
     /// After a left `mouse_down` (decomposed drag) the held point is parked
@@ -87,6 +89,7 @@ public final class CommandRouter {
         capabilities: Capabilities,
         inputMonitor: PhysicalInputEpochMonitor,
         windowCaptureProvider: (any WindowCaptureProviding)? = nil,
+        onResolvedTarget: TargetObserver? = nil,
         pasteExecutor: @escaping PasteExecutor = { pid, text, format in
             try await AXAction.pasteText(pid: pid, text, format: format)
         }
@@ -96,6 +99,7 @@ public final class CommandRouter {
         self.inputMonitor = inputMonitor
         self.foregroundRuntime = .live(monitor: inputMonitor)
         self.windowCaptureProvider = windowCaptureProvider
+        self.onResolvedTarget = onResolvedTarget
         self.pasteExecutor = pasteExecutor
     }
 
@@ -642,7 +646,8 @@ public final class CommandRouter {
         guard let previous = lastCaptureDigest[pid], previous == digest else { return nil }
         return TargetVisibilityPolicy.identicalCaptureNotice(
             windowIsCovered: WindowGeometry.isFullyCovered(windowID: windowID),
-            liveStreamActive: liveStreamActive
+            liveStreamActive: liveStreamActive,
+            windowIsOffScreen: !WindowGeometry.isOnScreen(id: windowID, pid: pid)
         )
     }
 
@@ -702,10 +707,12 @@ public final class CommandRouter {
         // target), not whatever happens to be frontmost.
         setResolvedTarget(target)
 
-        // A hidden, minimized, or other-Space window has no on-screen geometry
-        // that later input can bind to. Recover only this explicit, authorized
-        // target; ordinary background windows remain background-readable.
-        _ = try await TargetWindowRecovery.recoverIfNeeded(target: target)
+        // A minimized window cannot receive input. Restore only this explicit,
+        // authorized target, in the background; covered, hidden and
+        // other-Space windows are already actionable and stay as they are.
+        var recovery = TargetWindowRecovery.Runtime.live()
+        recovery.guardForeground = TargetWindowRecovery.foregroundGuard(runtime: foregroundRuntime)
+        _ = try await TargetWindowRecovery.recoverIfNeeded(target: target, runtime: recovery)
 
         let result = try await AXTree.appState(pid: pid, disableDiff: disableDiff)
         var object = try encode(result).asObject ?? [:]
@@ -718,6 +725,7 @@ public final class CommandRouter {
         )
         if let windowID = snapshotEvidence.keyWindowID {
             object["windowID"] = .int(Int(windowID))
+            onResolvedTarget?(target, windowID)
         }
 
         // A failed or mismatched fresh capture must not leave coordinates from
@@ -1581,6 +1589,7 @@ public final class CommandRouter {
     private func setResolvedTarget(_ target: ProvenProcessTarget) {
         Injection.recordResolvedTarget(target)
         cursor.setVisualTarget(target)
+        onResolvedTarget?(target, nil)
     }
 
     private func withForegroundLease<T>(

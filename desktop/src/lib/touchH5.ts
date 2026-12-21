@@ -16,6 +16,9 @@
 export const TOUCH_H5_ATTRIBUTE = 'data-touch-h5'
 export const TOUCH_H5_KEYBOARD_ATTRIBUTE = 'data-touch-h5-keyboard'
 export const TOUCH_H5_VIEWPORT_HEIGHT_VAR = '--touch-h5-viewport-height'
+/** Mirrored by the phone fast path in index.html. */
+export const COARSE_POINTER_QUERY = '(pointer: coarse)'
+export const FINE_POINTER_QUERY = '(pointer: fine)'
 
 /** True when initializeTouchH5 marked this document as a touch-H5 runtime. */
 export function isTouchH5Document(
@@ -24,11 +27,38 @@ export function isTouchH5Document(
   return !!doc?.documentElement.hasAttribute(TOUCH_H5_ATTRIBUTE)
 }
 
+/**
+ * True when the current browser's primary pointer is touch (phones, tablets,
+ * undocked 2-in-1s, or legacy browsers that marked `data-touch-h5` without
+ * pointer media query support). Always false in the Electron desktop shell.
+ */
+export function isTouchPrimaryPointer(
+  win: WindowLike | undefined = typeof window === 'undefined' ? undefined : window,
+): boolean {
+  if (!win || win.desktopHost) return false
+  let coarse = false
+  let fine = false
+  try {
+    if (typeof win.matchMedia === 'function') {
+      coarse = win.matchMedia(COARSE_POINTER_QUERY).matches
+      fine = win.matchMedia(FINE_POINTER_QUERY).matches
+    }
+  } catch {
+    coarse = false
+    fine = false
+  }
+  if (coarse) return true
+  if (fine) return false
+  return isTouchH5Document(win.document)
+}
+
 export type TouchH5Environment = {
   /** Electron preload injects `window.desktopHost`; its absence means browser. */
   hasDesktopHost: boolean
   /** Primary pointer is coarse (touch) — phones/tablets, not touch laptops. */
   coarsePointer: boolean
+  /** Primary pointer is fine (mouse/trackpad) — desktops and touch laptops. */
+  finePointer: boolean
   maxTouchPoints: number
   userAgent: string
   platform: string
@@ -39,15 +69,21 @@ type WindowLike = Window & typeof globalThis
 export function detectTouchH5Environment(win: WindowLike = window): TouchH5Environment {
   const nav = win.navigator
   let coarsePointer = false
+  let finePointer = false
   try {
-    coarsePointer = typeof win.matchMedia === 'function' && win.matchMedia('(pointer: coarse)').matches
+    if (typeof win.matchMedia === 'function') {
+      coarsePointer = win.matchMedia('(pointer: coarse)').matches
+      finePointer = win.matchMedia('(pointer: fine)').matches
+    }
   } catch {
     coarsePointer = false
+    finePointer = false
   }
 
   return {
     hasDesktopHost: !!win.desktopHost,
     coarsePointer,
+    finePointer,
     maxTouchPoints: typeof nav?.maxTouchPoints === 'number' ? nav.maxTouchPoints : 0,
     userAgent: nav?.userAgent ?? '',
     platform: nav?.platform ?? '',
@@ -56,7 +92,9 @@ export function detectTouchH5Environment(win: WindowLike = window): TouchH5Envir
 
 export function isTouchH5Environment(env: TouchH5Environment): boolean {
   if (env.hasDesktopHost) return false
-  return env.coarsePointer || env.maxTouchPoints > 0
+  if (env.coarsePointer) return true
+  if (env.finePointer) return false
+  return env.maxTouchPoints > 0
 }
 
 /** iPadOS 13+ masquerades as macOS; the touch-point count gives it away. */
@@ -130,6 +168,10 @@ function installIOSKeyboardCollapseFix(win: WindowLike) {
  * right above the keyboard with the transcript still readable. The pan is then
  * redundant and gets snapped back. On browsers that already resize layout for
  * the keyboard (Android Chrome default) the variable simply equals 100dvh.
+ *
+ * Dialogs and bottom sheets are portaled to <body> and laid out against the
+ * full page, not the shell; an input in one only becomes visible through that
+ * pan, so the pan stays while focus is outside #root.
  */
 const KEYBOARD_VISIBLE_MIN_GAP_PX = 80
 
@@ -138,21 +180,35 @@ function installVisualViewportFit(win: WindowLike) {
   if (!viewport) return
   const root = win.document.documentElement
 
-  const sync = () => {
-    const height = viewport.height
-    if (!Number.isFinite(height) || height <= 0) return
-    root.style.setProperty(TOUCH_H5_VIEWPORT_HEIGHT_VAR, `${Math.round(height)}px`)
+  const focusedInApp = () => {
+    const active = win.document.activeElement
+    return !!active && !!win.document.getElementById('root')?.contains(active)
+  }
 
-    const keyboardVisible = win.innerHeight - height > KEYBOARD_VISIBLE_MIN_GAP_PX
+  const sync = () => {
+    // In layout pixels: pinch zoom shrinks visualViewport.height by its scale
+    // while the screen still shows the same area, which is not a keyboard.
+    const height = viewport.height * (viewport.scale || 1)
+    if (!Number.isFinite(height) || height <= 0) return
+
+    // Measure against the layout height: iOS 26 Safari shrinks innerHeight to
+    // the visible height once it pans the page, which read as "keyboard closed"
+    // and left the composer pushed above the screen. Read before writing the
+    // variable so a scroll event does not force a layout.
+    const keyboardVisible = root.clientHeight - height > KEYBOARD_VISIBLE_MIN_GAP_PX
+    root.style.setProperty(TOUCH_H5_VIEWPORT_HEIGHT_VAR, `${Math.round(height)}px`)
     root.toggleAttribute(TOUCH_H5_KEYBOARD_ATTRIBUTE, keyboardVisible)
 
-    if (keyboardVisible && (win.scrollX !== 0 || win.scrollY !== 0)) {
+    if (keyboardVisible && (win.scrollX !== 0 || win.scrollY !== 0) && focusedInApp()) {
       win.scrollTo(0, 0)
     }
   }
 
   viewport.addEventListener('resize', sync)
   viewport.addEventListener('scroll', sync)
+  // iOS pans once more when the keyboard animation ends and reports it only
+  // as a window scroll.
+  win.addEventListener('scroll', sync)
   sync()
 }
 

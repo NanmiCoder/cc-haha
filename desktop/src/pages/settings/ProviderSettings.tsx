@@ -1,14 +1,16 @@
-import { useState, useEffect, useMemo, useRef, useId, type CSSProperties, type ReactNode } from 'react'
+import { Fragment, useState, useEffect, useMemo, useRef, useId, type CSSProperties, type ReactNode } from 'react'
 import { closestCenter, DndContext, KeyboardSensor, PointerSensor, useSensor, useSensors, type DragEndEvent } from '@dnd-kit/core'
 import { arrayMove, SortableContext, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import {
   ArrowLeftRight,
+  ArrowRight,
   ArrowUpRight,
   ChevronDown,
   ChevronUp,
   CircleAlert,
   CircleCheck,
+  Cloud,
   CloudDownload,
   Download,
   Eye,
@@ -19,18 +21,24 @@ import {
   Key,
   KeyRound,
   KeySquare,
+  Layers,
   Link,
   MapPin,
   MessagesSquare,
   Network,
   Plus,
   Route,
+  Search,
+  SearchX,
+  Server,
   Shrink,
   Star,
   Wrench,
 } from 'lucide-react'
 import aruhubLogo from '../../../../docs/images/sponsors/aruhub-logo.png'
 import modelflareLogo from '../../../../docs/images/sponsors/modelflare-logo.png'
+import modelgoLogo from '../../../../docs/images/sponsors/modelgo-logo.svg'
+import codeduoLogo from '../../../../docs/images/sponsors/codeduo-logo.svg'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useProviderStore } from '../../stores/providerStore'
 import { useUIStore } from '../../stores/uiStore'
@@ -42,22 +50,43 @@ import { Button } from '@/components/ui/Button'
 import { Checkbox } from '@/components/ui/Checkbox'
 import { IconButton } from '@/components/ui/IconButton'
 import { Badge } from '@/components/ui/Badge'
+import { EmptyState } from '@/components/ui/EmptyState'
+import { SearchField } from '@/components/ui/SearchField'
 import { Spinner } from '@/components/ui/Spinner'
 import { SettingsPageHeader, SettingsPill } from '@/components/settings/SettingsSection'
 import { Dropdown } from '@/components/ui/Dropdown'
+import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { Tooltip } from '@/components/ui/Tooltip'
-import type { SavedProvider, UpdateProviderInput, ProviderTestResult, ModelMapping, Model1mSupport, ApiFormat, ProviderAuthStrategy, ProviderModelInfo, ProviderModelsErrorCode } from '../../types/provider'
+import { ModelBrandIcon, resolveModelBrand } from '@/components/composite/ModelBrandIcon'
+import type { SavedProvider, UpdateProviderInput, ProviderTestResult, ModelMapping, Model1mSupport, ApiFormat, ModelApiFormat, ProviderAuthStrategy, ProviderModelInfo, ProviderModelsErrorCode, ProviderProxyMode } from '../../types/provider'
 import { groupProviderModels, providerModelsErrorKey } from '../../lib/providerModels'
 import { resolveModelApiFormat } from '../../../../src/shared/modelApiFormats'
-import { apply1mSupportToContextInput, apply1mSupportToContextInputs, getAutoCompactWindowErrorKey, getModelContextWindowErrorKey, MODEL_SLOTS, parseAutoCompactWindowInput, parseModelContextWindowsInput, type ModelContextInputs, type ModelSlot } from '../../lib/providerModelContext'
+import { apply1mSupportToContextInput, apply1mSupportToContextInputs, getAutoCompactPercentErrorKey, getAutoCompactWindowErrorKey, getModelContextWindowErrorKey, MODEL_SLOTS, parseAutoCompactPercentInput, parseAutoCompactWindowInput, parseModelContextWindowsInput, type ModelContextInputs, type ModelSlot } from '../../lib/providerModelContext'
 import type { ProviderPreset } from '../../types/providerPreset'
 import { normalizeProviderBaseUrl, presetMatchesBaseUrl, selectableProviderPresets } from '../../config/providerPresets'
+import { isValidHttpProxyUrl } from './shared'
+import { AntigravityProviderCard } from './AntigravityProviderCard'
+import {
+  highlightSegments,
+  initialProviderTab,
+  matchProviderFields,
+  PROVIDER_SEARCH_MIN_ITEMS,
+  providerTabOf,
+  searchTerms,
+  type ProviderListTab,
+  type ProviderSearchField,
+  type ProviderSearchMatch,
+} from './providerListSearch'
 import { ClaudeOfficialLogin } from '../../components/settings/ClaudeOfficialLogin'
+import { OfficialProviderPlanUsage, OfficialUsageToolbar } from '../../components/settings/OfficialProviderPlanUsage'
 import { ChatGPTOfficialLogin } from '../../components/settings/ChatGPTOfficialLogin'
 import { GrokOfficialLogin } from '../../components/settings/GrokOfficialLogin'
 import { DeepSeekAccountLogin } from '../../components/settings/DeepSeekAccountLogin'
 import { OfficialProviderModelSettings } from '../../components/settings/OfficialProviderModelSettings'
 import { CcSwitchImportModal } from '../../components/settings/CcSwitchImportModal'
+import { MagpieProviderDialog } from '../../components/settings/MagpieProviderDialog'
+import { MagpieConnectBanner, MagpieModelChips, MagpieStatusLine } from '../../components/settings/MagpieProviderParts'
+import { MAGPIE_PRESET_ID, isMagpieProvider, useMagpieStore } from '../../stores/magpieStore'
 import { ModelIdCombobox } from '../../components/settings/ModelIdCombobox'
 import { ProviderRequestCompatibilityFields } from '@/components/settings/ProviderRequestCompatibilityFields'
 import { compatibilityForm, invalidCompatibilityNumber, parseCompatibilityForm, parseAnthropicBudgetForm, pickOutputBudget, readCompatibilityEditorJson, writeCompatibilityJson, type RequestCompatibilityForm } from '../../lib/providerRequestCompatibility'
@@ -73,6 +102,8 @@ import { cx } from '@/lib/cx'
 const SPONSOR_LOGOS: Record<string, string> = {
   aruhub: aruhubLogo,
   modelflare: modelflareLogo,
+  modelgo: modelgoLogo,
+  codeduo: codeduoLogo,
 }
 
 /** Section label inside the provider dialog — the same 13px label as a settings section. */
@@ -81,6 +112,24 @@ const FORM_SECTION_LABEL = 'block text-[13px] font-semibold text-[var(--color-te
 const FORM_FIELD_LABEL = 'text-sm font-medium text-[var(--color-text-primary)]'
 /** 11px helper line under a field. */
 const FORM_HINT = 'text-[11px] leading-[1.5] text-[var(--color-text-tertiary)]'
+
+const VERTEX_OFFICIAL_HOST_RE = /^(?:[a-z0-9-]+-)?aiplatform(?:\.[a-z0-9-]+)*\.googleapis\.com$/i
+const VERTEX_PROJECT_LOCATION_PATH_RE =
+  /^\/v\d+(?:alpha|beta\d*)?\/projects\/[^/]+\/locations\/[^/]+(?:\/publishers\/[^/]+(?:\/models(?:\/.+:(?:generateContent|streamGenerateContent|rawPredict|streamRawPredict))?)?)?$/i
+
+function isVertexBaseUrlMissingProjectPath(baseUrl: string): boolean {
+  const trimmed = baseUrl.trim()
+  if (!trimmed) return false
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return false
+  }
+  if (!VERTEX_OFFICIAL_HOST_RE.test(parsed.hostname)) return false
+  const pathname = parsed.pathname.replace(/\/+$/, '')
+  return !VERTEX_PROJECT_LOCATION_PATH_RE.test(pathname)
+}
 
 /**
  * The Provider panel and the add/edit provider modal.
@@ -181,6 +230,81 @@ function providerItemTestId(item: ProviderListItem): string {
   }
 }
 
+type OfficialProviderKind = Exclude<ProviderListItem['kind'], 'saved'>
+
+/** The built-in sign-in providers: their card copy and the login shown once one is the default. */
+const OFFICIAL_PROVIDERS: Record<OfficialProviderKind, { title: TranslationKey; subtitle: TranslationKey; Login: () => ReactNode }> = {
+  'claude-official': { title: 'settings.providers.officialName', subtitle: 'settings.providers.officialDesc', Login: ClaudeOfficialLogin },
+  'openai-official': { title: 'settings.providers.openaiOfficialName', subtitle: 'settings.providers.openaiOfficialDesc', Login: ChatGPTOfficialLogin },
+  'grok-official': { title: 'settings.providers.grokOfficialName', subtitle: 'settings.providers.grokOfficialDesc', Login: GrokOfficialLogin },
+  'deepseek-account': { title: 'settings.providers.deepseekAccountName', subtitle: 'settings.providers.deepseekAccountDesc', Login: DeepSeekAccountLogin },
+}
+
+type Translate = ReturnType<typeof useTranslation>
+
+function providerSubtitle(provider: SavedProvider): string {
+  return `${provider.baseUrl} · ${provider.models.main}`
+}
+
+/** The protocol badge: a path-bound gateway routes per model, so it gets "multi-protocol" rather than one format. */
+function providerFormatBadge(provider: SavedProvider, preset: ProviderPreset | undefined, t: Translate): string | null {
+  if (preset?.modelApiFormats?.length) return t('settings.providers.multiProtocolBadge')
+  if (!provider.apiFormat || provider.apiFormat === 'anthropic') return null
+  if (provider.apiFormat === 'openai_chat') return 'OpenAI Chat'
+  if (provider.apiFormat === 'openai_responses') return 'OpenAI Responses'
+  if (provider.apiFormat === 'google_vertex') return 'Vertex AI'
+  if (provider.apiFormat === 'bedrock_converse') return 'Bedrock'
+  if (provider.apiFormat === 'azure_openai') return 'Azure OpenAI'
+  return 'Gemini'
+}
+
+/** What a saved provider is searched by. The API key never is. */
+function savedProviderSearchFields(
+  provider: SavedProvider,
+  preset: ProviderPreset | undefined,
+  isActive: boolean,
+  slotLabels: Record<ModelSlot, string>,
+  t: Translate,
+): ProviderSearchField[] {
+  return [
+    { value: provider.name, visible: true },
+    { value: preset && preset.id !== 'custom' ? preset.name : '', visible: true },
+    { value: providerFormatBadge(provider, preset, t) ?? '', visible: true },
+    { value: providerSubtitle(provider), visible: true },
+    // The default card lists its role mappings as chips; the others show only the main model.
+    ...MODEL_SLOTS.filter((slot) => slot !== 'main').map((slot) => ({
+      value: provider.models[slot] ?? '',
+      visible: isActive,
+      label: slotLabels[slot],
+    })),
+    { value: provider.notes ?? '', visible: false, label: t('settings.providers.notes') },
+  ]
+}
+
+function HighlightedText({ text, terms }: { text: string; terms: string[] }) {
+  if (terms.length === 0) return <>{text}</>
+  return (
+    <>
+      {highlightSegments(text, terms).map((segment, index) => segment.match ? (
+        <mark key={index} className="rounded-[var(--radius-xs)] bg-[var(--color-search-highlight)] text-[var(--color-on-search-highlight)]">{segment.text}</mark>
+      ) : (
+        <Fragment key={index}>{segment.text}</Fragment>
+      ))}
+    </>
+  )
+}
+
+function ProviderTabLabel({ label, count, holdsDefault, defaultLabel }: { label: string; count: number; holdsDefault: boolean; defaultLabel: string }) {
+  return (
+    <>
+      {holdsDefault && <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-[var(--color-success)]" />}
+      <span>{label}</span>
+      <span className="text-xs font-normal tabular-nums text-[var(--color-text-tertiary)]">{count}</span>
+      {holdsDefault && <span className="sr-only">{defaultLabel}</span>}
+    </>
+  )
+}
+
 export function ProviderSettings({ browserMode = false }: { browserMode?: boolean }) {
   const {
     providers,
@@ -201,7 +325,16 @@ export function ProviderSettings({ browserMode = false }: { browserMode?: boolea
   const t = useTranslation()
   const [editingProvider, setEditingProvider] = useState<SavedProvider | null>(null)
   const [showCreateModal, setShowCreateModal] = useState(false)
+  const [createPresetId, setCreatePresetId] = useState<string | undefined>(undefined)
+  /** Connecting Magpie (no provider) or editing the saved one. */
+  const [magpieDialog, setMagpieDialog] = useState<{ provider?: SavedProvider } | null>(null)
+  const magpieState = useMagpieStore((store) => store.state)
+  const magpieBannerDismissed = useMagpieStore((store) => store.bannerDismissed)
+  const refreshMagpie = useMagpieStore((store) => store.refresh)
   const [showCcSwitchImport, setShowCcSwitchImport] = useState(false)
+  /** Null until this visit's provider list arrives or the user picks a tab. */
+  const [selectedTab, setSelectedTab] = useState<ProviderListTab | null>(null)
+  const [query, setQuery] = useState('')
   const [pendingDeleteProvider, setPendingDeleteProvider] = useState<SavedProvider | null>(null)
   const [isDeletingProvider, setIsDeletingProvider] = useState(false)
   const [actionFailed, setActionFailed] = useState(false)
@@ -215,9 +348,32 @@ export function ProviderSettings({ browserMode = false }: { browserMode?: boolea
     }),
   )
 
+  /** This visit's provider list has arrived (the store may still have held an older one). */
+  const [listArrived, setListArrived] = useState(false)
   useEffect(() => {
-    void fetchProviders()
+    let cancelled = false
+    void fetchProviders().then(() => {
+      if (!cancelled) setListArrived(true)
+    })
+    return () => {
+      cancelled = true
+    }
   }, [fetchProviders])
+
+  // Pin the opening tab once, from the list that just arrived. Deriving it on
+  // every render would flip the view away from a card someone just made default.
+  useEffect(() => {
+    if (listArrived && selectedTab === null) setSelectedTab(initialProviderTab(activeId))
+  }, [activeId, listArrived, selectedTab])
+
+  useEffect(() => {
+    if (browserMode) return
+    // While Magpie answers, the server moves saved Magpie providers to its
+    // current port and catalog limits; reload the list to show them.
+    void refreshMagpie().then((state) => {
+      if (state?.status.running) void fetchProviders()
+    })
+  }, [browserMode, fetchProviders, refreshMagpie])
 
   const presetMap = useMemo(
     () => new Map(presets.map((preset) => [preset.id, preset])),
@@ -282,10 +438,173 @@ export function ProviderSettings({ browserMode = false }: { browserMode?: boolea
     void reorderProviders(arrayMove(ids, oldIndex, newIndex))
   }
 
-  const isClaudeOfficialActive = hasLoadedProviders && activeId === null
-  const isOpenAIOfficialActive = hasLoadedProviders && activeId === OPENAI_OFFICIAL_PROVIDER_ID
-  const isGrokOfficialActive = hasLoadedProviders && activeId === GROK_OFFICIAL_PROVIDER_ID
-  const isDeepSeekAccountActive = hasLoadedProviders && activeId === DEEPSEEK_ACCOUNT_PROVIDER_ID
+  const terms = useMemo(() => searchTerms(query), [query])
+  const searching = terms.length > 0
+  const modelSlotLabels = useMemo(
+    () => MODEL_SLOTS.reduce((labels, slot) => {
+      labels[slot] = t(MODEL_SLOT_LABEL_KEYS[slot])
+      return labels
+    }, {} as Record<ModelSlot, string>),
+    [t],
+  )
+  const providerEntries = useMemo(() => providerItems.map((item) => {
+    const tab: ProviderListTab = item.kind === 'saved' ? 'api' : 'official'
+    const fields: ProviderSearchField[] = item.kind === 'saved'
+      ? savedProviderSearchFields(item.provider, presetMap.get(item.provider.presetId), activeId === item.provider.id, modelSlotLabels, t)
+      : [
+        { value: t(OFFICIAL_PROVIDERS[item.kind].title), visible: true },
+        { value: t(OFFICIAL_PROVIDERS[item.kind].subtitle), visible: true },
+      ]
+    return { item, tab, match: matchProviderFields(fields, terms) }
+  }), [activeId, modelSlotLabels, presetMap, providerItems, t, terms])
+  const starterPresets = useMemo(
+    () => selectableProviderPresets(presets.filter((preset) => preset.id !== 'official')).filter((preset) => !preset.featured),
+    [presets],
+  )
+
+  const tab = selectedTab ?? (hasLoadedProviders ? initialProviderTab(activeId) : 'api')
+  const otherTab: ProviderListTab = tab === 'api' ? 'official' : 'api'
+  const defaultTab = hasLoadedProviders ? providerTabOf(activeId) : null
+  // With no query every entry matches, so the counts are the tab sizes.
+  const matchedEntries = providerEntries.filter((entry) => entry.match !== null)
+  const countIn = (target: ProviderListTab) => matchedEntries.filter((entry) => entry.tab === target).length
+  const visibleEntries = matchedEntries.filter((entry) => entry.tab === tab)
+  const otherMatchCount = searching ? countIn(otherTab) : 0
+  const tabLabels: Record<ProviderListTab, string> = {
+    api: t('settings.providers.tabs.apiKey'),
+    official: t('settings.providers.tabs.official'),
+  }
+  const showSearch = providerItems.length >= PROVIDER_SEARCH_MIN_ITEMS || query !== ''
+
+  const openCreateModal = (presetId?: string) => {
+    if (presetId === MAGPIE_PRESET_ID) {
+      setMagpieDialog({})
+      return
+    }
+    setCreatePresetId(presetId)
+    setShowCreateModal(true)
+  }
+  const showMagpieBanner = !browserMode && !searching && tab === 'api'
+    && magpieState?.status.running === true && !magpieBannerDismissed
+    && !providers.some(isMagpieProvider)
+
+  const renderProviderEntry = (item: ProviderListItem, match: ProviderSearchMatch | null) => {
+    if (item.kind !== 'saved') {
+      const official = OFFICIAL_PROVIDERS[item.kind]
+      const isActive = hasLoadedProviders && (item.kind === 'claude-official' ? activeId === null : activeId === item.id)
+      const activate = item.kind === 'claude-official' ? handleActivateOfficial : () => handleActivate(item.id)
+      return (
+        <SortableProviderCard
+          browserMode={browserMode}
+          key={item.id}
+          item={item}
+          isActive={isActive}
+          dragLabel={t('settings.providers.dragToReorder')}
+          dragDisabled={searching}
+          onActivate={!isActive ? activate : undefined}
+          icon={(
+            <ModelBrandIcon
+              providerId={item.id}
+              size={15}
+              className={isActive ? 'text-[var(--color-brand)]' : 'text-[var(--color-text-secondary)]'}
+            />
+          )}
+          title={<HighlightedText text={t(official.title)} terms={terms} />}
+          subtitle={<HighlightedText text={t(official.subtitle)} terms={terms} />}
+          badges={isActive ? (
+            <Badge tone="brand" pill={false}>{t('settings.providers.default')}</Badge>
+          ) : null}
+          details={!browserMode ? (
+            <div className="flex flex-col gap-3">
+              {isActive ? <official.Login /> : null}
+              <OfficialProviderPlanUsage providerId={item.kind} isActive={isActive} />
+              {isActive ? <OfficialProviderModelSettings providerId={item.id} /> : null}
+            </div>
+          ) : null}
+        />
+      )
+    }
+
+    const provider = item.provider
+    const isActive = activeId === provider.id
+    const test = testResults[provider.id]
+    const preset = presetMap.get(provider.presetId)
+    const formatBadge = providerFormatBadge(provider, preset, t)
+    const isMagpie = isMagpieProvider(provider)
+
+    return (
+      <SortableProviderCard
+        browserMode={browserMode}
+        key={item.id}
+        item={item}
+        isActive={isActive}
+        dragLabel={t('settings.providers.dragToReorder')}
+        dragDisabled={searching}
+        onActivate={!isActive ? () => handleActivate(provider.id) : undefined}
+        icon={(
+          <ModelBrandIcon
+            presetId={provider.presetId}
+            providerName={provider.name}
+            modelId={resolveModelBrand({ presetId: provider.presetId, providerName: provider.name }) ? undefined : provider.models.main}
+            size={15}
+            className={isActive ? 'text-[var(--color-brand)]' : 'text-[var(--color-text-secondary)]'}
+          />
+        )}
+        title={<HighlightedText text={provider.name} terms={terms} />}
+        subtitle={<span className="font-mono text-[11px]"><HighlightedText text={providerSubtitle(provider)} terms={terms} /></span>}
+        matchNote={match?.hiddenField ? (
+          <p className="truncate text-xs text-[var(--color-text-tertiary)]">
+            {t('settings.providers.search.matchedField', { field: match.hiddenField.label })}
+            {' · '}
+            <span className="font-mono text-[11px] text-[var(--color-text-secondary)]">
+              <HighlightedText text={match.hiddenField.value} terms={terms} />
+            </span>
+          </p>
+        ) : null}
+        statusLine={isMagpie && !browserMode ? <MagpieStatusLine /> : null}
+        modelChips={isActive ? (
+          isMagpie
+            ? <MagpieModelChips provider={provider} />
+            : <ProviderModelChips models={provider.models} labels={modelSlotLabels} />
+        ) : null}
+        badges={(
+          <>
+            {isMagpie ? (
+              // The preset is named like the provider; what tells it apart is where it runs.
+              <Badge tone="neutral" pill={false}>{t('settings.providers.magpie.localGateway')}</Badge>
+            ) : preset && preset.id !== 'custom' && (
+              <Badge tone="neutral" pill={false}>{preset.name}</Badge>
+            )}
+            {formatBadge && <Badge tone="neutral" variant="outline" pill={false}>{formatBadge}</Badge>}
+            {isActive && (
+              <Badge tone="brand" pill={false}>{t('settings.providers.default')}</Badge>
+            )}
+          </>
+        )}
+        result={test && !test.loading && test.result ? (
+          <ProviderTestResultLines result={test.result} />
+        ) : null}
+        secondaryActions={!isActive ? (
+          <>
+            <Button variant="ghost" size="sm" onClick={() => handleActivate(provider.id)}>{t('settings.providers.setDefault')}</Button>
+            <Button variant="danger-ghost" size="sm" onClick={() => handleDelete(provider)}>{t('common.delete')}</Button>
+          </>
+        ) : null}
+        actions={(
+          <>
+            {!browserMode && <Button variant="ghost" size="sm" onClick={() => handleTest(provider)} loading={test?.loading}>{t('settings.providers.test')}</Button>}
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => (isMagpie ? setMagpieDialog({ provider }) : setEditingProvider(provider))}
+            >
+              {t('settings.providers.edit')}
+            </Button>
+          </>
+        )}
+      />
+    )
+  }
 
   return (
     <div className="min-w-0">
@@ -304,7 +623,7 @@ export function ProviderSettings({ browserMode = false }: { browserMode?: boolea
             </Button>}
             <Button
               size="base"
-              onClick={() => setShowCreateModal(true)}
+              onClick={() => openCreateModal()}
               icon={<Plus size={14} strokeWidth={1.75} aria-hidden="true" />}
             >
               {t('settings.providers.addProvider')}
@@ -314,177 +633,109 @@ export function ProviderSettings({ browserMode = false }: { browserMode?: boolea
       />
 
       {(actionFailed || (browserMode && providerLoadError)) && <p role="alert" className="mt-4 text-[13px] text-[var(--color-error)]">{t('publicAccess.genericError')}</p>}
-      <DndContext
-        sensors={sensors}
-        collisionDetection={closestCenter}
-        onDragEnd={handleProviderDragEnd}
-      >
-        <SortableContext
-          items={providerItems.map((item) => item.id)}
-          strategy={verticalListSortingStrategy}
+      <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
+        <SegmentedControl
+          as="tablist"
+          label={t('settings.providers.tabs.label')}
+          value={tab}
+          onChange={setSelectedTab}
+          items={(['api', 'official'] as const).map((value) => ({
+            value,
+            label: (
+              <ProviderTabLabel
+                label={tabLabels[value]}
+                count={countIn(value)}
+                holdsDefault={defaultTab === value}
+                defaultLabel={t('settings.providers.tabs.containsDefault')}
+              />
+            ),
+          }))}
+        />
+        {showSearch && (
+          <SearchField
+            value={query}
+            onChange={setQuery}
+            label={t('settings.providers.search.label')}
+            clearLabel={t('settings.providers.search.clear')}
+            placeholder={t('settings.providers.search.placeholder')}
+            onKeyDown={(event) => {
+              if (event.key !== 'Escape' || !query) return
+              event.preventDefault()
+              setQuery('')
+            }}
+            containerClassName={browserMode ? 'w-full' : 'w-[280px] max-w-full'}
+          />
+        )}
+      </div>
+      {showMagpieBanner && (
+        <MagpieConnectBanner
+          modelCount={magpieState?.models?.length ?? 0}
+          onConnect={() => setMagpieDialog({})}
+        />
+      )}
+
+      {!browserMode && !searching && tab === 'official' && <OfficialUsageToolbar />}
+
+      {visibleEntries.length > 0 && (
+        <DndContext
+          sensors={sensors}
+          collisionDetection={closestCenter}
+          onDragEnd={handleProviderDragEnd}
         >
-          <div className="mt-5 flex flex-col gap-2">
-            {providerItems.map((item) => {
-              if (item.kind === 'claude-official') {
-                return (
-                  <SortableProviderCard
-                    browserMode={browserMode}
-                    key={item.id}
-                    item={item}
-                    isActive={isClaudeOfficialActive}
-                    dragLabel={t('settings.providers.dragToReorder')}
-                    onActivate={!isClaudeOfficialActive ? handleActivateOfficial : undefined}
-                    title={t('settings.providers.officialName')}
-                    subtitle={t('settings.providers.officialDesc')}
-                    badges={isClaudeOfficialActive ? (
-                      <Badge tone="brand">{t('settings.providers.default')}</Badge>
-                    ) : null}
-                    details={!browserMode && isClaudeOfficialActive ? (
-                      <div className="flex flex-col">
-                        <ClaudeOfficialLogin />
-                        <OfficialProviderModelSettings providerId={CLAUDE_OFFICIAL_PROVIDER_ID} />
-                      </div>
-                    ) : null}
-                  />
-                )
-              }
+          {/* Only this tab's cards are sortable; the drop is applied to the full stored order. */}
+          <SortableContext
+            items={visibleEntries.map((entry) => entry.item.id)}
+            strategy={verticalListSortingStrategy}
+          >
+            <div role="tabpanel" aria-label={tabLabels[tab]} className="mt-4 flex flex-col gap-2">
+              {visibleEntries.map((entry) => renderProviderEntry(entry.item, entry.match))}
+            </div>
+          </SortableContext>
+        </DndContext>
+      )}
 
-              if (item.kind === 'openai-official') {
-                return (
-                  <SortableProviderCard
-                    browserMode={browserMode}
-                    key={item.id}
-                    item={item}
-                    isActive={isOpenAIOfficialActive}
-                    dragLabel={t('settings.providers.dragToReorder')}
-                    onActivate={!isOpenAIOfficialActive ? () => handleActivate(OPENAI_OFFICIAL_PROVIDER_ID) : undefined}
-                    title={t('settings.providers.openaiOfficialName')}
-                    subtitle={t('settings.providers.openaiOfficialDesc')}
-                    badges={isOpenAIOfficialActive ? (
-                      <Badge tone="brand">{t('settings.providers.default')}</Badge>
-                    ) : null}
-                    details={!browserMode && isOpenAIOfficialActive ? (
-                      <div className="flex flex-col">
-                        <ChatGPTOfficialLogin />
-                        <OfficialProviderModelSettings providerId={OPENAI_OFFICIAL_PROVIDER_ID} />
-                      </div>
-                    ) : null}
-                  />
-                )
-              }
+      {searching && visibleEntries.length > 0 && otherMatchCount > 0 && (
+        <button
+          type="button"
+          onClick={() => setSelectedTab(otherTab)}
+          className="mt-2 flex h-10 w-full items-center gap-2 rounded-[var(--radius-lg)] border border-dashed border-[var(--color-outline)] px-3.5 text-left text-[13px] text-[var(--color-text-secondary)] transition-colors duration-150 hover:border-[var(--color-border-strong)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
+        >
+          <Search size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
+          <span className="min-w-0 flex-1 truncate">
+            {t('settings.providers.search.otherTabMatches', { tab: tabLabels[otherTab], count: otherMatchCount })}
+          </span>
+          <span className="shrink-0 font-medium text-[var(--color-text-primary)]">{t('settings.providers.search.switchTab')}</span>
+          <ArrowRight size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
+        </button>
+      )}
 
-              if (item.kind === 'grok-official') {
-                return (
-                  <SortableProviderCard
-                    browserMode={browserMode}
-                    key={item.id}
-                    item={item}
-                    isActive={isGrokOfficialActive}
-                    dragLabel={t('settings.providers.dragToReorder')}
-                    onActivate={!isGrokOfficialActive ? () => handleActivate(GROK_OFFICIAL_PROVIDER_ID) : undefined}
-                    title={t('settings.providers.grokOfficialName')}
-                    subtitle={t('settings.providers.grokOfficialDesc')}
-                    badges={isGrokOfficialActive ? (
-                      <Badge tone="brand">{t('settings.providers.default')}</Badge>
-                    ) : null}
-                    details={!browserMode && isGrokOfficialActive ? (
-                      <div className="flex flex-col">
-                        <GrokOfficialLogin />
-                        <OfficialProviderModelSettings providerId={GROK_OFFICIAL_PROVIDER_ID} />
-                      </div>
-                    ) : null}
-                  />
-                )
-              }
+      {searching && visibleEntries.length === 0 && (
+        <EmptyState
+          className="mt-4"
+          icon={<SearchX size={18} strokeWidth={1.75} />}
+          title={t('settings.providers.search.noResults', { tab: tabLabels[tab], query: query.trim() })}
+          description={otherMatchCount === 0 ? t('settings.providers.search.noResultsHint') : undefined}
+          action={otherMatchCount > 0 ? {
+            label: t('settings.providers.search.viewOtherTab', { tab: tabLabels[otherTab], count: otherMatchCount }),
+            onClick: () => setSelectedTab(otherTab),
+          } : undefined}
+        />
+      )}
 
-              if (item.kind === 'deepseek-account') {
-                return (
-                  <SortableProviderCard
-                    browserMode={browserMode}
-                    key={item.id}
-                    item={item}
-                    isActive={isDeepSeekAccountActive}
-                    dragLabel={t('settings.providers.dragToReorder')}
-                    onActivate={!isDeepSeekAccountActive ? () => handleActivate(DEEPSEEK_ACCOUNT_PROVIDER_ID) : undefined}
-                    title={t('settings.providers.deepseekAccountName')}
-                    subtitle={t('settings.providers.deepseekAccountDesc')}
-                    badges={isDeepSeekAccountActive ? (
-                      <Badge tone="brand">{t('settings.providers.default')}</Badge>
-                    ) : null}
-                    details={!browserMode && isDeepSeekAccountActive ? (
-                      <div className="flex flex-col">
-                        <DeepSeekAccountLogin />
-                        <OfficialProviderModelSettings providerId={DEEPSEEK_ACCOUNT_PROVIDER_ID} />
-                      </div>
-                    ) : null}
-                  />
-                )
-              }
-
-              const provider = item.provider
-              const isActive = activeId === provider.id
-              const test = testResults[provider.id]
-              const preset = presetMap.get(provider.presetId)
-
-              return (
-                <SortableProviderCard
-                  browserMode={browserMode}
-                  key={item.id}
-                  item={item}
-                  isActive={isActive}
-                  dragLabel={t('settings.providers.dragToReorder')}
-                  onActivate={!isActive ? () => handleActivate(provider.id) : undefined}
-                  title={provider.name}
-                  subtitle={<span className="font-mono text-[11px]">{`${provider.baseUrl} · ${provider.models.main}`}</span>}
-                  modelChips={isActive ? (
-                    <ProviderModelChips
-                      models={provider.models}
-                      labels={MODEL_SLOTS.reduce((labels, slot) => {
-                        labels[slot] = t(MODEL_SLOT_LABEL_KEYS[slot])
-                        return labels
-                      }, {} as Record<ModelSlot, string>)}
-                    />
-                  ) : null}
-                  badges={(
-                    <>
-                      {preset && preset.id !== 'custom' && (
-                        <Badge tone="neutral">{preset.name}</Badge>
-                      )}
-                      {preset?.modelApiFormats?.length ? (
-                        // A path-bound gateway declares one format on the record but
-                        // routes per model, so the single-format badge would mislead.
-                        <Badge tone="warning">{t('settings.providers.multiProtocolBadge')}</Badge>
-                      ) : provider.apiFormat && provider.apiFormat !== 'anthropic' && (
-                        <Badge tone="warning">
-                          {provider.apiFormat === 'openai_chat' ? 'OpenAI Chat' : 'OpenAI Responses'}
-                        </Badge>
-                      )}
-                      {isActive && (
-                        <Badge tone="brand">{t('settings.providers.default')}</Badge>
-                      )}
-                    </>
-                  )}
-                  result={test && !test.loading && test.result ? (
-                    <ProviderTestResultLines result={test.result} />
-                  ) : null}
-                  secondaryActions={!isActive ? (
-                    <>
-                      <Button variant="ghost" size="sm" onClick={() => handleActivate(provider.id)}>{t('settings.providers.setDefault')}</Button>
-                      <Button variant="danger-ghost" size="sm" onClick={() => handleDelete(provider)}>{t('common.delete')}</Button>
-                    </>
-                  ) : null}
-                  actions={(
-                    <>
-                      {!browserMode && <Button variant="ghost" size="sm" onClick={() => handleTest(provider)} loading={test?.loading}>{t('settings.providers.test')}</Button>}
-                      <Button variant="ghost" size="sm" onClick={() => setEditingProvider(provider)}>{t('settings.providers.edit')}</Button>
-                    </>
-                  )}
-                />
-              )
-            })}
-          </div>
-        </SortableContext>
-      </DndContext>
+      {hasLoadedProviders && !searching && tab === 'api' && providers.length === 0 && (
+        <EmptyState
+          className="mt-4"
+          icon={<KeyRound size={18} strokeWidth={1.75} />}
+          title={t('settings.providers.apiKeyEmpty.title')}
+          description={t('settings.providers.apiKeyEmpty.description')}
+        >
+          {starterPresets.map((preset) => (
+            <Button key={preset.id} variant="secondary" size="sm" onClick={() => openCreateModal(preset.id)}>
+              {preset.id === 'custom' ? t('settings.providers.customPreset') : preset.name}
+            </Button>
+          ))}
+        </EmptyState>
+      )}
 
       {isLoading && providers.length === 0 ? (
         <div className="flex justify-center py-8">
@@ -492,9 +743,28 @@ export function ProviderSettings({ browserMode = false }: { browserMode?: boolea
         </div>
       ) : null}
 
+      {(!searching || terms.some((term) => 'antigravity'.includes(term) || 'agy'.includes(term) || 'local'.includes(term))) && (
+        <AntigravityProviderCard browserMode={browserMode} />
+      )}
+
       {/* Create Modal — conditionally rendered so state resets on close */}
       {showCreateModal && (
-        <ProviderFormModal browserMode={browserMode} open={true} onClose={() => setShowCreateModal(false)} mode="create" presets={presets} />
+        <ProviderFormModal
+          browserMode={browserMode}
+          open={true}
+          onClose={() => setShowCreateModal(false)}
+          mode="create"
+          presets={presets}
+          initialPresetId={createPresetId}
+          onPickMagpie={browserMode ? undefined : () => {
+            setShowCreateModal(false)
+            setMagpieDialog({})
+          }}
+        />
+      )}
+
+      {magpieDialog && (
+        <MagpieProviderDialog open={true} onClose={() => setMagpieDialog(null)} provider={magpieDialog.provider} />
       )}
 
       {/* Edit Modal */}
@@ -530,6 +800,9 @@ type SortableProviderCardProps = {
   item: ProviderListItem
   isActive: boolean
   dragLabel: string
+  /** While searching the list is a filtered view, so it is not reorderable. */
+  dragDisabled?: boolean
+  icon?: ReactNode
   title: ReactNode
   subtitle: ReactNode
   badges?: ReactNode
@@ -540,6 +813,10 @@ type SortableProviderCardProps = {
   secondaryActions?: ReactNode
   /** The default provider's model mapping, as a full-width chip row. */
   modelChips?: ReactNode
+  /** Why a search matched, when the match is in a field the card does not show. */
+  matchNote?: ReactNode
+  /** A live state of the provider's endpoint (Magpie: running or not). */
+  statusLine?: ReactNode
   details?: ReactNode
   onActivate?: () => void
 }
@@ -556,6 +833,8 @@ function SortableProviderCard({
   item,
   isActive,
   dragLabel,
+  dragDisabled = false,
+  icon,
   title,
   subtitle,
   badges,
@@ -563,6 +842,8 @@ function SortableProviderCard({
   actions,
   secondaryActions,
   modelChips,
+  matchNote,
+  statusLine,
   details,
   onActivate,
 }: SortableProviderCardProps) {
@@ -573,7 +854,7 @@ function SortableProviderCard({
     transform,
     transition,
     isDragging,
-  } = useSortable({ id: item.id })
+  } = useSortable({ id: item.id, disabled: dragDisabled })
   const style: CSSProperties = {
     transform: CSS.Transform.toString(transform),
     transition,
@@ -586,17 +867,19 @@ function SortableProviderCard({
       style={style}
       data-testid={providerItemTestId(item)}
       className={cx(
-        'group relative flex flex-wrap items-start gap-x-2.5 gap-y-2 rounded-[var(--radius-lg)] border bg-[var(--color-surface-container-lowest)] p-[14px] pl-1.5',
+        'v6c-glass-card group relative flex flex-wrap items-start gap-x-2.5 gap-y-2 rounded-[var(--radius-lg)] border p-[14px] pl-1.5',
         'transition-[border-color,box-shadow] duration-150 ease-out',
-        // The default provider: a terracotta-mixed hairline plus a soft brand
-        // halo. Not the focus color, which would collide with the real focus ring.
+        // The default provider: a crisp accent-tinted hairline with no outer colored glow.
         isActive
-          ? 'border-[var(--color-primary-fixed-dim)] shadow-[0_0_0_3px_var(--color-brand-soft)]'
+          ? 'border-[var(--color-primary-fixed-dim)]'
           : 'border-[var(--color-border)] hover:border-[var(--color-outline)]',
         isDragging && 'opacity-90 shadow-[var(--shadow-dropdown)]',
       )}
     >
-      <button
+      {dragDisabled ? (
+        // Keeps the dot and name in the same column as when the handle is there.
+        <span aria-hidden="true" className="h-5 w-5 shrink-0" />
+      ) : <button
         type="button"
         {...attributes}
         {...listeners}
@@ -611,7 +894,7 @@ function SortableProviderCard({
         style={{ touchAction: 'none' }}
       >
         <GripVertical size={14} strokeWidth={1.75} aria-hidden="true" />
-      </button>
+      </button>}
       <button
         type="button"
         onClick={onActivate}
@@ -632,6 +915,7 @@ function SortableProviderCard({
         />
         <span className="min-w-0 flex-1">
           <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+            {icon}
             <span className="min-w-0 truncate text-sm font-semibold leading-5 text-[var(--color-text-primary)]">{title}</span>
             {badges}
           </span>
@@ -658,6 +942,8 @@ function SortableProviderCard({
           {actions}
         </div>
       )}
+      {matchNote && <div className={cx('min-w-0 basis-full', CARD_TEXT_INDENT)}>{matchNote}</div>}
+      {statusLine && <div className={cx('min-w-0 basis-full', CARD_TEXT_INDENT)}>{statusLine}</div>}
       {result && <div className={cx('basis-full', CARD_TEXT_INDENT)}>{result}</div>}
       {modelChips && <div className={cx('basis-full', CARD_TEXT_INDENT)}>{modelChips}</div>}
       {details && <div className={cx('basis-full pt-1', CARD_TEXT_INDENT)}>{details}</div>}
@@ -721,7 +1007,7 @@ function ProviderTestResultLines({ result }: { result: ProviderTestResult }) {
               line.success ? 'text-[var(--color-success)]' : 'text-[var(--color-error)]',
             )}
           >
-            <Icon size={12} strokeWidth={2} aria-hidden="true" className="mt-[3px] shrink-0" />
+            <Icon size={12} strokeWidth={1.75} aria-hidden="true" className="mt-[3px] shrink-0" />
             <span className="min-w-0">{line.text}</span>
           </span>
         )
@@ -739,6 +1025,10 @@ type ProviderFormProps = {
   mode: 'create' | 'edit'
   provider?: SavedProvider
   presets: ProviderPreset[]
+  /** Preset picked before the dialog opened, e.g. from the empty API key list. */
+  initialPresetId?: string
+  /** Magpie is connected through its own dialog (catalog, no key). */
+  onPickMagpie?: () => void
 }
 
 function requirePreset(preset: ProviderPreset | undefined): ProviderPreset {
@@ -749,6 +1039,7 @@ function requirePreset(preset: ProviderPreset | undefined): ProviderPreset {
 }
 
 const AUTO_COMPACT_WINDOW_ENV_KEY = 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'
+const AUTO_COMPACT_PERCENT_ENV_KEY = 'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE'
 const MODEL_CONTEXT_WINDOWS_ENV_KEY = 'CLAUDE_CODE_MODEL_CONTEXT_WINDOWS'
 const DISABLE_EXPERIMENTAL_BETAS_ENV_KEY = 'CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS'
 const DEFAULT_MODEL_1M_SUPPORT: Model1mSupport = {
@@ -767,6 +1058,10 @@ function formatContextWindow(value: number): string {
 
 function getPresetAutoCompactWindow(preset: ProviderPreset): string {
   return preset.defaultEnv?.[AUTO_COMPACT_WINDOW_ENV_KEY] ?? ''
+}
+
+function getPresetAutoCompactPercent(preset: ProviderPreset): string {
+  return preset.defaultEnv?.[AUTO_COMPACT_PERCENT_ENV_KEY] ?? ''
 }
 
 function getPresetAuthStrategy(preset: ProviderPreset): ProviderAuthStrategy {
@@ -1066,6 +1361,26 @@ function updateSettingsJsonAutoCompactWindow(raw: string, value: string): string
   }
 }
 
+function updateSettingsJsonAutoCompactPercent(raw: string, value: string): string {
+  try {
+    const parsed = JSON.parse(raw || '{}') as { env?: Record<string, unknown> }
+    const existingEnv = parsed.env && typeof parsed.env === 'object' && !Array.isArray(parsed.env)
+      ? parsed.env
+      : {}
+    const env = { ...existingEnv }
+    const trimmed = value.trim()
+    if (trimmed) {
+      env[AUTO_COMPACT_PERCENT_ENV_KEY] = trimmed
+    } else {
+      delete env[AUTO_COMPACT_PERCENT_ENV_KEY]
+    }
+    parsed.env = env
+    return JSON.stringify(parsed, null, 2)
+  } catch {
+    return raw
+  }
+}
+
 function updateSettingsJsonModelContextWindows(
   raw: string,
   modelContextWindows: Record<string, number>,
@@ -1174,8 +1489,11 @@ function buildFallbackPreset(provider?: SavedProvider): ProviderPreset {
     authStrategy: provider?.authStrategy,
     defaultModels: provider?.models ?? { main: '', haiku: '', sonnet: '', opus: '' },
     modelContextWindows: provider?.modelContextWindows,
-    defaultEnv: provider?.autoCompactWindow !== undefined
-      ? { [AUTO_COMPACT_WINDOW_ENV_KEY]: String(provider.autoCompactWindow) }
+    defaultEnv: provider?.autoCompactWindow !== undefined || provider?.autoCompactPercent !== undefined
+      ? {
+          ...(provider?.autoCompactWindow !== undefined && { [AUTO_COMPACT_WINDOW_ENV_KEY]: String(provider.autoCompactWindow) }),
+          ...(provider?.autoCompactPercent !== undefined && { [AUTO_COMPACT_PERCENT_ENV_KEY]: String(provider.autoCompactPercent) }),
+        }
       : undefined,
     needsApiKey: true,
     websiteUrl: '',
@@ -1187,12 +1505,18 @@ function openExternalUrl(url: string) {
     .catch(() => window.open(url, '_blank', 'noopener,noreferrer'))
 }
 
-function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode = false }: ProviderFormProps) {
-  const { createProvider, updateProvider, testConfig, fetchModels } = useProviderStore()
+function ProviderFormModal({ open, onClose, mode, provider, presets, initialPresetId, onPickMagpie, browserMode = false }: ProviderFormProps) {
+  const { createProvider, updateProvider, testConfig, fetchModels, fetchProviders, activeId } = useProviderStore()
+  // cc-haha/settings.json carries the default provider's runtime env, which every
+  // session started on the default reads (Claude Official too). Only an edit of
+  // that provider may write it; saving any other provider must leave it alone,
+  // or the default silently starts routing to this provider's endpoint and key.
+  const writesManagedSettings = mode === 'edit' && provider?.id === activeId
   const fetchSettings = useSettingsStore((s) => s.fetchAll)
   const addToast = useUIStore((s) => s.addToast)
   const t = useTranslation()
   const baseUrlInputId = useId()
+  const proxyUrlInputId = useId()
 
   const fallbackPreset = buildFallbackPreset(provider)
   const loadedPresets = presets.filter((p) => p.id !== 'official')
@@ -1209,7 +1533,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
   )
   const initialPreset = provider
     ? availablePresets.find((p) => p.id === provider.presetId) ?? fallbackPreset
-    : selectablePresets[0] ?? fallbackPreset
+    : selectablePresets.find((p) => p.id === initialPresetId) ?? selectablePresets[0] ?? fallbackPreset
   // The custom preset's catalog name is a bare English "Custom"; show a localized
   // label that says what it is for.
   const presetLabel = (preset: ProviderPreset) =>
@@ -1242,6 +1566,12 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
   const [authStrategy, setAuthStrategy] = useState<ProviderAuthStrategy>(provider?.authStrategy ?? getPresetAuthStrategy(initialPreset))
   const [apiKey, setApiKey] = useState(provider?.apiKey ?? '')
   const [showApiKey, setShowApiKey] = useState(false)
+  const [proxyMode, setProxyMode] = useState<ProviderProxyMode>(provider?.proxy?.mode ?? 'follow_global')
+  const [proxyUrl, setProxyUrl] = useState(provider?.proxy?.url ?? '')
+  // The phone receives only the saved mode: proxy URLs can contain credentials.
+  const keepRemoteProxy = browserMode && mode === 'edit' &&
+    proxyMode === (provider?.proxy?.mode ?? 'follow_global') && proxyUrl === (provider?.proxy?.url ?? '')
+  const proxyUrlInvalid = proxyMode === 'manual' && proxyUrl.trim() !== '' && !isValidHttpProxyUrl(proxyUrl.trim())
   const [notes, setNotes] = useState(provider?.notes ?? '')
   const [compatibility, setCompatibility] = useState(() => compatibilityForm(provider?.requestCompatibility))
   const [models, setModels] = useState<ModelMapping>(initialModels)
@@ -1251,6 +1581,11 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
     provider?.autoCompactWindow !== undefined
       ? String(provider.autoCompactWindow)
       : getPresetAutoCompactWindow(initialPreset),
+  )
+  const [autoCompactPercent, setAutoCompactPercent] = useState(
+    provider?.autoCompactPercent !== undefined
+      ? String(provider.autoCompactPercent)
+      : getPresetAutoCompactPercent(initialPreset),
   )
   const [toolSearchEnabled, setToolSearchEnabled] = useState(provider?.toolSearchEnabled ?? false)
   const [toolSearchConfirmOpen, setToolSearchConfirmOpen] = useState(false)
@@ -1290,6 +1625,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
     model1mSupport,
     modelContextInputs,
     autoCompactWindow,
+    autoCompactPercent,
     toolSearchEnabled,
     disableExperimentalBetas,
     supportsNestedToolResultMedia,
@@ -1321,12 +1657,14 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
           model1mSupport,
           modelContextInputs,
           autoCompactWindow,
+          autoCompactPercent,
           toolSearchEnabled,
           disableExperimentalBetas,
           supportsNestedToolResultMedia,
         } = providerSettingsRef.current
         const needsProxy = providerNeedsProxy(apiFormat, supportsNestedToolResultMedia)
         const autoCompactWindowEnv = autoCompactWindow.trim()
+        const autoCompactPercentEnv = autoCompactPercent.trim()
         const modelContextWindows = buildModelContextWindows(models, modelContextInputs)
         const normalizedModels = normalizeModelMapping(models)
         const runtimeModels = applyModel1mSupportMapping(normalizedModels, model1mSupport)
@@ -1335,7 +1673,11 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
         const mergedEnv: Record<string, unknown> = {
           ...cleanedEnv,
           ...omitAuthEnv(selectedPreset.defaultEnv),
+          ...(writesManagedSettings && settings.providerEnvOwner === provider?.id && typeof existingEnv.CLAUDE_CODE_SUBAGENT_MODEL === 'string'
+            ? { CLAUDE_CODE_SUBAGENT_MODEL: existingEnv.CLAUDE_CODE_SUBAGENT_MODEL }
+            : {}),
           ...(autoCompactWindowEnv ? { [AUTO_COMPACT_WINDOW_ENV_KEY]: autoCompactWindowEnv } : {}),
+          ...(autoCompactPercentEnv ? { [AUTO_COMPACT_PERCENT_ENV_KEY]: autoCompactPercentEnv } : {}),
           ...(Object.keys(modelContextWindows).length > 0
             ? { [MODEL_CONTEXT_WINDOWS_ENV_KEY]: JSON.stringify(modelContextWindows) }
             : {}),
@@ -1360,6 +1702,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
         // (or whatever was last selected) and saving would write that back.
         delete merged.model
         delete merged.modelContext
+        delete merged.providerEnvOwner
         setSettingsJson(JSON.stringify(writeCompatibilityJson(merged, apiFormat === 'anthropic' ? parseAnthropicBudgetForm(compatibility) : parseCompatibilityForm(compatibility)), null, 2))
       }).catch(() => {
         if (!cancelled && !settingsJsonUserEditedRef.current) {
@@ -1385,9 +1728,13 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
     setModelsErrorCode(null)
     setModelsErrorMessage(null)
     setIsFetchingModels(false)
-  }, [baseUrl, apiKey])
+  }, [baseUrl, apiKey, apiFormat])
 
   const handlePresetChange = (preset: ProviderPreset) => {
+    if (preset.id === MAGPIE_PRESET_ID && onPickMagpie) {
+      onPickMagpie()
+      return
+    }
     settingsJsonUserEditedRef.current = false
     setSelectedPreset(preset)
     setCompatibility(compatibilityForm())
@@ -1412,6 +1759,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
     setModel1mSupport(nextModel1mSupport)
     setModelContextInputs(nextModelContextInputs)
     setAutoCompactWindow(getPresetAutoCompactWindow(preset))
+    setAutoCompactPercent(getPresetAutoCompactPercent(preset))
     setToolSearchEnabled(false)
     setToolSearchConfirmOpen(false)
     setDisableExperimentalBetas(false)
@@ -1420,12 +1768,15 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
     setTestResult(null)
   }
 
-  const requiresApiKey = selectedPreset.needsApiKey !== false
+  const allowsAmbientCloudCredential =
+    apiFormat === 'google_vertex' || apiFormat === 'bedrock_converse'
+  const requiresApiKey = selectedPreset.needsApiKey !== false && !allowsAmbientCloudCredential
   const autoCompactWindowErrorKey = getAutoCompactWindowErrorKey(autoCompactWindow)
+  const autoCompactPercentErrorKey = getAutoCompactPercentErrorKey(autoCompactPercent)
   const modelContextWindowErrorSlots = MODEL_SLOTS.filter((slot) => getModelContextWindowErrorKey(modelContextInputs[slot]))
   const compatibilityInvalid = invalidCompatibilityNumber(compatibility.maxOutputTokens)
     || (apiFormat !== 'anthropic' && invalidCompatibilityNumber(compatibility.outputTokenLimit))
-  const canSubmit = !compatibilityInvalid && name.trim() && baseUrl.trim() && (mode === 'edit' || !requiresApiKey || apiKey.trim()) && models.main.trim() && (!imageGeneration.enabled || imageGeneration.model.trim()) && !settingsJsonError && !autoCompactWindowErrorKey && modelContextWindowErrorSlots.length === 0
+  const canSubmit = !compatibilityInvalid && !(!keepRemoteProxy && proxyMode === 'manual' && !isValidHttpProxyUrl(proxyUrl.trim())) && name.trim() && baseUrl.trim() && (mode === 'edit' || !requiresApiKey || apiKey.trim()) && models.main.trim() && (!imageGeneration.enabled || imageGeneration.model.trim()) && !settingsJsonError && !autoCompactWindowErrorKey && !autoCompactPercentErrorKey && modelContextWindowErrorSlots.length === 0
   const normalizedBaseUrl = normalizeProviderBaseUrl(baseUrl)
   const isPresetDefaultEndpoint = normalizedBaseUrl === normalizeProviderBaseUrl(selectedPreset.baseUrl)
   const apiKeyUrl = isPresetDefaultEndpoint ? selectedPreset.apiKeyUrl?.trim() : undefined
@@ -1470,6 +1821,26 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
       value: 'openai_responses' as const,
       label: t('settings.providers.apiFormatOpenaiResponses'),
       icon: <Route size={16} strokeWidth={1.75} aria-hidden="true" />,
+    },
+    {
+      value: 'gemini' as const,
+      label: t('settings.providers.apiFormatGemini'),
+      icon: <Layers size={16} strokeWidth={1.75} aria-hidden="true" />,
+    },
+    {
+      value: 'google_vertex' as const,
+      label: t('settings.providers.apiFormatGoogleVertex'),
+      icon: <Cloud size={16} strokeWidth={1.75} aria-hidden="true" />,
+    },
+    {
+      value: 'bedrock_converse' as const,
+      label: t('settings.providers.apiFormatBedrockConverse'),
+      icon: <Server size={16} strokeWidth={1.75} aria-hidden="true" />,
+    },
+    {
+      value: 'azure_openai' as const,
+      label: t('settings.providers.apiFormatAzureOpenai'),
+      icon: <Globe size={16} strokeWidth={1.75} aria-hidden="true" />,
     },
   ]
   const selectedApiFormatLabel = apiFormatItems.find((item) => item.value === apiFormat)?.label ?? t('settings.providers.apiFormatAnthropic')
@@ -1519,18 +1890,33 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
     .filter(([model], index, entries) => entries.findIndex(([candidate]) => candidate === model) === index)
     .map(([model, value]) => `${model}: ${formatContextWindow(value)}`)
   const parsedFallbackContextWindow = parseAutoCompactWindowInput(autoCompactWindow)
+  const parsedAutoCompactPercentSummary = parseAutoCompactPercentInput(autoCompactPercent)
   const fallbackContextSummary = parsedFallbackContextWindow !== undefined
     ? t('settings.providers.contextFallbackSummary', {
       tokens: formatContextWindow(parsedFallbackContextWindow),
     })
     : t('settings.providers.contextFallbackAuto')
-  const contextSummary = configuredContextSummary.length > 0
-    ? [...configuredContextSummary, fallbackContextSummary].join(' · ')
+  const percentContextSummary = parsedAutoCompactPercentSummary !== undefined
+    ? t('settings.providers.contextPercentSummary', {
+      percent: String(parsedAutoCompactPercentSummary),
+    })
+    : null
+  const contextSummaryParts = [
+    ...configuredContextSummary,
+    ...(configuredContextSummary.length > 0 || parsedFallbackContextWindow !== undefined ? [fallbackContextSummary] : []),
+    ...(percentContextSummary ? [percentContextSummary] : []),
+  ]
+  const contextSummary = contextSummaryParts.length > 0
+    ? contextSummaryParts.join(' · ')
     : t('settings.providers.contextSummaryAuto')
-  const shouldShowContextFields = showContextSettings || modelContextWindowErrorSlots.length > 0 || !!autoCompactWindowErrorKey
+  const shouldShowContextFields = showContextSettings || modelContextWindowErrorSlots.length > 0 || !!autoCompactWindowErrorKey || !!autoCompactPercentErrorKey
   const handleAutoCompactWindowChange = (value: string) => {
     setAutoCompactWindow(value)
     setSettingsJson((current) => updateSettingsJsonAutoCompactWindow(current, value))
+  }
+  const handleAutoCompactPercentChange = (value: string) => {
+    setAutoCompactPercent(value)
+    setSettingsJson((current) => updateSettingsJsonAutoCompactPercent(current, value))
   }
   const handleBaseUrlChange = (value: string) => {
     setBaseUrl(value)
@@ -1656,7 +2042,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
   }
   const hasModelsBaseUrl = Boolean(baseUrl.trim())
   const hasModelsApiKey = Boolean(apiKey.trim())
-  const canFetchModels = hasModelsBaseUrl && hasModelsApiKey
+  const canFetchModels = hasModelsBaseUrl && (hasModelsApiKey || allowsAmbientCloudCredential)
   const handleFetchModels = async () => {
     if (!canFetchModels || isFetchingModels) return
     const requestId = modelsRequestRef.current + 1
@@ -1667,7 +2053,18 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
     try {
       // Upstream failures arrive as a resolved `ok: false`, so the catch below
       // only covers our own server being unreachable.
-      const result = await fetchModels({ baseUrl: baseUrl.trim(), apiKey: apiKey.trim() })
+      // Probe through the proxy this provider will actually use for chat.
+      const probeProxy = proxyMode === 'direct'
+        ? { mode: proxyMode }
+        : proxyMode === 'manual' && isValidHttpProxyUrl(proxyUrl.trim())
+          ? { mode: proxyMode, url: proxyUrl.trim() }
+          : undefined
+      const result = await fetchModels({
+        baseUrl: baseUrl.trim(),
+        apiKey: apiKey.trim(),
+        ...((apiFormat === 'gemini' || apiFormat === 'google_vertex' || apiFormat === 'bedrock_converse' || apiFormat === 'azure_openai') && { apiFormat }),
+        ...(probeProxy && { proxy: probeProxy }),
+      })
       // The form moved on while we were probing — this answer describes a base
       // URL or key the user no longer has typed in.
       if (modelsRequestRef.current !== requestId) return
@@ -1714,10 +2111,14 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
     const models = fetchedModels ?? []
     const rules = selectedPreset.modelApiFormats
     if (!rules?.length) return groupProviderModels(models, fallbackGroup)
-    const endpointByFormat: Record<ApiFormat, string> = {
+    const endpointByFormat: Record<ModelApiFormat, string> = {
       anthropic: '/messages',
       openai_chat: '/chat/completions',
       openai_responses: '/responses',
+      gemini: ':generateContent',
+      google_vertex: 'Vertex AI',
+      bedrock_converse: '/converse',
+      azure_openai: 'Azure OpenAI',
     }
     return groupProviderModels(
       models.map((model) => ({
@@ -1738,9 +2139,9 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
     >
       {SPONSOR_LOGOS[preset.id] && <img src={SPONSOR_LOGOS[preset.id]} alt="" className="size-4 rounded-[var(--radius-sm)] object-contain" />}
       {presetLabel(preset)}
-      {SPONSOR_LOGOS[preset.id] && <Star size={12} className="fill-[var(--color-warning)] text-[var(--color-warning)]" aria-label={t('settings.providers.sponsor')} />}
+      {SPONSOR_LOGOS[preset.id] && <Star size={12} strokeWidth={1.75} className="fill-[var(--color-warning)] text-[var(--color-warning)]" aria-label={t('settings.providers.sponsor')} />}
       {preset.isNew && (
-        <Badge tone="warning" size="xs" className="absolute -right-1 -top-2">
+        <Badge tone="warning" size="xs" pill={false} className="absolute -right-1 -top-2">
           {t('settings.providers.new')}
         </Badge>
       )}
@@ -1752,6 +2153,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
     const storedCompatibility = apiFormat === 'anthropic' ? parseAnthropicBudgetForm(compatibility) : parseCompatibilityForm(compatibility)
     const normalizedModels = normalizeModelMapping(models)
     const parsedAutoCompactWindow = parseAutoCompactWindowInput(autoCompactWindow)
+    const parsedAutoCompactPercent = parseAutoCompactPercentInput(autoCompactPercent)
     const parsedModelContextWindows = buildModelContextWindows(models, modelContextInputs)
     const storedModel1mSupport = hasAnyModel1mSupport(model1mSupport)
       ? model1mSupport
@@ -1764,27 +2166,28 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
           ...(imageGeneration.apiKey.trim() ? { apiKey: imageGeneration.apiKey.trim() } : {}),
         }
       : undefined
+    const storedProxy = proxyMode === 'manual'
+      ? { mode: proxyMode, url: proxyUrl.trim() }
+      : proxyMode === 'follow_global'
+        ? null
+        : { mode: proxyMode }
     setIsSubmitting(true)
     setSaveFailed(false)
     setCredentialRequired(false)
     try {
       // Write the edited cc-haha settings.json first so provider-specific model
       // settings never conflict with the user's global ~/.claude/settings.json.
-      if (!browserMode && settingsJson.trim()) {
-        try {
-          const parsed = restoreSettingsJsonSecrets(JSON.parse(settingsJson), settingsJson, apiKey)
-          const { providersApi } = await import('../../api/providers')
-          const settings = writeCompatibilityJson(parsed, storedCompatibility)
-          delete settings.requestCompatibility
-          // The editor never owns the session default model. updateSettings merges
-          // by replacing the whole object, so omitting these keys keeps the
-          // model picker's selection instead of clearing it.
-          delete settings.model
-          delete settings.modelContext
-          await providersApi.updateSettings(settings)
-        } catch {
-          // JSON validation already prevents this
-        }
+      if (!browserMode && writesManagedSettings && provider && settingsJson.trim()) {
+        const parsed = restoreSettingsJsonSecrets(JSON.parse(settingsJson), settingsJson, apiKey)
+        const { providersApi } = await import('../../api/providers')
+        const settings = writeCompatibilityJson(parsed, storedCompatibility)
+        delete settings.requestCompatibility
+        // The editor never owns the session default model. updateSettings merges
+        // by replacing the whole object, so omitting these keys keeps the
+        // model picker's selection instead of clearing it.
+        delete settings.model
+        delete settings.modelContext
+        await providersApi.updateSettings(settings, provider.id)
       }
 
       if (mode === 'create') {
@@ -1799,11 +2202,13 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
           models: normalizedModels,
           ...(storedModel1mSupport !== undefined && { model1mSupport: storedModel1mSupport }),
           ...(parsedAutoCompactWindow !== undefined && { autoCompactWindow: parsedAutoCompactWindow }),
+          ...(parsedAutoCompactPercent !== undefined && { autoCompactPercent: parsedAutoCompactPercent }),
           ...(Object.keys(parsedModelContextWindows).length > 0 && { modelContextWindows: parsedModelContextWindows }),
           toolSearchEnabled,
           ...(disableExperimentalBetas && { disableExperimentalBetas }),
           supportsNestedToolResultMedia,
           ...(storedImageGeneration !== undefined && { imageGeneration: storedImageGeneration }),
+          ...(storedProxy && { proxy: storedProxy }),
           notes: notes.trim() || undefined,
         })
       } else if (provider) {
@@ -1816,6 +2221,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
           models: normalizedModels,
           model1mSupport: storedModel1mSupport ?? null,
           autoCompactWindow: parsedAutoCompactWindow ?? null,
+          autoCompactPercent: parsedAutoCompactPercent ?? null,
           modelContextWindows: Object.keys(parsedModelContextWindows).length > 0
             ? parsedModelContextWindows
             : null,
@@ -1823,6 +2229,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
           disableExperimentalBetas,
           supportsNestedToolResultMedia,
           imageGeneration: storedImageGeneration ?? null,
+          ...(!keepRemoteProxy && { proxy: storedProxy }),
           notes: notes.trim() || undefined,
         }
         if (apiKey.trim()) input.apiKey = apiKey.trim()
@@ -1831,6 +2238,11 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
       await fetchSettings()
       onClose()
     } catch (error) {
+      if (error instanceof ApiError && error.status === 409 &&
+        error.body && typeof error.body === 'object' && 'error' in error.body &&
+        error.body.error === 'PROVIDER_SETTINGS_OWNER_CHANGED') {
+        await fetchProviders()
+      }
       setCredentialRequired(browserMode && error instanceof ApiError &&
         !!error.body && typeof error.body === 'object' && 'code' in error.body &&
         error.body.code === 'REMOTE_PROVIDER_CREDENTIAL_REQUIRED')
@@ -1852,12 +2264,18 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
     setTestResult(null)
     try {
       let result: ProviderTestResult
+      const proxyFormValue = proxyMode === 'manual'
+        ? { mode: proxyMode, url: proxyUrl.trim() }
+        : proxyMode === 'follow_global'
+          ? null
+          : { mode: proxyMode }
       const savedConfigUnchanged = mode === 'edit' && provider && !apiKey.trim() &&
         baseUrl.trim() === provider.baseUrl.trim() &&
         apiFormat === provider.apiFormat &&
         authStrategy === provider.authStrategy &&
         supportsNestedToolResultMedia === (provider.supportsNestedToolResultMedia ?? true) &&
-        JSON.stringify(formCompatibility) === JSON.stringify(provider.requestCompatibility)
+        JSON.stringify(formCompatibility) === JSON.stringify(provider.requestCompatibility) &&
+        JSON.stringify(proxyFormValue ?? null) === JSON.stringify(provider.proxy ?? null)
       if (savedConfigUnchanged && provider) {
         result = await useProviderStore.getState().testProvider(provider.id, {
           modelId: models.main.trim(),
@@ -1866,12 +2284,13 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
         if (requiresApiKey && !apiKey.trim()) return
         result = await testConfig({
           baseUrl: baseUrl.trim(),
-          apiKey: apiKey.trim() || selectedPreset.defaultEnv?.ANTHROPIC_AUTH_TOKEN || 'local',
+          apiKey: apiKey.trim() || (allowsAmbientCloudCredential ? '' : selectedPreset.defaultEnv?.ANTHROPIC_AUTH_TOKEN || 'local'),
           modelId: models.main.trim(),
           authStrategy,
           apiFormat,
           supportsNestedToolResultMedia,
           presetId: selectedPreset.id,
+          ...(proxyFormValue ? { proxy: proxyFormValue } : {}),
           ...(formCompatibility ? { requestCompatibility: formCompatibility } : {}),
         })
       }
@@ -1947,18 +2366,31 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
               {t('settings.providers.baseUrl')}
               <span className="ml-0.5 text-[var(--color-error)]">*</span>
             </label>
-            <Tooltip content={t('settings.providers.baseUrlTooltip')} placement="bottom-start">
+            <Tooltip
+              content={t(apiFormat === 'google_vertex' ? 'settings.providers.baseUrlTooltipGoogleVertex' : 'settings.providers.baseUrlTooltip')}
+              placement="bottom-start"
+              className="[overflow-wrap:anywhere]"
+            >
               <IconButton
-                icon={<Info size={12} strokeWidth={2} aria-hidden="true" />}
+                icon={<Info size={12} strokeWidth={1.75} aria-hidden="true" />}
                 label={t('settings.providers.baseUrlHelp')}
                 showTooltip={false}
                 size="2xs"
                 tone="muted"
-                shape="circle"
               />
             </Tooltip>
           </div>
-          <Input id={baseUrlInputId} required value={baseUrl} onChange={(e) => handleBaseUrlChange(e.target.value)} placeholder={t('settings.providers.baseUrlPlaceholder')} className="font-mono text-[13px]" />
+          <Input
+            id={baseUrlInputId}
+            required
+            value={baseUrl}
+            onChange={(e) => handleBaseUrlChange(e.target.value)}
+            placeholder={t(apiFormat === 'google_vertex' ? 'settings.providers.baseUrlPlaceholderGoogleVertex' : 'settings.providers.baseUrlPlaceholder')}
+            hint={apiFormat === 'google_vertex'
+              ? <span className="[overflow-wrap:anywhere]">{t('settings.providers.baseUrlHintGoogleVertex')}</span>
+              : undefined}
+            className="font-mono text-[13px]"
+          />
         </div>
 
         <div className="flex flex-col gap-1">
@@ -1989,6 +2421,12 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
               className="absolute right-1.5 top-1/2 -translate-y-1/2"
             />
           </div>
+          {apiFormat === 'google_vertex' && (
+            <p className={FORM_HINT}>{t('settings.providers.apiKeyHintGoogleVertex')}</p>
+          )}
+          {apiFormat === 'bedrock_converse' && (
+            <p className={FORM_HINT}>{t('settings.providers.apiKeyHintBedrockConverse')}</p>
+          )}
         </div>
 
         {(apiKeyUrl || promoText) && (
@@ -1999,9 +2437,9 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
                 onClick={() => openExternalUrl(apiKeyUrl)}
                 className="group inline-flex h-6 w-fit cursor-pointer items-center gap-1 rounded-[var(--radius-sm)] bg-[var(--color-surface-container)] px-2 text-[11px] font-medium leading-none text-[var(--color-text-accent)] transition-colors hover:bg-[var(--color-surface-hover)] focus:outline-none focus:shadow-[var(--shadow-focus-ring)]"
               >
-                <KeyRound size={12} strokeWidth={2} aria-hidden="true" />
+                <KeyRound size={12} strokeWidth={1.75} aria-hidden="true" />
                 {t('settings.providers.getApiKey')}
-                <ArrowUpRight size={11} strokeWidth={2} aria-hidden="true" className="opacity-60 transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5" />
+                <ArrowUpRight size={11} strokeWidth={1.75} aria-hidden="true" className="opacity-60 transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5" />
               </button>
             )}
             {promoText && (
@@ -2012,7 +2450,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
                   className="group inline-flex min-w-0 cursor-pointer items-start gap-1 text-left text-[11px] leading-5 text-[var(--color-text-tertiary)] transition-colors hover:text-[var(--color-text-accent)] focus:outline-none focus:shadow-[var(--shadow-focus-ring)]"
                 >
                   <span>{promoText}</span>
-                  <ArrowUpRight size={11} strokeWidth={2} aria-hidden="true" className="mt-1 shrink-0 opacity-50 transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5" />
+                  <ArrowUpRight size={11} strokeWidth={1.75} aria-hidden="true" className="mt-1 shrink-0 opacity-50 transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5" />
                 </button>
               ) : (
                 <span className="text-[11px] leading-5 text-[var(--color-text-tertiary)]">{promoText}</span>
@@ -2036,7 +2474,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
               {t('settings.providers.fetchModels')}
             </Button>}
           </div>
-          {browserMode ? null : !hasModelsApiKey ? (
+          {browserMode ? null : (!hasModelsApiKey && !allowsAmbientCloudCredential) ? (
             <p className={cx(FORM_HINT, 'mb-2')}>{t('settings.providers.fetchModelsApiKeyHint')}</p>
           ) : !hasModelsBaseUrl ? (
             <p className={cx(FORM_HINT, 'mb-2')}>{t('settings.providers.fetchModelsHint')}</p>
@@ -2130,6 +2568,20 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
             {apiFormat !== 'anthropic' && (
               <p className={FORM_HINT}>{t('settings.providers.proxyHint')}</p>
             )}
+            {apiFormat === 'google_vertex' && (
+              isVertexBaseUrlMissingProjectPath(baseUrl) ? (
+                <p
+                  data-testid="vertex-api-format-base-url-hint"
+                  className="rounded-[var(--radius-md)] border border-[var(--color-warning)] bg-[var(--color-warning-container)] px-3 py-2 text-xs leading-5 text-[var(--color-on-warning-container)] [overflow-wrap:anywhere]"
+                >
+                  {t('settings.providers.apiFormatGoogleVertexBareUrlHint')}
+                </p>
+              ) : (
+                <p data-testid="vertex-api-format-base-url-hint" className={cx(FORM_HINT, '[overflow-wrap:anywhere]')}>
+                  {t('settings.providers.apiFormatGoogleVertexBaseUrlHint')}
+                </p>
+              )
+            )}
             {/* The preset's own endpoint is still in the field above; a custom
                 preset brings none, so there is nothing to warn about. */}
             {apiFormat !== selectedPreset.apiFormat && Boolean(selectedPreset.baseUrl) && (
@@ -2139,7 +2591,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
         ) : (
           <div className="flex flex-col gap-1">
             <span className={FORM_FIELD_LABEL}>{t('settings.providers.apiFormat')}</span>
-            <div className="rounded-[var(--radius-md)] bg-[var(--color-surface-container)] px-3 py-2 text-xs text-[var(--color-text-secondary)]">
+            <div className="rounded-[var(--radius-card-inner)] bg-[var(--color-surface-container)] px-3 py-2 text-xs text-[var(--color-text-secondary)]">
               {selectedApiFormatLabel}
             </div>
             <p className={FORM_HINT}>{t('settings.providers.apiFormatPerModelHint')}</p>
@@ -2184,7 +2636,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
               />
               <Tooltip content={option.description} placement="top-start" className="[overflow-wrap:anywhere]">
                 <IconButton
-                  icon={<Info size={12} strokeWidth={2} aria-hidden="true" />}
+                  icon={<Info size={12} strokeWidth={1.75} aria-hidden="true" />}
                   label={t(`settings.providers.${option.key}`)}
                   showTooltip={false}
                   size="2xs"
@@ -2281,6 +2733,27 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
                   </p>
                 )}
               </div>
+
+              <div className="mt-3">
+                <Input
+                  label={t('settings.providers.autoCompactPercent')}
+                  inputMode="numeric"
+                  value={autoCompactPercent}
+                  onChange={(e) => handleAutoCompactPercentChange(e.target.value)}
+                  placeholder={t('settings.providers.autoCompactPercentPlaceholder')}
+                />
+                {autoCompactPercentErrorKey ? (
+                  <p className="text-[11px] text-[var(--color-error)] mt-1">
+                    {autoCompactPercentErrorKey === 'number'
+                      ? t('settings.providers.autoCompactPercentNumberError')
+                      : t('settings.providers.autoCompactPercentRangeError')}
+                  </p>
+                ) : (
+                  <p className="text-[11px] text-[var(--color-text-tertiary)] mt-1">
+                    {t('settings.providers.autoCompactPercentDesc')}
+                  </p>
+                )}
+              </div>
             </div>
           )}
         </div>
@@ -2348,6 +2821,11 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
                   } else {
                     setAutoCompactWindow('')
                   }
+                  if (env[AUTO_COMPACT_PERCENT_ENV_KEY] !== undefined) {
+                    setAutoCompactPercent(String(env[AUTO_COMPACT_PERCENT_ENV_KEY]))
+                  } else {
+                    setAutoCompactPercent('')
+                  }
                   let parsedContextWindows: Record<string, number> = {}
                   if (typeof env[MODEL_CONTEXT_WINDOWS_ENV_KEY] === 'string') {
                     try {
@@ -2396,7 +2874,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
             }}
             rows={16}
             spellCheck={false}
-            className={`w-full text-xs px-3 py-3 rounded-[var(--radius-md)] bg-[var(--color-surface-container-low)] border font-mono leading-relaxed resize-y text-[var(--color-text-secondary)] outline-none ${
+            className={`w-full text-xs px-3 py-3 rounded-[var(--radius-card-inner)] bg-[var(--color-surface-container-low)] border font-mono leading-relaxed resize-y text-[var(--color-text-secondary)] outline-none ${
               settingsJsonError
                 ? 'border-[var(--color-error)] focus:border-[var(--color-error)]'
                 : 'border-[var(--color-border)] focus:border-[var(--color-border-focus)]'
@@ -2405,7 +2883,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
           {settingsJsonError && (
             <p className="text-[11px] text-[var(--color-error)] mt-1">{t('settings.providers.jsonError', { error: settingsJsonError })}</p>
           )}
-          <p className="text-[11px] text-[var(--color-text-tertiary)] mt-1">{t('settings.providers.settingsJsonDesc')}</p>
+          <p className="text-[11px] text-[var(--color-text-tertiary)] mt-1">{t(writesManagedSettings ? 'settings.providers.settingsJsonDesc' : 'settings.providers.settingsJsonInactiveDesc')}</p>
           {apiFormat !== 'anthropic' && <p className="text-[11px] text-[var(--color-text-tertiary)] mt-1">{t('settings.providers.compatibilityJsonHint')}</p>}
         </div>}
 
@@ -2413,6 +2891,50 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
           value={imageGeneration}
           onChange={setImageGeneration}
         />
+
+        <div className="flex flex-col gap-2 border-t border-[var(--color-border)] pt-4">
+          <div className="flex items-center gap-1">
+            <span className={FORM_FIELD_LABEL}>{t('settings.providers.proxyMode')}</span>
+            <Tooltip content={t('settings.providers.proxyModeTooltip')} placement="bottom-start">
+              <IconButton
+                icon={<Info size={12} strokeWidth={1.75} aria-hidden="true" />}
+                label={t('settings.providers.proxyModeHelp')}
+                showTooltip={false}
+                size="2xs"
+                tone="muted"
+              />
+            </Tooltip>
+          </div>
+          <SegmentedControl<ProviderProxyMode>
+            label={t('settings.providers.proxyMode')}
+            layout="fill"
+            size="sm"
+            value={proxyMode}
+            onChange={setProxyMode}
+            items={[
+              { value: 'follow_global', label: t('settings.providers.proxyModeFollowGlobal') },
+              { value: 'direct', label: t('settings.providers.proxyModeDirect') },
+              { value: 'manual', label: t('settings.providers.proxyModeManual') },
+            ]}
+          />
+          <p className="text-xs leading-[1.5] text-[var(--color-text-tertiary)]">{t('settings.providers.proxyModeHint')}</p>
+          {proxyMode === 'manual' && (
+            <div className="flex flex-col gap-1">
+              <label htmlFor={proxyUrlInputId} className={FORM_FIELD_LABEL}>{t('settings.providers.proxyUrl')}</label>
+              <Input
+                id={proxyUrlInputId}
+                required={!keepRemoteProxy}
+                value={proxyUrl}
+                onChange={(e) => setProxyUrl(e.target.value)}
+                placeholder={t(keepRemoteProxy ? 'settings.providers.proxyUrlSaved' : 'settings.providers.proxyUrlPlaceholder')}
+                className="font-mono text-[13px]"
+              />
+              {proxyUrlInvalid && (
+                <p role="alert" className="text-xs leading-[1.5] text-[var(--color-error)]">{t('settings.providers.proxyUrlInvalid')}</p>
+              )}
+            </div>
+          )}
+        </div>
       </div>
       </Modal>
       <ConfirmDialog

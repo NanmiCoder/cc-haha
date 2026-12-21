@@ -2,13 +2,14 @@ import { useId, useMemo } from 'react'
 import { ArrowLeft, ArrowRight, ChevronLeft, ChevronRight } from 'lucide-react'
 
 import { MarkdownRenderer } from '@/components/markdown/MarkdownRenderer'
+import { AgentTeamsRevealMore } from '@/components/agentTeams/AgentTeamsRevealMore'
 import { MEMBER_AVATARS, memberAccentColor } from '@/components/agentTeams/agentTeamsAvatars'
 import {
   formatWorkbenchMessageTime,
   getMemberAvatarKey,
   getMemberWorkState,
   getWorkbenchTaskState,
-  inferTaskOwner,
+  memberHitContextLimit,
   parseWorkbenchMessageBody,
   resolveMemberModel,
   resolveTeamMemberIdentity,
@@ -19,6 +20,8 @@ import {
   type WorkbenchMessageBody,
   type WorkbenchTaskState,
 } from '@/components/agentTeams/agentTeamsModel'
+import { useProgressiveReveal } from '@/components/agentTeams/useProgressiveReveal'
+import { useTranscriptFind } from '@/components/agentTeams/useTranscriptFind'
 import { Badge, StatusDot, type Tone } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
@@ -37,7 +40,7 @@ export type AgentTeamsMemberInspectorProps = {
   snapshot: TeamWorkbenchSnapshot
   member: TeamMember
   isLead: boolean
-  leadIsStreaming: boolean
+  leadIsStreaming?: boolean
   /**
    * The live clock, for the time left until an automatic retry. Omitted while
    * replaying, where a countdown from the present would describe nothing.
@@ -99,9 +102,7 @@ function taskBelongsToMember(
   member: TeamMember,
   snapshot: TeamWorkbenchSnapshot,
 ): boolean {
-  if (taskOwnedByMember(task, member)) return true
-  const attribution = inferTaskOwner(task, snapshot)
-  return attribution ? memberMatchesIdentity(member, attribution.identity) : false
+  return taskOwnedByMember(task, member, snapshot)
 }
 
 function visibleSnapshots(
@@ -153,6 +154,13 @@ function deriveTaskHistory(
   const selectedTime = timestampMs(snapshot.generatedAt)
 
   return Array.from(history.values())
+    // A reassignment must not leave the former owner's last frame in the
+    // upcoming/running queue. Replay still shows it before the hand-off, and
+    // the communication history retains the assignment messages.
+    .filter(entry => {
+      const currentTask = tasksById.get(entry.task.id)
+      return currentTask ? taskBelongsToMember(currentTask, member, snapshot) : entry.task.status === 'completed'
+    })
     .map((entry): TaskHistoryEntry => {
       const currentTask = tasksById.get(entry.task.id)
       const task = currentTask && taskBelongsToMember(currentTask, member, snapshot)
@@ -237,9 +245,9 @@ function memberTone(state: MemberWorkState): Tone {
 
 /** Container and foreground pairs, the same ones `Badge` uses for these tones. */
 function recoveryNoticeClasses(state: MemberWorkState): string {
-  if (state === 'error') return 'bg-[var(--color-error-container)] text-[var(--color-on-error-container)]'
-  if (state === 'retrying') return 'bg-[var(--color-warning-container)] text-[var(--color-on-warning-container)]'
-  return 'bg-[var(--color-surface-container)] text-[var(--color-text-secondary)]'
+  if (state === 'error') return 'v6c-ring-error bg-[var(--color-error-container)] text-[var(--color-on-error-container)]'
+  if (state === 'retrying') return 'v6c-ring-waiting bg-[var(--color-warning-container)] text-[var(--color-on-warning-container)]'
+  return 'border border-[var(--color-border)] bg-[var(--color-surface-container)] text-[var(--color-text-secondary)]'
 }
 
 function retryCountdown(autoRetry: TeamMemberAutoRetry, now: number, t: TranslationFn): string {
@@ -364,6 +372,19 @@ export function AgentTeamsMemberInspector({
     () => deriveMemberMessages(snapshot, member, t),
     [member, snapshot, t],
   )
+  const reveal = useProgressiveReveal(messages.length, member.agentId)
+  useTranscriptFind({
+    rows: messages,
+    rowKey: (row) => row.message.id,
+    rowText: (row) => [
+      t(row.direction === 'sent' ? 'agentTeams.inspector.sent' : 'agentTeams.inspector.received'),
+      row.peerName,
+      formatWorkbenchMessageTime(row.message.timestamp),
+      row.body.kind === 'text' ? row.body.text : protocolNarration(row, snapshot, t),
+    ].join('\n'),
+    revealThrough: reveal.revealThrough,
+    anchorRef: reveal.scrollRootRef,
+  })
   const completedTasks = taskHistory.filter(entry => entry.state === 'completed').length
   const runningTask = taskHistory.find(entry => entry.state === 'running')?.task
   const blockedTask = taskHistory.find(entry => entry.state === 'blocked')?.task
@@ -389,15 +410,20 @@ export function AgentTeamsMemberInspector({
     workState === 'stopped' || workState === 'retrying' || workState === 'error'
   )
   const failureReason = awaitsRecovery ? member.lastError : undefined
+  // Resending into a context that no longer fits fails the same way, so the
+  // hint names the step that clears it. A scheduled retry keeps its countdown.
+  const contextLimited = workState !== 'retrying' && memberHitContextLimit(member)
   const recoveryHint = !awaitsRecovery
     ? undefined
-    : workState === 'stopped'
-      ? t('agentTeams.member.stoppedHint')
-      : workState === 'error'
-        ? t('agentTeams.member.errorHint')
-        : member.autoRetry && now !== undefined
-          ? retryCountdown(member.autoRetry, now, t)
-          : undefined
+    : contextLimited
+      ? t('agentTeams.member.contextLimitHint')
+      : workState === 'stopped'
+        ? t('agentTeams.member.stoppedHint')
+        : workState === 'error'
+          ? t('agentTeams.member.errorHint')
+          : member.autoRetry && now !== undefined
+            ? retryCountdown(member.autoRetry, now, t)
+            : undefined
 
   return (
     <section
@@ -411,13 +437,13 @@ export function AgentTeamsMemberInspector({
           <Button
             variant="secondary"
             size="sm"
-            icon={<ChevronLeft aria-hidden="true" />}
+            icon={<ChevronLeft strokeWidth={1.75} aria-hidden="true" />}
             onClick={onBack}
           >
             {t('agentTeams.communication.backToFeed')}
           </Button>
           <IconButton
-            icon={<ChevronRight aria-hidden="true" />}
+            icon={<ChevronRight strokeWidth={1.75} aria-hidden="true" />}
             label={t('agentTeams.communication.close')}
             size="sm"
             tone="muted"
@@ -432,7 +458,7 @@ export function AgentTeamsMemberInspector({
               src={MEMBER_AVATARS[avatarKey]}
               alt=""
               draggable={false}
-              className="h-11 w-11 select-none object-contain drop-shadow-[0_3px_3px_var(--color-border-strong)]"
+              className="h-11 w-11 select-none object-contain"
             />
             <span
               aria-hidden="true"
@@ -502,7 +528,7 @@ export function AgentTeamsMemberInspector({
           <div
             data-testid="agent-teams-member-recovery"
             data-member-state={workState}
-            className={`mt-3 min-w-0 rounded-[var(--radius-md)] px-2.5 py-2 text-[11px] leading-[1.45] ${recoveryNoticeClasses(workState)}`}
+            className={`mt-3 min-w-0 rounded-[var(--radius-card-inner)] px-2.5 py-2 text-[11px] leading-[1.45] ${recoveryNoticeClasses(workState)}`}
           >
             {failureReason ? (
               <p className="flex min-w-0 items-baseline gap-1.5">
@@ -525,7 +551,7 @@ export function AgentTeamsMemberInspector({
         ) : null}
       </header>
 
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+      <div ref={reveal.scrollRootRef} className="scrollbar-autohide min-h-0 flex-1 overflow-y-auto overscroll-contain">
         <section
           aria-labelledby={`${headingId}-tasks`}
           className="border-b border-[var(--color-border)] px-3.5 py-3"
@@ -615,13 +641,14 @@ export function AgentTeamsMemberInspector({
             {t('agentTeams.inspector.messages')}
           </h3>
           {messages.length > 0 ? (
-            <ol className="mt-2" data-testid="agent-teams-member-messages">
-              {messages.map(row => {
+            <ol className="mt-2" data-testid="agent-teams-member-messages" data-find-transcript="">
+              {messages.slice(0, reveal.limit).map(row => {
                 const sent = row.direction === 'sent'
                 return (
                   <li
                     key={row.message.id}
                     data-testid={`agent-teams-member-message-${row.message.id}`}
+                    data-find-row={row.message.id}
                     data-message-direction={row.direction}
                     data-message-body={row.body.kind}
                     className={`mb-2 border-l-2 pb-2 pl-2.5 last:mb-0 ${sent ? 'border-l-[var(--color-info)]' : 'border-l-[var(--color-tertiary)]'}`}
@@ -631,8 +658,8 @@ export function AgentTeamsMemberInspector({
                         {t(sent ? 'agentTeams.inspector.sent' : 'agentTeams.inspector.received')}
                       </span>
                       {sent
-                        ? <ArrowRight size={11} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
-                        : <ArrowLeft size={11} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />}
+                        ? <ArrowRight size={11} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
+                        : <ArrowLeft size={11} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />}
                       <span className="min-w-0 truncate font-mono text-[11px] text-[var(--color-text-tertiary)]">
                         {row.peerName}
                       </span>
@@ -663,6 +690,7 @@ export function AgentTeamsMemberInspector({
               {t('agentTeams.noMemberMessages')}
             </p>
           )}
+          <AgentTeamsRevealMore reveal={reveal} remaining={messages.length - reveal.limit} />
         </section>
       </div>
 

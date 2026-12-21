@@ -1,4 +1,8 @@
+import { ApiError } from '../api/client'
 import { openSideChat } from '@/lib/workspace/openSideChat'
+import { workspaceOpen } from '@/lib/workspace/openTarget'
+import { registerSideChatSession, unregisterSideChatSession } from '@/lib/sideChatSessions'
+import { useGitPrStatusStore } from '@/stores/gitPrStatusStore'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, createEvent, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
@@ -22,7 +26,7 @@ const teamApiMocks = vi.hoisted(() => ({
   getTeam: vi.fn(),
   listTeams: vi.fn(),
   getWorkbenchForSession: vi.fn(
-    (): Promise<TeamWorkbenchSessionTimeline> => Promise.reject(new Error('not a team session')),
+    (_sessionId: string): Promise<TeamWorkbenchSessionTimeline> => Promise.reject(new Error('not a team session')),
   ),
   getWorkbench: vi.fn(),
   sendMemberMessage: vi.fn(),
@@ -132,8 +136,17 @@ import { useSessionStore } from '../stores/sessionStore'
 import { useSettingsStore } from '../stores/settingsStore'
 import { useTabStore } from '../stores/tabStore'
 import { useTeamStore } from '../stores/teamStore'
+import { useTeamPlanStore } from '../stores/teamPlanStore'
+import type { TeamPlanRecord } from '../../../src/shared/teamPlan'
 import { useActivityPanelStore } from '../stores/activityPanelStore'
+import { useUIStore } from '../stores/uiStore'
+import { useSessionDelegationStore } from '../stores/sessionDelegationStore'
+import { sessionCollaborationApi, type SessionDelegationSnapshot } from '../api/sessionCollaboration'
 import { useTrajectoryViewStore } from '../stores/trajectoryViewStore'
+import {
+  captureProjectDisplayNameHydrationRevision,
+  hydrateProjectDisplayNames,
+} from '../stores/projectDisplayNameStore'
 import {
   WORKSPACE_BOTTOM_DEFAULT_HEIGHT,
   WORKSPACE_BOTTOM_MAX_HEIGHT,
@@ -143,6 +156,7 @@ import {
 } from '../stores/workspaceStore'
 
 beforeEach(() => {
+  hydrateProjectDisplayNames({}, Number.MAX_SAFE_INTEGER)
   vi.mocked(openSideChat).mockClear()
   sessionApiMocks.getGitInfo.mockReset()
   sessionApiMocks.getGitInfo.mockResolvedValue({
@@ -185,6 +199,179 @@ afterEach(() => {
   useActivityPanelStore.setState(useActivityPanelStore.getInitialState(), true)
   useCLITaskStore.setState(useCLITaskStore.getInitialState(), true)
   useTrajectoryViewStore.setState({ modes: {}, opened: {}, nav: null })
+  useUIStore.setState({ sidebarPosition: 'left' })
+})
+
+describe('workspace split sizing', () => {
+  function fixture(scale = 1) {
+    const id = 'workspace-resize-regression'
+    useSettingsStore.setState({ locale: 'en' })
+    useTabStore.setState({ activeTabId: id, tabs: [{ sessionId: id, title: 'Main', type: 'session', status: 'idle' }] })
+    useSessionStore.setState({ sessions: [{ id, title: 'Main', messageCount: 1, createdAt: '', modifiedAt: '', projectPath: '/fixture', workDir: '/fixture', workDirExists: true }] })
+    useChatStore.setState({ sessions: { [id]: {
+      ...createDefaultSessionState(), connectionState: 'connected', historyStatus: 'ready', historyHydrated: true,
+      messages: [{ id: 'm', type: 'assistant_text', content: 'fixture', timestamp: 1 }],
+    } } })
+    useWorkspaceStore.getState().openTarget(id, { kind: 'file', path: 'fixture.md' })
+    const view = render(<ActiveSession />)
+    const panel = screen.getByTestId('workbench-panel')
+    const row = screen.getByTestId('active-session-content-row')
+    let rowWidth = 2400
+    // jsdom does not lay out CSS. Supply independent layout and rendered sizes,
+    // including the scale difference produced by CSS zoom (native zoom is 1).
+    const layoutWidth = () => Math.min(useWorkspaceStore.getState().sideWidth, rowWidth * .7, rowWidth - 401)
+    Object.defineProperty(row, 'offsetWidth', { configurable: true, get: () => rowWidth })
+    Object.defineProperty(panel, 'offsetWidth', { configurable: true, get: layoutWidth })
+    vi.spyOn(panel, 'getBoundingClientRect').mockImplementation(() => ({
+      width: layoutWidth() * scale, height: 720, left: 0, right: layoutWidth() * scale,
+      x: 0, y: 0, top: 0, bottom: 720, toJSON: () => ({}),
+    }))
+    act(() => { window.dispatchEvent(new Event('resize')) })
+    const handle = () => screen.getByTestId('workspace-resize-handle')
+    const pointer = (type: 'pointerdown' | 'pointermove', x: number, buttons = 1, pointerId = 1) => {
+      const event = type === 'pointerdown' ? createEvent.pointerDown(handle()) : new Event(type)
+      Object.defineProperties(event, {
+        button: { value: 0 }, buttons: { value: buttons }, clientX: { value: x }, pointerId: { value: pointerId },
+      })
+      act(() => { type === 'pointerdown' ? fireEvent(handle(), event) : window.dispatchEvent(event) })
+    }
+    return { id, view, handle, pointer, resize(width: number) {
+      rowWidth = width
+      act(() => { window.dispatchEvent(new Event('resize')) })
+    } }
+  }
+
+  it.each([.6, .7])('allows the right pane to reach %s of a sufficiently wide split', (fraction) => {
+    const { pointer } = fixture()
+    pointer('pointerdown', 1000)
+    pointer('pointermove', 1000 - (fraction * 2399 - 860))
+    act(() => { window.dispatchEvent(new Event('pointerup')) })
+    expect(useWorkspaceStore.getState().sideWidth).toBeCloseTo(Math.round(fraction * 2399), 0)
+  })
+
+  it('reports the effective bounds and restores the pixel preference after a row shrinks', () => {
+    const { handle, pointer, resize } = fixture()
+    expect(handle()).toHaveAttribute('aria-valuemin', '420')
+    expect(handle()).toHaveAttribute('aria-valuemax', '1680')
+    pointer('pointerdown', 1000)
+    pointer('pointermove', 260)
+    act(() => { window.dispatchEvent(new Event('pointerup')) })
+    expect(useWorkspaceStore.getState().sideWidth).toBe(1600)
+    resize(900)
+    expect(handle()).toHaveAttribute('aria-valuenow', '499')
+    expect(useWorkspaceStore.getState().sideWidth).toBe(1600)
+    resize(2400)
+    expect(handle()).toHaveAttribute('aria-valuenow', '1600')
+  })
+
+  it.each([1, 1.2])('uses layout pixels for pointer and keyboard changes at rendered scale %s', (scale) => {
+    const { handle, pointer } = fixture(scale)
+    act(() => { fireEvent.keyDown(handle(), { key: 'ArrowRight' }) })
+    expect(useWorkspaceStore.getState().sideWidth).toBe(828)
+    pointer('pointerdown', 1000)
+    pointer('pointermove', 1000)
+    expect(useWorkspaceStore.getState().sideWidth).toBe(828)
+    pointer('pointermove', 1000 - 100 * scale)
+    expect(useWorkspaceStore.getState().sideWidth).toBe(928)
+    act(() => { window.dispatchEvent(new Event('pointerup')) })
+  })
+
+  it('ignores a different pointer and clamps movement to the available two-pane range', () => {
+    const { handle, pointer } = fixture()
+    pointer('pointerdown', 1000)
+    pointer('pointermove', 0, 0, 2)
+    expect(useWorkspaceStore.getState().sideWidth).toBe(860)
+    pointer('pointermove', -2000)
+    expect(useWorkspaceStore.getState().sideWidth).toBe(1680)
+    pointer('pointermove', 4000)
+    expect(useWorkspaceStore.getState().sideWidth).toBe(420)
+    act(() => { fireEvent(handle(), new Event('lostpointercapture', { bubbles: true })) })
+    pointer('pointermove', 800)
+    expect(useWorkspaceStore.getState().sideWidth).toBe(420)
+    expect(document.body.style.userSelect).toBe('')
+  })
+
+  it.each(['pointerup', 'pointercancel', 'blur', 'no-buttons', 'unmount'])('ends a drag on %s and restores the original body styles', (end) => {
+    const { view, pointer } = fixture()
+    document.body.style.cursor = 'crosshair'
+    document.body.style.userSelect = 'text'
+    pointer('pointerdown', 1000)
+    pointer('pointermove', 900)
+    expect(useWorkspaceStore.getState().sideWidth).toBe(960)
+    act(() => {
+      if (end === 'unmount') view.unmount()
+      else if (end !== 'no-buttons') window.dispatchEvent(new Event(end))
+    })
+    pointer('pointermove', 700, 0)
+    expect(useWorkspaceStore.getState().sideWidth).toBe(960)
+    expect(document.body.style.cursor).toBe('crosshair')
+    expect(document.body.style.userSelect).toBe('text')
+    document.body.style.cursor = ''
+    document.body.style.userSelect = ''
+  })
+
+  it('keeps the chosen width and chat DOM through full, hidden and reopened layouts', () => {
+    const { id, handle } = fixture()
+    const composer = screen.getByTestId('chat-input')
+    act(() => { useWorkspaceStore.getState().setSideWidth(1500) })
+    act(() => { useWorkspaceStore.getState().toggleFullscreen(id) })
+    expect(screen.queryByTestId('workspace-resize-handle')).not.toBeInTheDocument()
+    expect(screen.getByTestId('chat-input')).toBe(composer)
+    act(() => { useWorkspaceStore.getState().toggleWorkspace(id) })
+    act(() => { useWorkspaceStore.getState().toggleWorkspace(id) })
+    expect(handle()).toBeInTheDocument()
+    expect(useWorkspaceStore.getState().sideWidth).toBe(1500)
+    expect(screen.getByTestId('chat-input')).toBe(composer)
+  })
+
+  it('ends the drag when the retained main session becomes inactive', () => {
+    const { view, pointer } = fixture()
+    pointer('pointerdown', 1000)
+    pointer('pointermove', 900)
+    act(() => { view.rerender(<ActiveSession active={false} />) })
+    pointer('pointermove', 700)
+    expect(useWorkspaceStore.getState().sideWidth).toBe(960)
+    expect(document.body.style.userSelect).toBe('')
+  })
+
+  it('ends the drag when changing to another main session', () => {
+    const { pointer } = fixture()
+    pointer('pointerdown', 1000)
+    pointer('pointermove', 900)
+    act(() => {
+      const id = 'another-workspace-session'
+      useChatStore.setState({ sessions: { ...useChatStore.getState().sessions, [id]: { ...createDefaultSessionState(), connectionState: 'connected', historyStatus: 'ready', historyHydrated: true } } })
+      useSessionStore.setState({ sessions: [...useSessionStore.getState().sessions, { id, title: 'Other', messageCount: 1, createdAt: '', modifiedAt: '', projectPath: '/fixture', workDir: '/fixture', workDirExists: true }] })
+      useWorkspaceStore.getState().openTarget(id, { kind: 'file', path: 'another.md' })
+      useTabStore.setState({ activeTabId: id, tabs: [...useTabStore.getState().tabs, { sessionId: id, title: 'Other', type: 'session', status: 'idle' }] })
+    })
+    pointer('pointermove', 700)
+    expect(useWorkspaceStore.getState().sideWidth).toBe(960)
+    expect(document.body.style.userSelect).toBe('')
+  })
+
+  it('mirrors the workspace side panel to the left and reverses resize directions when the primary sidebar is docked right', () => {
+    useUIStore.setState({ sidebarPosition: 'right' })
+    const { handle, pointer } = fixture()
+
+    const row = screen.getByTestId('active-session-content-row')
+    const panel = screen.getByTestId('workbench-panel')
+    expect(row).toHaveAttribute('data-side-panel-side', 'left')
+    expect(row).toHaveClass('flex-row-reverse')
+    expect(panel).toHaveAttribute('data-workspace-side', 'left')
+
+    // Dragging the left-docked panel's right edge rightward grows the panel.
+    pointer('pointerdown', 1000)
+    pointer('pointermove', 1100)
+    act(() => { window.dispatchEvent(new Event('pointerup')) })
+    expect(useWorkspaceStore.getState().sideWidth).toBe(960)
+
+    // Keyboard arrows follow the mirrored edge: ArrowRight widens, ArrowLeft shrinks.
+    act(() => { fireEvent.keyDown(handle(), { key: 'ArrowRight' }) })
+    expect(useWorkspaceStore.getState().sideWidth).toBe(992)
+    act(() => { fireEvent.keyDown(handle(), { key: 'ArrowLeft' }) })
+    expect(useWorkspaceStore.getState().sideWidth).toBe(960)
+  })
 })
 
 describe('ActiveSession trajectory view', () => {
@@ -194,6 +381,44 @@ describe('ActiveSession trajectory view', () => {
     useSessionStore.setState({ sessions: [{ id, title: 'Main', messageCount: 1, createdAt: '', modifiedAt: '', projectPath: '/repo', workDir: '/repo', workDirExists: true }] })
     useChatStore.setState({ sessions: { [id]: { ...createDefaultSessionState(), connectionState: 'connected', historyStatus: 'ready', historyHydrated: true, messages: [{ id: 'm', type: 'assistant_text', content: 'main', timestamp: 1 }] } } })
   }
+
+  it('remembers an absent workbench when returning to an ordinary session and rediscovers on reconnect', async () => {
+    useTeamStore.getState().clearTeam()
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ plan: null })))
+    teamApiMocks.getWorkbenchForSession.mockImplementation(async (sessionId: string) => {
+      throw new ApiError(404, {
+        error: 'NOT_FOUND',
+        message: `No Agent Teams workbench for session: ${sessionId}`,
+      })
+    })
+    const connect = vi.spyOn(useChatStore.getState(), 'connectToSession').mockImplementation(() => {})
+    try {
+      seedSession('ordinary-a')
+      const view = render(<ActiveSession sessionId="ordinary-a" />)
+      await act(async () => {})
+      await act(async () => {
+        seedSession('ordinary-b')
+        view.rerender(<ActiveSession sessionId="ordinary-b" />)
+      })
+      await act(async () => {
+        seedSession('ordinary-a')
+        view.rerender(<ActiveSession sessionId="ordinary-a" />)
+      })
+      expect(teamApiMocks.getWorkbenchForSession.mock.calls).toEqual([
+        ['ordinary-a'], ['ordinary-b'],
+      ])
+      await act(async () => {
+        useChatStore.getState().handleServerMessage('ordinary-a', { type: 'connected', sessionId: 'ordinary-a' })
+      })
+      expect(teamApiMocks.getWorkbenchForSession.mock.calls).toEqual([
+        ['ordinary-a'], ['ordinary-b'], ['ordinary-a'],
+      ])
+      expect(screen.getByRole('heading', { name: 'Main' })).toBeInTheDocument()
+    } finally {
+      connect.mockRestore()
+      useTeamStore.getState().clearTeam()
+    }
+  })
 
   it('retains the known tab title when summary metadata is unavailable', async () => {
     const id = 'history-with-unavailable-summary'
@@ -215,6 +440,9 @@ describe('ActiveSession trajectory view', () => {
     render(<ActiveSession sessionId={id} />)
     const list = screen.getByTestId('message-list')
     const input = screen.getByTestId('chat-input')
+    const decisions = screen.getByTestId('session-decision-dock')
+    expect(decisions).toHaveClass('px-6')
+    expect(decisions.firstElementChild).toHaveClass('max-w-[var(--chat-content-max-width)]')
     // Never mounted (so never fetched) until the user opens it.
     expect(screen.queryByTestId('trajectory-view')).not.toBeInTheDocument()
 
@@ -229,6 +457,8 @@ describe('ActiveSession trajectory view', () => {
     expect(screen.getByTestId('chat-input')).toBe(input)
     expect(input).toHaveAttribute('data-visible', 'false')
     expect(screen.getByTestId('session-composer-slot')).toHaveClass('hidden')
+    expect(screen.getByTestId('session-decision-dock')).toBe(decisions)
+    expect(decisions).toHaveClass('hidden')
 
     fireEvent.click(screen.getByRole('tab', { name: 'Chat' }))
     expect(screen.getByTestId('trajectory-view')).toBe(trajectory)
@@ -238,6 +468,7 @@ describe('ActiveSession trajectory view', () => {
     expect(screen.getByTestId('chat-input')).toBe(input)
     expect(input).toHaveAttribute('data-visible', 'true')
     expect(screen.getByTestId('session-composer-slot')).not.toHaveClass('hidden')
+    expect(decisions).not.toHaveClass('hidden')
   })
 
   it('marks 对话 while a card waits there and the trajectory hides it', async () => {
@@ -346,6 +577,15 @@ describe('ActiveSession task polling', () => {
     expect(openSideChat).toHaveBeenCalledWith(id)
   })
 
+  it('does not offer side chats for restored lean sessions', () => {
+    const id = 'lean-parent'
+    useTabStore.setState({ activeTabId: id, tabs: [{ sessionId: id, title: 'Main', type: 'session', status: 'idle' }] })
+    useSessionStore.setState({ sessions: [{ id, agentProfile: 'lean', title: 'Main', messageCount: 1, createdAt: '', modifiedAt: '', projectPath: '/repo', workDir: '/repo', workDirExists: true }] })
+    useChatStore.setState({ sessions: { [id]: { ...createDefaultSessionState(), connectionState: 'connected', historyStatus: 'ready', historyHydrated: true } } })
+    render(<ActiveSession sessionId={id} />)
+    expect(screen.queryByRole('button', { name: 'Side chat' })).not.toBeInTheDocument()
+  })
+
   it('can hide a mobile side chat without destroying its temporary tab', () => {
     viewportMocks.isMobile = true
     const id = 'mobile-side-parent'
@@ -359,6 +599,34 @@ describe('ActiveSession task polling', () => {
     expect(screen.queryByTestId('workbench-panel')).not.toBeInTheDocument()
     expect(useWorkspaceStore.getState().getTab(id, tabId)).not.toBeNull()
     expect(screen.getByTestId('active-session-chat-column')).not.toHaveClass('hidden')
+  })
+
+  it('keeps the mobile workbench open on file preview when a file is opened from a mobile side chat', () => {
+    viewportMocks.isMobile = true
+    const id = 'mobile-side-file-parent'
+    const sideChatId = 'side-mobile-file'
+    registerSideChatSession(sideChatId, id, '/repo')
+    try {
+      useTabStore.setState({ activeTabId: id, tabs: [{ sessionId: id, title: 'Main', type: 'session', status: 'idle' }] })
+      useSessionStore.setState({ sessions: [{ id, title: 'Main', messageCount: 1, createdAt: '', modifiedAt: '', projectPath: '/repo', workDir: '/repo', workDirExists: true }] })
+      useChatStore.setState({ sessions: { [id]: { ...createDefaultSessionState(), connectionState: 'connected', historyStatus: 'ready', historyHydrated: true } } })
+      useWorkspaceStore.getState().openTarget(id, { kind: 'side-chat', sideChatId })
+      render(<ActiveSession sessionId={id} />)
+      expect(screen.getByTestId('workbench-panel')).toHaveAttribute('data-workspace-layout', 'full')
+
+      act(() => {
+        workspaceOpen.file(sideChatId, 'Step5-三平台发布文案.md')
+      })
+
+      expect(screen.getByTestId('workbench-panel')).toHaveAttribute('data-workspace-layout', 'full')
+      expect(screen.getByRole('button', { name: 'Hide Workspace' })).toBeInTheDocument()
+      expect(useWorkspaceStore.getState().getActiveTab(id, 'side')).toMatchObject({
+        kind: 'file',
+        path: 'Step5-三平台发布文案.md',
+      })
+    } finally {
+      unregisterSideChatSession(sideChatId)
+    }
   })
 
   it('keeps the same message list bound to its session while settings is selected', () => {
@@ -501,9 +769,11 @@ describe('ActiveSession task polling', () => {
     })
     render(<ActiveSession />)
 
-    expect(screen.getByText(
+    const bannerText = screen.getByText(
       'The temporary workspace was cleaned up. History is still available; start a new session in /repo to continue.',
-    )).toBeInTheDocument()
+    )
+    expect(bannerText).toBeInTheDocument()
+    expect(bannerText.parentElement).toHaveClass('rounded-[var(--radius-control)]')
 
     // Open the terminal the way a user does, through the workspace launcher,
     // so the cwd under test is the one ActiveSession actually hands down: the
@@ -826,6 +1096,126 @@ describe('ActiveSession task polling', () => {
       expect(screen.queryByTestId('session-worktree-indicator')).not.toBeInTheDocument()
     })
     expect(screen.getByRole('heading', { name: 'Regular Header Session' })).toBeInTheDocument()
+  })
+
+  it('switches only the notified session workspace and refreshes Git without another chat message', async () => {
+    const source = '/workspace/project'
+    const worktreePath = `${source}/.claude/worktrees/entered`
+    let liveCwd = source
+    const oldInfo = { branch: 'main', repoName: 'project', workDir: source, changedFiles: 0, worktree: null }
+    let resolveOld!: (info: typeof oldInfo) => void
+    const oldRequest = new Promise<typeof oldInfo>(resolve => { resolveOld = resolve })
+    let switching = false
+    sessionApiMocks.getGitInfo.mockImplementation(async (id: string) => !switching && id === 'entered' ? oldRequest : ({
+      branch: id === 'entered' && liveCwd === worktreePath ? 'worktree-entered' : 'main',
+      repoName: 'project', workDir: id === 'entered' ? liveCwd : '/workspace/other', changedFiles: 0,
+      worktree: id === 'entered' && liveCwd === worktreePath
+        ? { enabled: true, path: worktreePath, plannedPath: worktreePath, sourceWorkDir: source, slug: 'entered', branch: 'worktree-entered' }
+        : null,
+    }))
+    useSessionStore.setState({ sessions: ['entered', 'other'].map(id => ({
+      id, title: id, createdAt: '2026-08-07T00:00:00.000Z', modifiedAt: '2026-08-07T00:00:00.000Z',
+      messageCount: 1, projectPath: source, projectRoot: id === 'entered' ? source : '/workspace/other',
+      workDir: id === 'entered' ? source : '/workspace/other', workDirExists: true,
+    })), activeSessionId: 'entered', isLoading: false, error: null })
+    useTabStore.setState({ tabs: ['entered', 'other'].map(sessionId => ({ sessionId, title: sessionId, type: 'session' as const, status: 'idle' as const })), activeTabId: 'entered' })
+    useChatStore.setState({ sessions: Object.fromEntries(['entered', 'other'].map(id => [id, {
+      ...createDefaultSessionState(), connectionState: 'connected' as const,
+      messages: [{ id: `${id}-ready`, type: 'assistant_text' as const, content: 'ready', timestamp: 1 }],
+    }])) })
+    render(<ActiveSession />)
+    await waitFor(() => expect(sessionApiMocks.getGitInfo).toHaveBeenCalledWith('entered'))
+    expect(screen.queryByTestId('session-worktree-indicator')).not.toBeInTheDocument()
+
+    liveCwd = worktreePath
+    switching = true
+    act(() => useChatStore.getState().handleServerMessage('entered', { type: 'system_notification', subtype: 'init', data: { cwd: worktreePath } }))
+    await waitFor(() => expect(useSessionStore.getState().sessions.find(row => row.id === 'entered')?.workDir).toBe(worktreePath))
+    expect(await screen.findByTestId('session-worktree-indicator')).toHaveTextContent('entered')
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); resolveOld(oldInfo); await oldRequest })
+    expect(screen.getByTestId('session-worktree-indicator')).toHaveTextContent('entered')
+    expect(useSessionStore.getState().sessions.find(row => row.id === 'entered')?.projectRoot).toBe(source)
+    expect(useSessionStore.getState().sessions.find(row => row.id === 'other')?.workDir).toBe('/workspace/other')
+    expect(useChatStore.getState().sessions.entered?.messages).toHaveLength(1)
+
+    act(() => useTabStore.getState().setActiveTab('other'))
+    await waitFor(() => expect(screen.queryByTestId('session-worktree-indicator')).not.toBeInTheDocument())
+    act(() => useTabStore.getState().setActiveTab('entered'))
+    expect(await screen.findByTestId('session-worktree-indicator')).toHaveTextContent('entered')
+
+    liveCwd = source
+    act(() => useChatStore.getState().handleServerMessage('entered', { type: 'system_notification', subtype: 'init', data: { cwd: source } }))
+    await waitFor(() => expect(screen.queryByTestId('session-worktree-indicator')).not.toBeInTheDocument())
+    expect(useSessionStore.getState().sessions.find(row => row.id === 'entered')?.workDir).toBe(source)
+  })
+
+  it('refreshes the session header branch on window focus and when ActiveSession returns to the foreground', async () => {
+    const sessionId = 'live-branch-header-session'
+    let currentBranch = 'master'
+    sessionApiMocks.getGitInfo.mockImplementation(async () => ({
+      branch: currentBranch,
+      repoName: 'project',
+      workDir: '/workspace/project',
+      changedFiles: 0,
+      worktree: null,
+    }))
+    useSessionStore.setState({
+      sessions: [{
+        id: sessionId,
+        title: 'Header Branch Session',
+        createdAt: '2026-08-07T00:00:00.000Z',
+        modifiedAt: '2026-08-07T00:00:00.000Z',
+        messageCount: 1,
+        projectPath: '/workspace/project',
+        projectRoot: '/workspace/project',
+        workDir: '/workspace/project',
+        workDirExists: true,
+      }],
+      activeSessionId: sessionId,
+      isLoading: false,
+      error: null,
+    })
+    useTabStore.setState({
+      tabs: [{ sessionId, title: 'Header Branch Session', type: 'session', status: 'idle' }],
+      activeTabId: sessionId,
+    })
+    useChatStore.setState({
+      sessions: {
+        [sessionId]: {
+          ...createDefaultSessionState(),
+          connectionState: 'connected',
+          messages: [{ id: 'ready-msg', type: 'assistant_text', content: 'ready', timestamp: 1 }],
+        },
+      },
+    })
+
+    const { rerender } = render(<ActiveSession active />)
+    expect(await screen.findByTestId('session-header-branch')).toHaveTextContent('master')
+
+    currentBranch = 'dev_xxxx'
+    const callsBeforeFocus = sessionApiMocks.getGitInfo.mock.calls.length
+    act(() => {
+      window.dispatchEvent(new Event('focus'))
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    await waitFor(() => {
+      expect(screen.getByTestId('session-header-branch')).toHaveTextContent('dev_xxxx')
+    })
+    expect(sessionApiMocks.getGitInfo).toHaveBeenCalledTimes(callsBeforeFocus + 1)
+
+    // Hidden page ignores window focus until it becomes active again.
+    rerender(<ActiveSession active={false} />)
+    currentBranch = 'release/next'
+    const callsWhileHidden = sessionApiMocks.getGitInfo.mock.calls.length
+    act(() => {
+      window.dispatchEvent(new Event('focus'))
+    })
+    expect(sessionApiMocks.getGitInfo).toHaveBeenCalledTimes(callsWhileHidden)
+
+    rerender(<ActiveSession active />)
+    await waitFor(() => {
+      expect(screen.getByTestId('session-header-branch')).toHaveTextContent('release/next')
+    })
   })
 
   it('shows a loading state for historical sessions while messages are loading', () => {
@@ -1331,12 +1721,32 @@ describe('ActiveSession task polling', () => {
     })
     expect(useActivityPanelStore.getState().isOpen(sessionId)).toBe(false)
 
+    // Pending (non-running) rows keep Activity visible without inflating the running spinner count.
+    act(() => {
+      useCLITaskStore.setState({
+        sessionId,
+        tasks: [{
+          id: 'task-1',
+          subject: 'Draft implementation plan',
+          description: 'Create the first activity row',
+          status: 'pending',
+          blocks: [],
+          blockedBy: [],
+          taskListId: sessionId,
+        }],
+        completedAndDismissed: false,
+      })
+    })
+    await waitFor(() => {
+      expect(useActivityPanelStore.getState().mobileSummaryBySession[sessionId]).toEqual({ visible: true, count: 0 })
+    })
+
     act(() => useActivityPanelStore.getState().open(sessionId))
     expect(await screen.findByTestId('session-activity-sheet')).toBeInTheDocument()
     act(() => useActivityPanelStore.getState().close())
   })
 
-  it('auto-opens for current activity and seals unfinished tasks when the turn becomes idle', async () => {
+  it('keeps new activity collapsed until opened and seals unfinished tasks when the turn becomes idle', async () => {
     const sessionId = 'activity-auto-open-session'
     const fetchSessionTasks = vi.fn().mockResolvedValue(undefined)
 
@@ -1406,9 +1816,11 @@ describe('ActiveSession task polling', () => {
       })
     })
 
-    await waitFor(() => {
-      expect(useActivityPanelStore.getState().isOpen(sessionId)).toBe(true)
-    })
+    // #1639: the activity badge may update without reopening the conversation overlay.
+    expect(useActivityPanelStore.getState().isOpen(sessionId)).toBe(false)
+    expect(screen.queryByTestId('session-activity-panel')).not.toBeInTheDocument()
+
+    act(() => useActivityPanelStore.getState().open(sessionId))
     expect(screen.getByTestId('session-activity-panel')).toHaveAttribute('data-placement', 'rail')
     expect(screen.getByText('Draft implementation plan')).toBeInTheDocument()
     expect(within(screen.getByTestId('session-activity-panel')).getByLabelText('Task in progress')).toBeInTheDocument()
@@ -1428,6 +1840,22 @@ describe('ActiveSession task polling', () => {
     expect(within(screen.getByTestId('session-activity-panel')).getByLabelText('Stopped')).toBeInTheDocument()
     expect(within(screen.getByTestId('session-activity-panel')).queryByLabelText('Task in progress')).not.toBeInTheDocument()
     expect(screen.queryByText(/session active|会话活跃中/)).not.toBeInTheDocument()
+
+    act(() => {
+      useActivityPanelStore.getState().close(sessionId)
+      useCLITaskStore.setState({ tasks: [] })
+    })
+    act(() => {
+      useChatStore.setState((state) => ({
+        sessions: { ...state.sessions, [sessionId]: { ...state.sessions[sessionId]!, chatState: 'thinking' } },
+      }))
+      useCLITaskStore.setState({ tasks: [{
+        id: 'task-2', subject: 'Next turn task', description: '', status: 'in_progress',
+        blocks: [], blockedBy: [], taskListId: sessionId,
+      }] })
+    })
+    expect(useActivityPanelStore.getState().isOpen(sessionId)).toBe(false)
+    expect(screen.queryByTestId('session-activity-panel')).not.toBeInTheDocument()
   })
 
   it('renders completed historical TodoWrite activity in the rail', () => {
@@ -1859,6 +2287,61 @@ describe('ActiveSession task polling', () => {
     expect(useTeamStore.getState().workbenchesBySession[sessionId]?.snapshots).toHaveLength(1)
   })
 
+  it('shows an interrupted team as interrupted in the header strip, though its tasks read as running', () => {
+    const sessionId = 'team-interrupted-strip-session'
+    useTeamStore.setState({
+      workbenchesBySession: {
+        [sessionId]: {
+          teamName: 'cut-team', loading: false, error: null,
+          snapshots: [{
+            version: 'v1', generatedAt: '2026-10-27T00:00:00.000Z',
+            team: {
+              name: 'cut-team', leadAgentId: 'team-lead@cut-team', leadSessionId: sessionId,
+              members: [
+                { agentId: 'team-lead@cut-team', role: 'team-lead', status: 'idle' },
+                { agentId: 'lister@cut-team', name: 'lister', role: 'lister', status: 'idle' },
+              ],
+            },
+            tasks: [{ id: '1', subject: 'List files', description: '', status: 'pending', owner: 'lister', blocks: [], blockedBy: [], taskListId: 'cut-team' }],
+            messages: [],
+          }],
+        },
+      },
+    })
+    useSessionStore.setState({
+      sessions: [{ id: sessionId, title: 'Interrupted Team Session', createdAt: '2026-10-27T00:00:00.000Z', modifiedAt: '2026-10-27T00:00:00.000Z', messageCount: 1, projectPath: '/workspace/project', workDir: '/workspace/project', workDirExists: true }],
+      activeSessionId: sessionId, isLoading: false, error: null,
+    })
+    useTabStore.setState({ tabs: [{ sessionId, title: 'Interrupted Team Session', type: 'session', status: 'idle' }], activeTabId: sessionId })
+    useChatStore.setState({
+      sessions: {
+        [sessionId]: {
+          messages: [{ id: 'msg-1', type: 'assistant_text', content: 'hello', timestamp: 1 }],
+          chatState: 'idle', connectionState: 'connected', streamingText: '', streamingToolInput: '',
+          activeToolUseId: null, activeToolName: null, activeThinkingId: null, pendingPermission: null, pendingComputerUsePermission: null,
+          tokenUsage: { input_tokens: 0, output_tokens: 0 }, streamingResponseChars: 0, elapsedSeconds: 0, statusVerb: '',
+          slashCommands: [], backgroundAgentTasks: {}, agentTaskNotifications: {}, elapsedTimer: null,
+        },
+      },
+    })
+    try {
+      render(<ActiveSession />)
+      expect(screen.getByTestId('agent-teams-strip')).toHaveTextContent('Parallel execution')
+
+      act(() => {
+        useTeamPlanStore.setState({ bySession: { [sessionId]: {
+          plan: { teamName: 'cut-team', state: 'interrupted' } as TeamPlanRecord,
+          loading: false, busy: false, error: null, conflict: false,
+        } } })
+      })
+      const strip = screen.getByTestId('agent-teams-strip')
+      expect(strip).toHaveTextContent('Interrupted')
+      expect(strip).not.toHaveTextContent('Parallel execution')
+    } finally {
+      useTeamPlanStore.setState({ bySession: {} })
+    }
+  })
+
   it('updates the Team workbench without leaking its DAG, roster, or transcript spawns into main Activity', async () => {
     const sessionId = 'team-activity-runtime-state-session'
     const teamName = 'runtime-state-team'
@@ -2079,7 +2562,8 @@ describe('ActiveSession task polling', () => {
     })
 
     // Filtering is ownership-based, not a blanket Activity shutdown: a
-    // direct SubAgent spawned by the main session still opens the shared UI.
+    // direct SubAgent spawned by the main session still appears when Activity is opened.
+    act(() => useActivityPanelStore.getState().open(sessionId))
     const panel = await screen.findByTestId('session-activity-panel')
     expect(within(panel).getByText('Inspect a main-session seam')).toBeInTheDocument()
   })
@@ -2441,7 +2925,8 @@ describe('ActiveSession task polling', () => {
     expect(chatColumn).not.toHaveClass('shrink-0')
     expect(chatColumn).not.toHaveClass('border-r')
     expect(workbenchPanel).not.toHaveClass('border-l')
-    expect(resizeHandle).toHaveClass('w-px', 'bg-[var(--color-border)]')
+    expect(resizeHandle).toHaveClass('w-px', 'z-[var(--z-raised)]', 'bg-[var(--color-border)]')
+    expect(resizeHandle).not.toHaveClass('z-10')
     expect(resizeHandle.firstElementChild).toHaveClass('-inset-x-1')
     expect(contentRow.children[0]).toBe(chatColumn)
     expect(contentRow.children[1]).toBe(resizeHandle)
@@ -2773,6 +3258,7 @@ describe('ActiveSession task polling', () => {
     expect(screen.getByTestId('empty-session-hero')).toHaveClass('min-h-0')
     expect(screen.getByTestId('empty-session-hero')).toHaveClass('pb-6')
     expect(screen.getByTestId('empty-session-hero')).not.toHaveClass('pb-32')
+    expect(screen.getByTestId('empty-session-hero').querySelector('p')).toHaveClass('leading-6')
     expect(screen.getByTestId('session-terminal-panel')).toHaveStyle({ height: '420px' })
     expect(screen.getByTestId('terminal-resize-handle')).toHaveAttribute('aria-valuemax', '760')
   })
@@ -2946,12 +3432,82 @@ describe('ActiveSession header', () => {
     // The branch arrives with the git info request.
     const branch = await screen.findByTestId('session-header-branch')
     expect(branch).toHaveTextContent('main')
+    expect(branch).toHaveClass('max-w-[260px]', 'shrink')
     expect(branch.querySelector('svg.lucide-git-branch')).toHaveAttribute('aria-hidden', 'true')
 
     const metaRow = project.parentElement as HTMLElement
     const order = [...metaRow.children].map((child) => child.getAttribute('data-testid'))
     expect(order.indexOf('session-header-project')).toBe(0)
     expect(order.indexOf('session-header-branch')).toBeGreaterThan(0)
+  })
+
+  it('reactively updates the header project alias and includes the real project root in the worktree tooltip', async () => {
+    const sessionId = 'header-alias-worktree-session'
+    const worktreePath = '/repo/.claude/worktrees/desktop-main-12345678'
+    useSessionStore.setState({
+      sessions: [{
+        id: sessionId,
+        title: 'Project',
+        createdAt: '2026-05-01T00:00:00.000Z',
+        modifiedAt: '2026-05-01T00:00:00.000Z',
+        messageCount: 1,
+        projectPath: '/repo',
+        projectRoot: '/repo',
+        workDir: worktreePath,
+        workDirExists: true,
+      }],
+      activeSessionId: sessionId,
+      isLoading: false,
+      error: null,
+    })
+    useTabStore.setState({
+      tabs: [{ sessionId, title: 'Project', type: 'session', status: 'idle' }],
+      activeTabId: sessionId,
+    })
+    useChatStore.setState({
+      sessions: {
+        [sessionId]: {
+          ...createDefaultSessionState(),
+          connectionState: 'connected',
+          messages: [{ id: 'm1', type: 'assistant_text', content: 'ready', timestamp: 1 }],
+        },
+      },
+    })
+    sessionApiMocks.getGitInfo.mockResolvedValue({
+      branch: 'feat/desktop-ui-redesign-and-bg-task-output',
+      repoName: 'repo',
+      workDir: worktreePath,
+      changedFiles: 0,
+      worktree: {
+        enabled: true,
+        path: worktreePath,
+        plannedPath: null,
+        sourceWorkDir: '/repo',
+        slug: 'desktop-main-12345678',
+        branch: 'feat/desktop-ui-redesign-and-bg-task-output',
+      },
+    })
+
+    render(<ActiveSession />)
+
+    const project = screen.getByTestId('session-header-project')
+    expect(project).toHaveTextContent('repo')
+
+    const indicator = await screen.findByTestId('session-worktree-indicator')
+
+    act(() => {
+      hydrateProjectDisplayNames(
+        { '/repo': 'Personal repo' },
+        captureProjectDisplayNameHydrationRevision(),
+      )
+    })
+
+    expect(project).toHaveTextContent('Personal repo')
+
+    fireEvent.mouseEnter(indicator)
+    const tooltip = await screen.findByRole('tooltip')
+    expect(within(tooltip).getByText('/repo')).toBeInTheDocument()
+    expect(within(tooltip).getByText(worktreePath)).toBeInTheDocument()
   })
 
   it('keeps the separators between metadata items, never in front of them', () => {
@@ -2970,6 +3526,85 @@ describe('ActiveSession header', () => {
     expect(children[0]?.getAttribute('aria-hidden')).not.toBe('true')
     expect(separators.length).toBeGreaterThan(0)
     expect(separators).toHaveLength(children.length - separators.length - 1)
+  })
+
+  it('displays the synced PR/CI status pill in the session header for merged and failing CI states', () => {
+    const sessionId = 'header-pr-status-session'
+    mountSessionWithLongTitle(sessionId)
+
+    useGitPrStatusStore.setState({
+      statusesBySessionId: {
+        [sessionId]: {
+          sessionId,
+          workDir: '/repo/project',
+          isGitRepo: true,
+          branch: 'fix/lan-stall',
+          defaultBranch: 'main',
+          isDefaultBranch: false,
+          isDetachedHead: false,
+          headSha: 'abc123',
+          dirtyFiles: 0,
+          ahead: 0,
+          behind: 0,
+          mergedLocally: false,
+          repoFullName: 'NanmiCoder/cc-haha',
+          state: 'pr_ci_failed',
+          pr: {
+            number: 430,
+            url: 'https://github.com/NanmiCoder/cc-haha/pull/430',
+            title: 'fix: lan stall',
+            state: 'open',
+            isDraft: false,
+            baseBranch: 'main',
+            headBranch: 'fix/lan-stall',
+            headSha: 'abc123',
+            mergeable: 'MERGEABLE',
+            mergeStateStatus: 'UNSTABLE',
+            reviewDecision: 'APPROVED',
+            canMerge: false,
+            ciStatus: 'failing',
+            checks: [],
+            checksSummary: { total: 3, passed: 1, failed: 2, pending: 0, failedNames: ['check:desktop', 'typecheck'] },
+            mergedAt: null,
+          },
+          updatedAt: 1000,
+          ghAvailable: true,
+        },
+      },
+    })
+
+    try {
+      render(<ActiveSession />)
+      const pill = screen.getByTestId('session-header-git-pr-status')
+      expect(pill).toHaveAttribute('data-git-pr-state', 'pr_ci_failed')
+      expect(pill).toHaveTextContent('#430')
+
+      act(() => {
+        useGitPrStatusStore.setState({
+          statusesBySessionId: {
+            [sessionId]: {
+              ...useGitPrStatusStore.getState().statusesBySessionId[sessionId]!,
+              state: 'pr_merged',
+              pr: {
+                ...useGitPrStatusStore.getState().statusesBySessionId[sessionId]!.pr!,
+                number: 419,
+                state: 'merged',
+                ciStatus: 'none',
+                checksSummary: { total: 0, passed: 0, failed: 0, pending: 0, failedNames: [] },
+              },
+            },
+          },
+        })
+      })
+
+      const mergedPill = screen.getByTestId('session-header-git-pr-status')
+      expect(mergedPill).toHaveAttribute('data-git-pr-state', 'pr_merged')
+      expect(mergedPill).toHaveTextContent('#419')
+      expect(mergedPill).not.toHaveTextContent('Clean')
+      expect(mergedPill).not.toHaveTextContent('可归档')
+    } finally {
+      useGitPrStatusStore.getState().clearStatuses()
+    }
   })
 })
 
@@ -3086,6 +3721,8 @@ describe('ActiveSession activity panel auto-close grace', () => {
 
     act(() => {
       patchSession({ backgroundAgentTasks: {}, messages: [], historyStatus: 'ready' })
+    })
+    act(() => {
       vi.advanceTimersByTime(1000)
     })
     act(() => {
@@ -3101,9 +3738,123 @@ describe('ActiveSession activity panel auto-close grace', () => {
           },
         },
       })
+    })
+    act(() => {
       vi.advanceTimersByTime(5000)
     })
 
     expect(useActivityPanelStore.getState().isOpen(sessionId)).toBe(true)
+  })
+})
+
+describe('ActiveSession delegated sessions', () => {
+  const sessionId = 'delegating-session'
+  const delegation: SessionDelegationSnapshot = {
+    batches: [{ id: 'batch', requestId: 'r', callerSessionId: sessionId, revision: 1, state: 'launched', sessions: [
+      { id: 'sec', title: 'Security review', prompt: 'Review security', runtime: { providerId: 'p', modelId: 'm' }, sessionId: 'child-sec', launched: true },
+    ] }],
+    models: [{ providerId: 'p', providerName: 'Provider', modelId: 'm', modelName: 'Model', supportedEfforts: [], isDefault: true }],
+    sessions: [{ sessionId: 'child-sec', runtime: { providerId: 'p', modelId: 'm' }, state: 'running', paused: false }],
+    changes: [],
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    useSessionDelegationStore.setState({ bySession: {} })
+  })
+
+  // On a phone the activity sheet is stacked above dialogs, so the model
+  // dialog opened from it rendered underneath, behind the sheet's scrim.
+  it.each([
+    { phone: true, panelStaysOpen: false },
+    { phone: false, panelStaysOpen: true },
+  ])('opens the model dialog from the activity panel above it (phone: $phone)', async ({ phone, panelStaysOpen }) => {
+    viewportMocks.isMobile = phone
+    vi.spyOn(sessionCollaborationApi, 'get').mockResolvedValue(delegation)
+    useSettingsStore.setState({ locale: 'en' })
+    useTabStore.setState({ activeTabId: sessionId, tabs: [{ sessionId, title: 'Main', type: 'session', status: 'idle' }] })
+    useSessionStore.setState({ sessions: [{ id: sessionId, title: 'Main', messageCount: 1, createdAt: '', modifiedAt: '', projectPath: '/repo', workDir: '/repo', workDirExists: true }] })
+    useChatStore.setState({ sessions: { [sessionId]: { ...createDefaultSessionState(), connectionState: 'connected', historyStatus: 'ready', historyHydrated: true, messages: [{ id: 'm', type: 'assistant_text', content: 'delegated', timestamp: 1 }] } } })
+
+    render(<ActiveSession />)
+    await waitFor(() => expect(useSessionDelegationStore.getState().bySession[sessionId]?.rows).toHaveLength(1))
+    act(() => useActivityPanelStore.getState().open(sessionId))
+    const panel = await screen.findByTestId(phone ? 'session-activity-sheet' : 'session-activity-panel')
+
+    fireEvent.click(within(panel).getByRole('button', { name: 'Change models' }))
+    expect(await screen.findByRole('dialog', { name: 'Session assignments' })).toBeInTheDocument()
+    expect(useActivityPanelStore.getState().isOpen(sessionId)).toBe(panelStaysOpen)
+  })
+
+  it('shows Side Chat action for Antigravity ACP sessions', () => {
+    const agId = 'ag-active-session'
+    useSettingsStore.setState({ locale: 'en' })
+    useTabStore.setState({ activeTabId: agId, tabs: [{ sessionId: agId, title: 'AG', type: 'session', status: 'idle' }] })
+    useSessionStore.setState({
+      sessions: [{
+        id: agId,
+        title: 'AG',
+        messageCount: 1,
+        createdAt: '',
+        modifiedAt: '',
+        projectPath: '/repo',
+        workDir: '/repo',
+        workDirExists: true,
+        runtimeProviderId: 'antigravity-acp',
+        runtimeModelId: 'gemini-3.8-pro',
+      }],
+    })
+    useChatStore.setState({
+      sessions: {
+        [agId]: {
+          ...createDefaultSessionState(),
+          connectionState: 'connected',
+          historyStatus: 'ready',
+          historyHydrated: true,
+          messages: [{ id: 'm1', type: 'assistant_text', content: 'hi from ag', timestamp: 1 }],
+        },
+      },
+    })
+
+    render(<ActiveSession />)
+    expect(screen.getByRole('button', { name: /side chat/i })).toBeInTheDocument()
+  })
+
+  it('uses a 44px touch target for the mobile side-chat button and shows the workspace-unavailable banner on mobile', () => {
+    viewportMocks.isMobile = true
+    const id = 'mobile-removed-worktree'
+    useSettingsStore.setState({ locale: 'en' })
+    useTabStore.setState({ activeTabId: id, tabs: [{ sessionId: id, title: 'Mobile Worktree', type: 'session', status: 'idle' }] })
+    useSessionStore.setState({
+      sessions: [{
+        id,
+        title: 'Mobile Worktree',
+        messageCount: 1,
+        createdAt: '',
+        modifiedAt: '',
+        projectPath: '/repo-worktree',
+        projectRoot: '/repo',
+        workDir: '/repo/.claude/worktrees/desktop-main-12345678',
+        workDirExists: false,
+        workspaceState: 'worktree_removed',
+      }],
+    })
+    useChatStore.setState({
+      sessions: {
+        [id]: {
+          ...createDefaultSessionState(),
+          connectionState: 'connected',
+          historyStatus: 'ready',
+          historyHydrated: true,
+          messages: [{ id: 'm1', type: 'assistant_text', content: 'history', timestamp: 1 }],
+        },
+      },
+    })
+
+    render(<ActiveSession sessionId={id} />)
+    const banner = screen.getByTestId('mobile-workspace-unavailable-banner')
+    expect(banner).toHaveTextContent('The temporary workspace was cleaned up. History is still available; start a new session in /repo to continue.')
+    const sideChatBtn = screen.getByRole('button', { name: 'Side chat' })
+    expect(sideChatBtn).toHaveClass('h-11', 'w-11')
   })
 })

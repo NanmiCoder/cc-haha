@@ -1,5 +1,6 @@
-import { memo, useCallback, useMemo, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useState } from 'react'
 import {
+  AlertTriangle,
   BookMarked,
   Bot,
   Check,
@@ -18,21 +19,32 @@ import {
   toActivitySteps,
   toolCallDurationMs,
   type ActivityStep,
+  type ToolErrorSeverity,
 } from './activityGroupModel'
 import { ImageGenerationGroup, type ImageGenerationItem } from './ImageGenerationBlock'
+import { InlineImageGallery } from './InlineImageGallery'
 import { isImageGenerationToolName } from './imageGenerationTools'
+import { BrowserActivityCard } from './BrowserActivityCard'
 import { useAgentRunActivity } from './useAgentRunActivity'
-import { toolVerb } from './toolCallPresentation'
+import { isBrowserUseToolName, toolVerb } from './toolCallPresentation'
 import { MarkdownRenderer } from '../markdown/MarkdownRenderer'
 import { Badge, type Tone } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { Modal } from '@/components/ui/Modal'
+import { Spinner } from '@/components/ui/Spinner'
+import { subagentsApi } from '../../api/subagents'
 import { useTranslation } from '../../i18n'
 import type { TranslationKey } from '../../i18n'
+import { useScrollEdgeFade } from '@/hooks/useScrollEdgeFade'
 import { SETTINGS_TAB_ID, useTabStore } from '../../stores/tabStore'
+import { useActivityDisplayModeStore } from '@/stores/activityDisplayModeStore'
 import { listPendingPermissions, useChatStore } from '../../stores/chatStore'
 import { useUIStore } from '../../stores/uiStore'
+import { useWorkspaceContentStore } from '../../stores/workspaceContentStore'
+import { getServerBaseUrl } from '../../lib/desktopRuntime'
+import { createAssistantMarkdownImageResolver } from '../../lib/markdownImages'
+import { getSideChatWorkDir, resolveWorkspaceSessionId } from '@/lib/sideChatSessions'
 import type { AgentTaskNotification, BackgroundAgentTask, UIMessage } from '../../types/chat'
 import { AGENT_LIFECYCLE_TYPES } from '../../types/team'
 
@@ -70,12 +82,13 @@ function imageGenerationItems(
   })
 }
 
-function useExpandableCardState() {
-  const [expanded, setExpanded] = useState(false)
+function useExpandableCardState(defaultExpanded = false) {
+  const [pinnedExpanded, setPinnedExpanded] = useState<boolean | null>(null)
+  const expanded = pinnedExpanded ?? defaultExpanded
 
   const toggleExpanded = useCallback(() => {
-    setExpanded((value) => !value)
-  }, [])
+    setPinnedExpanded((value) => !(value ?? defaultExpanded))
+  }, [defaultExpanded])
 
   return { expanded, toggleExpanded }
 }
@@ -110,7 +123,9 @@ type Props = {
   steps?: ActivityStep[]
   resultMap: Map<string, ToolResult>
   childToolCallsByParent: Map<string, ToolCall[]>
+  errorSeverityByToolUseId?: ReadonlyMap<string, ToolErrorSeverity>
   agentTaskNotifications: Record<string, AgentTaskNotification>
+  agentTaskNotificationsEvicted?: boolean
   agentTaskStatuses?: Record<string, BackgroundAgentTask['status']>
   activeThinkingId?: string | null
   showOpenRun?: boolean
@@ -140,7 +155,9 @@ export const ToolCallGroup = memo(function ToolCallGroup({
   steps,
   resultMap,
   childToolCallsByParent,
+  errorSeverityByToolUseId,
   agentTaskNotifications,
+  agentTaskNotificationsEvicted = false,
   agentTaskStatuses,
   activeThinkingId,
   showOpenRun = true,
@@ -160,7 +177,7 @@ export const ToolCallGroup = memo(function ToolCallGroup({
       (step) => step.kind === 'thinking' || !isMemoryToolCall(step.toolCall),
     )
     return (
-      <div className={regularSteps.length > 0 ? 'space-y-2' : ''}>
+      <div className={regularSteps.length > 0 ? 'space-y-1.5' : ''}>
         <MemoryToolActivityGroup
           activity={memoryActivity}
           toolCalls={memoryToolCalls}
@@ -176,11 +193,14 @@ export const ToolCallGroup = memo(function ToolCallGroup({
             steps={regularSteps}
             resultMap={resultMap}
             childToolCallsByParent={childToolCallsByParent}
+            errorSeverityByToolUseId={errorSeverityByToolUseId}
             agentTaskNotifications={agentTaskNotifications}
+            agentTaskNotificationsEvicted={agentTaskNotificationsEvicted}
             agentTaskStatuses={agentTaskStatuses}
             activeThinkingId={activeThinkingId}
             showOpenRun={showOpenRun}
             isStreaming={isStreaming}
+            isLive={isLive}
             disclosureKey={disclosureKey}
             revealToolUseId={revealToolUseId}
             activityPresentation={activityPresentation}
@@ -198,7 +218,9 @@ export const ToolCallGroup = memo(function ToolCallGroup({
       steps={resolvedSteps}
       resultMap={resultMap}
       childToolCallsByParent={childToolCallsByParent}
+      errorSeverityByToolUseId={errorSeverityByToolUseId}
       agentTaskNotifications={agentTaskNotifications}
+      agentTaskNotificationsEvicted={agentTaskNotificationsEvicted}
       agentTaskStatuses={agentTaskStatuses}
       activeThinkingId={activeThinkingId}
       showOpenRun={showOpenRun}
@@ -220,7 +242,9 @@ function ToolCallGroupContent({
   steps,
   resultMap,
   childToolCallsByParent,
+  errorSeverityByToolUseId,
   agentTaskNotifications,
+  agentTaskNotificationsEvicted = false,
   agentTaskStatuses,
   activeThinkingId,
   showOpenRun = true,
@@ -282,11 +306,14 @@ function ToolCallGroupContent({
             steps={segment.steps}
             resultMap={resultMap}
             childToolCallsByParent={childToolCallsByParent}
+            errorSeverityByToolUseId={errorSeverityByToolUseId}
             agentTaskNotifications={agentTaskNotifications}
+            agentTaskNotificationsEvicted={agentTaskNotificationsEvicted}
             agentTaskStatuses={agentTaskStatuses}
             activeThinkingId={activeThinkingId}
             showOpenRun={showOpenRun}
             isStreaming={isStreaming}
+            isLive={isLive}
             revealToolUseId={revealToolUseId}
             activityPresentation={activityPresentation}
           />
@@ -320,7 +347,9 @@ function ToolCallGroupContent({
         toolCalls={toolCalls}
         resultMap={resultMap}
         childToolCallsByParent={childToolCallsByParent}
+        errorSeverityByToolUseId={errorSeverityByToolUseId}
         agentTaskNotifications={agentTaskNotifications}
+        agentTaskNotificationsEvicted={agentTaskNotificationsEvicted}
         agentTaskStatuses={agentTaskStatuses}
         showOpenRun={showOpenRun}
       />
@@ -334,11 +363,129 @@ function ToolCallGroupContent({
     )
   }
 
+  const hasBrowserUse = toolCalls.some((toolCall) => isBrowserUseToolName(toolCall.toolName))
+  const hasNonBrowserToolCalls = toolCalls.some(
+    (toolCall) => !isBrowserUseToolName(toolCall.toolName),
+  )
+  if (hasBrowserUse && !hasNonBrowserToolCalls) {
+    return (
+      <BrowserActivityCard
+        sessionId={sessionId}
+        toolCalls={toolCalls}
+        steps={steps}
+        resultMap={resultMap}
+        errorSeverityByToolUseId={errorSeverityByToolUseId}
+        activeThinkingId={activeThinkingId}
+        isStreaming={isStreaming}
+        isLive={isLive}
+        disclosureKey={disclosureKey}
+        presentation={activityPresentation}
+      />
+    )
+  }
+  if (hasBrowserUse && hasNonBrowserToolCalls) {
+    const segments: Array<
+      | { kind: 'browser'; steps: ActivityStep[]; toolCalls: ToolCall[] }
+      | { kind: 'regular'; steps: ActivityStep[] }
+    > = []
+    let regularSteps: ActivityStep[] = []
+    let browserSteps: ActivityStep[] = []
+    let browserToolCalls: ToolCall[] = []
+    let pendingThinking: ActivityStep[] = []
+    const flushRegular = () => {
+      if (regularSteps.length === 0) return
+      segments.push({ kind: 'regular', steps: regularSteps })
+      regularSteps = []
+    }
+    const flushBrowser = () => {
+      if (browserToolCalls.length === 0) return
+      segments.push({ kind: 'browser', steps: browserSteps, toolCalls: browserToolCalls })
+      browserSteps = []
+      browserToolCalls = []
+    }
+    // Buffer thinking blocks until the next tool call arrives so reasoning
+    // interleaved between Browser* calls stays folded inside one BrowserActivityCard
+    // instead of shattering it into alternating "Thought" + "Browser action · 1 step" rows.
+    for (const step of steps) {
+      if (step.kind === 'thinking') {
+        pendingThinking.push(step)
+      } else if (isBrowserUseToolName(step.toolCall.toolName)) {
+        flushRegular()
+        if (pendingThinking.length > 0) {
+          browserSteps.push(...pendingThinking)
+          pendingThinking = []
+        }
+        browserSteps.push(step)
+        browserToolCalls.push(step.toolCall)
+      } else {
+        flushBrowser()
+        if (pendingThinking.length > 0) {
+          regularSteps.push(...pendingThinking)
+          pendingThinking = []
+        }
+        regularSteps.push(step)
+      }
+    }
+    if (pendingThinking.length > 0) {
+      if (browserToolCalls.length > 0) {
+        browserSteps.push(...pendingThinking)
+      } else {
+        regularSteps.push(...pendingThinking)
+      }
+      pendingThinking = []
+    }
+    flushRegular()
+    flushBrowser()
+
+    return (
+      <div className="space-y-2">
+        {segments.map((segment, index) => segment.kind === 'browser' ? (
+          <BrowserActivityCard
+            key={`browser-${segment.toolCalls[0]?.id ?? index}`}
+            sessionId={sessionId}
+            toolCalls={segment.toolCalls}
+            steps={segment.steps}
+            resultMap={resultMap}
+            errorSeverityByToolUseId={errorSeverityByToolUseId}
+            activeThinkingId={activeThinkingId}
+            isStreaming={isStreaming && index === segments.length - 1}
+            isLive={isLive && index === segments.length - 1}
+            disclosureKey={disclosureKey ? `${disclosureKey}:browser:${index}` : undefined}
+            presentation={activityPresentation}
+          />
+        ) : (
+          <ToolCallGroupContent
+            key={`regular-browser-${index}`}
+            sessionId={sessionId}
+            onOpenAgentRun={onOpenAgentRun}
+            resolveAgentActivityTarget={resolveAgentActivityTarget}
+            steps={segment.steps}
+            resultMap={resultMap}
+            childToolCallsByParent={childToolCallsByParent}
+            errorSeverityByToolUseId={errorSeverityByToolUseId}
+            agentTaskNotifications={agentTaskNotifications}
+            agentTaskNotificationsEvicted={agentTaskNotificationsEvicted}
+            agentTaskStatuses={agentTaskStatuses}
+            activeThinkingId={activeThinkingId}
+            showOpenRun={showOpenRun}
+            isStreaming={isStreaming}
+            isLive={isLive}
+            disclosureKey={disclosureKey ? `${disclosureKey}:regular:${index}` : undefined}
+            revealToolUseId={revealToolUseId}
+            activityPresentation={activityPresentation}
+          />
+        ))}
+      </div>
+    )
+  }
+
   return (
     <ActivityGroup
+      sessionId={sessionId}
       steps={steps}
       resultMap={resultMap}
       childToolCallsByParent={childToolCallsByParent}
+      errorSeverityByToolUseId={errorSeverityByToolUseId}
       activeThinkingId={activeThinkingId}
       isStreaming={isStreaming}
       isLive={isLive}
@@ -397,32 +544,28 @@ function MemoryToolActivityGroup({
     <div>
       <div
         data-testid="memory-tool-activity-card"
-        className="overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-memory-border)] bg-[var(--color-memory-surface)]"
       >
         <button
           type="button"
           data-chat-disclosure="true"
           aria-expanded={expanded}
           onClick={toggleExpanded}
-          className="flex min-h-10 w-full items-center gap-2 px-3 text-left transition-colors hover:bg-[var(--color-surface-hover)] focus:outline-none focus-visible:shadow-[var(--shadow-focus-ring)]"
+          className="codex-work-row group/memory inline-flex min-h-6 max-w-full items-center gap-1.5 rounded-[var(--radius-sm)] py-0.5 text-left text-[13px] text-[var(--color-text-tertiary)] transition-colors hover:text-[var(--color-text-primary)] focus:outline-none focus-visible:shadow-[var(--shadow-focus-ring)]"
         >
-          <BookMarked size={15} strokeWidth={1.75} className="shrink-0 text-[var(--color-memory-accent)]" aria-hidden="true" />
-          <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-[var(--color-text-primary)]">
+          <BookMarked size={13} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
+          <span className={`min-w-0 truncate ${isStreaming ? 'codex-shimmer-text font-medium' : ''}`}>
             {t(titleKey, { count: activity.files.length })}
           </span>
-          {isStreaming ? (
-            <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-memory-accent)] animate-pulse-dot" />
-          ) : null}
           <ChevronRight
             size={14}
             strokeWidth={1.75}
             aria-hidden="true"
-            className={`shrink-0 text-[var(--color-text-tertiary)] transition-transform duration-150 ${expanded ? 'rotate-90' : ''}`}
+            className={`shrink-0 opacity-60 transition-transform duration-150 group-hover/memory:opacity-100 ${expanded ? 'rotate-90' : ''}`}
           />
         </button>
 
         {expanded ? (
-          <div className="border-t border-[var(--color-border)] px-3 py-2.5">
+          <div className="mt-1 rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] px-3 py-2.5">
             <div className="space-y-1.5">
               {visibleFiles.map((file) => (
                 <button
@@ -430,10 +573,10 @@ function MemoryToolActivityGroup({
                   type="button"
                   title={file.path}
                   onClick={() => openMemorySettings(file.path)}
-                  className="group flex w-full items-start gap-2 rounded-[var(--radius-sm)] px-2 py-1.5 text-left transition-colors hover:bg-[var(--color-surface-hover)] focus:outline-none focus-visible:shadow-[var(--shadow-focus-ring)]"
+                  className="group flex w-full items-start gap-2 rounded-[var(--radius-card-inner)] px-2 py-1.5 text-left transition-colors hover:bg-[var(--color-surface-hover)] focus:outline-none focus-visible:shadow-[var(--shadow-focus-ring)]"
                 >
                   <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-[var(--radius-sm)] border border-[var(--color-memory-border)] bg-[var(--color-memory-icon-bg)] text-[var(--color-text-tertiary)] group-hover:text-[var(--color-memory-accent)]">
-                    <Settings size={12} strokeWidth={2} aria-hidden="true" />
+                    <Settings size={12} strokeWidth={1.75} aria-hidden="true" />
                   </span>
                   <span className="min-w-0 flex-1">
                     <span className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
@@ -502,11 +645,14 @@ function AgentToolGroup({
   toolCalls,
   resultMap,
   childToolCallsByParent,
+  errorSeverityByToolUseId,
   agentTaskNotifications,
+  agentTaskNotificationsEvicted = false,
   agentTaskStatuses,
   showOpenRun = true,
 }: Props) {
-  const { expanded, toggleExpanded } = useExpandableCardState()
+  const isDetailed = useActivityDisplayModeStore((state) => state.mode === 'detailed')
+  const { expanded, toggleExpanded } = useExpandableCardState(isDetailed)
   const t = useTranslation()
   const statuses = toolCalls.map((toolCall) =>
     getAgentStatus({
@@ -517,27 +663,30 @@ function AgentToolGroup({
       taskStatus: agentTaskNotifications[toolCall.toolUseId]?.status ?? agentTaskStatuses?.[toolCall.toolUseId],
     }),
   )
+  const hasBlockingFailure = toolCalls.some((toolCall, index) => (
+    statuses[index] === 'failed' && errorSeverityByToolUseId?.get(toolCall.toolUseId) !== 'recovered'
+  ))
   const groupStatus: AgentStatus = statuses.some((status) => status === 'running' || status === 'starting')
     ? 'running'
-    : statuses.some((status) => status === 'failed')
+    : hasBlockingFailure
       ? 'failed'
-      : statuses.every((status) => status === 'done')
+      : statuses.every((status) => status === 'done' || status === 'failed')
         ? 'done'
         : statuses.some((status) => status === 'stopped')
           ? 'stopped'
           : 'starting'
 
   return (
-    <div className="overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)]">
+    <div>
       <button
         type="button"
         data-chat-disclosure="true"
         aria-expanded={expanded}
         onClick={toggleExpanded}
-        className="flex min-h-10 w-full items-center gap-2 px-3 text-left transition-colors hover:bg-[var(--color-surface-hover)] focus:outline-none focus-visible:shadow-[var(--shadow-focus-ring)]"
+        className="codex-work-row group/agent inline-flex min-h-6 max-w-full items-center gap-1.5 rounded-[var(--radius-sm)] py-0.5 text-left text-[13px] text-[var(--color-text-tertiary)] transition-colors hover:text-[var(--color-text-primary)] focus:outline-none focus-visible:shadow-[var(--shadow-focus-ring)]"
       >
-        <Bot size={15} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
-        <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-[var(--color-text-primary)]">
+        <Bot size={13} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
+        <span className={`min-w-0 truncate ${groupStatus === 'running' || groupStatus === 'starting' ? 'codex-shimmer-text font-medium' : ''}`}>
           {toolCalls.length === 1 ? t('toolGroup.agentOne') : t('toolGroup.agentMany', { count: toolCalls.length })}
         </span>
         <AgentStatusBadge status={groupStatus} t={t} />
@@ -545,12 +694,12 @@ function AgentToolGroup({
           size={14}
           strokeWidth={1.75}
           aria-hidden="true"
-          className={`shrink-0 text-[var(--color-text-tertiary)] transition-transform duration-150 ${expanded ? 'rotate-90' : ''}`}
+          className={`shrink-0 opacity-60 transition-transform duration-150 group-hover/agent:opacity-100 ${expanded ? 'rotate-90' : ''}`}
         />
       </button>
 
       {expanded && (
-        <div className="divide-y divide-[var(--color-border)] border-t border-[var(--color-border)]">
+        <div className="mt-1 divide-y divide-[var(--color-border)] overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)]">
           {toolCalls.map((toolCall) => (
             <AgentCallCard
               key={toolCall.id}
@@ -560,7 +709,9 @@ function AgentToolGroup({
               toolCall={toolCall}
               resultMap={resultMap}
               childToolCallsByParent={childToolCallsByParent}
+              errorSeverity={errorSeverityByToolUseId?.get(toolCall.toolUseId)}
               agentTaskNotification={agentTaskNotifications[toolCall.toolUseId]}
+              agentTaskNotificationsEvicted={agentTaskNotificationsEvicted}
               agentTaskStatus={agentTaskStatuses?.[toolCall.toolUseId]}
               showOpenRun={showOpenRun}
             />
@@ -583,18 +734,25 @@ function AgentStatusBadge({
   t: (key: TranslationKey, params?: Record<string, string | number>) => string
 }) {
   const icon = status === 'running' || status === 'starting'
-    ? <LoaderCircle size={11} strokeWidth={2} className="animate-spin" aria-hidden="true" />
+    ? <LoaderCircle size={11} strokeWidth={1.75} className="animate-spin" aria-hidden="true" />
     : status === 'done'
-      ? <Check size={11} strokeWidth={2} aria-hidden="true" />
+      ? <Check size={11} strokeWidth={1.75} aria-hidden="true" />
       : status === 'failed'
-        ? <CircleX size={11} strokeWidth={2} aria-hidden="true" />
-        : <CircleStop size={11} strokeWidth={2} aria-hidden="true" />
+        ? <CircleX size={11} strokeWidth={1.75} aria-hidden="true" />
+        : <CircleStop size={11} strokeWidth={1.75} aria-hidden="true" />
   return (
-    <Badge tone={getAgentStatusTone(status)} icon={icon} data-agent-status={status}>
+    <Badge tone={getAgentStatusTone(status)} pill={false} icon={icon} data-agent-status={status}>
       {getAgentStatusLabel(status, t)}
     </Badge>
   )
 }
+
+type AgentModalResultState =
+  | { status: 'idle' }
+  | { status: 'loading' }
+  | { status: 'loaded'; content: string }
+  | { status: 'unavailable' }
+  | { status: 'error' }
 
 function AgentCallCard({
   sessionId,
@@ -603,7 +761,9 @@ function AgentCallCard({
   toolCall,
   resultMap,
   childToolCallsByParent,
+  errorSeverity,
   agentTaskNotification,
+  agentTaskNotificationsEvicted = false,
   agentTaskStatus,
   showOpenRun = true,
 }: {
@@ -613,13 +773,34 @@ function AgentCallCard({
   toolCall: ToolCall
   resultMap: Map<string, ToolResult>
   childToolCallsByParent: Map<string, ToolCall[]>
+  errorSeverity?: ToolErrorSeverity
   agentTaskNotification?: AgentTaskNotification
+  agentTaskNotificationsEvicted?: boolean
   agentTaskStatus?: BackgroundAgentTask['status']
   showOpenRun?: boolean
 }) {
   const [expanded, setExpanded] = useState(false)
   const [previewOpen, setPreviewOpen] = useState(false)
+  const [modalResultState, setModalResultState] = useState<AgentModalResultState>({ status: 'idle' })
+  const [modalRetryAttempt, setModalRetryAttempt] = useState(0)
+  const previewScrollFade = useScrollEdgeFade<HTMLDivElement>()
   const t = useTranslation()
+  const workspaceSessionId = sessionId ? resolveWorkspaceSessionId(sessionId) : undefined
+  const workDir = useWorkspaceContentStore((s) => (
+    sessionId
+      ? (s.statusBySession[workspaceSessionId!]?.workDir ?? s.statusBySession[sessionId]?.workDir)
+      : undefined
+  )) ?? (sessionId ? getSideChatWorkDir(sessionId) : undefined)
+  const resolvePreviewImageSrc = useMemo(
+    () => (workspaceSessionId
+      ? createAssistantMarkdownImageResolver({
+          baseUrl: getServerBaseUrl(),
+          sessionId: workspaceSessionId,
+          workDir,
+        })
+      : undefined),
+    [workspaceSessionId, workDir],
+  )
   const input = toolCall.input && typeof toolCall.input === 'object'
     ? toolCall.input as Record<string, unknown>
     : {}
@@ -667,13 +848,108 @@ function AgentCallCard({
     result && !result.isError && !isLaunchResult && !isAgentLifecycleResult(result.content)
       ? extractAgentDisplayText(result.content).trim()
       : ''
-  const terminalTaskReport = status === 'done' || status === 'stopped' ? taskResult : ''
-  const terminalTaskSummary = status === 'done' || status === 'stopped' ? taskSummary : ''
+  const isTerminalStatus = status === 'done' || status === 'stopped'
+  const terminalTaskReport = isTerminalStatus ? taskResult : ''
+  const terminalTaskSummary = isTerminalStatus ? taskSummary : ''
   const previewText = terminalTaskReport || fullOutputText || terminalTaskSummary
   const outputSummary = previewText ? getAgentOutputSummary(previewText) : ''
+  const isTaskResultTruncated = isTerminalStatus && Boolean(agentTaskNotification?.truncatedFields?.result)
+  const isTaskSummaryTruncated =
+    isTerminalStatus && !terminalTaskReport && !fullOutputText && Boolean(agentTaskNotification?.truncatedFields?.summary)
+  const isPreviewTruncated = isTaskResultTruncated || isTaskSummaryTruncated
+  const isNotificationEvicted = Boolean(
+    agentTaskNotificationsEvicted &&
+    isLaunchResult &&
+    !agentTaskNotification &&
+    agentTaskStatus !== 'running',
+  )
+  const needsFullResultFetch = isPreviewTruncated || isNotificationEvicted
+  const canViewResult = Boolean(
+    outputSummary ||
+    isPreviewTruncated ||
+    (isNotificationEvicted && activityTarget !== null),
+  )
   const description = typeof input.description === 'string' ? input.description : ''
   const openRunTitle = description.trim() || 'Agent'
   const canOpenRun = showOpenRun && !!sessionId && !!toolCall.toolUseId
+
+  const openAgentRun = useCallback(() => {
+    if (!sessionId) return
+    if (onOpenAgentRun) {
+      onOpenAgentRun({
+        sessionId,
+        toolUseId: toolCall.toolUseId,
+        title: openRunTitle,
+      })
+      return
+    }
+    useTabStore.getState().openSubagentTab(sessionId, toolCall.toolUseId, openRunTitle)
+  }, [onOpenAgentRun, openRunTitle, sessionId, toolCall.toolUseId])
+
+  const targetSessionId = activityTarget?.sessionId
+  const targetToolUseId = activityTarget?.toolUseId
+  const targetTaskId = activityTarget?.taskId
+
+  useEffect(() => {
+    if (!previewOpen || !needsFullResultFetch || !targetSessionId || !targetToolUseId) {
+      setModalResultState({ status: 'idle' })
+      return
+    }
+    const controller = new AbortController()
+    setModalResultState({ status: 'loading' })
+    void subagentsApi
+      .getRunByTool(targetSessionId, targetToolUseId, targetTaskId, { signal: controller.signal })
+      .then((run) => {
+        if (controller.signal.aborted) return
+        const rawResult = run.result?.trim() || ''
+        const validResult = rawResult && !isAgentLaunchResult(rawResult) && !isAgentLifecycleResult(rawResult)
+          ? rawResult
+          : ''
+        const validSummary = run.summary?.trim() || ''
+        if (isTaskResultTruncated) {
+          setModalResultState(validResult ? { status: 'loaded', content: validResult } : { status: 'unavailable' })
+          return
+        }
+        const resolved = validResult || validSummary
+        setModalResultState(resolved ? { status: 'loaded', content: resolved } : { status: 'unavailable' })
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return
+        setModalResultState({ status: 'error' })
+      })
+    return () => {
+      controller.abort()
+      setModalResultState({ status: 'idle' })
+    }
+  }, [
+    isTaskResultTruncated,
+    modalRetryAttempt,
+    needsFullResultFetch,
+    previewOpen,
+    targetSessionId,
+    targetTaskId,
+    targetToolUseId,
+  ])
+
+  const modalContent = modalResultState.status === 'loaded'
+    ? modalResultState.content
+    : (previewText || errorText)
+  const showModalLoading = modalResultState.status === 'loading'
+  const showModalNotice =
+    (isPreviewTruncated && (
+      activityTarget === null ||
+      modalResultState.status === 'unavailable' ||
+      modalResultState.status === 'error'
+    )) ||
+    (!isPreviewTruncated && isNotificationEvicted && (
+      modalResultState.status === 'unavailable' ||
+      modalResultState.status === 'error'
+    ))
+  const modalNoticeKey: TranslationKey = isPreviewTruncated
+    ? (modalResultState.status === 'error' ? 'agentStatus.resultTruncatedLoadFailed' : 'agentStatus.resultTruncatedNotice')
+    : (modalResultState.status === 'error' ? 'agentStatus.resultLoadFailed' : 'agentStatus.resultUnavailable')
+  const canRetryModalResult =
+    activityTarget !== null && (modalResultState.status === 'error' || modalResultState.status === 'unavailable')
 
   const subagentType = typeof input.subagent_type === 'string' && input.subagent_type.trim()
     ? input.subagent_type.trim()
@@ -685,18 +961,18 @@ function AgentCallCard({
     typeof toolUseCount === 'number' ? t('agentStatus.toolUses', { count: toolUseCount }) : '',
     typeof elapsedMs === 'number' ? formatDuration(elapsedMs) : '',
   ].filter(Boolean).join(' · ')
+  const isRecoveredFailure = status === 'failed' && errorSeverity === 'recovered'
   const AvatarIcon = status === 'running' || status === 'starting' ? LoaderCircle : Bot
 
   return (
     <div data-agent-call-layout="row" data-agent-status={status}>
       <div className="flex items-center gap-3 px-3 py-2.5">
-        {/* The avatar carries the row's state — blue while it works, green when
-            done, red on failure — so a group of five does not stack five pills
-            under the header's own. Its name is the state, for screen readers. */}
         <span
           role="img"
           aria-label={statusLabel}
-          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-md)] ${AGENT_AVATAR_TONE[status]}`}
+          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-md)] ${
+            isRecoveredFailure ? AGENT_AVATAR_TONE.stopped : AGENT_AVATAR_TONE[status]
+          }`}
         >
           <AvatarIcon
             size={16}
@@ -730,7 +1006,7 @@ function AgentCallCard({
             </div>
           )}
           {!expanded && !outputSummary && !recentToolCalls.length && errorText && (
-            <div className="mt-0.5 truncate text-[12px] text-[var(--color-error)]">
+            <div className={`mt-0.5 truncate text-[12px] ${isRecoveredFailure ? 'text-[var(--color-text-tertiary)]' : 'text-[var(--color-error)]'}`}>
               {errorText}
             </div>
           )}
@@ -740,7 +1016,7 @@ function AgentCallCard({
             {stats}
           </span>
         ) : null}
-        {outputSummary && (
+        {canViewResult && (
           <Button
             variant="secondary"
             size="sm"
@@ -760,15 +1036,7 @@ function AgentCallCard({
             aria-label={t('toolGroup.openRunNamed', { title: openRunTitle })}
             onClick={(event) => {
               event.stopPropagation()
-              if (onOpenAgentRun) {
-                onOpenAgentRun({
-                  sessionId,
-                  toolUseId: toolCall.toolUseId,
-                  title: openRunTitle,
-                })
-                return
-              }
-              useTabStore.getState().openSubagentTab(sessionId, toolCall.toolUseId, openRunTitle)
+              openAgentRun()
             }}
             className="shrink-0"
           >
@@ -845,7 +1113,7 @@ function AgentCallCard({
                 ))}
               </ToolTimeline>
               {lazyActivity.truncated && (
-                <div className="py-1 pl-[30px] text-[12px] text-[var(--color-text-tertiary)]">
+                <div className="py-1 pl-7 text-[12px] text-[var(--color-text-tertiary)]">
                   {t('agentActivity.truncated')}
                 </div>
               )}
@@ -867,8 +1135,72 @@ function AgentCallCard({
         title={description || t('agentStatus.resultTitle')}
         width={900}
       >
-        <div className="max-h-[70vh] overflow-y-auto">
-          <MarkdownRenderer content={previewText || errorText} />
+        {showModalLoading && (
+          <div
+            data-testid="agent-result-loading"
+            role="status"
+            className="mb-3 flex items-center gap-2 rounded-[var(--radius-md)] bg-[var(--color-surface-container)] px-3 py-2 text-[12px] text-[var(--color-text-secondary)]"
+          >
+            <Spinner size={14} />
+            <span>{t('agentStatus.loadingFullResult')}</span>
+          </div>
+        )}
+        {showModalNotice && (
+          <div
+            data-testid="agent-result-truncation-notice"
+            role={modalResultState.status === 'error' ? 'alert' : 'status'}
+            className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-md)] bg-[var(--color-warning-container)] px-3 py-2 text-[12px] text-[var(--color-on-warning-container)]"
+          >
+            <div className="flex min-w-0 flex-1 items-start gap-2">
+              <AlertTriangle size={14} strokeWidth={1.75} aria-hidden="true" className="mt-0.5 shrink-0" />
+              <span>{t(modalNoticeKey)}</span>
+            </div>
+            {(canRetryModalResult || canOpenRun) && (
+              <div className="flex shrink-0 items-center gap-1.5">
+                {canRetryModalResult && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setModalRetryAttempt((count) => count + 1)}
+                  >
+                    {t('agentActivity.retry')}
+                  </Button>
+                )}
+                {canOpenRun && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      setPreviewOpen(false)
+                      openAgentRun()
+                    }}
+                  >
+                    {t('toolGroup.openRun')}
+                  </Button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+        <div
+          ref={previewScrollFade.ref}
+          {...previewScrollFade.fadeProps}
+          className="scrollbar-autohide scroll-edge-fade max-h-[70vh] overflow-y-auto"
+        >
+          {modalContent && (
+            <>
+              <MarkdownRenderer
+                content={modalContent}
+                resolveImageSrc={resolvePreviewImageSrc}
+              />
+              <InlineImageGallery
+                text={modalContent}
+                sessionId={workspaceSessionId}
+                workDir={workDir}
+                deduplicateMarkdownImages={Boolean(resolvePreviewImageSrc)}
+              />
+            </>
+          )}
         </div>
       </Modal>
     </div>
@@ -915,7 +1247,7 @@ function ToolCallTree({
         toolUseId={toolCall.parentToolUseId ? undefined : toolCall.toolUseId}
       />
       {childToolCalls.length > 0 && (isRow ? (
-        <ToolTimeline className="ml-[30px]">
+        <ToolTimeline className="ml-7">
           {childToolCalls.map((childToolCall) => (
             <ToolCallTree
               key={childToolCall.id}

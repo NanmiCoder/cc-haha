@@ -4,12 +4,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { useSettingsStore } from '@/stores/settingsStore'
 import type { UIMessage } from '@/types/chat'
+import type { GalleryImage } from '@/components/chat/conversationImageGallery'
 import { ActivityGroup } from './ActivityGroup'
 import type { ActivityStep } from './activityGroupModel'
 
 type ToolCall = Extract<UIMessage, { type: 'tool_use' }>
 type ToolResult = Extract<UIMessage, { type: 'tool_result' }>
-type GalleryImages = Array<{ src: string; name: string; path?: string }>
+type GalleryImages = GalleryImage[]
 
 // The lightbox has its own tests; here it only records what each strip hands it.
 const lightbox = vi.hoisted(() => ({ images: [] as GalleryImages }))
@@ -166,10 +167,16 @@ describe('ActivityGroup · pictures in a folded run (#1397)', () => {
     const [first, second] = stripsIn(groupOf())
 
     fireEvent.click(within(first!).getByRole('button', { name: 'Open image 1 of 1' }))
-    expect(lightbox.images).toEqual([{ src: 'blob:run-1', name: 'a.png', path: '/repo/shots/a.png' }])
+    expect(lightbox.images).toEqual([{
+      src: 'blob:run-1', name: 'a.png', path: '/repo/shots/a.png',
+      inline: { mediaType: 'image/png', data: btoa('first picture') },
+    }])
 
     fireEvent.click(within(second!).getByRole('button', { name: 'Open image 1 of 1' }))
-    expect(lightbox.images).toEqual([{ src: 'blob:run-2', name: 'b.png', path: '/repo/shots/b.png' }])
+    expect(lightbox.images).toEqual([{
+      src: 'blob:run-2', name: 'b.png', path: '/repo/shots/b.png',
+      inline: { mediaType: 'image/png', data: btoa('second picture') },
+    }])
   })
 
   it('keeps every strip with its own tool, in step order, and skips calls with nothing to show', () => {
@@ -277,10 +284,12 @@ describe('ActivityGroup · pictures in an open run', () => {
     toolResult('read-b', [picture('second picture'), picture('third picture')]),
   ])
 
-  it('shows each picture once, in its own row, and none under the summary', () => {
+  it('shows each picture once, in its own row, and none under the summary when expanded', () => {
     renderGroup(steps, results, { isLive: true })
     const group = groupOf()
 
+    expect(group).toHaveAttribute('data-expanded', 'false')
+    fireEvent.click(summaryOf(group))
     expect(group).toHaveAttribute('data-expanded', 'true')
     const strips = stripsIn(group)
     expect(strips).toHaveLength(2)
@@ -291,12 +300,11 @@ describe('ActivityGroup · pictures in an open run', () => {
     expect(within(group).getAllByRole('img')).toHaveLength(3)
   })
 
-  it('moves the pictures between the rows and the summary as the reader folds and opens it', () => {
+  it('moves the pictures between the summary and the rows as the reader opens and folds it', () => {
     renderGroup(steps, results, { isLive: true })
     const group = groupOf()
     const imagesShown = () => within(group).getAllByRole('img').length
 
-    fireEvent.click(summaryOf(group))
     expect(group).toHaveAttribute('data-expanded', 'false')
     expect(stripsIn(group)).toHaveLength(2)
     expect(stripsIn(group).every((strip) => strip.parentElement === group)).toBe(true)
@@ -307,33 +315,38 @@ describe('ActivityGroup · pictures in an open run', () => {
     expect(stripsIn(group)).toHaveLength(2)
     expect(stripsIn(group).every((strip) => strip.parentElement !== group)).toBe(true)
     expect(imagesShown()).toBe(3)
+
+    fireEvent.click(summaryOf(group))
+    expect(group).toHaveAttribute('data-expanded', 'false')
+    expect(stripsIn(group)).toHaveLength(2)
+    expect(stripsIn(group).every((strip) => strip.parentElement === group)).toBe(true)
+    expect(imagesShown()).toBe(3)
   })
 
-  it('shows the pictures of a live run the reader has folded', () => {
+  it('shows the pictures of a collapsed live run under the summary', () => {
     renderGroup(steps, results, { isLive: true, isStreaming: true })
-    expect(stripsIn(groupOf()).every((strip) => strip.closest('[data-tool-call-chrome="row"]'))).toBe(true)
-
-    fireEvent.click(summaryOf(groupOf()))
-
     expect(groupOf()).toHaveAttribute('data-expanded', 'false')
     expect(stripsIn(groupOf())).toHaveLength(2)
     expect(stripsIn(groupOf()).every((strip) => strip.parentElement === groupOf())).toBe(true)
+
+    fireEvent.click(summaryOf(groupOf()))
+    expect(groupOf()).toHaveAttribute('data-expanded', 'true')
+    expect(stripsIn(groupOf()).every((strip) => strip.closest('[data-tool-call-chrome="row"]'))).toBe(true)
   })
 })
 
 describe('ActivityGroup · a run of one call', () => {
-  it('shows the picture once, in its row, as it did before', () => {
+  it('shows the picture once under the single-step work row', () => {
     renderGroup(stepsOf(readA), resultsOf([toolResult('read-a', [picture('only picture')])]))
     const group = groupOf()
 
     expect(group).toHaveAttribute('data-single-step', 'true')
     const strips = stripsIn(group)
     expect(strips).toHaveLength(1)
-    expect(strips[0]!.closest('[data-tool-call-chrome="row"]')).not.toBeNull()
     expect(within(group).getAllByRole('img')).toHaveLength(1)
   })
 
-  it('shows the picture of its row once the result arrives', () => {
+  it('shows the picture once the result arrives', () => {
     const steps = stepsOf(readA)
     const { rerender } = renderGroup(steps, resultsOf([]))
     expect(stripsIn(document.body)).toEqual([])
@@ -347,7 +360,7 @@ describe('ActivityGroup · a run of one call', () => {
     )
 
     expect(stripsIn(groupOf())).toHaveLength(1)
-    expect(stripsIn(groupOf())[0]!.closest('[data-tool-call-chrome="row"]')).not.toBeNull()
+    expect(within(groupOf()).getAllByRole('img')).toHaveLength(1)
   })
 })
 

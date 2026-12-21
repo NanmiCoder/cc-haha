@@ -37,3 +37,25 @@ export async function openLocalFileWithSystem(path: string): Promise<void> {
     await openTargetsApi.open(target.id, path)
   }
 }
+
+/**
+ * Reveal a local file in the OS file manager (Finder / File Explorer / File Manager).
+ * Prefer Electron's guarded `shell.showItemInFolder`, which uses native OS item
+ * selection APIs; fall back to the local server's validated file-manager target
+ * in browser/H5 builds.
+ */
+export async function revealLocalFileInFileManager(path: string): Promise<void> {
+  const shell = getDesktopHost().shell
+  if (typeof shell.showItemInFolder === 'function') {
+    try {
+      await shell.showItemInFolder(path)
+      return
+    } catch {
+      // Fall back to the local server's validated file-manager target.
+    }
+  }
+  const result = await openTargetsApi.list()
+  const target = result.targets.find((candidate) => candidate.kind === 'file_manager')
+  if (!target) throw new Error('No file manager is available for this file')
+  await openTargetsApi.open(target.id, path)
+}

@@ -7,6 +7,7 @@ vi.mock('../../lib/openPreviewLink', () => ({ openPreviewLink }))
 
 import { UserMessage, type UserMessageEditAction } from './UserMessage'
 import { withAgentTeamRequest } from '../../lib/agentTeamRequest'
+import { withBrowserUseRequest } from '../../lib/browserUseRequest'
 import { useCapabilityCatalogStore } from '../../stores/capabilityCatalogStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 
@@ -53,10 +54,13 @@ describe('UserMessage', () => {
     expect(actions?.className).toContain('opacity-0')
     expect(actions?.className).toContain('group-hover:opacity-100')
     expect(actions?.className).toContain('group-focus-within:opacity-100')
-    // Hung under the bubble, out of flow: revealing it never shifts the transcript.
+    // Hung under the bubble with no layout height, so revealing it never shifts
+    // the transcript. It must stay in flow inside the hover shell (see
+    // MessageActionBar.overlay.test.tsx for why, #1616).
     expect(actions?.getAttribute('data-placement')).toBe('overlay')
-    expect(actions?.className).toContain('absolute')
-    expect(actions?.parentElement?.className).toContain('relative')
+    expect(actions?.className).toContain('h-0')
+    expect(actions?.className).not.toMatch(/(^|\s)(absolute|fixed)(\s|$)/)
+    expect(actions?.parentElement?.getAttribute('data-message-shell')).toBe('user')
     expect(container.querySelectorAll('[data-message-actions]')).toHaveLength(1)
     expect(screen.getByRole('button', { name: 'Fork' }).closest('[data-message-actions]')).toBe(actions)
     expect(button.textContent).toBe('')
@@ -76,7 +80,7 @@ describe('UserMessage', () => {
 
     expect(container.querySelector('[data-message-body="user"]')).toBeNull()
     expect(container.querySelector('[data-message-actions]')).toBeNull()
-    expect((screen.getByRole('textbox', { name: 'Edited message' }) as HTMLTextAreaElement).value).toBe('Draft kept by the list')
+    expect(screen.getByRole('textbox', { name: 'Edited message' }).textContent).toBe('Draft kept by the list')
   })
 
   it('offers edit on an attachment-only prompt, which has no text to copy', () => {
@@ -264,7 +268,35 @@ describe('UserMessage bare-URL linkify', () => {
 
     expect(container.querySelector('[data-message-shell="teammate"]')).toBeNull()
     expect(bubbleOf(container).textContent).toBe('Review the auth diff.')
+    expect(bubbleOf(container).className).toContain('rounded-[var(--radius-xl)]')
+    expect(bubbleOf(container).className).toContain('rounded-br-[var(--radius-xs)]')
+    expect(bubbleOf(container).className).toContain('bg-[var(--color-surface-user-msg)]')
+    expect(bubbleOf(container).className).not.toContain('shadow-[var(--glass-rim),var(--shadow-card)]')
+    expect(container.querySelector('[data-message-shell="user"]')?.className).toContain('max-w-[80%]')
     expect(container.firstElementChild?.className).toContain('justify-end')
+  })
+
+  it('tightens facing inner corners on consecutive user bubbles', () => {
+    const { container } = render(
+      <UserMessage content="Follow-up note" consecutiveBefore consecutiveAfter />,
+    )
+
+    const bubble = bubbleOf(container)
+    expect(bubble.className).toContain('rounded-tr-[var(--radius-sm)]')
+    expect(bubble.className).toContain('rounded-br-[var(--radius-xs)]')
+  })
+
+  it('renders Markdown when renderMarkdown is enabled while keeping default operator prompts literal', () => {
+    const prompt = 'For EACH PR:\n\n1. Run `gh pr view <N>`\n2. Classify as **RECOMMEND_MERGE**'
+
+    const { container: plainContainer } = render(<UserMessage content={prompt} />)
+    expect(bubbleOf(plainContainer).querySelector('code')).toBeNull()
+    expect(bubbleOf(plainContainer).querySelector('strong')).toBeNull()
+
+    const { container: mdContainer } = render(<UserMessage content={prompt} renderMarkdown />)
+    expect(bubbleOf(mdContainer).querySelector('code')?.textContent).toBe('gh pr view <N>')
+    expect(bubbleOf(mdContainer).querySelector('strong')?.textContent).toBe('RECOMMEND_MERGE')
+    expect(bubbleOf(mdContainer).querySelectorAll('li')).toHaveLength(2)
   })
 })
 
@@ -314,6 +346,22 @@ describe('UserMessage capability pills', () => {
     expect(screen.queryByRole('button', { name: 'Remove Agent Teams' })).toBeNull()
   })
 
+  it('shows Browser Use as a read-only target pill above the bubble alongside other capabilities', () => {
+    useSettingsStore.setState({ locale: 'en' })
+    const modelContent = withAgentTeamRequest(withBrowserUseRequest(`${SKILL} 打开 modeldial.com`, 'workspace'))
+    const { container } = render(<UserMessage content="@frontend-design 打开 modeldial.com" modelContent={modelContent} />)
+
+    const browserPill = screen.getByTestId('browser-use-target-pill')
+    expect(browserPill.textContent).toContain('Browser')
+    expect(browserPill.textContent).toContain('Workspace')
+    expect(bubbleOf(container).contains(browserPill)).toBe(false)
+    expect(browserPill.querySelector('button')).toBeNull()
+    expect(screen.getByTestId('agent-team-chip').textContent).toBe('Agent Teams')
+    expect(pills(container)).toEqual(['skill:@frontend-design'])
+    expect(bubbleOf(container).textContent).toBe('@frontend-design 打开 modeldial.com')
+    expect(bubbleOf(container).textContent).not.toContain('browser-use-request')
+  })
+
   it('renders a live pill and its reloaded copy the same way', () => {
     // Live: the bubble text is the composer projection, the model text the sentence.
     const live = render(<UserMessage content="@Frontend Design 做个落地页" modelContent={TEAM_MODEL_CONTENT} />)
@@ -355,5 +403,16 @@ describe('UserMessage capability pills', () => {
     const { container } = render(<UserMessage content="分析最近一个版本的commit" />)
     expect(pills(container)).toEqual([])
     expect(screen.queryByTestId('agent-team-chip')).toBeNull()
+  })
+
+  it('shows the Agent Team chip for Antigravity + menu /swarm sends without duplicating when /swarm was typed', () => {
+    useSettingsStore.setState({ locale: 'en' })
+    const armed = render(<UserMessage content="Parallel code audit" modelContent="/swarm Parallel code audit" />)
+    expect(armed.container.querySelector('[data-testid="agent-team-chip"]')?.textContent).toBe('Agent Teams')
+    expect(bubbleOf(armed.container).textContent).toBe('Parallel code audit')
+
+    const typed = render(<UserMessage content="/swarm Parallel code audit" modelContent="/swarm Parallel code audit" />)
+    expect(typed.container.querySelector('[data-testid="agent-team-chip"]')).toBeNull()
+    expect(pills(typed.container)).toEqual(['command:/swarm'])
   })
 })

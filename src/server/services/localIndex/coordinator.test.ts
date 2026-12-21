@@ -20,6 +20,7 @@ import {
 } from './sessionIndex.js'
 import {
   createSessionProjector,
+  LOCAL_INDEX_SOURCE_LIMIT,
   MAX_PROJECTION_RECORD_BYTES,
   MAX_PROJECTION_RECORDS,
   type ProjectionProgress,
@@ -28,9 +29,11 @@ import {
   SESSION_SUMMARY_PARSER_VERSION,
 } from './sessionProjector.js'
 import { LOCAL_INDEX_SCHEMA_VERSION } from './migrations.js'
-import type {
-  ReconciliationWatcher,
-  ReconciliationWatcherOptions,
+import {
+  createReconciliationWatcher,
+  type ReconciliationBatch,
+  type ReconciliationWatcher,
+  type ReconciliationWatcherOptions,
 } from './reconciliationWatcher.js'
 import { aggregateActivityStatsForMode } from '../../api/activityStats.js'
 
@@ -84,6 +87,22 @@ async function waitFor(
   while (!predicate()) {
     if (Date.now() >= deadline) throw new Error('condition timed out')
     await new Promise(resolve => setTimeout(resolve, 5))
+  }
+}
+
+function idleWatcher(): ReconciliationWatcher {
+  return {
+    async start() {},
+    async stop() {},
+    queueTranscriptPath() {},
+    queueFullSweep() {},
+    getMetrics: () => ({
+      queuedPaths: 0,
+      maxBatchSize: 0,
+      yielded: 0,
+      fullSweeps: 0,
+      watchFailures: 0,
+    }),
   }
 }
 
@@ -1435,6 +1454,139 @@ describe('local index coordinator', () => {
     // The catch-up finished without ever dropping the servable snapshot.
     expect(restarted.getPublicStatus().state).toBe('ready')
     await restarted.stop()
+  })
+
+  it('narrates only the startup sweep and counts re-read files, not unchanged ones', async () => {
+    const lines: string[] = []
+    const candidates = Array.from({ length: 30 }, (_, offset) => candidate(offset + 1))
+    const index = createFakeIndex(candidates)
+    // Every source was projected by an older parser, so the next start
+    // re-projects all of them (#1746). A size-limited source keeps the version
+    // of its last successful projection forever and must not be counted.
+    for (const source of index.listSources()) source.parserVersion = 12
+    const limited = index.listSources().find(source => source.path === candidates[29]!.path)!
+    limited.state = 'degraded'
+    limited.lastErrorCode = LOCAL_INDEX_SOURCE_LIMIT
+    let actionFor: (path: string) => 'rebuild' | 'append' | 'unchanged' = () => 'rebuild'
+    let watcherOptions!: ReconciliationWatcherOptions
+    // Each projection advances the clock, so the 5 s progress budget decides
+    // when a progress line is due.
+    let clock = 1_700_000_000_000
+    let msPerProjection = 1_000
+    const coordinator = createLocalIndexCoordinator({
+      resolveMode: () => ({ mode: 'on', warningCode: null }),
+      resolveScope: () => '/tmp/config',
+      resolveDatabasePath: () => '/tmp/config/index.sqlite',
+      openDatabase: () => fakeDatabase(() => {}),
+      createIndex: () => index,
+      now: () => clock,
+      createProjector: () => ({
+        async projectSource(item) {
+          clock += msPerProjection
+          return {
+            kind: 'indexed',
+            action: actionFor(item.path),
+            projection: {
+              summary: {
+                title: 'existing',
+                createdAt: '2026-01-01T00:00:00.000Z',
+                modifiedAt: '2026-01-01T00:00:00.000Z',
+                messageCount: 1,
+                workDir: null,
+              },
+              indexedBytes: 1,
+              pendingTailBytes: 0,
+              malformedLineCount: 0,
+            },
+            work: { maxBufferedChunks: 0, maxBufferedBytes: 0 },
+          }
+        },
+        async deleteSource() {
+          return { kind: 'deleted' }
+        },
+      }),
+      discoverSources: async () => candidates,
+      createWatcher: options => {
+        watcherOptions = options
+        return idleWatcher()
+      },
+      log: line => lines.push(line),
+    })
+
+    try {
+      await coordinator.start()
+      // Committed rows already serve `ready`; wait for the background
+      // generation so the phase-completion line exists.
+      await waitFor(() => lines.some(line => line.startsWith('discovery complete')))
+      expect(lines).toEqual([
+        expect.stringMatching(/^opening .*index\.sqlite$/),
+        'opened in 0 ms',
+        'ready to reconcile (30 indexed sources)',
+        `rebuilding 29 sources (parser v12 → v${SESSION_SUMMARY_PARSER_VERSION})`,
+        'discovery start (30 known sources)',
+        'reprojected 5 sources (5/30 checked)',
+        'reprojected 10 sources (10/30 checked)',
+        'reprojected 15 sources (15/30 checked)',
+        'reprojected 20 sources (20/30 checked)',
+        'reprojected 25 sources (25/30 checked)',
+        'reprojected 30 sources (30/30 checked)',
+        'discovery complete: 30 discovered, 30 indexed, 30 reprojected, 0 degraded in 30000 ms',
+      ])
+
+      // The periodic safety sweep over unchanged files must stay silent: each
+      // line costs the desktop host a rewrite of its bounded diagnostics log.
+      lines.length = 0
+      actionFor = () => 'unchanged'
+      await watcherOptions.onBatch({ paths: [], fullSweep: true })
+      expect(lines).toEqual([])
+
+      // A later sweep that does re-read files reports only that it did, with
+      // no progress lines even when it runs past the progress interval.
+      actionFor = path => path === candidates[0]!.path ? 'append' : 'unchanged'
+      msPerProjection = 3_000
+      await watcherOptions.onBatch({ paths: [], fullSweep: true })
+      expect(lines).toEqual([
+        'discovery complete: 30 discovered, 30 indexed, 1 reprojected, 0 degraded in 90000 ms',
+      ])
+    } finally {
+      await coordinator.stop()
+    }
+  })
+
+  it('narrates the activity backfill only during the startup sweep', async () => {
+    const root = await createTempDir('coordinator-activity-narration')
+    const configDir = join(root, 'config')
+    const databasePath = join(configDir, 'cc-haha', 'db', 'index-v1.sqlite')
+    await createRealTranscript(configDir, '-repo', 'activity-narration', 'Initial')
+    rememberEnvironment()
+    process.env.CLAUDE_CONFIG_DIR = configDir
+    const lines: string[] = []
+    let watcherOptions!: ReconciliationWatcherOptions
+    const coordinator = createLocalIndexCoordinator({
+      resolveMode: () => ({ mode: 'on', warningCode: null }),
+      resolveScope: () => configDir,
+      resolveDatabasePath: () => databasePath,
+      createWatcher: options => {
+        watcherOptions = options
+        return idleWatcher()
+      },
+      log: line => lines.push(line),
+    })
+
+    try {
+      await coordinator.start()
+      await waitFor(() => lines.some(line => line.startsWith('activity backfill complete')))
+      expect(lines).toContainEqual(expect.stringMatching(/^activity backfill start \(\d+ known sources\)$/))
+      expect(lines).toContainEqual(expect.stringMatching(
+        /^activity backfill complete: 1\/1 indexed, 0 degraded in \d+ ms$/,
+      ))
+
+      lines.length = 0
+      await watcherOptions.onBatch({ paths: [], fullSweep: true })
+      expect(lines).toEqual([])
+    } finally {
+      await coordinator.stop()
+    }
   })
 
   it('keeps old rows when discovery fails transiently and exposes a sanitized degraded state', async () => {
@@ -2813,6 +2965,193 @@ describe('source-scoped index failures', () => {
       expect(restarted.getPublicStatus().lastErrorCode).toBeNull()
     } finally {
       await restarted.stop()
+    }
+  })
+
+  it('reconciles watched subagent transcripts via targeted activity updates without full sweeps', async () => {
+    const configDir = await createTempDir('coordinator-subagent-targeted')
+    const databasePath = join(configDir, 'cc-haha', 'db', 'index-v1.sqlite')
+    const sessionId = '11111111-1111-4111-8111-111111111111'
+    await createRealTranscript(configDir, '-repo', sessionId, 'Parent session')
+    const subagentsDir = join(configDir, 'projects', '-repo', sessionId, 'subagents')
+    await mkdir(subagentsDir, { recursive: true })
+    const subagentPath = join(subagentsDir, 'agent-sub-1.jsonl')
+    await writeFile(subagentPath, `${JSON.stringify({
+      type: 'assistant',
+      uuid: 'sub-1',
+      timestamp: '2026-11-22T00:00:00.000Z',
+      message: {
+        role: 'assistant',
+        model: 'claude-sonnet-4-6',
+        content: [{ type: 'text', text: 'initial' }],
+        usage: { input_tokens: 100, output_tokens: 20 },
+      },
+    })}\n`)
+
+    const completedBatches: ReconciliationBatch[] = []
+    let realWatcher: ReconciliationWatcher | undefined
+    const listeners = new Map<string, (eventType: string, filename: string | null) => void>()
+    const coordinator = createLocalIndexCoordinator({
+      resolveMode: () => ({ mode: 'on', warningCode: null }),
+      resolveScope: () => configDir,
+      resolveDatabasePath: () => databasePath,
+      createWatcher: options => {
+        realWatcher = createReconciliationWatcher({
+          ...options,
+          debounceMs: 10,
+          maxWaitMs: 30,
+          safetySweepMs: 60_000,
+          watchDirectory: (directory, listener) => {
+            listeners.set(directory, listener)
+            return { close() {} }
+          },
+          onBatch: async batch => {
+            await options.onBatch(batch)
+            completedBatches.push(batch)
+          },
+        })
+        return realWatcher
+      },
+    })
+
+    try {
+      await coordinator.start()
+      await waitFor(() => coordinator.getPublicStatus().state === 'ready' && coordinator.isActivityScopeReady())
+      const projectDir = join(configDir, 'projects', '-repo')
+      await waitFor(() => listeners.has(projectDir))
+      const queryNow = new Date('2026-11-22T12:00:00.000Z')
+      const before = coordinator.getActivityStats('7d', queryNow)
+      expect(before?.modelUsage['claude-sonnet-4-6']?.inputTokens).toBe(100)
+      expect(before?.modelUsage['claude-sonnet-4-6']?.outputTokens).toBe(20)
+
+      await appendFile(subagentPath, `${JSON.stringify({
+        type: 'assistant',
+        uuid: 'sub-2',
+        timestamp: '2026-11-22T00:00:01.000Z',
+        message: {
+          role: 'assistant',
+          model: 'claude-sonnet-4-6',
+          content: [{ type: 'text', text: 'follow up' }],
+          usage: { input_tokens: 200, output_tokens: 40 },
+        },
+      })}\n`)
+      listeners.get(projectDir)?.('change', join(sessionId, 'subagents', 'agent-sub-1.jsonl'))
+
+      await waitFor(() => completedBatches.length === 1)
+      expect(completedBatches).toEqual([{ paths: [subagentPath], fullSweep: false }])
+      expect(coordinator.getPublicStatus().state).toBe('ready')
+      expect(coordinator.listSessions().total).toBe(1)
+      expect(coordinator.isActivityScopeReady()).toBe(true)
+      const after = coordinator.getActivityStats('7d', queryNow)
+      expect(after?.modelUsage['claude-sonnet-4-6']?.inputTokens).toBe(300)
+      expect(after?.modelUsage['claude-sonnet-4-6']?.outputTokens).toBe(60)
+    } finally {
+      await coordinator.stop()
+    }
+  })
+
+  it('degrades activity readiness on subagent retry or error without degrading session list, and recovers on bounded retry', async () => {
+    const configDir = await createTempDir('coordinator-subagent-retry')
+    const databasePath = join(configDir, 'cc-haha', 'db', 'index-v1.sqlite')
+    const sessionId = '22222222-2222-4222-8222-222222222222'
+    await createRealTranscript(configDir, '-repo', sessionId, 'Parent session')
+    const subagentsDir = join(configDir, 'projects', '-repo', sessionId, 'subagents')
+    await mkdir(subagentsDir, { recursive: true })
+    const subagentPath = join(subagentsDir, 'agent-sub-retry.jsonl')
+    await writeFile(subagentPath, `${JSON.stringify({
+      type: 'assistant',
+      uuid: 'sub-r1',
+      timestamp: '2026-11-22T00:00:00.000Z',
+      message: {
+        role: 'assistant',
+        model: 'claude-sonnet-4-6',
+        content: [{ type: 'text', text: 'initial' }],
+        usage: { input_tokens: 50, output_tokens: 10 },
+      },
+    })}\n`)
+
+    const completedBatches: ReconciliationBatch[] = []
+    const listeners = new Map<string, (eventType: string, filename: string | null) => void>()
+    let injectMode: 'none' | 'retry-once' | 'throw' = 'none'
+    let activityReadyAfterFirstFailure: boolean | undefined
+    const coordinator = createLocalIndexCoordinator({
+      resolveMode: () => ({ mode: 'on', warningCode: null }),
+      resolveScope: () => configDir,
+      resolveDatabasePath: () => databasePath,
+      createProjector: options => {
+        const real = createSessionProjector(options)
+        return {
+          ...real,
+          async projectActivitySource(candidate) {
+            if (candidate.path === subagentPath && injectMode === 'retry-once') {
+              injectMode = 'none'
+              return { kind: 'retry', reason: 'changed-during-read' }
+            }
+            if (candidate.path === subagentPath && injectMode === 'throw') {
+              throw new Error('simulated activity projection error')
+            }
+            return real.projectActivitySource(candidate)
+          },
+        }
+      },
+      createWatcher: options => createReconciliationWatcher({
+        ...options,
+        debounceMs: 10,
+        maxWaitMs: 30,
+        safetySweepMs: 60_000,
+        watchDirectory: (directory, listener) => {
+          listeners.set(directory, listener)
+          return { close() {} }
+        },
+        onBatch: async batch => {
+          await options.onBatch(batch)
+          if (completedBatches.length === 0) {
+            activityReadyAfterFirstFailure = coordinator.isActivityScopeReady()
+          }
+          completedBatches.push(batch)
+        },
+      }),
+    })
+
+    try {
+      await coordinator.start()
+      await waitFor(() => coordinator.getPublicStatus().state === 'ready' && coordinator.isActivityScopeReady())
+      const projectDir = join(configDir, 'projects', '-repo')
+      await waitFor(() => listeners.has(projectDir))
+
+      // 1. Transient retry degrades activity immediately, then self-heals via bounded retry.
+      injectMode = 'retry-once'
+      await appendFile(subagentPath, `${JSON.stringify({
+        type: 'assistant',
+        uuid: 'sub-r2',
+        timestamp: '2026-11-22T00:00:01.000Z',
+        message: {
+          role: 'assistant',
+          model: 'claude-sonnet-4-6',
+          content: [{ type: 'text', text: 'updated' }],
+          usage: { input_tokens: 150, output_tokens: 30 },
+        },
+      })}\n`)
+      listeners.get(projectDir)?.('change', join(sessionId, 'subagents', 'agent-sub-retry.jsonl'))
+
+      await waitFor(() => completedBatches.length === 2)
+      expect(activityReadyAfterFirstFailure).toBe(false)
+      expect(coordinator.getPublicStatus().state).toBe('ready')
+      expect(coordinator.isActivityScopeReady()).toBe(true)
+      const recovered = coordinator.getActivityStats('7d', new Date('2026-11-22T12:00:00.000Z'))
+      expect(recovered?.modelUsage['claude-sonnet-4-6']?.inputTokens).toBe(200)
+      expect(recovered?.modelUsage['claude-sonnet-4-6']?.outputTokens).toBe(40)
+
+      // 2. Persistent error degrades activity without degrading session list or looping.
+      injectMode = 'throw'
+      listeners.get(projectDir)?.('change', join(sessionId, 'subagents', 'agent-sub-retry.jsonl'))
+      await waitFor(() => completedBatches.length === 3)
+      await Bun.sleep(50)
+      expect(completedBatches).toHaveLength(3)
+      expect(coordinator.isActivityScopeReady()).toBe(false)
+      expect(coordinator.getPublicStatus().state).toBe('ready')
+    } finally {
+      await coordinator.stop()
     }
   })
 })

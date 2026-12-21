@@ -1,11 +1,10 @@
+import { describeTaskSchedule } from '@/lib/scheduledTask'
 import { Fragment, useCallback, useState, useRef } from 'react'
 import { CirclePause, CirclePlay, Clock, Ellipsis, LoaderCircle, Pencil, Play, ScrollText, Trash2 } from 'lucide-react'
 import type { CronTask } from '../../types/task'
 import { useTaskStore } from '../../stores/taskStore'
 import { useTranslation } from '../../i18n'
-import { describeCron } from '../../lib/cronDescribe'
 import { TaskRunsPanel } from './TaskRunsPanel'
-import { NewTaskModal } from './NewTaskModal'
 import { ConfirmPopover } from '@/components/tasks/ConfirmPopover'
 import { Badge, StatusDot } from '@/components/ui/Badge'
 import { IconButton } from '@/components/ui/IconButton'
@@ -22,8 +21,9 @@ type ConfirmAction = 'run' | 'toggle' | 'delete' | null
 export function TaskRow({ task, showLogs, onToggleLogs }: Props) {
   const { deleteTask, updateTask, runTask } = useTaskStore()
   const t = useTranslation()
-  const [showEdit, setShowEdit] = useState(false)
+  const openTaskEditor = useTaskStore(state => state.openTaskEditor)
   const [showMenu, setShowMenu] = useState(false)
+  const [activeMenuItem, setActiveMenuItem] = useState<'edit' | 'toggle' | 'delete' | null>(null)
   const [isRunning, setIsRunning] = useState(false)
   const [confirmAction, setConfirmAction] = useState<ConfirmAction>(null)
   const [logsRefreshKey, setLogsRefreshKey] = useState(0)
@@ -35,7 +35,10 @@ export function TaskRow({ task, showLogs, onToggleLogs }: Props) {
   // `mousedown`, which does not fire reliably for touch — on the H5 build
   // tapping outside left this menu open. Escape now closes them too; neither
   // overlay lives inside a dialog, so no propagation guard is needed.
-  const closeMenu = useCallback(() => setShowMenu(false), [])
+  const closeMenu = useCallback(() => {
+    setShowMenu(false)
+    setActiveMenuItem(null)
+  }, [])
   const closeConfirm = useCallback(() => setConfirmAction(null), [])
 
   useDismissable({ open: showMenu, refs: [menuRef], onDismiss: closeMenu })
@@ -55,19 +58,30 @@ export function TaskRow({ task, showLogs, onToggleLogs }: Props) {
     }
   }
 
-  const handleToggle = () => {
+  // A finished one-time task has no future run to resume; it is not "disabled".
+  const finished = task.scheduleState === 'completed'
+
+  const handleToggle = async () => {
     setConfirmAction(null)
     setShowMenu(false)
-    updateTask(task.id, { enabled: !task.enabled })
+    try {
+      await updateTask(task.id, { enabled: !task.enabled })
+    } catch (err) {
+      console.error('Failed to update task:', err)
+    }
   }
 
-  const handleDelete = () => {
+  const handleDelete = async () => {
     setConfirmAction(null)
     setShowMenu(false)
-    deleteTask(task.id)
+    try {
+      await deleteTask(task.id)
+    } catch (err) {
+      console.error('Failed to delete task:', err)
+    }
   }
 
-  const menuItem = 'flex h-8 w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 text-left text-[13px] transition-colors'
+  const menuItem = 'flex h-8 w-full items-center gap-2 rounded-[var(--radius-control)] px-2.5 text-left text-[13px] transition-[background-color,box-shadow] duration-150 ease-out focus-visible:outline-none'
 
   // One meta line rather than three stacked fragments, per the handoff: the
   // row is scanned for its name and its schedule, and the rest reads as a
@@ -88,7 +102,7 @@ export function TaskRow({ task, showLogs, onToggleLogs }: Props) {
         <StatusDot
           tone={task.enabled ? 'success' : 'neutral'}
           size="md"
-          label={task.enabled ? t('tasks.active') : t('tasks.disabled')}
+          label={finished ? t('scheduledChat.completed') : task.enabled ? t('tasks.active') : t('tasks.disabled')}
         />
         <div className="min-w-0 flex-1">
           <div className="truncate text-sm font-medium text-[var(--color-text-primary)]">{task.name}</div>
@@ -107,8 +121,8 @@ export function TaskRow({ task, showLogs, onToggleLogs }: Props) {
 
         {/* Right: schedule + actions. The schedule is a sentence, not code, so
             it is not set in mono; the raw cron stays on hover. */}
-        <Badge title={task.cron} icon={<Clock size={11} strokeWidth={2} aria-hidden="true" />}>
-          {describeCron(task.cron, t)}
+        <Badge pill={false} tabularNums title={task.cron} icon={<Clock size={11} strokeWidth={1.75} aria-hidden="true" />}>
+          {describeTaskSchedule(task, t)}
         </Badge>
 
         <div className="flex shrink-0 items-center gap-0.5">
@@ -163,26 +177,39 @@ export function TaskRow({ task, showLogs, onToggleLogs }: Props) {
             />
 
             {showMenu && !confirmAction && (
-              <div className="glass-panel absolute right-0 top-full z-[var(--z-dropdown)] mt-1.5 w-44 rounded-[var(--radius-lg)] p-1">
+              <div
+                onMouseLeave={() => setActiveMenuItem(null)}
+                className="dropdown-glass popover-motion absolute right-0 top-full z-[var(--z-dropdown)] mt-1.5 w-44 rounded-[var(--radius-xl)] p-[5px]"
+              >
                 {/* Edit */}
                 <button
-                  onClick={() => { setShowMenu(false); setShowEdit(true) }}
-                  className={`${menuItem} text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)]`}
+                  type="button"
+                  onMouseEnter={() => setActiveMenuItem('edit')}
+                  onFocus={() => setActiveMenuItem('edit')}
+                  onBlur={() => setActiveMenuItem((cur) => (cur === 'edit' ? null : cur))}
+                  onClick={() => { closeMenu(); openTaskEditor(task.id) }}
+                  className={`${menuItem} text-[var(--color-text-primary)] ${activeMenuItem === 'edit' ? 'v6c-row-highlight' : ''}`}
                 >
                   <Pencil size={14} strokeWidth={1.75} aria-hidden="true" className="text-[var(--color-text-tertiary)]" />
                   {t('tasks.edit')}
                 </button>
 
                 {/* Toggle */}
-                <button
-                  onClick={() => setConfirmAction('toggle')}
-                  className={`${menuItem} text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)]`}
-                >
-                  {task.enabled
-                    ? <CirclePause size={14} strokeWidth={1.75} aria-hidden="true" className="text-[var(--color-text-tertiary)]" />
-                    : <CirclePlay size={14} strokeWidth={1.75} aria-hidden="true" className="text-[var(--color-text-tertiary)]" />}
-                  {task.enabled ? t('common.disable') : t('common.enable')}
-                </button>
+                {!finished && (
+                  <button
+                    type="button"
+                    onMouseEnter={() => setActiveMenuItem('toggle')}
+                    onFocus={() => setActiveMenuItem('toggle')}
+                    onBlur={() => setActiveMenuItem((cur) => (cur === 'toggle' ? null : cur))}
+                    onClick={() => { setActiveMenuItem(null); setConfirmAction('toggle') }}
+                    className={`${menuItem} text-[var(--color-text-primary)] ${activeMenuItem === 'toggle' ? 'v6c-row-highlight' : ''}`}
+                  >
+                    {task.enabled
+                      ? <CirclePause size={14} strokeWidth={1.75} aria-hidden="true" className="text-[var(--color-text-tertiary)]" />
+                      : <CirclePlay size={14} strokeWidth={1.75} aria-hidden="true" className="text-[var(--color-text-tertiary)]" />}
+                    {task.enabled ? t('common.disable') : t('common.enable')}
+                  </button>
+                )}
 
                 <div className="mx-1 my-1 h-px bg-[var(--color-border)]" />
 
@@ -190,8 +217,12 @@ export function TaskRow({ task, showLogs, onToggleLogs }: Props) {
                     alpha, which Safari 15 WebView drops; `-soft` is the opaque
                     token for exactly this. */}
                 <button
-                  onClick={() => setConfirmAction('delete')}
-                  className={`${menuItem} text-[var(--color-error)] hover:bg-[var(--color-error-soft)]`}
+                  type="button"
+                  onMouseEnter={() => setActiveMenuItem('delete')}
+                  onFocus={() => setActiveMenuItem('delete')}
+                  onBlur={() => setActiveMenuItem((cur) => (cur === 'delete' ? null : cur))}
+                  onClick={() => { setActiveMenuItem(null); setConfirmAction('delete') }}
+                  className={`${menuItem} text-[var(--color-error)] ${activeMenuItem === 'delete' ? 'bg-[var(--color-error-soft)]' : 'hover:bg-[var(--color-error-soft)]'}`}
                 >
                   <Trash2 size={14} strokeWidth={1.75} aria-hidden="true" />
                   {t('common.delete')}
@@ -234,9 +265,7 @@ export function TaskRow({ task, showLogs, onToggleLogs }: Props) {
       )}
 
       {/* Edit modal */}
-      {showEdit && (
-        <NewTaskModal open editTask={task} onClose={() => setShowEdit(false)} />
-      )}
+
     </div>
   )
 }

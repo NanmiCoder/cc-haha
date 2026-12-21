@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest'
 import {
   buildMainSessionActivityModel,
   buildSessionActivityModel,
+  countRunningSessionActivity,
   getMainSessionActivityModel,
   getVisibleActivitySections,
+  hasRunningSessionActivity,
   hasVisibleSessionActivity,
 } from './sessionActivityModel'
 import { createBackgroundTaskDismissKey } from '../../lib/backgroundTasks'
@@ -1179,6 +1181,55 @@ describe('buildSessionActivityModel', () => {
       }),
     ])
     expect(model.badgeCount).toBe(1)
+  })
+
+  it('does not add rows for TaskCreate calls that were cancelled or blocked', () => {
+    const cancelled = "The user doesn't want to take this action right now. STOP what you are doing and wait for the user to tell you how to proceed."
+    const model = buildSessionActivityModel({
+      sessionId: 'session-1',
+      messages: [
+        ...['脚手架', '数据层', '3D 场景'].map((subject, index) => ({
+          id: `task-create-${index}`,
+          type: 'tool_use' as const,
+          toolName: 'TaskCreate',
+          toolUseId: `task-create-call-${index}`,
+          input: { subject, description: `完成${subject}` },
+          timestamp: 1000 + index,
+        })),
+        {
+          id: 'task-create-result-0',
+          type: 'tool_result',
+          toolUseId: 'task-create-call-0',
+          content: 'Task #1 created successfully: 脚手架',
+          isError: false,
+          timestamp: 1010,
+        },
+        {
+          id: 'task-create-result-1',
+          type: 'tool_result',
+          toolUseId: 'task-create-call-1',
+          content: cancelled,
+          isError: true,
+          timestamp: 1011,
+        },
+        {
+          id: 'task-create-result-2',
+          type: 'tool_result',
+          toolUseId: 'task-create-call-2',
+          content: 'TaskCreated hook blocked: subject must reference a ticket',
+          isError: true,
+          timestamp: 1012,
+        },
+      ],
+      tasks: [],
+      completedAndDismissed: false,
+      backgroundTasks: [],
+      agentNotifications: [],
+    })
+
+    expect(model.sections.tasks.rows).toEqual([
+      expect.objectContaining({ id: '1', label: '脚手架', status: 'pending' }),
+    ])
   })
 
   it('does not let a stale live task list regress a successful TaskUpdate', () => {
@@ -2900,10 +2951,116 @@ describe('getMainSessionActivityModel', () => {
     }],
     ['the CLI tasks', { tasks: [task({ status: 'in_progress' })] }],
     ['the dismissal of finished tasks', { completedAndDismissed: true }],
+    ['the delegated sessions', { delegatedSessions: [{ key: 'batch:a', sessionId: 'child-a', title: 'Review', status: 'running' as const }] }],
   ])('rebuilds when %s changes', (_label, change) => {
     const first = getMainSessionActivityModel(input())
     const next = getMainSessionActivityModel(input(change))
     expect(next).not.toBe(first)
     expect(next).toEqual(buildMainSessionActivityModel(input(change)))
+  })
+})
+
+describe('delegated sessions', () => {
+  const base = {
+    sessionId: 'parent',
+    messages: [],
+    tasks: [],
+    completedAndDismissed: false,
+    backgroundTasks: [],
+    agentNotifications: [],
+  }
+
+  it('lists them after SubAgents and lets running or waiting ones open the rail', () => {
+    const model = buildMainSessionActivityModel({
+      ...base,
+      delegatedSessions: [
+        { key: 'b:sec', sessionId: 'child-sec', title: 'Security review', status: 'running', modelLabel: 'MiniMax · M3.1' },
+        { key: 'b:ux', sessionId: 'child-ux', title: 'UX review', status: 'queued' },
+        { key: 'b:perf', sessionId: 'child-perf', title: 'Performance review', status: 'completed' },
+        { key: 'b:new', title: 'Not started yet', status: 'review' },
+      ],
+    })
+    expect(hasVisibleSessionActivity(model)).toBe(true)
+    expect(getVisibleActivitySections(model).map(section => section.id)).toEqual(['sessions'])
+    expect(model.sections.sessions.rows.map(row => [row.label, row.status, row.openable])).toEqual([
+      ['Security review', 'running', true],
+      ['UX review', 'pending', true],
+      ['Performance review', 'completed', true],
+      ['Not started yet', 'pending', false],
+    ])
+    expect(model.badgeCount).toBe(3)
+  })
+
+  it('adds nothing for a session that never delegated', () => {
+    const model = buildMainSessionActivityModel({ ...base, delegatedSessions: [] })
+    expect(hasVisibleSessionActivity(model)).toBe(false)
+    expect(model.badgeCount).toBe(0)
+  })
+})
+
+describe('hasRunningSessionActivity', () => {
+  const base = {
+    sessionId: 'session-running-check',
+    messages: [],
+    tasks: [],
+    completedAndDismissed: false,
+    backgroundTasks: [],
+    agentNotifications: [],
+  }
+
+  it('returns true while a SubAgent, CLI task, or background command is actively running', () => {
+    expect(hasRunningSessionActivity(buildMainSessionActivityModel({
+      ...base,
+      backgroundTasks: [background({ taskId: 'agent-1', taskType: 'local_agent', status: 'running' })],
+    }))).toBe(true)
+
+    expect(hasRunningSessionActivity(buildMainSessionActivityModel({
+      ...base,
+      tasks: [task({ id: 't1', status: 'in_progress' })],
+      isForegroundTurnActive: true,
+    }))).toBe(true)
+
+    expect(hasRunningSessionActivity(buildMainSessionActivityModel({
+      ...base,
+      backgroundTasks: [background({ taskId: 'sh-1', taskType: 'local_bash', status: 'running' })],
+    }))).toBe(true)
+  })
+
+  it('returns false when activity only contains pending, completed, failed, or stopped rows', () => {
+    const model = buildMainSessionActivityModel({
+      ...base,
+      tasks: [
+        task({ id: 't1', status: 'completed' }),
+        task({ id: 't2', status: 'pending' }),
+      ],
+      isForegroundTurnActive: true,
+      backgroundTasks: [
+        background({ taskId: 'agent-done', taskType: 'local_agent', status: 'completed' }),
+        background({ taskId: 'sh-failed', taskType: 'local_bash', status: 'failed' }),
+      ],
+    })
+
+    expect(hasVisibleSessionActivity(model)).toBe(true)
+    expect(hasRunningSessionActivity(model)).toBe(false)
+    expect(countRunningSessionActivity(model)).toBe(0)
+    expect(model.badgeCount).toBeGreaterThan(0)
+  })
+
+  it('counts only actively running / in_progress non-group rows in countRunningSessionActivity', () => {
+    const model = buildMainSessionActivityModel({
+      ...base,
+      tasks: [
+        task({ id: 't1', subject: 'Run tests', status: 'in_progress' }),
+        task({ id: 't2', subject: 'Lint code', status: 'pending' }),
+        task({ id: 't3', subject: 'Build app', status: 'completed' }),
+      ],
+      isForegroundTurnActive: true,
+      backgroundTasks: [
+        background({ taskId: 'sh-run', toolUseId: 'tool-run', taskType: 'local_bash', status: 'running' }),
+        background({ taskId: 'sh-fail', toolUseId: 'tool-fail', taskType: 'local_bash', status: 'failed' }),
+      ],
+    })
+
+    expect(countRunningSessionActivity(model)).toBe(2)
   })
 })

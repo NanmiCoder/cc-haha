@@ -74,6 +74,13 @@ enum WindowCaptureFrameStatusPolicy {
     }
 }
 
+/// Latest complete frame paired with its stream identity and window geometry.
+struct WindowCapturePreviewSnapshot: Equatable, Sendable {
+    let generation: UInt64
+    let target: WindowCaptureStreamTarget
+    let frame: WindowCaptureStreamFrame
+}
+
 @MainActor
 protocol WindowCaptureProviding: AnyObject {
     func windowShot(
@@ -84,9 +91,16 @@ protocol WindowCaptureProviding: AnyObject {
         newerThanUptime: TimeInterval?
     ) async -> WindowShot?
 
+    /// Non-blocking read of the newest stream frame for live preview consumers.
+    func latestPreviewSnapshot() -> WindowCapturePreviewSnapshot?
+
     /// Synchronously makes every current/late frame unusable, then retires the
     /// physical stream asynchronously so turn cleanup never waits on SCK.
     func invalidate()
+}
+
+extension WindowCaptureProviding {
+    func latestPreviewSnapshot() -> WindowCapturePreviewSnapshot? { nil }
 }
 
 @MainActor
@@ -299,6 +313,19 @@ final class WindowCaptureStreamManager: WindowCaptureProviding {
             return nil
         }
         return nil
+    }
+
+    func latestPreviewSnapshot() -> WindowCapturePreviewSnapshot? {
+        guard let active,
+              !active.source.hasFailed,
+              let frame = active.source.latestFrame() else {
+            return nil
+        }
+        return WindowCapturePreviewSnapshot(
+            generation: active.generation,
+            target: active.target,
+            frame: frame
+        )
     }
 
     func invalidate() {
