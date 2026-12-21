@@ -76,6 +76,43 @@ describe('ThemeService & Theme APIs', () => {
     expect(snapshots.length).toBeGreaterThanOrEqual(5)
   })
 
+  it('allocates separate IDs for colliding names and still edits a saved preview by ID', async () => {
+    const [paper, night] = await Promise.all([
+      service.saveTheme({ name: '暖纸 1', baseGround: 'light', tokens: { '--cc-bg': '#F9F6F0' } }),
+      service.saveTheme({ name: '夜空 1', baseGround: 'dark', tokens: { '--cc-bg': '#111622' } }),
+    ])
+    expect(paper.theme.id).toBe('1')
+    expect(night.theme.id).toBe('1-2')
+    expect(night.snapshot.state).toMatchObject({ lightCustomThemeId: '1', darkCustomThemeId: '1-2' })
+
+    await service.previewTheme({ name: '薄荷 1', baseGround: 'light', tokens: { '--cc-bg': '#EEFFEE' } })
+    const fresh = await service.commitPreview()
+    expect(fresh.theme.id).toBe('1-3')
+    await service.previewTheme({ patch: true, tokens: { '--cc-bg': '#DDFFDD' } })
+    const edited = await service.commitPreview({ name: 'Fresh mint' })
+    expect(edited.theme.id).toBe(fresh.theme.id)
+    expect(edited.theme.createdAt).toBe(fresh.theme.createdAt)
+    expect(edited.snapshot.themes).toHaveLength(3)
+    const reloaded = new ThemeService({ themesDir: tmpDir })
+    expect((await reloaded.getTheme('1'))?.tokens['--cc-bg']).toBe('#F9F6F0')
+    expect((await reloaded.getTheme('1-2'))?.tokens['--cc-bg']).toBe('#111622')
+    expect((await reloaded.getTheme('1-3'))?.tokens['--cc-bg']).toBe('#DDFFDD')
+  })
+
+  it('keeps generated IDs unique and addressable after truncation without replacing unreadable files', async () => {
+    const prefix = 'a'.repeat(47)
+    const original = path.join(tmpDir, `${prefix}.json`)
+    await fs.writeFile(original, 'incomplete')
+    const first = await service.saveTheme({ name: `${prefix} One`, baseGround: 'light', tokens: {} })
+    const second = await service.saveTheme({ name: `${prefix} Two`, baseGround: 'dark', tokens: {} })
+    expect(await fs.readFile(original, 'utf8')).toBe('incomplete')
+    expect(first.theme.id).not.toBe(second.theme.id)
+    for (const { theme } of [first, second]) {
+      expect(theme.id.length).toBeLessThanOrEqual(48)
+      expect((await service.getTheme(theme.id))?.name).toBe(theme.name)
+    }
+  })
+
   it('serves REST and ThemeDiy tool bridge requests safely', async () => {
     const toolReq = new Request('http://127.0.0.1:3456/api/theme-diy-tools', {
       method: 'POST',

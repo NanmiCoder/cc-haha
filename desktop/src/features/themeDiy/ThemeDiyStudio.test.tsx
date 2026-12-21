@@ -1017,13 +1017,17 @@ describe('ThemeDiyStudio', () => {
       expect(postedMessages[0]?.channel).toBe('cc-haha-theme-state')
 
       // Stale / equal revision snapshots delivered on the channel must not downgrade or echo.
+      const serverProfileId = (postedMessages[0]?.data as { serverProfileId?: string } | undefined)?.serverProfileId
+      expect(serverProfileId).toBeTruthy()
       const observer = new FakeBroadcastChannel('cc-haha-theme-state')
       observer.postMessage({
         type: 'theme_state_snapshot',
+        serverProfileId,
         snapshot: makeSnapshot(4, 'Stale v4'),
       })
       observer.postMessage({
         type: 'theme_state_snapshot',
+        serverProfileId,
         snapshot: makeSnapshot(5, 'Duplicate v5'),
       })
       expect(modA.useCustomThemeStore.getState().revision).toBe(5)
