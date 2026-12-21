@@ -4,6 +4,7 @@ import '@testing-library/jest-dom'
 import { fireEvent, render, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { browserHost } from '../../lib/desktopHost/browserHost'
+import { clearDesktopImagePreviewCache } from '../../lib/composerAttachments'
 import { useOpenTargetStore } from '../../stores/openTargetStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useUIStore } from '../../stores/uiStore'
@@ -14,6 +15,7 @@ describe('AttachmentGallery', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
+    clearDesktopImagePreviewCache()
     useSettingsStore.setState({ locale: 'en' })
     useUIStore.setState({ toasts: [] })
     useOpenTargetStore.setState({
@@ -712,6 +714,52 @@ describe('composer attachment tray', () => {
       const diff = within(tray).getByTestId('diff-comment-card')
       expect(tray.scrollTop).toBe(36)
       expect(diff.getBoundingClientRect().bottom).toBeLessThanOrEqual(tray.getBoundingClientRect().bottom)
+    })
+
+    it('uses semantic token accents for file icons and frames image thumbnails with a 1px inset ring', () => {
+      const view = render(
+        <AttachmentGallery
+          variant="message"
+          attachments={[
+            { id: 'img-1', type: 'image', name: 'dark-shot.png', data: 'data:image/png;base64,AAAA' },
+            { id: 'doc-1', type: 'file', name: 'report.pdf', path: '/tmp/report.pdf' },
+          ]}
+        />,
+      )
+
+      const imgButton = view.getByRole('button', { name: 'Open dark-shot.png' })
+      expect(imgButton.className).toContain('after:ring-1')
+      expect(imgButton.className).toContain('after:ring-inset')
+
+      const fileCard = view.container.querySelector<HTMLElement>('[data-file-extension="PDF"]')
+      const iconBox = fileCard?.querySelector<HTMLElement>('[aria-hidden="true"]')
+      expect(iconBox?.style.color).toBe('var(--color-error)')
+    })
+
+    it('recovers a desktop thumbnail when a path-only image outside home fails the server file route', async () => {
+      const readImagePreview = vi.fn().mockResolvedValue('data:image/png;base64,RECOVERED')
+      window.desktopHost = {
+        ...window.desktopHost!,
+        files: {
+          ...browserHost.files,
+          readImagePreview,
+        },
+      }
+
+      const view = render(
+        <AttachmentGallery
+          variant="message"
+          attachments={[{ id: 'outside', type: 'image', name: 'PixPin_1.png', path: 'E:\\Program Files\\PixPin\\Temp\\PixPin_1.png' }]}
+        />,
+      )
+
+      const initialImg = view.getByAltText('PixPin_1.png')
+      fireEvent.error(initialImg)
+
+      await waitFor(() => {
+        expect(view.getByAltText('PixPin_1.png')).toHaveAttribute('src', 'data:image/png;base64,RECOVERED')
+      })
+      expect(readImagePreview).toHaveBeenCalledWith('E:\\Program Files\\PixPin\\Temp\\PixPin_1.png')
     })
   })
 })

@@ -1,8 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { FlatList, Pressable, View } from 'react-native'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { FlatList, Linking, Platform, Pressable, View } from 'react-native'
+import { router } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import Svg, { Path, Rect } from 'react-native-svg'
 import { useConnection } from '../../state/AppContext'
+import { useDashboard } from '../../state/DashboardContext'
+import { createToolImageLoader } from '../../core/toolImages'
 import { sendToSession } from '../../core/sessionSender'
 import {
   loadSubagentRun,
@@ -12,6 +15,7 @@ import {
   type SubagentOutput,
 } from '../../core/operations'
 import { useFocusedResource } from '../../core/useFocusedResource'
+import { isAgentIdRef } from '../../core/workflows'
 import {
   Footnote,
   InlineError,
@@ -22,11 +26,14 @@ import {
   Spinner,
   useColors,
 } from '../kit'
+import { radius } from '../palette'
+import { useTheme } from '../theme'
 import { Text } from '../Text'
 import { Message } from '../Message'
 import { StepGroup, TurnFold, type StepContext, type StepUi } from '../chat/StepGroup'
 import { StatusCaption } from '../chat/StatusCaption'
-import { toggleGroupOpen, visibleChatRows, type ChatRow } from '../chat/steps'
+import { resolveWorkspaceFilePath, toggleGroupOpen, visibleChatRows, type ChatRow } from '../chat/steps'
+import { ChatMediaContext, ToolImageLoaderContext } from '../chat/toolImageContext'
 import { ConfirmSheet } from './ConfirmSheet'
 import { agentStatusText, clock } from './activityView'
 import { subagentHeader, subagentRunView } from './subagentView'
@@ -113,44 +120,83 @@ export function SubagentRun({
   sessionId,
   taskId,
   toolUseId,
+  title,
 }: {
   hostId: string
   sessionId: string
   taskId?: string
   toolUseId: string
+  title?: string
 }) {
-  const colors = useColors()
+  const { colors, shadows } = useTheme()
   const { client, error: connectionError } = useConnection(hostId)
+  const { snapshot: dashboard } = useDashboard()
+  const workDir =
+    dashboard?.hostId === hostId
+      ? dashboard.sessions.find((item) => item.id === sessionId)?.workDir
+      : undefined
+  const toolImages = useMemo(() => (client ? createToolImageLoader(client) : null), [client])
+  const openWebUrl = useCallback((url: string) => {
+    if (Platform.OS === 'web' && /^mailto:/i.test(url)) {
+      if (typeof window !== 'undefined') window.location.href = url
+      return
+    }
+    void Linking.openURL?.(url).catch(() => {})
+  }, [])
+  const openLinkedFile = useMemo(
+    () =>
+      workDir
+        ? (targetPath: string) => {
+            const rel = resolveWorkspaceFilePath(targetPath, workDir)
+            if (rel) router.push({ pathname: '/file', params: { id: sessionId, host: hostId, path: rel } })
+          }
+        : undefined,
+    [hostId, sessionId, workDir]
+  )
+  const chatMedia = useMemo(
+    () => ({
+      sessionId,
+      workDir,
+      onOpenUrl: openWebUrl,
+      ...(openLinkedFile ? { onOpenFile: openLinkedFile } : {}),
+    }),
+    [openLinkedFile, openWebUrl, sessionId, workDir]
+  )
   const [running, setRunning] = useState(true)
+  const byAgent = isAgentIdRef(toolUseId)
   const resource = useFocusedResource<Loaded>(
     useCallback(
       async (signal: AbortSignal) => {
         if (!client) throw new Error('正在连接电脑')
-        // 运行状态和耗时来自后台任务列表；列表读不到时只显示 transcript。
+        // 运行状态和耗时来自后台任务列表；工作流子代理不在后台任务列表里，直接读 transcript。
         const [output, snapshot] = await Promise.all([
           loadSubagentRun(client, sessionId, toolUseId, taskId, signal),
-          client
-            .get<BackgroundSnapshot>(`${sessionPath(sessionId)}/background-tasks`, { signal })
-            .catch(() => null),
+          byAgent
+            ? Promise.resolve(null)
+            : client
+                .get<BackgroundSnapshot>(`${sessionPath(sessionId)}/background-tasks`, { signal })
+                .catch(() => null),
         ])
         const task = snapshot?.tasks.find(
           (item) => (taskId && item.taskId === taskId) || item.toolUseId === toolUseId
         )
         return { output, task }
       },
-      [client, sessionId, taskId, toolUseId]
+      [client, sessionId, taskId, toolUseId, byAgent]
     ),
     running ? REFRESH_MS : 0
   )
-  const header = subagentHeader(resource.value?.task, resource.value?.output ?? null)
+  const header = subagentHeader(resource.value?.task, resource.value?.output ?? null, title)
   const live = header.status === 'running'
+  const canStop = live && !byAgent && Boolean(resource.value?.task?.taskId ?? taskId)
   // 轮询间隔跟随运行状态：结束后停止刷新。
   if (resource.value && live !== running) setRunning(live)
   const now = useNow(live)
   const view = subagentRunView(resource.value?.output ?? null, live)
   const [ui, setUi] = useState<StepUi>({ expanded: new Set(), open: new Set(), closed: new Set(), revealed: new Set() })
   const context: StepContext = {
-    workDir: undefined,
+    sessionId,
+    workDir,
     waiting: new Set(),
     background: new Set(),
     turnActive: live,
@@ -202,6 +248,8 @@ export function SubagentRun({
           : colors.ink3
   const time = live ? clock(header.startedAt, now) : ''
   return (
+    <ToolImageLoaderContext.Provider value={toolImages}>
+    <ChatMediaContext.Provider value={chatMedia}>
     <ScreenView>
       <NavBar
         title={header.title}
@@ -214,7 +262,7 @@ export function SubagentRun({
           </View>
         }
         right={
-          live ? (
+          canStop ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={`停止 ${header.title}`}
@@ -228,9 +276,9 @@ export function SubagentRun({
                   height: 36,
                   paddingLeft: 12,
                   paddingRight: 14,
-                  borderRadius: 18,
-                  backgroundColor: colors.card,
-                  boxShadow: `0 1px 2px rgba(28,25,23,0.06), 0 2px 8px rgba(28,25,23,0.07), 0 0 0 1px ${colors.hair}`,
+                  borderRadius: radius.control,
+                  backgroundColor: colors.cardRaised,
+                  boxShadow: shadows.card,
                   flexDirection: 'row',
                   alignItems: 'center',
                   gap: 6,
@@ -275,6 +323,7 @@ export function SubagentRun({
             row.kind === 'turn' ? (
               <TurnFold
                 label={row.label}
+                images={row.images}
                 open={ui.open.has(row.key)}
                 onToggle={() => setUi((value) => ({ ...value, open: toggle(value.open, row.key) }))}
               />
@@ -310,5 +359,7 @@ export function SubagentRun({
         onClose={() => setConfirm(false)}
       />
     </ScreenView>
+    </ChatMediaContext.Provider>
+    </ToolImageLoaderContext.Provider>
   )
 }

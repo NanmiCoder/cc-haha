@@ -64,19 +64,25 @@ export function ProjectSessionList({
     wasExpandedRef.current = expanded
   }, [expanded])
 
-  const loadStateRef = useRef({ expanded, hasHiddenSessions, isLoading, error, hasMore, onExpand, onLoadMore, outerScrollRef })
-  loadStateRef.current = { expanded, hasHiddenSessions, isLoading, error, hasMore, onExpand, onLoadMore, outerScrollRef }
+  const loadStateRef = useRef({ expanded, hasHiddenSessions, itemCount, isLoading, error, hasMore, onExpand, onLoadMore, outerScrollRef })
+  loadStateRef.current = { expanded, hasHiddenSessions, itemCount, isLoading, error, hasMore, onExpand, onLoadMore, outerScrollRef }
   const loadAtBottom = useCallback(() => {
-    const { expanded, hasHiddenSessions, isLoading, error, hasMore, onExpand, onLoadMore, outerScrollRef } = loadStateRef.current
+    const { expanded, hasHiddenSessions, itemCount, isLoading, error, hasMore, onExpand, onLoadMore, outerScrollRef } = loadStateRef.current
     const list = listRef.current
-    if (!list || list.clientHeight <= 0 || isLoading || error || !hasMore) return
+    if (!list || isLoading || error || !hasMore) return
+    const emptyExpanded = expanded && itemCount === 0
+    if (list.clientHeight <= 0 && !emptyExpanded) return
     const outer = outerScrollRef?.current
     if (outer) {
       const viewport = outer.getBoundingClientRect()
       const bounds = list.getBoundingClientRect()
-      if (bounds.bottom <= viewport.top || bounds.top >= viewport.bottom) return
+      if (emptyExpanded) {
+        if (viewport.height > 0 && (bounds.bottom < viewport.top || bounds.top > viewport.bottom)) return
+      } else if (bounds.bottom <= viewport.top || bounds.top >= viewport.bottom) {
+        return
+      }
     }
-    if (list.scrollHeight - list.clientHeight - list.scrollTop > 48) return
+    if (!emptyExpanded && list.scrollHeight - list.clientHeight - list.scrollTop > 48) return
     if (!expanded) {
       onExpand()
       // Expanding the six-row preview first reveals already loaded rows.
@@ -126,7 +132,7 @@ export function ProjectSessionList({
     // Only fill an underfilled viewport. In creation-time order a page may
     // insert above the anchor, leaving a scrollable list at the bottom; that
     // must not drain all remaining pages without another user scroll.
-    if (expanded && list && list.scrollHeight <= list.clientHeight + 1) loadAtBottom()
+    if (expanded && list && (itemCount === 0 || list.scrollHeight <= list.clientHeight + 1)) loadAtBottom()
   }, [expanded, itemCount, nextCursor, loadAtBottom])
 
   return (

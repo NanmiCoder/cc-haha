@@ -652,4 +652,38 @@ describe('h5AccessPolicy', () => {
       context: remoteContext,
     })).toBe(false)
   })
+
+  test('classifies authenticated remote desktop /preview-fs and /local-file requests as remote-desktop regardless of H5 state', () => {
+    const remoteDesktopContext = {
+      ...remoteContext,
+      remoteDesktopAuthorized: true,
+    }
+    for (const pathname of [
+      '/preview-fs/session-1/outputs/chart.png',
+      '/local-file/Users/alice/outputs/demo.mp4',
+    ]) {
+      const request = req(`http://192.168.0.20:3456${pathname}`, {
+        headers: {
+          Origin: 'file://',
+          Authorization: 'Bearer cch_srv_example',
+        },
+      })
+      const url = new URL(request.url)
+
+      expect(classifyH5Request(request, url, remoteDesktopContext)).toBe('remote-desktop')
+      expect(shouldBlockDisabledH5Access({
+        request,
+        url,
+        h5Enabled: false,
+        explicitAuthRequired: false,
+        context: remoteDesktopContext,
+      })).toBe(false)
+      expect(shouldRequireH5Token({
+        request,
+        url,
+        h5Enabled: true,
+        context: remoteDesktopContext,
+      })).toBe(false)
+    }
+  })
 })

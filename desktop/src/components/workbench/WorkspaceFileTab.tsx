@@ -5,6 +5,7 @@ import { TargetIcon } from '@/components/composite/TargetIcon'
 import { useWorkspaceFileOpenTargets } from '@/components/workspace/workspaceFileOpenTargets'
 import { useDismissable } from '@/hooks/useDismissable'
 import { useTranslation } from '../../i18n'
+import { AudioPreview } from '../workspace/surfaces/AudioPreview'
 import { CodeSurface } from '../workspace/surfaces/CodeSurface'
 import { DocumentSurface } from '../workspace/surfaces/document/DocumentSurface'
 import { isDocumentPreviewType } from '../workspace/surfaces/document/documentViewers'
@@ -12,6 +13,7 @@ import { ImagePreview } from '../workspace/surfaces/ImagePreview'
 import { MarkdownSurface } from '../workspace/surfaces/MarkdownSurface'
 import { OpenInSystemButton } from '../workspace/surfaces/OpenInSystemButton'
 import { PanelMessage } from '../workspace/surfaces/PanelMessage'
+import { VideoPreview } from '../workspace/surfaces/VideoPreview'
 import type { WorkspaceTextSelection } from '../workspace/surfaces/textSelection'
 import { WorkspaceFileOpenWith } from '../workspace/WorkspaceFileOpenWith'
 import { WorkspaceTreeSidebar } from '@/components/workbench/WorkspaceTreeSidebar'
@@ -183,7 +185,7 @@ export function WorkspaceFileTab({ sessionId, tab }: WorkspaceFileTabProps) {
   // outside the project as project-relative.
   const relativePath = (entry?.watchPath ?? (insideRoot ? normalizedPath.slice(rootPrefix.length) : normalizedPath)).replaceAll('\\', '/')
   const segments = relativePath ? relativePath.split('/').filter(Boolean) : []
-  const projectSegment = repoName && relativePath && !relativePath.startsWith('/') && !/^[A-Za-z]:/.test(relativePath) ? repoName : null
+  const projectSegment = repoName && relativePath && !isRootedLocalPath(relativePath) ? repoName : null
   const breadcrumbSegments = projectSegment ? [projectSegment, ...segments] : segments
   const absolutePath = resolveAbsoluteOpenPath(path, workDir ?? undefined)
   const fileOpen = useWorkspaceFileOpenTargets(path ? absolutePath : null)
@@ -209,7 +211,7 @@ export function WorkspaceFileTab({ sessionId, tab }: WorkspaceFileTabProps) {
             breadcrumbSegments.map((segment, index) => (
               <span key={`${segment}-${index}`} className="flex min-w-0 items-center gap-0.5">
                 {index > 0 ? (
-                  <ChevronRight size={12} strokeWidth={2} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)] opacity-70" />
+                  <ChevronRight size={12} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)] opacity-70" />
                 ) : null}
                 <span
                   className={`truncate ${index === breadcrumbSegments.length - 1 ? 'font-medium text-[var(--color-text-primary)]' : ''}`}
@@ -245,14 +247,14 @@ export function WorkspaceFileTab({ sessionId, tab }: WorkspaceFileTabProps) {
                 if (previewVisible) setTreeOpen(true)
               }}
             />
-            <span className="relative ml-1 flex h-7 shrink-0 items-stretch rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)]">
+            <span className="v6c-raised relative ml-1 flex h-7 shrink-0 items-stretch rounded-[var(--radius-control)] border border-[var(--color-border)]">
               <button
                 type="button"
                 data-testid="workspace-file-open-primary"
                 disabled={!fileOpen.primaryTarget}
                 aria-label={fileOpen.primaryTarget ? t('openWith.openInTarget', { target: fileOpen.primaryTarget.label }) : t('workspace.files.openWith')}
                 onClick={() => { if (fileOpen.primaryTarget) fileOpen.openTarget(fileOpen.primaryTarget) }}
-                className="flex min-w-0 items-center gap-1.5 rounded-l-[var(--radius-md)] pl-2 pr-2.5 text-[12px] text-[var(--color-text-primary)] transition-colors hover:bg-[var(--color-surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] disabled:opacity-50"
+                className="flex min-w-0 items-center gap-1.5 rounded-l-[var(--radius-control)] pl-2 pr-2.5 text-[12px] text-[var(--color-text-primary)] transition-colors hover:bg-[var(--color-surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] disabled:opacity-50"
               >
                 <span aria-hidden="true" className="flex">{fileOpen.primaryTarget ? <TargetIcon target={fileOpen.primaryTarget} size={14} /> : <ExternalLink size={14} strokeWidth={1.75} />}</span>
                 {t('workspace.files.openWith')}
@@ -266,9 +268,9 @@ export function WorkspaceFileTab({ sessionId, tab }: WorkspaceFileTabProps) {
                 aria-controls={openWithOpen ? openWithMenuId : undefined}
                 onClick={() => setOpenWithOpen((open) => !open)}
                 aria-label={t('workspace.files.openWith')}
-                className="flex w-6 items-center justify-center rounded-r-[var(--radius-md)] border-l border-[var(--color-border)] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
+                className="flex w-6 items-center justify-center rounded-r-[var(--radius-control)] border-l border-[var(--color-border)] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
               >
-                <ChevronDown size={12} strokeWidth={2} aria-hidden="true" />
+                <ChevronDown size={12} strokeWidth={1.75} aria-hidden="true" />
               </button>
               {openWithOpen ? (
                 <div
@@ -277,7 +279,7 @@ export function WorkspaceFileTab({ sessionId, tab }: WorkspaceFileTabProps) {
                   role="menu"
                   aria-label={t('workspace.files.openWith')}
                   onKeyDown={handleOpenWithKeyDown}
-                  className="absolute right-0 top-[30px] z-[var(--z-dropdown)] max-h-[65vh] w-[220px] max-w-[calc(100vw-24px)] overflow-y-auto rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-dropdown)]"
+                  className="dropdown-glass popover-motion absolute right-0 top-[30px] z-[var(--z-dropdown)] max-h-[65vh] w-[220px] max-w-[calc(100vw-24px)] overflow-y-auto rounded-[var(--radius-xl)] p-[5px]"
                 >
                   <WorkspaceFileOpenWith
                     absolutePath={absolutePath}
@@ -326,6 +328,28 @@ export function WorkspaceFileTab({ sessionId, tab }: WorkspaceFileTabProps) {
               error={entry.error}
               initialView={savedView}
             />
+          ) : entry.previewType === 'video' ? (
+            <VideoPreview
+              sessionId={sessionId}
+              path={path}
+              watchPath={entry.watchPath}
+              absolutePath={canOpenInSystem ? absolutePath : undefined}
+              size={entry.size}
+              version={entry.version}
+              mediaToken={entry.mediaToken}
+              onRetry={() => { void loadFile(sessionId, path, { force: true }) }}
+            />
+          ) : entry.previewType === 'audio' ? (
+            <AudioPreview
+              sessionId={sessionId}
+              path={path}
+              watchPath={entry.watchPath}
+              absolutePath={canOpenInSystem ? absolutePath : undefined}
+              size={entry.size}
+              version={entry.version}
+              mediaToken={entry.mediaToken}
+              onRetry={() => { void loadFile(sessionId, path, { force: true }) }}
+            />
           ) : isDocumentPreviewType(entry.previewType) ? (
             <DocumentSurface
               sessionId={sessionId}
@@ -344,7 +368,7 @@ export function WorkspaceFileTab({ sessionId, tab }: WorkspaceFileTabProps) {
           ) : isMarkdown(path) ? (
             <MarkdownSurface
               value={entry.content ?? ''}
-              path={path}
+              path={relativePath || path}
               sessionId={sessionId}
               workDir={workDir}
               onAddSelection={addSelectionToChat}

@@ -54,10 +54,44 @@ curl http://127.0.0.1:3456/health
 |------|----------|--------|------|
 | `--host <host>` | `SERVER_HOST` | `127.0.0.1` | 监听地址 |
 | `--port <port>` | `SERVER_PORT` | `3456` | HTTP 和 WebSocket 端口 |
+| `--mode <local\|remote>` | `CC_HAHA_SERVER_MODE` | `local` | 运行模式；`remote` 默认启用强制鉴权并允许远程桌面管理 |
+| `--workspace-root <dir>` | `CC_HAHA_WORKSPACE_ROOTS` | 空 | 允许通过文件系统接口浏览的额外工作区根目录（可重复传入） |
 | `--cli-path <path>` | `CLAUDE_CLI_PATH` | 自动解析 | 指定 Server 拉起的 CLI |
 | `--auth-required` | `SERVER_AUTH_REQUIRED=1` | 关闭 | 对能力接口强制显式鉴权 |
 
 命令行的 host 和 port 优先于环境变量。开发时建议保留回环地址；`0.0.0.0` 只表示接受外部连接，并不会自动完成 H5 授权、TLS 或反向代理配置。
+
+### 独立服务端 CLI 与管理员令牌
+
+在 Ubuntu、Docker 或无界面服务器上独立部署时，推荐使用 `claude-haha server` 子命令管理服务端与远程桌面管理员令牌：
+
+```bash
+# 生成命名管理员令牌（仅在创建时输出一次明文，磁盘保存 SHA-256 哈希）
+claude-haha server token create --name "macbook-pro"
+claude-haha server token list
+claude-haha server token revoke <token-id>
+
+# 生成 5 分钟有效的一次性配对码、cchaha://connect 连接串与终端二维码
+claude-haha server pair
+
+# 启动独立远程服务端（默认同时拉起已配置的 IM 适配器；传入 --no-adapters 可禁用）
+claude-haha server start --host 127.0.0.1 --port 3456 --workspace-root /workspace
+
+# 探测运行中的服务端健康状态、协议版本与主机信息
+claude-haha server status --url http://127.0.0.1:3456 --token <admin-token>
+```
+
+也可通过环境变量 `CC_HAHA_SERVER_ADMIN_TOKEN` 注入固定管理员令牌；若需要对接外部或 Docker Sidecar Chromium 容器，可设置 `CC_HAHA_CHROME_CDP_URL`（如 `http://cc-haha-browser:9222`）和 `CC_HAHA_CHROME_NO_SANDBOX=1`。若在 `remote` 模式或非回环地址启动且尚无任何管理员令牌，Server 会自动生成一枚初始 `bootstrap` 令牌并在终端打印一次。完整的 Docker、一键脚本、Mac mini 共享模式与公网安全接入步骤见 [云端部署与远程连接](../server/index.md)。
+
+### 远程模式通信与分层架构
+
+远程桌面端连接远端 `Bun.serve`（Mac 桌面共享 Sidecar 或 Linux 独立服务端）时的 4 层模块边界与安全隔离如下：
+
+![CC-Haha 服务器模式技术分层架构图：笔记本 Electron 客户端、加密传输与安全边界、远端服务端核心与远端执行运行时](../images/server/03-server-mode-architecture.png)
+
+从首次配对、30 秒短效 `ws-ticket` 换票建连到无头 OAuth 本机回环中继的完整时序见下图：
+
+![CC-Haha 服务器模式具体通信时序图：首次 10 秒配对、REST 与 30 秒 ws-ticket WebSocket 长连接、远程浏览器实时视图与无头 OAuth 回环中继](../images/server/02-server-mode-sequence.png)
 
 ## 提供 H5 页面
 
@@ -97,7 +131,8 @@ Server 根据请求来源和能力路径决定是否允许访问：
 | H5 静态页面和 assets | 公开的启动外壳；页面本身不包含会话数据 |
 | 直接回环请求 | 仅当客户端地址、Host 和 Origin 都是本机，且没有反向代理跟踪头时视为本机可信 |
 | H5 关闭时的远程能力请求 | 拒绝 `/api`、`/proxy`、`/ws` 和文件能力 |
-| H5 开启时的远程能力请求 | 要求有效 H5 Token，并校验浏览器 Origin |
+| H5 开启时的远程能力请求 | 要求有效 H5 Token，并校验浏览器 Origin（受限浏览器权限边界） |
+| 携带管理员令牌的远程桌面请求 | 验证 `server-auth.json` 或 `CC_HAHA_SERVER_ADMIN_TOKEN` 后授予 `remote-desktop` 管理权限，不受 H5 浏览器开关或 Origin 列表限制 |
 | `--auth-required` / `SERVER_AUTH_REQUIRED=1` | 即使 H5 未开启，也对能力接口要求显式认证 |
 
 “连接来自 `127.0.0.1`”本身不足以证明是本机用户。反向代理必须保留公开 `Host`，或传递 `Forwarded`、`X-Forwarded-*`、`X-Real-IP`、`Via` 中至少一种，让 Server 能区分反代流量和直接回环流量。
@@ -116,10 +151,11 @@ CORS 只限制浏览器读取响应，不是身份认证。非浏览器客户端
 业务 REST API 位于 `/api/*`，主要覆盖：
 
 - 会话、对话、搜索和文件系统；
-- 设置、权限、模型、effort 和 Providers；
+- 设置、权限、模型、effort 和 Providers（含批量导入 `POST /api/providers/import` 与无头 OAuth 完成接口）；
 - Agents、任务、团队和计划任务；
-- Skills、插件、市场和 MCP；
-- IM 适配器和 Computer Use；
+- Skills（含上传 `POST /api/skills/upload` 与删除）、插件、市场和 MCP（含远端预检 `POST /api/mcp/preflight`）；
+- IM 适配器、Browser Use（含外部 CDP 连接 `POST /api/browser-use/chrome/connect-cdp`、人工接管请求 `POST /api/browser-use/takeover/request` 与实时画面流 `/ws/browser-use-live/:tabId`）和 Computer Use；
+- 服务端一次性配对与管理员令牌管理（`/api/server-pair/*`、`/api/server-auth/tokens*`）；
 - 诊断、Doctor、活动统计、记忆和 traces；
 - H5 访问控制。
 

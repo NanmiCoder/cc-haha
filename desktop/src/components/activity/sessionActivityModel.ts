@@ -12,7 +12,7 @@ import {
   isVisibleSessionBackgroundTask,
 } from '../../lib/backgroundTasks'
 import { toAgentIdRef } from '../../api/subagents'
-import type { WorkflowAgentEvent, WorkflowRun } from '../../types/workflow'
+import { isUncertainRunningWorkflow, type WorkflowAgentEvent, type WorkflowRun } from '../../types/workflow'
 import type { DelegatedSessionRow } from '../sessionDelegation/sessionDelegationModel'
 
 export type ActivityStatus = TaskStatus | BackgroundAgentTask['status'] | TeamMember['status']
@@ -180,6 +180,32 @@ export function getVisibleActivitySections(model: SessionActivityModel): Activit
 
 export function hasVisibleSessionActivity(model: SessionActivityModel): boolean {
   return getVisibleActivitySections(model).length > 0
+}
+
+/**
+ * Count visible activity items actively executing right now.
+ * Unlike `badgeCount` (which also includes pending/failed items), this only
+ * counts live work so mobile/toolbar spinners stop once work settles.
+ */
+export function countRunningSessionActivity(model: SessionActivityModel): number {
+  let count = 0
+  for (const sectionId of VISIBLE_ACTIVITY_SECTION_ORDER) {
+    for (const row of model.sections[sectionId].rows) {
+      if (!row.groupProgress && (row.status === 'running' || row.status === 'in_progress')) {
+        count += 1
+      }
+    }
+  }
+  return count
+}
+
+/**
+ * Whether any visible activity item is actively executing right now.
+ * Unlike `badgeCount` (which also includes pending/failed items), this only
+ * fires for live work so toolbar indicators stay quiet once work settles.
+ */
+export function hasRunningSessionActivity(model: SessionActivityModel): boolean {
+  return countRunningSessionActivity(model) > 0
 }
 
 function isBadgeStatus(status: ActivityStatus): boolean {
@@ -1091,6 +1117,7 @@ function buildWorkflowRows(run: WorkflowRun): ActivityRow[] {
     agentsByPhase.set(phaseIndex, bucket)
   }
 
+  const uncertain = isUncertainRunningWorkflow(run)
   const rows: ActivityRow[] = []
   for (const [phaseIndex, title] of [...phaseTitles.entries()].sort(([a], [b]) => a - b)) {
     const agents = (agentsByPhase.get(phaseIndex) ?? [])
@@ -1110,7 +1137,7 @@ function buildWorkflowRows(run: WorkflowRun): ActivityRow[] {
       id: `${run.taskId}-phase-${phaseIndex}`,
       section: 'workflow',
       label: groupLabel,
-      status: workflowPhaseStatus(agents),
+      status: workflowPhaseStatus(agents, uncertain),
       groupProgress: { done, total: agents.length },
       workflowName: run.workflowName,
       openable: false,
@@ -1121,7 +1148,7 @@ function buildWorkflowRows(run: WorkflowRun): ActivityRow[] {
         id: `${run.taskId}-agent-${agent.index}`,
         section: 'workflow',
         label: agent.label,
-        status: workflowAgentStatus(agent),
+        status: workflowAgentStatus(agent, uncertain),
         cached: agent.cached,
         group: groupLabel,
         summary: agent.resultPreview,
@@ -1137,19 +1164,27 @@ function buildWorkflowRows(run: WorkflowRun): ActivityRow[] {
   return rows
 }
 
-function workflowAgentStatus(agent: WorkflowAgentEvent): ActivityStatus {
+function workflowAgentStatus(
+  agent: WorkflowAgentEvent,
+  uncertain = false,
+): ActivityStatus {
   if (agent.state === 'done') return 'completed'
   if (agent.state === 'error') return 'failed'
+  if (uncertain) return 'idle'
   if (agent.state === 'progress') return 'running'
   return 'pending'
 }
 
-function workflowPhaseStatus(agents: WorkflowAgentEvent[]): ActivityStatus {
-  if (agents.length === 0) return 'pending'
-  if (agents.some(agent => agent.state === 'progress')) return 'running'
+function workflowPhaseStatus(
+  agents: WorkflowAgentEvent[],
+  uncertain = false,
+): ActivityStatus {
+  if (agents.length === 0) return uncertain ? 'idle' : 'pending'
   if (agents.every(agent => agent.state === 'done' || agent.state === 'error')) {
     return agents.some(agent => agent.state === 'error') ? 'failed' : 'completed'
   }
+  if (uncertain) return 'idle'
+  if (agents.some(agent => agent.state === 'progress')) return 'running'
   return agents.some(agent => agent.state === 'done' || agent.state === 'error')
     ? 'running'
     : 'pending'

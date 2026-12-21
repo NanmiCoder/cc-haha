@@ -4,6 +4,7 @@ import {
   formatCacheHitRate,
   formatCompactTokens,
   formatTokensPerSecond,
+  formatTtftMs,
 } from './sessionUsageMetrics'
 
 function usage(overrides: Partial<Parameters<typeof deriveSessionUsageMetrics>[0]> = {}) {
@@ -99,6 +100,49 @@ describe('deriveSessionUsageMetrics', () => {
     expect(metrics.totalTokens).toBe(100)
     expect(metrics.cacheHitRate).toBeNull()
     expect(metrics.tokensPerSecond).toBeNull()
+    expect(metrics.avgTtftMs).toBeNull()
+    expect(metrics.lastTtftMs).toBeNull()
+    expect(metrics.ttftCount).toBe(0)
+  })
+
+  it('derives average TTFT from totalTtftDuration / totalTtftCount and preserves latest TTFT', () => {
+    const metrics = deriveSessionUsageMetrics(usage({
+      totalInputTokens: 500,
+      totalOutputTokens: 200,
+      totalTtftDuration: 3_600,
+      totalTtftCount: 3,
+      lastTtftDuration: 920,
+    }))
+
+    expect(metrics.avgTtftMs).toBe(1_200)
+    expect(metrics.lastTtftMs).toBe(920)
+    expect(metrics.ttftCount).toBe(3)
+  })
+
+  it('withholds TTFT when totalTtftCount is absent or zero so cumulative sums are never shown as per-request TTFT', () => {
+    const metrics = deriveSessionUsageMetrics(usage({
+      totalInputTokens: 500,
+      totalOutputTokens: 200,
+      totalTtftDuration: 24_000,
+      totalTtftCount: 0,
+      lastTtftDuration: 1_200,
+    }))
+
+    expect(metrics.avgTtftMs).toBeNull()
+    expect(metrics.lastTtftMs).toBeNull()
+    expect(metrics.ttftCount).toBe(0)
+  })
+
+  it('accepts a real 0ms measured TTFT when totalTtftCount is positive', () => {
+    const metrics = deriveSessionUsageMetrics(usage({
+      totalTtftDuration: 0,
+      totalTtftCount: 1,
+      lastTtftDuration: 0,
+    }))
+
+    expect(metrics.avgTtftMs).toBe(0)
+    expect(metrics.lastTtftMs).toBe(0)
+    expect(metrics.ttftCount).toBe(1)
   })
 })
 
@@ -153,5 +197,27 @@ describe('formatCompactTokens', () => {
   it('promotes a value that would round into a four-digit smaller unit', () => {
     // 999_949/1000 rounds to "1000" at zero decimals; showing "1000K" reads as a bug.
     expect(formatCompactTokens(999_949)).toBe('1.0M')
+  })
+})
+
+describe('formatTtftMs', () => {
+  it.each([
+    [0, '0ms'],
+    [380, '380ms'],
+    [999, '999ms'],
+    [999.6, '1.0s'],
+    [1_240, '1.2s'],
+    [12_400, '12.4s'],
+    [59_949, '59.9s'],
+    [59_950, '1m0s'],
+    [125_000, '2m5s'],
+  ])('formats %s ms as %s', (ms, expected) => {
+    expect(formatTtftMs(ms)).toBe(expected)
+  })
+
+  it('renders invalid durations as a placeholder', () => {
+    expect(formatTtftMs(-1)).toBe('--')
+    expect(formatTtftMs(Number.NaN)).toBe('--')
+    expect(formatTtftMs(Number.POSITIVE_INFINITY)).toBe('--')
   })
 })

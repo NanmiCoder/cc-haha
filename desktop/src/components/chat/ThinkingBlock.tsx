@@ -1,105 +1,137 @@
-import { useState, useEffect, useMemo, useRef } from 'react'
+import { useState, useCallback, useLayoutEffect, useMemo, useRef } from 'react'
 import { getDisclosure, setDisclosure } from '../../lib/disclosureMemory'
-import { Brain, ChevronRight } from 'lucide-react'
+import { ChevronRight } from 'lucide-react'
 import { useTranslation } from '../../i18n'
+import { useMobileViewport } from '@/hooks/useMobileViewport'
+import { useScrollEdgeFade } from '@/hooks/useScrollEdgeFade'
+import { useActivityDisplayModeStore } from '@/stores/activityDisplayModeStore'
 import { MarkdownRenderer } from '../markdown/MarkdownRenderer'
+import { ThinkingLiveFeed } from './ActivityLiveFeed'
+import { thinkingPreview, thinkingTailLines } from './thinkingPreview'
 import {
   EMPTY_STREAMING_MARKDOWN_SEGMENTS,
   splitStreamingMarkdown,
   type StreamingMarkdownSegments,
 } from '../../lib/streamingMarkdownSegments'
 
+export { thinkingPreview } from './thinkingPreview'
+
 /**
- * One line: the label, a preview of the reasoning, and the full text on demand.
- *
- * There used to be a second, larger `standalone` form for a thinking block that
- * was the only thing in its run — it made sense when rows lived behind a
- * collapsed summary and a lone block needed to be findable. Now that every step
- * is a permanent row, the split only inverted the information: a turn's opening
- * reasoning is usually its most substantial, and it landed in the form that
- * showed no content at all, purely because no tool call happened to follow it in
- * the same run. Whether a thought is followed by a tool is not a fact about the
- * thought, so it no longer changes how one is drawn.
+ * Quiet Codex-style reasoning row: a low-contrast muted label (`Thinking` with
+ * subtle horizontal shimmer while streaming → `Thought` when settled) that
+ * brightens on hover, with a borderless flush scroll container (`max-h-[8.75rem]`
+ * + dynamic 1rem edge-fade when scrollable) on demand.
  */
 export function ThinkingBlock({
   content,
   isActive = false,
+  durationLabel,
   disclosureKey,
+  sessionId,
+  showLiveFeed = true,
 }: {
   content: string
   isActive?: boolean
+  /** Optional formatted elapsed duration shown beside the settled label. */
+  durationLabel?: string
   /** Stable key that survives virtualized row unmount/remount. */
   disclosureKey?: string
+  /** Optional session id for live token readout while streaming collapsed. */
+  sessionId?: string | null
+  /** Show the V1-A live tail cascade under standalone active thinking in compact mode. */
+  showLiveFeed?: boolean
 }) {
   const t = useTranslation()
-  const [localExpanded, setLocalExpanded] = useState(false)
-  const expanded = disclosureKey ? (getDisclosure(disclosureKey) ?? localExpanded) : localExpanded
-  const contentRef = useRef<HTMLDivElement>(null)
+  const isMobileViewport = useMobileViewport()
+  const isDetailed = useActivityDisplayModeStore((state) => state.mode === 'detailed')
+  const [pinnedExpanded, setPinnedExpanded] = useState<boolean | null>(null)
+  const defaultExpanded = isDetailed && isActive
+  const explicitExpanded = disclosureKey ? (getDisclosure(disclosureKey) ?? pinnedExpanded) : pinnedExpanded
+  const expanded = explicitExpanded ?? defaultExpanded
+  const contentRef = useRef<HTMLDivElement | null>(null)
+  const { ref: scrollFadeRef, fadeProps: scrollFadeProps, sync: syncScrollFade } = useScrollEdgeFade<HTMLDivElement>()
+  const setContentNode = useCallback((node: HTMLDivElement | null) => {
+    contentRef.current = node
+    scrollFadeRef(node)
+  }, [scrollFadeRef])
   const displayContent = useMemo(() => content.replace(/\r\n?/g, '\n').trimEnd(), [content])
   const hasDisplayContent = displayContent.trim().length > 0
   const preview = useMemo(
-    () => thinkingPreview(displayContent, { streaming: isActive }),
-    [displayContent, isActive],
+    () => (isDetailed && !expanded && hasDisplayContent
+      ? thinkingPreview(displayContent, { streaming: isActive })
+      : ''),
+    [displayContent, expanded, hasDisplayContent, isActive, isDetailed],
   )
+  const shouldShowLiveFeed = isActive && !expanded && !isDetailed && hasDisplayContent && showLiveFeed
+  const liveFeedLines = useMemo(
+    () => (shouldShowLiveFeed ? thinkingTailLines(displayContent, 2) : []),
+    [displayContent, shouldShowLiveFeed],
+  )
+  const toggleExpanded = useCallback(() => {
+    if (!hasDisplayContent) return
+    const next = !expanded
+    setPinnedExpanded(next)
+    if (disclosureKey) setDisclosure(disclosureKey, next)
+  }, [disclosureKey, expanded, hasDisplayContent])
 
-  useEffect(() => {
-    if (expanded && isActive && contentRef.current) {
+  useLayoutEffect(() => {
+    if (!expanded || !hasDisplayContent) return
+    if (isActive && contentRef.current) {
       contentRef.current.scrollTop = contentRef.current.scrollHeight
     }
-  }, [displayContent, expanded, isActive])
+    syncScrollFade()
+  }, [displayContent, expanded, hasDisplayContent, isActive, syncScrollFade])
 
-  const label = (
-    <>
-      {isActive ? t('thinking.label') : t('thinking.labelDone')}
-      {isActive && <span className="thinking-dots" />}
-    </>
-  )
+  const label = isActive
+    ? t('thinking.label')
+    : durationLabel
+      ? `${t('thinking.labelDone')} · ${durationLabel}`
+      : t('thinking.labelDone')
 
   return (
     <div>
-      <style>{thinkingStyles}</style>
       <button
         type="button"
         data-chat-disclosure="true"
         data-thinking-row="true"
-        onClick={() => {
-          const next = !expanded
-          setLocalExpanded(next)
-          if (disclosureKey) setDisclosure(disclosureKey, next)
-        }}
-        aria-expanded={expanded}
-        className="-mx-2 flex h-7 w-[calc(100%+1rem)] min-w-0 items-center gap-2 rounded-[var(--radius-sm)] px-2 text-left text-[13px] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-surface-hover)] focus:outline-none focus-visible:shadow-[var(--shadow-focus-ring)]"
+        onClick={toggleExpanded}
+        aria-expanded={hasDisplayContent ? expanded : undefined}
+        className="codex-work-row group/thinking inline-flex min-h-6 max-w-full items-center gap-1.5 rounded-[var(--radius-sm)] py-0.5 text-left text-[13px] text-[var(--color-text-tertiary)] transition-colors hover:text-[var(--color-text-primary)] focus:outline-none focus-visible:shadow-[var(--shadow-focus-ring)]"
       >
-        <Brain
-          size={15}
-          strokeWidth={1.75}
-          aria-hidden="true"
-          className="shrink-0"
-        />
-        <span className="shrink-0 font-medium text-[var(--color-text-secondary)]">
+        <span className={`shrink-0 ${isActive ? 'codex-shimmer-text font-medium' : 'font-normal'}`}>
           {label}
         </span>
         {preview ? (
-          // Hidden, not removed, once open: the body below says the same thing
-          // in full, and keeping the box holds the row's chevron in place.
-          <span className={`min-w-0 flex-1 truncate ${expanded ? 'invisible' : ''}`}>
+          <span
+            data-thinking-preview=""
+            className="min-w-0 truncate text-[12px] text-[var(--color-text-tertiary)]"
+          >
             {preview}
           </span>
-        ) : (
-          <span className="flex-1" />
-        )}
-        <ChevronRight
-          size={14}
-          strokeWidth={1.75}
-          aria-hidden="true"
-          className={`shrink-0 text-[var(--color-text-tertiary)] transition-transform duration-150 motion-reduce:transition-none ${expanded ? 'rotate-90' : ''}`}
-        />
+        ) : null}
+        {hasDisplayContent ? (
+          <ChevronRight
+            size={14}
+            strokeWidth={1.75}
+            aria-hidden="true"
+            className={`shrink-0 opacity-60 transition-transform duration-150 motion-reduce:transition-none group-hover/thinking:opacity-100 ${expanded ? 'rotate-90' : ''}`}
+          />
+        ) : null}
       </button>
+      {shouldShowLiveFeed && liveFeedLines.length > 0 ? (
+        <ThinkingLiveFeed
+          lines={liveFeedLines}
+          sessionId={sessionId}
+          singleRow={isMobileViewport}
+          onExpand={toggleExpanded}
+        />
+      ) : null}
       {expanded && hasDisplayContent && (
         <div
-          ref={contentRef}
+          ref={setContentNode}
           data-thinking-content="expanded"
-          className="relative mb-1.5 ml-[7px] mt-1 max-h-[300px] overflow-y-auto border-l border-[var(--color-outline)] py-0.5 pl-[15px] text-[var(--color-text-secondary)]"
+          {...scrollFadeProps}
+          className="scrollbar-autohide codex-edge-fade relative mb-1.5 mt-1 max-h-[8.75rem] overflow-y-auto py-0.5 pl-1 text-[13px] text-[var(--color-text-secondary)]"
         >
           {isActive ? (
             <StreamingThinkingMarkdown content={displayContent} />
@@ -110,7 +142,6 @@ export function ThinkingBlock({
               className="thinking-markdown chat-reading-markdown text-[var(--color-text-secondary)]"
             />
           )}
-          {isActive && <span className="thinking-cursor" />}
         </div>
       )}
     </div>
@@ -158,96 +189,3 @@ function StreamingThinkingMarkdown({ content }: { content: string }) {
     </div>
   )
 }
-
-const THINKING_PREVIEW_MAX_CHARS = 160
-/** A short line ending in a colon is a heading for what comes after it. */
-const THINKING_OPENER_MAX_CHARS = 24
-
-function cleanThinkingLines(content: string): string[] {
-  const lines: string[] = []
-  for (const rawLine of content.split('\n')) {
-    const line = rawLine
-      .trim()
-      .replace(/^#{1,6}\s+/, '')
-      .replace(/^[-*+]\s+/, '')
-      .replace(/^>\s*/, '')
-      .replace(/^\d+\.\s+/, '')
-      .trim()
-    if (!line || line === '---') continue
-    lines.push(line)
-  }
-  return lines
-}
-
-/**
- * One line of reasoning for the collapsed row, stripped of the markdown that
- * would otherwise show as literal `##` / `-` noise. Always a hint — the full
- * block is one click away, so truncating here loses nothing.
- *
- * While the block is still streaming this follows the tail, because the useful
- * question then is "what is it thinking about *now*"; a first line pinned for
- * the thirty seconds a long deliberation takes answers nothing. Once it settles
- * the opening line becomes the summary again — except when that opening is a
- * bare heading like `Diagnosis complete:`, which is the one line in the block
- * that says least, so the substance under it is shown instead.
- */
-export function thinkingPreview(content: string, options: { streaming?: boolean } = {}): string {
-  const lines = cleanThinkingLines(content)
-  if (lines.length === 0) return ''
-
-  const picked = options.streaming
-    ? lines[lines.length - 1]!
-    : pickSettledPreviewLine(lines)
-
-  return picked.length > THINKING_PREVIEW_MAX_CHARS
-    ? `${picked.slice(0, THINKING_PREVIEW_MAX_CHARS)}…`
-    : picked
-}
-
-function pickSettledPreviewLine(lines: string[]): string {
-  const first = lines[0]!
-  const isBareHeading = first.length <= THINKING_OPENER_MAX_CHARS && /[:：]$/.test(first)
-  return isBareHeading ? lines[1] ?? first : first
-}
-
-const thinkingStyles = `
-@keyframes thinking-cursor-blink {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0; }
-}
-@keyframes thinking-dots {
-  0%, 20% { content: ''; }
-  40% { content: '.'; }
-  60% { content: '..'; }
-  80%, 100% { content: '...'; }
-}
-.thinking-cursor {
-  display: inline-block;
-  width: 2px;
-  height: 1em;
-  background: var(--color-text-tertiary);
-  vertical-align: middle;
-  margin-left: 1px;
-  animation: thinking-cursor-blink 1s step-end infinite;
-}
-.thinking-dots::after {
-  content: '';
-  animation: thinking-dots 1.4s steps(1, end) infinite;
-}
-.thinking-markdown:not(.thinking-markdown-segment) > :first-child,
-.thinking-markdown:not(.thinking-markdown-segment) > :first-child > :first-child {
-  margin-top: 0;
-}
-.thinking-markdown:not(.thinking-markdown-segment) > :last-child,
-.thinking-markdown:not(.thinking-markdown-segment) > :last-child > :last-child {
-  margin-bottom: 0;
-}
-.thinking-markdown-live > :first-child > :first-child,
-.thinking-markdown-live > :first-child > :first-child > :first-child {
-  margin-top: 0;
-}
-.thinking-markdown-live > :last-child > :last-child,
-.thinking-markdown-live > :last-child > :last-child > :last-child {
-  margin-bottom: 0;
-}
-`

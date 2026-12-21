@@ -9,10 +9,11 @@ import { CLAUDE_OFFICIAL_PROVIDER_ID } from '@/constants/openaiOfficialProvider'
 import { getBundledPresetReasoningProviderKind } from '@/config/providerPresets'
 import { useTranslation, type TranslationKey } from '@/i18n'
 import { getProviderModelCapabilityOverride } from '@/lib/runtimeSelection'
+import { isAntigravitySwarmTeamName } from '@/lib/teamRunning'
 import { useChatStore } from '@/stores/chatStore'
 import { useProviderStore } from '@/stores/providerStore'
 import { useTeamStore, memberSessionId } from '@/stores/teamStore'
-import { EMPTY_TEAM_RUNTIME_CONTROL, teamRuntimeControlKey, teamRuntimeScope, useTeamRuntimeControlStore } from '@/stores/teamRuntimeControlStore'
+import { editableTeamRuntimeMembers, EMPTY_TEAM_RUNTIME_CONTROL, teamRuntimeControlKey, teamRuntimeScope, useTeamRuntimeControlStore } from '@/stores/teamRuntimeControlStore'
 import type { RuntimeSelection } from '@/types/runtime'
 import type { ReasoningEffortLevel } from '@/types/settings'
 import type { TeamDetail, TeamMember } from '@/types/team'
@@ -84,17 +85,19 @@ export function AgentTeamsRuntimeControls({ team, readOnly = false }: { team: Te
     </div>
   }
 
+  const isAntigravitySwarm = isAntigravitySwarmTeamName(teamName)
   const status = entry.pauseRequested ? 'pausing' : entry.operation === 'resume' ? 'resuming' : control.status
-  const editableMembers = control.members.flatMap(identity => {
+  const editableMembers = isAntigravitySwarm ? [] : editableTeamRuntimeMembers(control).flatMap(identity => {
     const member = team.members.find(candidate => candidate.agentId === identity.agentId && candidate.sessionId === identity.sessionId)
     return member && member.agentId !== team.leadAgentId && runtimeOf(member) ? [member] : []
   })
-  const canEdit = control.status === 'paused' && !entry.busy && !entry.pauseRequested && !entry.error
+  const canEdit = editableMembers.length > 0 && !entry.busy && !entry.pauseRequested && !entry.error
   const canResume = (control.status === 'paused' || control.status === 'partial') && !entry.busy && !entry.pauseRequested && !entry.error
   const canPause = !entry.pauseRequested && status !== 'pausing' && status !== 'paused'
   const errors = [...new Set([
     entry.error, control.error,
-    ...control.members.map(member => member.error ? `${member.name}: ${member.error}` : null),
+    ...control.members.map(member => member.status === 'unavailable' ? t('agentTeams.runtime.memberUnavailable', { name: member.name })
+      : member.error ? `${member.name}: ${member.error}` : null),
   ].filter((message): message is string => Boolean(message)))]
   const changedMembers = editableMembers.filter(member => drafts[member.agentId] && !sameRuntime(runtimeOf(member), drafts[member.agentId]!))
   const batchMember = editableMembers.find(member => selected.includes(member.agentId))
@@ -152,7 +155,9 @@ export function AgentTeamsRuntimeControls({ team, readOnly = false }: { team: Te
     <div className="flex min-w-0 flex-wrap items-center gap-2">
       <Badge tone={STATE_TONES[status]} size="sm"><span role="status">{t(STATE_LABELS[status])}</span></Badge>
       <span className="min-w-0 flex-1 text-xs text-[var(--color-text-secondary)]">{t('agentTeams.runtime.eligible', { count: control.resumeEligibleCount })}</span>
-      <Button size="sm" variant="secondary" disabled={!canEdit || editableMembers.length === 0} icon={<SlidersHorizontal size={13} strokeWidth={1.75} aria-hidden="true" />} onClick={openEditor}>{t('agentTeams.runtime.edit')}</Button>
+      {!isAntigravitySwarm && (
+        <Button size="sm" variant="secondary" disabled={!canEdit} icon={<SlidersHorizontal size={13} strokeWidth={1.75} aria-hidden="true" />} onClick={openEditor}>{t('agentTeams.runtime.edit')}</Button>
+      )}
       <Button size="sm" variant="secondary" disabled={!canPause} icon={<Pause size={13} strokeWidth={1.75} aria-hidden="true" />} onClick={() => {
         useTeamRuntimeControlStore.getState().markPauseRequested(scope)
         useChatStore.getState().stopGeneration(scope.leadSessionId)
@@ -163,7 +168,7 @@ export function AgentTeamsRuntimeControls({ team, readOnly = false }: { team: Te
     </div>
     <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--color-text-tertiary)]">{t('agentTeams.runtime.memberMessageHint')}</p>
     {errors.length > 0 && <p id={errorId} role="alert" className="mt-1.5 whitespace-pre-wrap text-xs text-[var(--color-error)]">{errors.join('\n')}</p>}
-    <Modal open={editorOpen} onClose={() => { if (!saving) setEditorOpen(false) }} title={t('agentTeams.runtime.edit')} typography="interface" width={860} footer={<div className="flex w-full flex-wrap items-center justify-end gap-2">
+    {!isAntigravitySwarm && <Modal open={editorOpen} onClose={() => { if (!saving) setEditorOpen(false) }} title={t('agentTeams.runtime.edit')} typography="interface" width={860} footer={<div className="flex w-full flex-wrap items-center justify-end gap-2">
       <Button variant="ghost" disabled={saving} onClick={() => setEditorOpen(false)}>{t('common.close')}</Button>
       <Button disabled={!canEdit || changedMembers.length === 0} loading={saving} aria-describedby={saveError ? editorErrorId : undefined} onClick={() => void save()}>{t('agentTeams.runtime.save')}</Button>
     </div>}>
@@ -176,7 +181,7 @@ export function AgentTeamsRuntimeControls({ team, readOnly = false }: { team: Te
         </div>}
       </div>
       <div className="mt-4 space-y-3">
-        {editableMembers.map(member => <div key={member.sessionId} className="flex min-w-0 flex-wrap items-center gap-3 rounded-[var(--radius-md)] border border-[var(--color-border)] p-3">
+        {editableMembers.map(member => <div key={member.sessionId} className="v6c-glass-card flex min-w-0 flex-wrap items-center gap-3 rounded-[var(--radius-card-inner)] border border-[var(--color-border)] p-3">
           <Checkbox label={member.name || member.agentId} checked={selected.includes(member.agentId)} disabled={!canEdit || saving} containerClassName="min-w-0 flex-1" onChange={event => setSelected(ids => event.target.checked ? [...ids, member.agentId] : ids.filter(id => id !== member.agentId))} />
           {drafts[member.agentId] && <div className="min-w-[180px] flex-[1_1_280px]">
             <ModelSelector appearance="field" fluid effortEditable ariaLabel={`${member.name || member.agentId} · ${t('teamPlan.model')}`} runtimeSelection={drafts[member.agentId]} disabled={!canEdit || saving} onRuntimeSelectionChange={runtime => updateDraft(member.agentId, runtime)} />
@@ -185,6 +190,6 @@ export function AgentTeamsRuntimeControls({ team, readOnly = false }: { team: Te
         </div>)}
       </div>
       {saveError && <p id={editorErrorId} role="alert" className="mt-3 whitespace-pre-wrap text-sm text-[var(--color-error)]">{saveError}</p>}
-    </Modal>
+    </Modal>}
   </section>
 }

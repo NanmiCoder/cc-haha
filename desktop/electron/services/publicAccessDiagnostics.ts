@@ -43,7 +43,7 @@ function safeValue(value: unknown, secrets: string[], depth = 0, seen = new Set<
     // A one-character proxy password must not corrupt a UUID or an error code.
     if (key === 'attemptId' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(value)) return value
     if (['stage', 'outcome', 'reason', 'mode', 'step', 'signal'].includes(key) && /^[a-z0-9_:-]{1,64}$/i.test(value)) return value
-    if (key === 'code' && /^(?:[A-Z][A-Z0-9_]{1,63}|network|configuration|proxy|runtime|token|route)$/.test(value)) return value
+    if (key === 'code' && /^(?:[A-Z][A-Z0-9_]{1,63}|network|configuration|proxy|proxy_tls|runtime|token|route)$/.test(value)) return value
     if (key === 'syscall' && /^(?:connect|getaddrinfo|read|write|listen|bind|open|access|spawn)$/.test(value)) return value
     if (['targetHost', 'proxyHost', 'address', 'proxyProtocol'].includes(key) && /^[a-z0-9.:[\]-]{1,253}$/i.test(value)) return value
     if (key === 'name' && /^(?:Error|TypeError|SyntaxError|AggregateError|AbortError|TimeoutError|CloudflareTunnelError)$/.test(value)) return value

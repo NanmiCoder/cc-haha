@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
+import { AsyncResource } from 'node:async_hooks'
 import { createHash } from 'node:crypto'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { TeamPlanRecord } from '../../shared/teamPlan.js'
@@ -318,6 +319,7 @@ test('transient turn failures are continued automatically and only exhausted ret
   setTeamRuntimeTimingForTests({ autoContinueDelaysMs: [40, 40] })
   const h = await startHarness(['reader'])
   try {
+    await waitForInitialReports(h)
     const truncated = 'FIXTURE_ERROR:API Error: {"type":"error","error":{"type":"stream_truncated","message":"OpenAI Chat upstream stream ended without finish_reason"}}'
     h.replies.push(truncated, truncated, truncated)
     const before = h.requests.length
@@ -332,6 +334,67 @@ test('transient turn failures are continued automatically and only exhausted ret
     // The member stayed alive throughout: a message still reaches it directly.
     expect(h.service.hasSession(h.memberIds.reader!)).toBe(true)
   } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test.each([false, true])('handles a retry due during a roster write (newer message: %s)', async newerMessage => {
+  const { getTeamRuntimeLaunches, setTeamRuntimeTimingForTests } = await import('./teamPlanRuntime.js')
+  const { getTeamFilePath } = await import('../../utils/swarm/teamHelpers.js')
+  const { lock } = await import('../../utils/lockfile.js')
+  const { readUnreadMessages } = await import('../../utils/teammateMailbox.js')
+  const retryDelay = 40
+  setTeamRuntimeTimingForTests({ autoContinueDelaysMs: [retryDelay] })
+  const h = await startHarness(['reader'])
+  let releaseReply: (() => void) | undefined
+  const send = h.service.sendMessage.bind(h.service)
+  let retryDueAt: number | undefined
+  const sendSpy = spyOn(h.service, 'sendMessage').mockImplementation(async (...args: Parameters<typeof send>) => {
+    if (String(args[1]).includes('[Team runtime notice]')) retryDueAt = (await h.teamMember('reader'))?.autoRetry?.nextAt
+    return send(...args)
+  })
+  try {
+    await waitForInitialReports(h)
+    const worker = getTeamRuntimeLaunches(h.parentId, h.teamName)[0]!.workers.get('reader')!
+    const before = h.memberRequests('reader').length
+    releaseReply = h.holdReplies()
+    h.replies.push('FIXTURE_ERROR:API Error: 502 Bad Gateway', 'Follow-up completed')
+    await messageMember(h, 'reader', 'team-lead', 'Review the runner')
+    await h.waitFor(() => h.memberRequests('reader').length === before + 1, 'follow-up model call')
+    await h.waitFor(async () => (await readUnreadMessages('reader', h.teamName)).length === 0, 'follow-up acknowledged')
+    const teamFile = getTeamFilePath(h.teamName)
+    const unlock = await lock(teamFile, { realpath: false, lockfilePath: teamFile + '.lock' })
+    let unlockedAt: number
+    try {
+      releaseReply()
+      await h.waitFor(() => worker.autoContinueAttempts === 1, 'transient result handled')
+      // Let the retry deadline pass with the prior active row still on disk.
+      await Bun.sleep(retryDelay * 2)
+      await h.waitFor(() => worker.powerOperations === 1, 'only the blocked roster update remains')
+      expect((await h.teamMember('reader'))?.isActive).toBe(true)
+      expect(h.memberRequests('reader')).toHaveLength(before + 1)
+      if (newerMessage) {
+        await messageMember(h, 'reader', 'team-lead', 'Handle this newer instruction instead')
+        await h.waitFor(() => worker.autoContinueAttempts === 0, 'newer message supersedes the retry')
+      }
+    } finally {
+      unlockedAt = Date.now()
+      await unlock()
+    }
+    await h.waitFor(async () => (await h.leadNotifications()).some(item => item.result === 'Follow-up completed'), 'follow-up result after releasing the roster lock')
+    const requests = h.memberRequests('reader').slice(before + 1)
+    expect(requests).toHaveLength(1)
+    expect(requests[0]?.prompt).toContain(newerMessage ? 'Handle this newer instruction instead' : '[Team runtime notice]')
+    if (newerMessage) expect(retryDueAt).toBeUndefined()
+    else {
+      expect(retryDueAt).toBeDefined()
+      expect(retryDueAt!).toBeLessThan(unlockedAt)
+    }
+    expect((await h.teamMember('reader'))?.autoRetry).toBeUndefined()
+    expect((await h.leadNotifications()).filter(item => item.idleReason === 'failed')).toHaveLength(0)
+  } finally {
+    releaseReply?.()
+    sendSpy.mockRestore()
     await h.cleanup()
   }
 }, 30_000)
@@ -706,6 +769,106 @@ test('a team whose owner was lost is rehydrated dormant and its members restart 
   }
 }, 30_000)
 
+test('an interrupted team recovers its original members and tasks without starting work until resume', async () => {
+  const h = await startHarness(['reader', 'done'])
+  try {
+    const { handleTeamsApi } = await import('../api/teams.js')
+    const { teamPlanService } = await import('./teamPlanService.js')
+    const runtime = await import('./teamPlanRuntime.js')
+    const { readTeamFile, writeTeamFileAsync } = await import('../../utils/swarm/teamHelpers.js')
+    const { listTasks, updateTask, getCanonicalTeamTaskListId } = await import('../../utils/tasks.js')
+    const post = (action: 'recover' | 'end', plan: TeamPlanRecord, expectedRevision = plan.revision) => {
+      const { planId, sessionId, incarnationId } = plan
+      const path = `/api/teams/${h.teamName}/plan/${action}`
+      const request = new Request(`http://localhost${path}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ planId, sessionId, incarnationId, expectedRevision, requestId: action }),
+      })
+      return handleTeamsApi(request, new URL(request.url), path.slice(1).split('/'))
+    }
+    await waitForInitialReports(h)
+    const listId = getCanonicalTeamTaskListId(h.teamName)
+    const done = (await listTasks(listId)).find(task => task.owner === 'done')!
+    await updateTask(listId, done.id, { status: 'completed' })
+    const tasks = await listTasks(listId)
+    const before = await reviewedPlan(h)
+    const roster = readTeamFile(h.teamName)!
+    runtime.forgetTeamPlanRuntimesForTests()
+    for (const id of Object.values(h.memberIds)) await h.service.sendMessage(id, 'FIXTURE_SHUTDOWN')
+    await h.waitFor(() => Object.values(h.memberIds).every(id => !h.service.hasSession(id)), 'original member processes exit')
+    const requestsBefore = h.requests.length
+    const leadRequestsBefore = h.leadRequests.length
+    const startsBefore = (await h.runtimeEvents()).filter(event => event.type === 'process-start')
+
+    // The first read cannot adopt the team while the roster is unavailable.
+    await writeTeamFileAsync(h.teamName, { ...roster, members: [] })
+    const interrupted = (await teamPlanService.getForSession(h.parentId))!
+    expect(interrupted.state).toBe('interrupted')
+    const controlStore = await import('../../utils/swarm/teamRuntimeControlStore.js')
+    const controlIdentity = controlStore.teamControlIdentity(roster)
+    const controlBefore = (await controlStore.readTeamRuntimeControl(h.teamName, controlIdentity))!
+    await writeTeamFileAsync(h.teamName, { ...roster, members: roster.members.filter(member => member.name !== 'done') })
+    expect((await post('recover', interrupted)).status).toBe(422)
+    expect(await reviewedPlan(h)).toEqual(interrupted)
+    expect(await controlStore.readTeamRuntimeControl(h.teamName, controlIdentity)).toEqual(controlBefore)
+    expect(runtime.isTeamPlanRuntimeActive(h.planId)).toBe(false)
+    await writeTeamFileAsync(h.teamName, roster)
+    const { sessionService } = await import('./sessionService.js')
+    const { filePath } = (await sessionService.findSessionFile(h.memberIds.reader!))!
+    const history = await readFile(filePath, 'utf8')
+    await rm(filePath)
+    expect((await post('recover', interrupted)).status).toBe(422)
+    expect(await reviewedPlan(h)).toEqual(interrupted)
+    expect(await controlStore.readTeamRuntimeControl(h.teamName, controlIdentity)).toEqual(controlBefore)
+    expect(runtime.isTeamPlanRuntimeActive(h.planId)).toBe(false)
+    expect((await h.runtimeEvents()).filter(event => event.type === 'process-start')).toEqual(startsBefore)
+    await writeFile(filePath, history)
+    expect((await post('recover', interrupted, interrupted.revision - 1)).status).toBe(409)
+    expect(await controlStore.readTeamRuntimeControl(h.teamName, controlIdentity)).toEqual(controlBefore)
+    const mailbox = await import('../../utils/teammateMailbox.js')
+    const timestamp = new Date((controlBefore.pausedAt ?? Date.now()) - 1000).toISOString()
+    await mailbox.writeToMailbox('reader', { from: 'user', text: 'An instruction queued before recovery', timestamp }, h.teamName)
+    await mailbox.writeToMailbox('reader', { from: 'user', text: '/compact', timestamp }, h.teamName)
+    const clear = spyOn(mailbox, 'markMessagesAsReadByPredicate').mockResolvedValueOnce(false)
+    try {
+      expect((await post('recover', interrupted)).status).toBe(503)
+      expect(await reviewedPlan(h)).toEqual(interrupted)
+      expect(await controlStore.readTeamRuntimeControl(h.teamName, controlIdentity)).toEqual(controlBefore)
+      expect(runtime.isTeamPlanRuntimeActive(h.planId)).toBe(false)
+      expect((await mailbox.readUnreadMessages('reader', h.teamName)).map(message => message.text)).toContain('/compact')
+    } finally {
+      clear.mockRestore()
+    }
+
+    const response = await post('recover', interrupted)
+    expect(response.status).toBe(200)
+    const { plan: recovered } = await response.json() as { plan: TeamPlanRecord }
+    expect(recovered).toMatchObject({ planId: before.planId, sessionId: before.sessionId, incarnationId: before.incarnationId, revision: interrupted.revision + 1, state: 'running', approvedSnapshot: before.approvedSnapshot, launch: before.launch })
+    expect((await post('end', interrupted)).status).toBe(409)
+    expect((await teamPlanService.getForSession(h.parentId))?.state).toBe('running')
+    expect(await runtimeControl(h)).toMatchObject({ status: 'paused', resumeEligibleCount: 1 })
+    expect(await listTasks(listId)).toEqual(tasks)
+    for (const [name, sessionId] of Object.entries(h.memberIds)) {
+      expect(await h.teamMember(name)).toMatchObject({ sessionId, isActive: false, terminated: true })
+      expect(h.service.hasSession(sessionId)).toBe(false)
+    }
+    expect(h.requests).toHaveLength(requestsBefore)
+    expect(h.leadRequests).toHaveLength(leadRequestsBefore)
+    expect((await h.runtimeEvents()).filter(event => event.type === 'process-start')).toEqual(startsBefore)
+
+    expect((await resumeReviewedTeam(h)).status).toBe('running')
+    await h.waitFor(() => h.requests.length === requestsBefore + 1, 'original reader continues its unfinished task')
+    const readerTask = tasks.find(task => task.owner === 'reader')!
+    expect(h.requests.at(-1)).toMatchObject({ agent: 'reader', resumed: h.memberIds.reader })
+    expect(h.requests.at(-1)!.prompt).toContain(`#${readerTask.id} ${readerTask.subject}`)
+    expect(h.requests.at(-1)!.prompt).toContain('An instruction queued before recovery')
+    expect(h.requests.at(-1)!.prompt).not.toContain('/compact')
+    expect(h.service.hasSession(h.memberIds.done!)).toBe(false)
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
 test("after a server restart, the user's next message tells the lead which members the restart stopped, once", async () => {
   const h = await startHarness(['reader', 'writer'])
   try {
@@ -965,6 +1128,94 @@ test('ending a lead (/clear or deletion) stops its team and removes only its rev
   }
 }, 30_000)
 
+test('ending a lead leaves a same-name replacement and its tasks alone during worker shutdown', async () => {
+  const h = await startHarness(['reader'])
+  const runtime = await import('./teamPlanRuntime.js')
+  const { readTeamFile, writeTeamFileAsync } = await import('../../utils/swarm/teamHelpers.js')
+  const tasks = await import('../../utils/tasks.js')
+  const stop = h.service.stopSessionAndWait.bind(h.service)
+  let release!: () => void
+  const blocked = new Promise<void>(resolve => { release = resolve })
+  let stopping = false
+  const stopWorker = spyOn(h.service, 'stopSessionAndWait').mockImplementation(async (id, ...args) => {
+    if (id === h.memberIds.reader) {
+      stopping = true
+      await blocked
+    }
+    return stop(id, ...args)
+  })
+  const end = runtime.endTeamsForParent(h.parentId)
+  try {
+    await h.waitFor(() => stopping, 'original worker shutdown')
+    const roster = readTeamFile(h.teamName)!
+    const successor = { ...roster, createdAt: roster.createdAt + 1, members: [] }
+    const listId = tasks.getCanonicalTeamTaskListId(h.teamName)
+    let successorTask!: string
+    await tasks.withTaskListLifecycleLock(listId, async () => {
+      await tasks.beginTaskListLifecycle(listId, { teamName: h.teamName, createdAt: successor.createdAt, leadSessionId: h.parentId })
+      await writeTeamFileAsync(h.teamName, successor)
+      successorTask = await tasks.createTask(listId, { subject: 'Successor work', description: '', status: 'in_progress', blocks: [], blockedBy: [], metadata: { teamPlanId: h.planId } })
+    })
+    release()
+    await end
+    expect(h.service.hasSession(h.memberIds.reader!)).toBe(false)
+    expect(readTeamFile(h.teamName)).toEqual(successor)
+    expect(await tasks.getTask(listId, successorTask)).toMatchObject({ subject: 'Successor work', metadata: { teamPlanId: h.planId } })
+    expect((await tasks.getTask(listId, successorTask))?.metadata?.teamRuntimeInterrupted).toBeUndefined()
+  } finally {
+    release()
+    await end.catch(() => {})
+    stopWorker.mockRestore()
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('ending an interrupted team does not hold the lifecycle lock during worker shutdown', async () => {
+  const h = await startHarness(['reader'])
+  const { teamPlanService } = await import('./teamPlanService.js')
+  const { mutateTeamPlan } = await import('../../utils/swarm/teamPlanStore.js')
+  const { readTeamFile } = await import('../../utils/swarm/teamHelpers.js')
+  const tasks = await import('../../utils/tasks.js')
+  const stop = h.service.stopSessionAndWait.bind(h.service)
+  let release!: () => void
+  const blocked = new Promise<void>(resolve => { release = resolve })
+  let stopping = false
+  const stopWorker = spyOn(h.service, 'stopSessionAndWait').mockImplementation(async (id, ...args) => {
+    if (id === h.memberIds.reader) {
+      stopping = true
+      await blocked
+    }
+    return stop(id, ...args)
+  })
+  let ending: Promise<TeamPlanRecord> | undefined
+  try {
+    await waitForInitialReports(h)
+    const plan = await reviewedPlan(h)
+    const interrupted = await mutateTeamPlan(h.teamName, { ...plan, expectedRevision: plan.revision }, current => ({
+      ...current, state: 'interrupted',
+    }))
+    ending = teamPlanService.action(h.teamName, 'end', {
+      planId: interrupted.planId, sessionId: interrupted.sessionId,
+      incarnationId: interrupted.incarnationId, expectedRevision: interrupted.revision, requestId: 'end-unlocked',
+    })
+    await h.waitFor(() => stopping, 'interrupted team worker shutdown')
+    const listId = tasks.getCanonicalTeamTaskListId(h.teamName)
+    let lockAcquired = false
+    await tasks.withTaskListLifecycleLock(listId, async () => {
+      lockAcquired = true
+    })
+    expect(lockAcquired).toBe(true)
+    release()
+    expect((await ending).state).toBe('cancelled')
+    expect(readTeamFile(h.teamName)).toBeNull()
+  } finally {
+    release()
+    await ending?.catch(() => {})
+    stopWorker.mockRestore()
+    await h.cleanup()
+  }
+}, 30_000)
+
 test('a newly unblocked task wakes its idle owner once', async () => {
   const { setTeamRuntimeTimingForTests } = await import('./teamPlanRuntime.js')
   setTeamRuntimeTimingForTests({ unblockedTaskWakeDelayMs: 0 })
@@ -1105,7 +1356,7 @@ test('after a Stop, a member that has not started yet starts once the team runs 
   }
 }, 30_000)
 
-test('a member still waiting after a server restart gets its approved instructions once a task is ready', async () => {
+test.each(['server restart', 'explicit Recover'])('a member still waiting after %s gets its approved instructions once a task is ready', async recovery => {
   const h = await startDependentTeam()
   try {
     const runtime = await import('./teamPlanRuntime.js')
@@ -1114,7 +1365,21 @@ test('a member still waiting after a server restart gets its approved instructio
     await h.service.stopSessionAndWait(h.memberIds.recon!, 1000, { requireExit: true })
     await h.service.stopSessionAndWait(h.memberIds.analyst!, 1000, { requireExit: true })
     runtime.forgetTeamPlanRuntimesForTests()
-    expect(await runtime.rehydrateTeamPlanRuntimesForSession(h.parentId)).toBe(true)
+    if (recovery === 'explicit Recover') {
+      const { writeTeamFileAsync, readTeamFile } = await import('../../utils/swarm/teamHelpers.js')
+      const { teamPlanService } = await import('./teamPlanService.js')
+      const { sessionService } = await import('./sessionService.js')
+      expect(await sessionService.findSessionFile(h.memberIds.analyst!)).toBeNull()
+      const roster = readTeamFile(h.teamName)!
+      await writeTeamFileAsync(h.teamName, { ...roster, members: [] })
+      const interrupted = (await teamPlanService.getForSession(h.parentId))!
+      expect(interrupted.state).toBe('interrupted')
+      await writeTeamFileAsync(h.teamName, roster)
+      const recovered = await teamPlanService.action(h.teamName, 'recover', { ...interrupted, expectedRevision: interrupted.revision, requestId: 'recover' })
+      expect(recovered.state).toBe('running')
+    } else {
+      expect(await runtime.rehydrateTeamPlanRuntimesForSession(h.parentId)).toBe(true)
+    }
     await new Promise(resolve => setTimeout(resolve, 600))
     expect(h.analystBriefs()).toHaveLength(0)
 
@@ -1406,6 +1671,15 @@ test('paused runtime controls save a model without starting a CLI, then explicit
   try {
     await waitForInitialReports(h)
     const paused = await pauseReviewedTeam(h)
+    const { getCanonicalTeamTaskListId, withTaskListLifecycleLock } = await import('../../utils/tasks.js')
+    const refresh = new AsyncResource('team-control-refresh')
+    try {
+      await withTaskListLifecycleLock(getCanonicalTeamTaskListId(h.teamName), async () => {
+        expect(await refresh.runInAsyncScope(() => runtimeControl(h))).toEqual(paused)
+      })
+    } finally {
+      refresh.emitDestroy()
+    }
     const approvedBefore = (await reviewedPlan(h)).approvedSnapshot!
     const before = h.memberRequests('reader').length
     const leadBefore = h.leadRequests.length
@@ -1431,6 +1705,177 @@ test('paused runtime controls save a model without starting a CLI, then explicit
     expect(h.memberRequests('reader').at(-1)?.prompt).toContain('explicitly resumed this team')
     const acknowledgement = (await h.runtimeEvents()).find(event => event.type === 'resume-acknowledged' && event.request?.request_id === action.requestId)
     expect(acknowledgement).toMatchObject({ sessionId: h.parentId, acknowledgement: { team_name: h.teamName, incarnation_id: h.incarnationId, epoch: resumed.epoch, request_id: action.requestId } })
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('partial archive recovery keeps the original roster and only edits stopped, restored members', async () => {
+  const h = await startHarness(['reader', 'writer'], { planGroups: [['reader'], ['writer']] })
+  try {
+    await waitForInitialReports(h)
+    const runtime = await import('./teamPlanRuntime.js')
+    const { getTeamDir } = await import('../../utils/swarm/teamHelpers.js')
+    const path = join(getTeamDir(h.teamName), `plan-${h.planId}.json`)
+    const archive = await readFile(path, 'utf8')
+    await writeFile(path, '{')
+    runtime.forgetTeamPlanRuntimesForTests()
+
+    const current = await runtimeControl(h)
+    expect(current).toMatchObject({ status: 'partial', resumeEligibleCount: 0 })
+    expect(current.members).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'reader', sessionId: h.memberIds.reader, status: 'unavailable', modelEditable: false }),
+      expect.objectContaining({ name: 'writer', sessionId: h.memberIds.writer, modelEditable: false }),
+    ]))
+    // A missing supervisor must not make a still-running original CLI editable.
+    await h.service.stopSessionAndWait(h.memberIds.writer!, undefined, { keepTeamWorkers: true, requireExit: true })
+    const change = { providerId: h.providerId, modelId: 'opus' }
+    await expect(saveMemberRuntime(h, 'writer', change)).rejects.toThrow('wait for every member to stop')
+    await h.service.stopSessionAndWait(h.memberIds.reader!, undefined, { keepTeamWorkers: true, requireExit: true })
+
+    const before = await h.runtimeEvents()
+    const ready = await runtimeControl(h)
+    expect(ready.members.find(member => member.name === 'writer')?.modelEditable).toBe(true)
+    await expect(saveMemberRuntime(h, 'reader', change)).rejects.toThrow('Member identity changed')
+    expect(await saveMemberRuntime(h, 'writer', change)).toMatchObject({ model: 'capable' })
+    const action = await resumeAction(h)
+    await expect(resumeReviewedTeam(h, action)).rejects.toThrow('Could not restore all team members')
+    expect(await h.runtimeEvents()).toEqual(before)
+
+    await writeFile(path, archive)
+    const restored = await runtimeControl(h)
+    expect(restored).toMatchObject({ status: 'paused', revision: action.expectedRevision })
+    expect(restored.members.map(member => member.name).sort()).toEqual(['reader', 'writer'])
+    expect((await resumeReviewedTeam(h, action)).status).toBe('running')
+    await h.waitFor(() => h.memberRequests('writer').some(request => request.resumed === h.memberIds.writer && request.model === 'capable'), 'writer resumes its original conversation on the saved model')
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test.each(['missing archive', 'truncated archive', 'empty approval', 'empty approved tasks', 'unknown approved dependency', 'wrong process', 'missing member', 'missing transcript', 'partial owner'])(
+  'resume waits for the original roster and approvals after %s', async defect => {
+    const h = await startHarness(['reader', 'writer', 'reviewer'], { planGroups: [['reader', 'writer'], ['reviewer']] })
+    try {
+      const runtime = await import('./teamPlanRuntime.js')
+      const { getTeamDir, readTeamFile, writeTeamFileAsync } = await import('../../utils/swarm/teamHelpers.js')
+      await waitForInitialReports(h)
+      await pauseReviewedTeam(h)
+      await h.service.stopSessionAndWait(h.parentId, 1000, { keepTeamWorkers: true, requireExit: true })
+      runtime.forgetTeamPlanRuntimesForTests()
+      const roster = readTeamFile(h.teamName)!
+      const archive = h.plans[0]!
+      const path = join(getTeamDir(h.teamName), `plan-${archive.planId}.json`)
+      if (defect === 'missing archive') await rm(path)
+      if (defect === 'truncated archive') await writeFile(path, '{')
+      if (defect === 'empty approval') await writeFile(path, JSON.stringify({ ...archive, approvedSnapshot: { ...archive.approvedSnapshot, members: [] } }))
+      if (defect === 'empty approved tasks' || defect === 'unknown approved dependency') {
+        const approved = archive.approvedSnapshot!
+        const tasks = defect === 'empty approved tasks' ? [] : approved.tasks.map(task => ({ ...task, dependencies: ['missing-task'] }))
+        await writeFile(path, JSON.stringify({ ...archive, approvedSnapshot: { ...approved, tasks } }))
+      }
+      if (defect === 'wrong process') await writeTeamFileAsync(h.teamName, { ...roster, members: roster.members.map(member => member.name === 'reader' ? { ...member, backendType: 'in-process' } : member) })
+      if (defect === 'missing member' || defect === 'partial owner') await writeTeamFileAsync(h.teamName, { ...roster, members: roster.members.filter(member => member.name !== 'reader') })
+      let missingTranscript: { filePath: string; content: string } | undefined
+      if (defect === 'missing transcript') {
+        const { sessionService } = await import('./sessionService.js')
+        const { filePath } = (await sessionService.findSessionFile(h.memberIds.reader!))!
+        missingTranscript = { filePath, content: await readFile(filePath, 'utf8') }
+        await rm(filePath)
+      }
+      const visible = await runtimeControl(h)
+      expect(visible.members.map(member => member.name)).toContain('reviewer')
+      if (defect === 'partial owner') await writeTeamFileAsync(h.teamName, roster)
+      const before = await h.runtimeEvents()
+      const action = { leadSessionId: h.parentId, incarnationId: h.incarnationId, expectedRevision: visible.revision, requestId: crypto.randomUUID() }
+      if (defect !== 'partial owner') {
+        await expect(resumeReviewedTeam(h, action)).rejects.toThrow('Could not restore')
+        expect((await runtimeControl(h)).revision).toBe(visible.revision)
+        expect(await h.runtimeEvents()).toEqual(before)
+        await writeTeamFileAsync(h.teamName, roster)
+        await writeFile(path, JSON.stringify(archive))
+        if (missingTranscript) await writeFile(missingTranscript.filePath, missingTranscript.content)
+      }
+      expect((await resumeReviewedTeam(h, action)).status).toBe('running')
+      for (const [name, id] of Object.entries(h.memberIds)) {
+        await h.waitFor(() => h.memberRequests(name).some(request => request.resumed === id), `${name} resumes its original conversation`)
+      }
+    } finally {
+      await h.cleanup()
+    }
+  }, 30_000,
+)
+
+test('resume waits for unreadable task lists and accepts an empty list once repaired', async () => {
+  const h = await startHarness(['reader'])
+  try {
+    const { getCanonicalTeamTaskListId, getTaskPath, getTasksDir, listTasks } = await import('../../utils/tasks.js')
+    const listId = getCanonicalTeamTaskListId(h.teamName)
+    const path = getTaskPath(listId, (await listTasks(listId))[0]!.id)
+    const dir = getTasksDir(listId)
+    await waitForInitialReports(h)
+    await pauseReviewedTeam(h)
+    await h.service.stopSessionAndWait(h.parentId, 1000, { keepTeamWorkers: true, requireExit: true })
+    const action = await resumeAction(h)
+    const before = await runtimeControl(h)
+    const events = await h.runtimeEvents()
+    const rejects = async () => {
+      await expect(resumeReviewedTeam(h, action)).rejects.toThrow('Could not load team tasks')
+      expect(await runtimeControl(h)).toMatchObject({ status: 'paused', revision: before.revision, epoch: before.epoch })
+      expect(await h.runtimeEvents()).toEqual(events)
+      expect(h.service.hasSession(h.parentId)).toBe(false)
+    }
+
+    await writeFile(path, '{')
+    await rejects()
+    const savedDir = `${dir}-fixture`
+    await rename(dir, savedDir)
+    try {
+      await writeFile(dir, 'not a directory')
+      await rejects()
+    } finally {
+      await rm(dir, { force: true })
+      await rename(savedDir, dir)
+    }
+    await rm(path)
+    expect(await resumeReviewedTeam(h, action)).toMatchObject({ status: 'running', resumeEligibleCount: 0 })
+    expect((await h.runtimeEvents()).filter(event => event.type === 'process-start' && event.sessionId === h.memberIds.reader)).toEqual(
+      events.filter(event => event.type === 'process-start' && event.sessionId === h.memberIds.reader),
+    )
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('resume clears pre-Stop commands on current and archived workers, preserving news across relaunch', async () => {
+  const h = await startHarness(['reader', 'writer'], { planGroups: [['reader'], ['writer']] })
+  try {
+    const runtime = await import('./teamPlanRuntime.js')
+    const { writeToMailbox, readUnreadMessages } = await import('../../utils/teammateMailbox.js')
+    const store = await import('../../utils/swarm/teamRuntimeControlStore.js')
+    await waitForInitialReports(h)
+    await pauseReviewedTeam(h)
+    await h.service.stopSessionAndWait(h.parentId, 1000, { keepTeamWorkers: true, requireExit: true })
+    const identity = { leadSessionId: h.parentId, incarnationId: h.incarnationId }
+    const paused = (await store.readTeamRuntimeControl(h.teamName, identity))!
+    runtime.forgetTeamPlanRuntimesForTests()
+    for (const name of ['reader', 'writer']) {
+      const old = new Date(paused.pausedAt! - 1).toISOString()
+      await writeToMailbox(name, { from: 'user', text: '/old-command', timestamp: old }, h.teamName)
+      await writeToMailbox(name, { from: 'user', text: 'Keep this note', timestamp: old }, h.teamName)
+    }
+    // The restart must not make a command issued after Stop obsolete.
+    await writeToMailbox('reader', { from: 'user', text: '/compact', timestamp: new Date(paused.pausedAt! + 1).toISOString() }, h.teamName)
+    await runtimeControl(h)
+    expect((await store.readTeamRuntimeControl(h.teamName, identity))?.pausedAt).toBe(paused.pausedAt)
+    await h.waitFor(() => h.memberRequests('reader').some(request => request.resumed === h.memberIds.reader && request.prompt.includes('/compact')), 'new archived-worker command after relaunch')
+    await h.waitFor(async () => (await h.teamMember('reader'))?.isActive === false, 'archived-worker command finished')
+    expect((await resumeReviewedTeam(h)).status).toBe('running')
+    for (const name of ['reader', 'writer']) {
+      await h.waitFor(() => h.memberRequests(name).some(request => request.prompt.includes('Keep this note')), `${name} receives its held note`)
+      expect(h.memberRequests(name).some(request => request.prompt.includes('/old-command'))).toBe(false)
+      expect((await readUnreadMessages(name, h.teamName)).some(message => message.text === '/old-command')).toBe(false)
+    }
   } finally {
     await h.cleanup()
   }

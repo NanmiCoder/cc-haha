@@ -5,6 +5,19 @@ import { hideWindowSafely, toggleWindowFullScreen } from './windows'
 
 export type NativeMenuDestination = 'about' | 'settings'
 
+type ContextMenuLabelKey = 'undo' | 'redo' | 'cut' | 'copy' | 'paste' | 'selectAll'
+
+// Electron role items only get localized labels from the OS menu resources, which
+// stay English on Windows and Linux, so every renderer context menu label is
+// supplied here alongside the role that keeps the native action and accelerator.
+const CONTEXT_MENU_LABELS: Record<Locale, Record<ContextMenuLabelKey, string>> = {
+  en: { undo: 'Undo', redo: 'Redo', cut: 'Cut', copy: 'Copy', paste: 'Paste', selectAll: 'Select All' },
+  zh: { undo: '撤销', redo: '重做', cut: '剪切', copy: '复制', paste: '粘贴', selectAll: '全选' },
+  'zh-TW': { undo: '復原', redo: '重做', cut: '剪下', copy: '複製', paste: '貼上', selectAll: '全選' },
+  jp: { undo: '元に戻す', redo: 'やり直し', cut: '切り取り', copy: 'コピー', paste: '貼り付け', selectAll: 'すべて選択' },
+  kr: { undo: '실행 취소', redo: '다시 실행', cut: '잘라내기', copy: '복사', paste: '붙여넣기', selectAll: '모두 선택' },
+}
+
 const COPY_IMAGE_LABEL: Record<Locale, string> = {
   en: 'Copy Image',
   zh: '复制图片',
@@ -108,21 +121,23 @@ export function buildRendererContextMenuTemplate(
   params: RendererContextMenuParams,
   options: { locale?: Locale; copyImageAt?: (x: number, y: number) => void } = {},
 ): MenuItemConstructorOptions[] {
+  const labels = CONTEXT_MENU_LABELS[options.locale ?? 'en']
+
   if (params.isEditable) {
     return [
-      { role: 'undo', enabled: params.editFlags.canUndo },
-      { role: 'redo', enabled: params.editFlags.canRedo },
+      { role: 'undo', label: labels.undo, enabled: params.editFlags.canUndo },
+      { role: 'redo', label: labels.redo, enabled: params.editFlags.canRedo },
       { type: 'separator' },
-      { role: 'cut', enabled: params.editFlags.canCut },
-      { role: 'copy', enabled: params.editFlags.canCopy },
-      { role: 'paste', enabled: params.editFlags.canPaste },
+      { role: 'cut', label: labels.cut, enabled: params.editFlags.canCut },
+      { role: 'copy', label: labels.copy, enabled: params.editFlags.canCopy },
+      { role: 'paste', label: labels.paste, enabled: params.editFlags.canPaste },
       { type: 'separator' },
-      { role: 'selectAll', enabled: params.editFlags.canSelectAll },
+      { role: 'selectAll', label: labels.selectAll, enabled: params.editFlags.canSelectAll },
     ]
   }
 
   if (params.selectionText.length > 0) {
-    return [{ role: 'copy', enabled: params.editFlags.canCopy }]
+    return [{ role: 'copy', label: labels.copy, enabled: params.editFlags.canCopy }]
   }
 
   // Chromium offers no image copy of its own in Electron; `copyImageAt` hit-tests
@@ -174,7 +189,7 @@ export async function installApplicationMenu(
     return
   }
 
-  const template = buildApplicationMenuTemplate(app.name || 'Claude Code Haha', destination => {
+  const template = buildApplicationMenuTemplate('cc-haha', destination => {
     getMainWindow()?.webContents.send(ELECTRON_EVENT_CHANNELS.nativeMenuNavigate, destination)
   }, platform, {
     hide: () => {

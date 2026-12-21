@@ -50,24 +50,29 @@ export function createToolImageLoader(client: Pick<ApiClient, 'image'>): ToolIma
     }
   }
 
+  const cacheKey = (image: ToolImage) =>
+    image.url ? (image.version ? `${image.url}\n${image.version}` : image.url) : undefined
+
   return {
     peek(image, variant) {
       const inline = inlineToolImageUri(image)
-      if (inline || !image.url) return inline
-      return (variant === 'thumb' ? thumbs : fulls).get(image.url)
+      const entryKey = cacheKey(image)
+      if (inline || !entryKey) return inline
+      return (variant === 'thumb' ? thumbs : fulls).get(entryKey)
     },
     load(image, variant) {
       const ready = this.peek(image, variant)
       if (ready) return Promise.resolve(ready)
-      if (!image.url) return Promise.reject(new Error('图片没有可用的地址'))
+      const entryKey = cacheKey(image)
+      if (!image.url || !entryKey) return Promise.reject(new Error('图片没有可用的地址'))
       const url = image.url
-      const key = `${variant}\n${url}`
+      const key = `${variant}\n${entryKey}`
       const running = pending.get(key)
       if (running) return running
       const request = client.image(url, variant).then(
         (uri) => {
           pending.delete(key)
-          remember(variant, url, uri)
+          remember(variant, entryKey, uri)
           return uri
         },
         (error: unknown) => {

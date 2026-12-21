@@ -87,7 +87,7 @@ describe('Electron application menu service', () => {
       selectionText: 'selected reply',
       editFlags: { canCopy: true },
     }))).toEqual([
-      { role: 'copy', enabled: true },
+      { role: 'copy', label: 'Copy', enabled: true },
     ])
   })
 
@@ -189,9 +189,59 @@ describe('Electron application menu service', () => {
       editFlags: { canCopy: true },
     }))
     expect(menuMocks.buildFromTemplate).toHaveBeenCalledWith([
-      { role: 'copy', enabled: true },
+      { role: 'copy', label: 'Copy', enabled: true },
     ])
     expect(menuMocks.popup).toHaveBeenCalledWith({ window })
+  })
+
+  it('localizes every editable context menu label while keeping native roles', () => {
+    const template = buildRendererContextMenuTemplate(
+      rendererContextMenuParams({
+        isEditable: true,
+        editFlags: {
+          canUndo: true,
+          canRedo: true,
+          canCut: true,
+          canCopy: true,
+          canPaste: true,
+          canSelectAll: true,
+        },
+      }),
+      { locale: 'zh' },
+    )
+
+    expect(template.map(item => item.role ?? item.type)).toEqual([
+      'undo',
+      'redo',
+      'separator',
+      'cut',
+      'copy',
+      'paste',
+      'separator',
+      'selectAll',
+    ])
+    expect(template.map(item => item.label)).toEqual([
+      '撤销',
+      '重做',
+      undefined,
+      '剪切',
+      '复制',
+      '粘贴',
+      undefined,
+      '全选',
+    ])
+  })
+
+  it('localizes the copy label for selected renderer text', () => {
+    const template = buildRendererContextMenuTemplate(
+      rendererContextMenuParams({
+        selectionText: '选中的文本',
+        editFlags: { canCopy: true },
+      }),
+      { locale: 'zh' },
+    )
+
+    expect(template).toEqual([{ role: 'copy', label: '复制', enabled: true }])
   })
 
   it('emits native navigation destinations from macOS app menu items', () => {
@@ -356,7 +406,7 @@ describe('Electron application menu service', () => {
     const template = menuMocks.buildFromTemplate.mock.calls[0]?.[0] as MenuItemConstructorOptions[]
     const hideItem = template
       .flatMap(item => (item.submenu as MenuItemConstructorOptions[] | undefined) ?? [])
-      .find(item => item.label === 'Hide Claude Code Haha')
+      .find(item => item.label === 'Hide cc-haha')
 
     hideItem?.click?.({} as never, {} as never, {} as never)
     expect(window.setFullScreen).toHaveBeenCalledWith(false)

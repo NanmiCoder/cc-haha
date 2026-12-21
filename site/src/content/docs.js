@@ -76,6 +76,7 @@ const LEGACY_ROUTES = new Map(Object.entries({
   '/desktop/08-electron-migration-tasks': '/internals/desktop',
   '/desktop/09-electron-migration-validation-checklist': '/internals/desktop',
   '/desktop/10-release-auto-update': '/internals/contributing',
+  '/desktop/cloud-server': '/server',
   '/features/computer-use': '/desktop/computer-use',
   '/features/computer-use-architecture': '/internals/computer-use',
   '/guide/cli-reference': '/cli/reference',
@@ -255,8 +256,19 @@ function textFromTokens(tokens = []) {
   }).join('')
 }
 
+const EXPLICIT_HEADING_ID = /\s*\{#([A-Za-z][A-Za-z0-9_-]*)\}\s*$/
+
+export function parseHeadingAnchor(value) {
+  const match = value.match(EXPLICIT_HEADING_ID)
+  if (!match) return { explicitId: null, text: value }
+  return {
+    explicitId: match[1],
+    text: value.slice(0, match.index).trimEnd()
+  }
+}
+
 export function slugifyHeading(value) {
-  return plainText(value)
+  return plainText(parseHeadingAnchor(value).text)
     .toLowerCase()
     .replace(/[^\p{L}\p{M}\p{N}\p{Pc}\- ]/gu, '')
     .trim()
@@ -346,9 +358,12 @@ export function renderMarkdown(doc, markdown) {
   const hljs = highlighter
 
   renderer.heading = function heading({ tokens, depth }) {
-    const content = this.parser.parseInline(tokens)
-    const text = textFromTokens(tokens) || plainText(content)
-    const baseSlug = slugifyHeading(text) || 'section'
+    const rawContent = this.parser.parseInline(tokens)
+    const { explicitId } = parseHeadingAnchor(rawContent)
+    const content = explicitId ? rawContent.replace(EXPLICIT_HEADING_ID, '') : rawContent
+    const rawText = textFromTokens(tokens) || plainText(content)
+    const text = explicitId ? rawText.replace(EXPLICIT_HEADING_ID, '').trimEnd() : rawText
+    const baseSlug = explicitId || slugifyHeading(text) || 'section'
     const count = headingCounts.get(baseSlug) || 0
     const id = count === 0 ? baseSlug : `${baseSlug}-${count}`
     headingCounts.set(baseSlug, count + 1)

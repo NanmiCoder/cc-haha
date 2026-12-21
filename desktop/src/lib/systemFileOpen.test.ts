@@ -2,27 +2,31 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
   openPath: vi.fn(),
+  showItemInFolder: vi.fn(),
+  list: vi.fn(),
   listForPath: vi.fn(),
   openTarget: vi.fn(),
 }))
 
 vi.mock('./desktopHost', () => ({
-  getDesktopHost: () => ({ shell: { openPath: mocks.openPath } }),
+  getDesktopHost: () => ({ shell: { openPath: mocks.openPath, showItemInFolder: mocks.showItemInFolder } }),
 }))
 
 vi.mock('../api/openTargets', () => ({
   openTargetsApi: {
+    list: mocks.list,
     listForPath: mocks.listForPath,
     open: mocks.openTarget,
   },
 }))
 
-import { openLocalFileWithSystem, resolveAbsoluteOpenPath } from './systemFileOpen'
+import { openLocalFileWithSystem, resolveAbsoluteOpenPath, revealLocalFileInFileManager } from './systemFileOpen'
 
 describe('systemFileOpen', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     mocks.openPath.mockResolvedValue(undefined)
+    mocks.showItemInFolder.mockResolvedValue(undefined)
   })
 
   it('resolves relative files against the session work directory', () => {
@@ -52,5 +56,37 @@ describe('systemFileOpen', () => {
 
     expect(mocks.listForPath).toHaveBeenCalledWith('/tmp/brief.docx')
     expect(mocks.openTarget).toHaveBeenCalledWith('system-default', '/tmp/brief.docx')
+  })
+
+  it('reveals local files via Electron shell.showItemInFolder when available', async () => {
+    await revealLocalFileInFileManager('/tmp/brief.pdf')
+
+    expect(mocks.showItemInFolder).toHaveBeenCalledWith('/tmp/brief.pdf')
+    expect(mocks.list).not.toHaveBeenCalled()
+    expect(mocks.openTarget).not.toHaveBeenCalled()
+  })
+
+  it('falls back to the validated server file-manager target when native reveal is unavailable', async () => {
+    mocks.showItemInFolder.mockRejectedValue(new Error('desktop unavailable'))
+    mocks.list.mockResolvedValue({
+      targets: [
+        { id: 'vscode', kind: 'ide' },
+        { id: 'explorer', kind: 'file_manager' },
+      ],
+    })
+    mocks.openTarget.mockResolvedValue({ ok: true })
+
+    await revealLocalFileInFileManager('C:\\work\\brief.pdf')
+
+    expect(mocks.list).toHaveBeenCalledTimes(1)
+    expect(mocks.openTarget).toHaveBeenCalledWith('explorer', 'C:\\work\\brief.pdf')
+  })
+
+  it('throws when neither native reveal nor a server file-manager target is available', async () => {
+    mocks.showItemInFolder.mockRejectedValue(new Error('desktop unavailable'))
+    mocks.list.mockResolvedValue({ targets: [{ id: 'vscode', kind: 'ide' }] })
+
+    await expect(revealLocalFileInFileManager('/tmp/brief.pdf')).rejects.toThrow('No file manager')
+    expect(mocks.openTarget).not.toHaveBeenCalled()
   })
 })

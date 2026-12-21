@@ -200,6 +200,35 @@ describe('persistent storage upgrade migrations', () => {
     expect(await new SettingsService().getAgentTeamsEnabled()).toBe(false)
   })
 
+  test('reads legacy settings without agentTeamsDefaultForNewSessions unchanged, persists booleans, and preserves unknown fields', async () => {
+    const userPath = path.join(tempDir, 'settings.json')
+    const legacy = {
+      env: { LEGACY_OTHER_ENV: 'preserved' },
+      unknownFuturePreference: { keep: true },
+    }
+    const original = JSON.stringify(legacy)
+    await fs.writeFile(userPath, original)
+
+    const service = new SettingsService()
+    expect((await service.getUserSettings()).agentTeamsDefaultForNewSessions).toBeUndefined()
+    expect(await fs.readFile(userPath, 'utf-8')).toBe(original)
+
+    await expect(service.updateUserSettings({ agentTeamsDefaultForNewSessions: 'true' }))
+      .rejects.toThrow('agentTeamsDefaultForNewSessions must be a boolean')
+    expect(await fs.readFile(userPath, 'utf-8')).toBe(original)
+
+    await service.updateUserSettings({ agentTeamsDefaultForNewSessions: true })
+    expect(JSON.parse(await fs.readFile(userPath, 'utf-8'))).toEqual({
+      ...legacy,
+      agentTeamsDefaultForNewSessions: true,
+    })
+    await service.updateUserSettings({ agentTeamsDefaultForNewSessions: false })
+    expect(JSON.parse(await fs.readFile(userPath, 'utf-8'))).toEqual({
+      ...legacy,
+      agentTeamsDefaultForNewSessions: false,
+    })
+  })
+
   test('upgrades the legacy lean mode preference on read without rewriting shared user settings', async () => {
     const userPath = path.join(tempDir, 'settings.json')
     const legacy = {
@@ -227,6 +256,43 @@ describe('persistent storage upgrade migrations', () => {
     await fs.writeFile(userPath, original)
 
     await expect(new SettingsService().updateUserSettings({ leanModeEnabled: 'false' })).rejects.toThrow('leanModeEnabled must be a boolean')
+    expect(await fs.readFile(userPath, 'utf-8')).toBe(original)
+  })
+
+  test('reads legacy settings without includeCyberRiskInstruction without rewriting shared user settings', async () => {
+    const userPath = path.join(tempDir, 'settings.json')
+    const legacy = {
+      env: { UNKNOWN_ENV: 'preserved' },
+      updateProxy: { mode: 'manual', url: 'http://127.0.0.1:7890' },
+      unknownFuturePreference: { keep: true },
+    }
+    const original = JSON.stringify(legacy)
+    await fs.writeFile(userPath, original)
+    const service = new SettingsService()
+
+    const before = await service.getUserSettings()
+    expect(before.includeCyberRiskInstruction).toBeUndefined()
+    expect(await fs.readFile(userPath, 'utf-8')).toBe(original)
+
+    await service.updateUserSettings({ includeCyberRiskInstruction: false })
+    expect((await new SettingsService().getUserSettings()).includeCyberRiskInstruction).toBe(false)
+    expect(JSON.parse(await fs.readFile(userPath, 'utf-8'))).toEqual({
+      ...legacy,
+      includeCyberRiskInstruction: false,
+    })
+
+    await service.updateUserSettings({ includeCyberRiskInstruction: true })
+    expect((await new SettingsService().getUserSettings()).includeCyberRiskInstruction).toBe(true)
+  })
+
+  test('rejects a non-boolean cyber-risk instruction choice without changing the settings file', async () => {
+    const userPath = path.join(tempDir, 'settings.json')
+    const original = JSON.stringify({ includeCyberRiskInstruction: true, unknownFuturePreference: 'keep' })
+    await fs.writeFile(userPath, original)
+
+    await expect(
+      new SettingsService().updateUserSettings({ includeCyberRiskInstruction: 'false' }),
+    ).rejects.toThrow('includeCyberRiskInstruction must be a boolean')
     expect(await fs.readFile(userPath, 'utf-8')).toBe(original)
   })
 
@@ -928,10 +994,67 @@ describe('persistent storage upgrade migrations', () => {
     const service = new ProviderService()
     await service.updateProvider('old', { notes: 'edited' })
     await service.updateProvider('scripted', { name: 'Renamed' })
+    const gemini = await service.addProvider({
+      presetId: 'custom',
+      name: 'Saved Gemini',
+      apiKey: 'fake-gemini-key',
+      baseUrl: 'https://generativelanguage.googleapis.com',
+      apiFormat: 'gemini',
+      models,
+    })
     const rewritten = JSON.parse(await fs.readFile(file, 'utf8')) as { providers: Array<Record<string, unknown>> }
     expect(rewritten.providers[0]).toEqual({ ...fixture.providers[0], notes: 'edited' })
     expect(rewritten.providers[0]).not.toHaveProperty('usageScript')
     expect(rewritten.providers[1]).toEqual({ ...fixture.providers[1], name: 'Renamed' })
+    expect(rewritten.providers[2]).toMatchObject({ id: gemini.id, apiFormat: 'gemini' })
+    expect((await service.getProvider(gemini.id)).apiFormat).toBe('gemini')
+  })
+
+  test('upgrades schema v11 providers.json without autoCompactPercent and preserves unknown fields', async () => {
+    const dir = path.join(tempDir, 'cc-haha')
+    const file = path.join(dir, 'providers.json')
+    await fs.mkdir(dir, { recursive: true })
+    const models = { main: 'group/work', haiku: 'group/work', sonnet: 'group/work', opus: 'group/work' }
+    await fs.writeFile(file, JSON.stringify({
+      schemaVersion: 11,
+      activeId: 'magpie-v11',
+      providers: [
+        {
+          id: 'magpie-v11',
+          presetId: 'magpie',
+          name: 'Magpie',
+          apiKey: '',
+          baseUrl: 'http://127.0.0.1:3425',
+          apiFormat: 'anthropic',
+          runtimeKind: 'anthropic_compatible',
+          toolSearchEnabled: false,
+          models,
+          autoCompactWindow: 400000,
+          futureField: 'preserve-me',
+        },
+      ],
+      providerOrder: ['magpie-v11'],
+      officialProviderModels: {},
+    }, null, 2))
+
+    const report = await ensurePersistentStorageUpgraded()
+    expect(report.failures).toEqual([])
+    const migrated = JSON.parse(await fs.readFile(file, 'utf8'))
+    expect(migrated.schemaVersion).toBe(CURRENT_PROVIDER_INDEX_SCHEMA_VERSION)
+    expect(migrated.providers[0]).toMatchObject({
+      id: 'magpie-v11',
+      autoCompactWindow: 400000,
+      futureField: 'preserve-me',
+    })
+    expect(migrated.providers[0]).not.toHaveProperty('autoCompactPercent')
+
+    const service = new ProviderService()
+    const updated = await service.updateProvider('magpie-v11', {
+      autoCompactWindow: null,
+      autoCompactPercent: 40,
+    })
+    expect(updated.autoCompactWindow).toBeUndefined()
+    expect(updated.autoCompactPercent).toBe(40)
   })
 
   test('keeps old cc-haha/settings.json fixtures unchanged until General preferences are saved and preserves unknown fields', async () => {
@@ -1011,5 +1134,47 @@ describe('persistent storage upgrade migrations', () => {
       env: {},
       futureManagedField: { keep: true },
     })
+  })
+
+  test('upgrades legacy plaintext cc-haha/server-auth.json to hashed schema v1 with backup and preserves unknown fields', async () => {
+    const ccHahaDir = path.join(tempDir, 'cc-haha')
+    const authPath = path.join(ccHahaDir, 'server-auth.json')
+    await fs.mkdir(ccHahaDir, { recursive: true })
+    const legacyAuth = {
+      tokens: [
+        {
+          id: 'tok-legacy',
+          name: 'Early Ubuntu',
+          token: 'cch_srv_legacy_plaintext_secret_987654321',
+          futureTokenField: { keep: true },
+        },
+      ],
+      futureRootField: { keep: true },
+    }
+    await fs.writeFile(authPath, JSON.stringify(legacyAuth, null, 2) + '\n', 'utf-8')
+
+    const report = await ensurePersistentStorageUpgraded()
+    expect(report.failures).toEqual([])
+    expect(report.migratedEntries).toContain('cc-haha/server-auth.json')
+
+    const rawAfter = await fs.readFile(authPath, 'utf-8')
+    expect(rawAfter).not.toContain('cch_srv_legacy_plaintext_secret_987654321')
+    const upgraded = JSON.parse(rawAfter)
+    expect(upgraded.schemaVersion).toBe(1)
+    expect(upgraded.futureRootField).toEqual({ keep: true })
+    expect(upgraded.tokens).toHaveLength(1)
+    expect(upgraded.tokens[0].id).toBe('tok-legacy')
+    expect(upgraded.tokens[0].tokenHash).toMatch(/^[a-f0-9]{64}$/)
+    expect(upgraded.tokens[0].futureTokenField).toEqual({ keep: true })
+    expect(upgraded.tokens[0]).not.toHaveProperty('token')
+
+    const backups = (await listFiles(ccHahaDir)).filter((name) =>
+      name.startsWith('server-auth.json.bak-before-migration-'),
+    )
+    expect(backups).toHaveLength(1)
+    expect(JSON.parse(await fs.readFile(path.join(ccHahaDir, backups[0]!), 'utf-8'))).toEqual(legacyAuth)
+
+    resetPersistentStorageMigrationsForTests()
+    expect((await ensurePersistentStorageUpgraded()).migratedEntries).toEqual([])
   })
 })

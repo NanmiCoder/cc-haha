@@ -1,5 +1,6 @@
 import type { BackgroundAgentTask } from '../types/chat'
 import type { TranslationKey } from '../i18n'
+import { isSubagentBackgroundTask } from './backgroundTaskOutput'
 
 type Translator = (key: TranslationKey, params?: Record<string, string | number>) => string
 
@@ -30,6 +31,26 @@ export function hasRunningBackgroundTasks(tasks?: Record<string, BackgroundAgent
  */
 export function listRunningBackgroundTasks(tasks?: Record<string, BackgroundAgentTask>): BackgroundAgentTask[] {
   return Object.values(tasks ?? {}).filter(isBusyBackgroundTask)
+}
+
+/**
+ * Running non-SubAgent background tasks (shell/CI commands, workflows, etc.)
+ * that belong to the "Background Tasks" surface rather than the SubAgents surface.
+ */
+export function listRunningNonSubagentBackgroundTasks(
+  tasks?: Record<string, BackgroundAgentTask>,
+): BackgroundAgentTask[] {
+  return listRunningBackgroundTasks(tasks).filter((task) => !isSubagentBackgroundTask(task))
+}
+
+/**
+ * Running SubAgent tasks (`local_agent` / `remote_agent`) tracked alongside
+ * the session's background tasks record.
+ */
+export function listRunningSubagentTasks(
+  tasks?: Record<string, BackgroundAgentTask>,
+): BackgroundAgentTask[] {
+  return listRunningBackgroundTasks(tasks).filter((task) => isSubagentBackgroundTask(task))
 }
 
 export function hasRunningSubagentTasks(tasks?: Record<string, BackgroundAgentTask>): boolean {

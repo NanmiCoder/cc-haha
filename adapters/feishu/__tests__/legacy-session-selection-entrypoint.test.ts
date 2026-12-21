@@ -29,6 +29,11 @@ let wechat: typeof import('../../wechat/index.js')
 let whatsapp: typeof import('../../whatsapp/index.js')
 let server: Bun.Server<{ sessionId: string }>
 let temporaryRoot: string
+let outsideRoot: string
+let recentProjectsOverride: Array<{
+  projectName: string; realPath: string; projectPath: string; isGit: boolean
+  repoName: string | null; branch: string | null; modifiedAt: string; sessionCount: number
+}> | undefined
 let httpOrigin: string
 let sequence = 0
 let newSessionCount = 0
@@ -38,6 +43,7 @@ let permissionDeliveryGate: Promise<void> | undefined
 let permissionDeliveryStarted: (() => void) | undefined
 let permissionDeliveryAttempts = 0
 let failPermissionDelivery = false
+let failFeishuInteractiveCard = false
 let dingtalkTextFailures = 0
 const notices: string[] = []
 const sentPrompts: Array<{ sessionId: string; content: string; attachments?: AttachmentRef[] }> = []
@@ -81,6 +87,7 @@ function entries() {
 
 beforeAll(async () => {
   temporaryRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'legacy-im-import-')))
+  outsideRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'legacy-im-outside-')))
   server = Bun.serve<{ sessionId: string }>({
     port: 0,
     hostname: '127.0.0.1',
@@ -102,7 +109,7 @@ beforeAll(async () => {
         return Response.json({ text: 'fixture video audio transcript' })
       }
       if (url.pathname === '/api/sessions/recent-projects') {
-        return Response.json({ projects: [{
+        return Response.json({ projects: recentProjectsOverride ?? [{
           projectName: 'Fixture', realPath: temporaryRoot, projectPath: 'fixture', isGit: false,
           repoName: null, branch: null, modifiedAt: '2026-09-08', sessionCount: 1,
         }] })
@@ -236,6 +243,9 @@ beforeAll(async () => {
   whatsapp = await import('../../whatsapp/index.js')
   spies.push(spyOn(feishu.larkClient.im.message, 'create').mockImplementation(async (request: any) => {
     await waitForPermissionDelivery()
+    if (failFeishuInteractiveCard && request?.data?.msg_type === 'interactive') {
+      throw new Error('card unavailable')
+    }
     notices.push(String(request.data.content))
     return { code: 0, data: { message_id: `fixture-${++sequence}` } }
   }))
@@ -272,6 +282,7 @@ afterAll(async () => {
     else process.env[key] = value
   }
   if (temporaryRoot) fs.rmSync(temporaryRoot, { recursive: true, force: true })
+  if (outsideRoot) fs.rmSync(outsideRoot, { recursive: true, force: true })
 })
 
 function adapterFor(platform: Platform) {
@@ -614,6 +625,56 @@ for (const platform of platforms) {
         expect(await adapter.createSessionForChat(chatId, temporaryRoot)).toBe(true)
       }
       expect(await adapter.sessionSelectionController.handleInput(chatId, '1')).toBe(false)
+    })
+
+    it('surfaces out-of-scope projects in /projects and /new without hiding them silently', async () => {
+      const chatId = chatFor(platform)
+      const inScopeProject = {
+        projectName: 'Fixture', realPath: temporaryRoot, projectPath: 'fixture', isGit: false,
+        repoName: null, branch: null, modifiedAt: '2026-09-08', sessionCount: 1,
+      }
+      const outOfScopeProject = {
+        projectName: 'Outside', realPath: outsideRoot, projectPath: 'outside', isGit: false,
+        repoName: null, branch: null, modifiedAt: '2026-09-09', sessionCount: 2,
+      }
+      const errSpy = platform === 'feishu' ? spyOn(console, 'error').mockImplementation(() => {}) : undefined
+      try {
+        // Mixed list: allowed project rendered plus scope footer.
+        if (platform === 'feishu') failFeishuInteractiveCard = true
+        recentProjectsOverride = [inScopeProject, outOfScopeProject]
+        notices.length = 0
+        await send(platform, '/projects')
+        expect(notices.at(-1)).toContain('Fixture')
+        expect(notices.at(-1)).toContain('另有 1 个项目在 IM 允许的项目范围之外，未显示。')
+
+        // Feishu interactive card path also carries the scope footer.
+        if (platform === 'feishu') {
+          failFeishuInteractiveCard = false
+          errSpy?.mockRestore()
+          notices.length = 0
+          await send(platform, '/projects')
+          expect(notices.at(-1)).toContain('Fixture')
+          expect(notices.at(-1)).toContain('另有 1 个项目在 IM 允许的项目范围之外，未显示。')
+        }
+
+        // All projects out of scope: explain the boundary instead of claiming none exist.
+        recentProjectsOverride = [outOfScopeProject]
+        notices.length = 0
+        await send(platform, '/projects')
+        expect(notices.at(-1)).toContain('找到 1 个项目，但都在 IM 允许的项目范围之外')
+
+        // Direct /new <existing out-of-scope path> reports boundary instead of "not found".
+        if (platform === 'wechat' || platform === 'whatsapp') {
+          notices.length = 0
+          await send(platform, `/new ${outsideRoot}`)
+          expect(notices.at(-1)).toContain(`路径存在，但不在 IM 允许的项目范围内：${outsideRoot}`)
+        }
+      } finally {
+        recentProjectsOverride = undefined
+        failFeishuInteractiveCard = false
+        errSpy?.mockRestore()
+      }
+      adapterFor(platform).clearTransientChatState(chatId)
     })
 
     it('rejects unpaired users and leaves attachment text on the normal send path', async () => {

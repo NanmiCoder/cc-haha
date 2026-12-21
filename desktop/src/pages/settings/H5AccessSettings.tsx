@@ -22,6 +22,7 @@ import { useUIStore } from '../../stores/uiStore'
 import { isBrowserSafePort } from '../../lib/browserSafePort'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import { getDesktopHost } from '@/lib/desktopHost'
+import { useServerConnectionStore } from '../../stores/serverConnectionStore'
 
 /**
  * The H5 access panel: the settings tab that exposes the desktop app's built-in
@@ -141,7 +142,13 @@ export function H5AccessSettings() {
     updateH5AccessSettings,
   } = useSettingsStore()
   const t = useTranslation()
-  const [connectionMethod, setConnectionMethod] = useState<'lan' | 'remote'>(() => getDesktopHost().kind === 'electron' ? 'remote' : 'lan')
+  const remoteServerMode = useServerConnectionStore((s) => s.activeMode === 'remote')
+  const [connectionMethod, setConnectionMethod] = useState<'lan' | 'remote'>(() => (
+    getDesktopHost().kind === 'electron' && !useServerConnectionStore.getState().activeMode.includes('remote')
+      ? 'remote'
+      : 'lan'
+  ))
+  const effectiveConnectionMethod = remoteServerMode ? 'lan' : connectionMethod
   const connectionMethodsId = useId()
   const connectionMethodsRef = useRef<HTMLDivElement>(null)
   const addToast = useUIStore((s) => s.addToast)
@@ -292,23 +299,29 @@ export function H5AccessSettings() {
         }} />
 
         <div id={connectionMethodsId} ref={connectionMethodsRef}>
-          <SettingsSection title={t('settings.general.h5DesktopSetupTitle')} description={t('settings.general.h5DesktopSetupHint')}>
-            <SegmentedControl
-              as="tablist"
-              label={t('settings.general.h5ConnectionMethod')}
-              value={connectionMethod}
-              onChange={setConnectionMethod}
-              items={[
-                { value: 'lan', label: t('settings.general.h5ConnectionLocal'), icon: <Wifi size={15} aria-hidden="true" /> },
-                { value: 'remote', label: t('settings.general.h5ConnectionRemote'), icon: <Globe size={15} aria-hidden="true" /> },
-              ]}
-            />
-            <p className="mt-2 text-xs leading-5 text-[var(--color-text-tertiary)]">
-              {t(connectionMethod === 'lan' ? 'settings.general.h5ConnectionLocalHint' : 'settings.general.h5ConnectionRemoteHint')}
-            </p>
-          </SettingsSection>
+          {remoteServerMode ? (
+            <div className="mt-6 rounded-[var(--radius-md)] bg-[var(--color-warning-container)] px-3 py-2.5 text-xs leading-[1.5] text-[var(--color-on-warning-container)]">
+              {t('serverConnection.remoteH5TunnelNotice')}
+            </div>
+          ) : (
+            <SettingsSection title={t('settings.general.h5DesktopSetupTitle')} description={t('settings.general.h5DesktopSetupHint')}>
+              <SegmentedControl
+                as="tablist"
+                label={t('settings.general.h5ConnectionMethod')}
+                value={effectiveConnectionMethod}
+                onChange={setConnectionMethod}
+                items={[
+                  { value: 'lan', label: t('settings.general.h5ConnectionLocal'), icon: <Wifi size={15} aria-hidden="true" /> },
+                  { value: 'remote', label: t('settings.general.h5ConnectionRemote'), icon: <Globe size={15} aria-hidden="true" /> },
+                ]}
+              />
+              <p className="mt-2 text-xs leading-5 text-[var(--color-text-tertiary)]">
+                {t(effectiveConnectionMethod === 'lan' ? 'settings.general.h5ConnectionLocalHint' : 'settings.general.h5ConnectionRemoteHint')}
+              </p>
+            </SettingsSection>
+          )}
         </div>
-        <div role="tabpanel" aria-label={t('settings.general.h5ConnectionLocal')} hidden={connectionMethod !== 'lan'}>
+        <div role="tabpanel" aria-label={t('settings.general.h5ConnectionLocal')} hidden={effectiveConnectionMethod !== 'lan'}>
           <SettingsSection title={t('publicAccess.lanTitle')} description={t('publicAccess.lanHint')}>
             <SettingsGroup>
               <SettingsRow
@@ -316,7 +329,7 @@ export function H5AccessSettings() {
                 title={t('settings.general.h5AccessEnabled')}
                 description={t('settings.general.h5AccessEnabledHint')}
               >
-                <Badge tone={h5Access.enabled ? 'success' : 'neutral'} size="sm">
+                <Badge tone={h5Access.enabled ? 'success' : 'neutral'} size="sm" pill={false}>
                   {h5Access.enabled ? t('settings.general.h5AccessStatusEnabled') : t('settings.general.h5AccessDisabledValue')}
                 </Badge>
                 <Switch
@@ -401,7 +414,7 @@ export function H5AccessSettings() {
                         />
                       ) : (
                         <div className="flex flex-col items-center gap-3 px-4 text-center">
-                          <QrCode size={40} strokeWidth={1.5} className="text-neutral-400" aria-hidden="true" />
+                          <QrCode size={40} strokeWidth={1.75} className="text-neutral-400" aria-hidden="true" />
                           <p className="text-xs leading-5 text-neutral-500">
                             {t('settings.general.h5AccessQrEmptyHint')}
                           </p>
@@ -595,9 +608,11 @@ export function H5AccessSettings() {
             </p>
           )}
         </div>
-        <div role="tabpanel" aria-label={t('settings.general.h5ConnectionRemote')} hidden={connectionMethod !== 'remote'}>
-          <PublicAccessSettings />
-        </div>
+        {!remoteServerMode && (
+          <div role="tabpanel" aria-label={t('settings.general.h5ConnectionRemote')} hidden={effectiveConnectionMethod !== 'remote'}>
+            <PublicAccessSettings />
+          </div>
+        )}
       </section>
 
       <ConfirmDialog

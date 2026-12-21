@@ -12,6 +12,18 @@ import { isPublicAccessRuntime } from './publicAccessRuntime'
 export const H5_SERVER_URL_STORAGE_KEY = 'cc-haha-h5-server-url'
 export const H5_TOKEN_STORAGE_KEY = 'cc-haha-h5-token'
 
+const LOCAL_HEALTHCHECK_MAX_ATTEMPTS = 30
+const LOCAL_HEALTHCHECK_RETRY_DELAY_MS = 250
+const LOCAL_HEALTHCHECK_ATTEMPT_TIMEOUT_MS = 5_000
+const REMOTE_HEALTHCHECK_MAX_ATTEMPTS = 3
+const REMOTE_HEALTHCHECK_RETRY_DELAY_MS = 500
+const REMOTE_HEALTHCHECK_ATTEMPT_TIMEOUT_MS = 5_000
+const REMOTE_HEALTHCHECK_TOTAL_TIMEOUT_MS = 8_000
+
+export type InitializeDesktopServerUrlOptions = {
+  signal?: AbortSignal
+}
+
 type H5ConnectionFailureReason =
   | 'missing-token'
   | 'invalid-token'
@@ -149,12 +161,13 @@ export function isH5ConnectionRequiredError(error: unknown): error is H5Connecti
   return error instanceof H5ConnectionRequiredError
 }
 
-export async function initializeDesktopServerUrl() {
+export async function initializeDesktopServerUrl(options?: InitializeDesktopServerUrlOptions) {
+  const signal = options?.signal
   const fallbackUrl = getDefaultBaseUrl()
   const host = getDetectedDesktopHost()
 
   if (!host.isDesktop) {
-    return initializeBrowserServerUrl(fallbackUrl)
+    return initializeBrowserServerUrl(fallbackUrl, signal)
   }
 
   try {
@@ -167,12 +180,18 @@ export async function initializeDesktopServerUrl() {
         return null
       }),
     ])
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason)
+    }
     setBaseUrl(serverUrl)
     setAuthToken(localAccessToken)
-    await waitForHealth(serverUrl)
+    await waitForHealth(serverUrl, signal)
     markDesktopServerReady()
     return serverUrl
   } catch (error) {
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason)
+    }
     const message =
       error instanceof Error ? error.message : `desktop server startup failed: ${String(error)}`
     console.error('[desktop] Failed to initialize desktop server URL', error)
@@ -180,12 +199,12 @@ export async function initializeDesktopServerUrl() {
   }
 }
 
-async function initializeBrowserServerUrl(fallbackUrl: string) {
+async function initializeBrowserServerUrl(fallbackUrl: string, signal?: AbortSignal) {
   if (isPublicAccessRuntime()) {
     const origin = window.location.origin
     setBaseUrl(origin)
     setAuthToken(null)
-    await waitForHealth(origin)
+    await waitForHealth(origin, signal)
     // RemoteAccessGate has already authenticated the host-only device cookie.
     // Do not read legacy localStorage or query-string connection credentials.
     markDesktopServerReady()
@@ -217,8 +236,11 @@ async function initializeBrowserServerUrl(fallbackUrl: string) {
   setBaseUrl(requestedUrl)
   setAuthToken(browserH5Runtime ? token : null)
   try {
-    await waitForHealth(requestedUrl)
+    await waitForHealth(requestedUrl, signal)
   } catch (error) {
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason)
+    }
     if (shouldFallbackFromLoopbackDevOrigin({
       error,
       requestedUrl,
@@ -227,7 +249,7 @@ async function initializeBrowserServerUrl(fallbackUrl: string) {
     })) {
       setBaseUrl(fallbackUrl)
       setAuthToken(null)
-      await waitForHealth(fallbackUrl)
+      await waitForHealth(fallbackUrl, signal)
       await ensureBrowserApiAccessibleWithoutH5(fallbackUrl)
       markDesktopServerReady()
       return fallbackUrl
@@ -287,13 +309,66 @@ async function initializeBrowserServerUrl(fallbackUrl: string) {
   return requestedUrl
 }
 
-async function waitForHealth(serverUrl: string) {
-  let lastError: unknown
+function createAbortError(reason?: unknown): Error {
+  if (reason instanceof Error) return reason
+  return new DOMException('The operation was aborted', 'AbortError')
+}
 
-  for (let attempt = 0; attempt < 30; attempt++) {
+function sleepWithSignal(delayMs: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal.reason))
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(createAbortError(signal?.reason))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, delayMs)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+async function waitForHealth(serverUrl: string, signal?: AbortSignal) {
+  let lastError: unknown
+  const remote = !isLoopbackServerUrl(serverUrl)
+  const maxAttempts = remote ? REMOTE_HEALTHCHECK_MAX_ATTEMPTS : LOCAL_HEALTHCHECK_MAX_ATTEMPTS
+  const retryDelayMs = remote ? REMOTE_HEALTHCHECK_RETRY_DELAY_MS : LOCAL_HEALTHCHECK_RETRY_DELAY_MS
+  const defaultAttemptTimeoutMs = remote
+    ? REMOTE_HEALTHCHECK_ATTEMPT_TIMEOUT_MS
+    : LOCAL_HEALTHCHECK_ATTEMPT_TIMEOUT_MS
+  const startedAt = Date.now()
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason)
+    }
+
+    const remainingBudgetMs = remote
+      ? REMOTE_HEALTHCHECK_TOTAL_TIMEOUT_MS - (Date.now() - startedAt)
+      : defaultAttemptTimeoutMs
+    if (remote && attempt > 0 && remainingBudgetMs <= 0) {
+      break
+    }
+
+    const attemptTimeoutMs = remote
+      ? Math.max(1, Math.min(defaultAttemptTimeoutMs, remainingBudgetMs))
+      : defaultAttemptTimeoutMs
+    const attemptController = new AbortController()
+    let attemptTimedOut = false
+    const onCallerAbort = () => attemptController.abort(signal?.reason)
+    signal?.addEventListener('abort', onCallerAbort, { once: true })
+    const attemptTimer = setTimeout(() => {
+      attemptTimedOut = true
+      attemptController.abort()
+    }, attemptTimeoutMs)
+
     try {
       const response = await fetch(`${serverUrl}/health`, {
         cache: 'no-store',
+        signal: attemptController.signal,
       })
       if (response.ok) {
         const contentType = response.headers.get('content-type') ?? ''
@@ -311,10 +386,34 @@ async function waitForHealth(serverUrl: string) {
         lastError = new Error(`healthcheck returned ${response.status}`)
       }
     } catch (error) {
-      lastError = error
+      if (signal?.aborted) {
+        throw createAbortError(signal.reason)
+      }
+      if (attemptTimedOut) {
+        lastError = new Error(
+          `Timed out connecting to ${serverUrl} after ${Math.max(1, Math.round(attemptTimeoutMs / 1000))}s`,
+        )
+        // A remote server that silently drops packets until timeout (e.g. a
+        // powered-off LAN host) will do the same on subsequent attempts; stop
+        // immediately so recovery UI appears promptly.
+        if (remote) {
+          break
+        }
+      } else {
+        lastError = error
+      }
+    } finally {
+      clearTimeout(attemptTimer)
+      signal?.removeEventListener('abort', onCallerAbort)
     }
 
-    await new Promise((resolve) => setTimeout(resolve, 250))
+    if (attempt + 1 >= maxAttempts) {
+      break
+    }
+    if (remote && Date.now() - startedAt + retryDelayMs >= REMOTE_HEALTHCHECK_TOTAL_TIMEOUT_MS) {
+      break
+    }
+    await sleepWithSignal(retryDelayMs, signal)
   }
 
   throw new Error(

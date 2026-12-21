@@ -399,6 +399,36 @@ describe('resumable session streams', () => {
     await flush()
     expect(inner.closed.map((item) => item.code)).toEqual([1009])
   })
+
+  test('ephemeral computer_use_preview frames bypass numbering and never fill or overflow the resume buffer', async () => {
+    const { inner, handler } = setup({ frames: 3, bytes: 256 })
+    const first = socket({ streamId: STREAM, ack: 0 })
+    handler.open(first)
+    const virtual = inner.opened[0]!
+    const largePreview = JSON.stringify({
+      type: 'computer_use_preview',
+      preview: { status: 'active', frameDataUrl: `data:image/jpeg;base64,${'A'.repeat(1024)}` },
+    })
+
+    // While attached, ephemeral frames pass through unnumbered without advancing seq.
+    virtual.send(largePreview)
+    expect(first.frames().at(-1)).toMatchObject({ type: 'computer_use_preview' })
+    expect(first.frames().at(-1)?.seq).toBeUndefined()
+
+    // While detached, flooding ephemeral frames must not overflow the buffer or evict durable frames.
+    handler.close(first, 1006, '')
+    virtual.send('{"type":"content_delta","text":"kept"}')
+    for (let i = 0; i < 10; i++) virtual.send(largePreview)
+    await flush()
+    expect(inner.closed).toHaveLength(0)
+
+    const second = socket({ streamId: STREAM, ack: 1, epoch: 'epoch1' })
+    handler.open(second)
+    expect(second.frames()).toEqual([
+      { type: 'stream_attached', v: 1, stream: STREAM, epoch: 'epoch1', resumed: true, cack: 0, next: 2, last: 2 },
+      { seq: 2, type: 'content_delta', text: 'kept' },
+    ])
+  })
 })
 
 describe('resume request parsing', () => {

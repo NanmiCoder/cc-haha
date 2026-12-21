@@ -3,6 +3,8 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { TeamPlanService } from './teamPlanService.js'
+import { sessionService } from './sessionService.js'
+import { ApiError } from '../middleware/errorHandler.js'
 import { approveTeamPlan, ensureTeamDraft, readTeamPlan, replaceTeamPlan, stageMember, submitTeamPlan } from '../../utils/swarm/teamPlanStore.js'
 import * as teamPlanStore from '../../utils/swarm/teamPlanStore.js'
 import { writeTeamFileAsync } from '../../utils/swarm/teamHelpers.js'
@@ -55,6 +57,58 @@ test('approval launches once and returns frozen selected runtime to executor', a
   release()
   expect((await settle('running')).launch?.memberIds).toEqual({ worker: 'child-1' })
 })
+test.each(['lean', 'missing', 'changing', 'aborted'] as const)('profile read recovery cannot edit or approve if metadata is %s', async (condition) => {
+  const plan = await ready()
+  const validate = async (_plan: TeamPlanRecord) => { throw new Error('must not validate an unavailable plan') }
+  const service = new TeamPlanService({ validate, launch: async () => { throw new Error('must not launch') }, stop: async () => {} })
+  const conflict = new ApiError(409, 'Session changed during recovery; retry', 'HISTORY_CHANGED')
+  const retry = condition === 'lean' ? {
+    filePath: join(root, 'leader.jsonl'), projectDir: 'review', workDir: root, transcriptMessageCount: 1,
+    customTitle: null, agentProfile: 'lean' as const,
+  } : null
+
+  for (const operation of ['edit', 'approve'] as const) {
+    const controller = new AbortController()
+    const profileRead = spyOn(sessionService, 'getSessionLaunchInfo').mockImplementationOnce(async () => {
+      if (condition === 'aborted') controller.abort()
+      throw conflict
+    })
+    if (condition === 'changing') profileRead.mockRejectedValueOnce(conflict)
+    else profileRead.mockResolvedValueOnce(retry)
+    try {
+      const change = operation === 'edit'
+        ? service.update('review', identity(plan), { members: [] }, controller.signal)
+        : service.approve('review', identity(plan), { signal: controller.signal })
+      if (condition === 'lean') await expect(change).rejects.toMatchObject({ status: 400, message: 'Agent teams are unavailable in lean sessions' })
+      else if (condition === 'aborted') await expect(change).rejects.toMatchObject({ name: 'AbortError' })
+      else await expect(change).rejects.toBe(conflict)
+      expect(profileRead).toHaveBeenCalledTimes(condition === 'aborted' ? 1 : 2)
+      expect(await readTeamPlan('review')).toMatchObject({ revision: plan.revision, state: 'review_pending' })
+    } finally { profileRead.mockRestore() }
+  }
+})
+
+test('approval recovers a transient metadata conflict and still rejects a canceled plan', async () => {
+  const plan = await ready()
+  let launches = 0
+  const service = new TeamPlanService({ validate: async item => item, launch: async () => {
+    launches++
+    return { memberIds: { worker: 'child-1' } }
+  }, stop: async () => {} })
+  const profileRead = spyOn(sessionService, 'getSessionLaunchInfo')
+    .mockRejectedValueOnce(new ApiError(409, 'Session changed during recovery; retry', 'HISTORY_CHANGED'))
+    .mockImplementationOnce(async () => {
+      await service.action('review', 'cancel', identity(plan))
+      return { filePath: join(root, 'leader.jsonl'), projectDir: 'review', workDir: root, transcriptMessageCount: 1,
+        customTitle: null, agentProfile: 'standard' }
+    })
+  try {
+    await expect(service.approve('review', identity(plan))).rejects.toMatchObject({ status: 409, message: 'Plan changed; review it again' })
+    expect((await readTeamPlan('review'))?.state).toBe('cancelled')
+    expect(launches).toBe(0)
+  } finally { profileRead.mockRestore() }
+})
+
 test('a plan read while the approval is committing does not orphan the launch', async () => {
   let launches = 0
   const service = new TeamPlanService({ validate: async item => item, launch: async () => {
@@ -209,6 +263,40 @@ test('only an interrupted team can be ended, and ending removes it', async () =>
   expect(notices).toEqual(['ended'])
 })
 
+test('failed End leaves the interrupted action retryable at the same revision', async () => {
+  const { getTeamDir } = await import('../../utils/swarm/teamHelpers.js')
+  const notices: string[] = []
+  let attempts = 0
+  const service = new TeamPlanService({
+    validate: async plan => plan,
+    launch: async () => { throw Object.assign(new Error('release interrupted'), { executionStarted: true }) },
+    stop: async () => {},
+    end: async () => {
+      if (++attempts === 1) throw new Error('task cleanup failed')
+      await rm(getTeamDir('review'), { recursive: true })
+      return true
+    },
+    notifyLeader: async (_plan, kind) => { notices.push(kind) },
+  })
+  const pending = await ready()
+  await service.approve('review', identity(pending))
+  const interrupted = await settle('interrupted')
+  const action = identity(interrupted)
+  await expect(service.action('review', 'end', action)).rejects.toThrow('task cleanup failed')
+  expect(await readTeamPlan('review')).toEqual(interrupted)
+  expect(notices).toEqual([])
+  await expect(service.action('review', 'end', { ...action, expectedRevision: action.expectedRevision - 1 })).rejects.toThrow('Plan changed')
+
+  const concurrent = await Promise.allSettled([
+    service.action('review', 'end', action),
+    service.action('review', 'end', action),
+  ])
+  expect(concurrent.map(result => result.status).sort()).toEqual(['fulfilled', 'rejected'])
+  expect(attempts).toBe(2)
+  expect(await readTeamPlan('review')).toBeNull()
+  expect(notices).toEqual(['ended'])
+})
+
 test('partial execution failure and lost running process cannot replay approved work', async () => {
   const plan = await ready()
   const service = new TeamPlanService({ validate: async item => item, launch: async () => { throw Object.assign(new Error('release interrupted'), { executionStarted: true }) }, stop: async () => {} })
@@ -264,7 +352,7 @@ test('launch transitions preserve future persisted launch metadata', async () =>
   expect(interrupted?.state).toBe('interrupted')
 })
 
-test('a running team whose owner was lost is re-owned instead of being marked interrupted', async () => {
+test.each([false, true])('keeps a restored running team even when archive recovery fails: %s', async archiveFailed => {
   const plan = await ready()
   const service = new TeamPlanService({ validate: async item => item, launch: async () => ({ memberIds: { worker: 'fixture-child' } }), stop: async () => {} })
   await service.approve('review', identity(plan))
@@ -274,7 +362,12 @@ test('a running team whose owner was lost is re-owned instead of being marked in
   const restarted = new TeamPlanService({
     validate: async item => item, launch: async () => ({ memberIds: {} }), stop: async () => {},
     isRunning: () => owned,
-    rehydrate: async item => { rehydrated.push(item.planId); owned = true; return true },
+    rehydrate: async item => {
+      rehydrated.push(item.planId)
+      owned = true
+      if (archiveFailed) throw new Error('Archived launch unavailable')
+      return true
+    },
   })
   expect((await restarted.getForSession('session'))?.state).toBe('running')
   expect(rehydrated).toHaveLength(1)
@@ -351,4 +444,46 @@ test.each([false, true])('GET preserves a conflict without its exact advancing r
     expect(recovery).toHaveBeenCalledTimes(1)
     expect((await readTeamPlan('review'))?.state).toBe(otherError ? 'running' : 'launching')
   } finally { recovery.mockRestore() }
+})
+
+test('cancelling an unapproved child draft restores the archived running parent plan without stopping or ending the running team (#2158)', async () => {
+  const notices: string[] = []
+  const stopped: string[] = []
+  const ended: string[] = []
+  const service = new TeamPlanService({
+    validate: async item => item,
+    launch: async () => ({ memberIds: { worker: 'child-1' } }),
+    stop: async planId => { stopped.push(planId) },
+    end: async plan => { ended.push(plan.planId); return true },
+    notifyLeader: async (_plan, kind) => { notices.push(kind) },
+  })
+
+  const parentSubmitted = await ready()
+  await service.approve('review', identity(parentSubmitted))
+  const runningParent = await settle('running')
+
+  // Staging a new member on a running team archives the running parent plan and creates a child draft.
+  const childDraft = await stageMember('review', {
+    id: 'extra-worker',
+    name: 'ExtraWorker',
+    agentType: 'general-purpose',
+    prompt: 'Accidental draft member',
+    runtime: { providerId: 'fake', modelId: 'fixture' },
+  })
+  expect(childDraft.state).toBe('draft')
+  expect(childDraft.parentPlanId).toBe(runningParent.planId)
+
+  const afterCancel = await service.action('review', 'cancel', identity(childDraft))
+  expect(afterCancel.planId).toBe(runningParent.planId)
+  expect(afterCancel.state).toBe('running')
+  expect(afterCancel.members.map(m => m.id)).toEqual(['worker'])
+  expect(afterCancel.approvedSnapshot?.members.map(m => m.id)).toEqual(['worker'])
+  expect(await readTeamPlan('review')).toMatchObject({
+    planId: runningParent.planId,
+    state: 'running',
+  })
+  // Only the discarded child draft's planId is passed to stop(); the running parent team is neither stopped nor ended.
+  expect(stopped).toEqual([childDraft.planId])
+  expect(ended).toEqual([])
+  expect(notices).toEqual(['cancelled'])
 })

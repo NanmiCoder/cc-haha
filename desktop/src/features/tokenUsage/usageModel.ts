@@ -67,7 +67,7 @@ export function getFreshTokenTotal(usage: ModelUsage | undefined) {
   )
 }
 
-const ACRONYMS = new Set(['gpt', 'glm'])
+const ACRONYMS = new Set(['gpt', 'glm', 'oss'])
 
 /**
  * "claude-opus-5-5-20260101" → "Opus 5.5". The vendor prefix and a trailing
@@ -76,6 +76,7 @@ const ACRONYMS = new Set(['gpt', 'glm'])
  */
 export function formatModelName(model: string) {
   const parts = model
+    .replace(/^models\//i, '')
     .replace(/^claude-/i, '')
     .replace(/-\d{8}$/, '')
     .split('-')
