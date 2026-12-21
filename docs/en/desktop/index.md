@@ -34,8 +34,9 @@ To learn by doing, choose a task from the [practical guides](../cases/index.md).
 
 ## Continuing somewhere else
 
+- [Cloud deployment and remote connection](../server/index.md) — run cc-haha 24/7 on a Mac mini or Linux cloud VM and connect from your laptop's Desktop app.
 - [Phone (H5) and IM](./remote.md) — scan a QR code to continue the same session in your phone's browser, or chat from WeChat, Feishu, or Telegram.
-- [IM integrations](../im/index.md) — full setup steps for each of the five platforms.
+- [IM integrations](../im/index.md) — full setup steps for each supported messaging platform.
 
 ## Making it yours
 

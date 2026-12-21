@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { ChevronLeft, Folder, RotateCcw } from 'lucide-react'
+import { ChevronLeft, Copy, Download, Folder, RotateCcw } from 'lucide-react'
 import { ApiError } from '@/api/client'
 import { sessionsApi } from '@/api/sessions'
 import { EmptyState } from '@/components/ui/EmptyState'
@@ -9,13 +9,15 @@ import { useAnchoredPosition } from '@/hooks/useAnchoredPosition'
 import { useDismissable } from '@/hooks/useDismissable'
 import { useTranslation } from '@/i18n'
 import { formatRelativeTime } from '@/lib/formatRelativeTime'
+import { runSessionMarkdownAction, type SessionMarkdownActionMode } from '@/lib/sessionMarkdown'
 import { useChatStore } from '@/stores/chatStore'
 import { resolveProjectDisplayName } from '@/stores/projectDisplayNameStore'
 import { useSessionStore } from '@/stores/sessionStore'
 import { useTabStore } from '@/stores/tabStore'
+import { useUIStore } from '@/stores/uiStore'
 import type { SessionListItem } from '@/types/session'
 import { SidebarMenuItem } from './SidebarMenuItem'
-import { getSessionProjectKey, projectTitle } from './sidebarTaskGroups'
+import { getSessionProjectKey, normalizePathKey, projectTitle } from './sidebarTaskGroups'
 
 type Props = {
   /** Limits the list to one project; omitted, every project's archive shows. */
@@ -45,6 +47,7 @@ function ArchivedSessionList({ projectRoot, onBack }: Props) {
   const t = useTranslation()
   const errorId = useId()
   const activeTabId = useTabStore((s) => s.activeTabId)
+  const addToast = useUIStore((s) => s.addToast)
   const projectArchivedTotals = useSessionStore((s) => s.projectArchivedTotals)
   const [page, setPage] = useState<ArchivePage>({ sessions: [], nextCursor: null, offset: 0, hasMore: false, total: null })
   const [loading, setLoading] = useState(true)
@@ -158,17 +161,40 @@ function ArchivedSessionList({ projectRoot, onBack }: Props) {
     useChatStore.getState().connectToSession(session.id)
   }
 
+  const handleMarkdown = (session: SessionListItem, mode: SessionMarkdownActionMode) => {
+    setMenu(null)
+    void runSessionMarkdownAction({
+      sessionId: session.id,
+      title: session.title || t('tabs.untitled'),
+      mode,
+      addToast,
+      t,
+    })
+  }
+
+  const archivedTotalsByCompareKey = useMemo(() => {
+    const totals = new Map<string, number>()
+    for (const [root, count] of Object.entries(projectArchivedTotals)) {
+      const compareKey = normalizePathKey(root)
+      totals.set(compareKey, (totals.get(compareKey) ?? 0) + count)
+    }
+    return totals
+  }, [projectArchivedTotals])
+
   // Across all projects, rows group under their project in server order.
   const groups = useMemo(() => {
-    const byProject = new Map<string, SessionListItem[]>()
+    const byProject = new Map<string, { key: string; sessions: SessionListItem[] }>()
     for (const session of page.sessions) {
-      const key = projectRoot ?? getSessionProjectKey(session)
-      byProject.set(key, [...byProject.get(key) ?? [], session])
+      const rawKey = projectRoot ?? getSessionProjectKey(session)
+      const compareKey = normalizePathKey(rawKey)
+      const existing = byProject.get(compareKey)
+      if (existing) existing.sessions.push(session)
+      else byProject.set(compareKey, { key: rawKey, sessions: [session] })
     }
-    return [...byProject.entries()].map(([key, sessions]) => ({ key, sessions }))
+    return [...byProject.values()]
   }, [page.sessions, projectRoot])
 
-  const total = projectRoot ? projectArchivedTotals[projectRoot] : page.total
+  const total = projectRoot ? archivedTotalsByCompareKey.get(normalizePathKey(projectRoot)) : page.total
   const hasError = loadError || restoreError
   const showInitialLoading = loading && page.sessions.length === 0
 
@@ -208,14 +234,16 @@ function ArchivedSessionList({ projectRoot, onBack }: Props) {
       )}
 
       <div className="mt-px" aria-busy={loading}>
-        {groups.map((group) => (
+        {groups.map((group) => {
+          const groupTotal = archivedTotalsByCompareKey.get(normalizePathKey(group.key)) ?? 0
+          return (
           <section key={group.key} className="mb-2.5" aria-label={projectRoot ? undefined : titleForProject(group.key)}>
             {!projectRoot && (
               <div className="flex h-7 items-center gap-2 px-2" title={group.key}>
                 <Folder size={16} strokeWidth={ICON_STROKE} className="flex-shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
                 <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-[var(--color-text-secondary)]">{titleForProject(group.key)}</span>
-                {(projectArchivedTotals[group.key] ?? 0) > 0 && (
-                  <span className="flex-shrink-0 text-[11px] font-medium tabular-nums text-[var(--color-text-tertiary)]">{projectArchivedTotals[group.key]}</span>
+                {groupTotal > 0 && (
+                  <span className="flex-shrink-0 text-[11px] font-medium tabular-nums text-[var(--color-text-tertiary)]">{groupTotal}</span>
                 )}
               </div>
             )}
@@ -232,9 +260,9 @@ function ArchivedSessionList({ projectRoot, onBack }: Props) {
                       setMenu({ session, x: event.clientX, y: event.clientY })
                     }}
                     title={title}
-                    className={`flex h-[30px] w-full items-center gap-1.5 rounded-[var(--radius-sm)] pl-8 pr-2 text-left text-[13px] transition-[background,color,box-shadow] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
+                    className={`flex h-[30px] w-full items-center gap-1.5 rounded-[var(--radius-control)] pl-8 pr-2 text-left text-[13px] transition-[background,color,box-shadow] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
                       session.id === activeTabId
-                        ? 'bg-[var(--color-sidebar-item-active)] font-medium text-[var(--color-text-primary)] shadow-[0_0_0_1px_var(--color-border),var(--shadow-raised)]'
+                        ? 'v6c-raised font-medium text-[var(--color-text-primary)]'
                         : 'text-[var(--color-text-secondary)] hover:bg-[var(--color-sidebar-item-hover)] hover:text-[var(--color-text-primary)]'
                     }`}
                   >
@@ -268,7 +296,8 @@ function ArchivedSessionList({ projectRoot, onBack }: Props) {
               )
             })}
           </section>
-        ))}
+          )
+        })}
       </div>
 
       {showInitialLoading && (
@@ -284,7 +313,7 @@ function ArchivedSessionList({ projectRoot, onBack }: Props) {
           type="button"
           disabled={loading || restoringId !== null}
           onClick={() => void loadPage(false)}
-          className="inline-flex h-7 items-center rounded-[var(--radius-sm)] pl-8 pr-2 text-[12px] text-[var(--color-text-tertiary)] transition-colors hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] disabled:opacity-50"
+          className="inline-flex h-7 items-center rounded-[var(--radius-control)] pl-8 pr-2 text-[12px] text-[var(--color-text-tertiary)] transition-colors hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] disabled:opacity-50"
         >
           {loading ? t('common.loading') : t('sidebar.archiveLoadMore')}
         </button>
@@ -299,7 +328,7 @@ function ArchivedSessionList({ projectRoot, onBack }: Props) {
         <div
           ref={menuRef}
           role="menu"
-          className="fixed z-[var(--z-dropdown)] min-w-[180px] overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-dropdown)]"
+          className="dropdown-glass popover-motion fixed z-[var(--z-dropdown)] min-w-[180px] overflow-hidden rounded-[var(--radius-xl)] p-[5px] [-webkit-app-region:no-drag]"
           style={menuPosition.style}
         >
           <SidebarMenuItem
@@ -308,6 +337,18 @@ function ArchivedSessionList({ projectRoot, onBack }: Props) {
             onClick={() => void restoreSession(menu.session.id)}
           >
             {t('sidebar.restoreSession')}
+          </SidebarMenuItem>
+          <SidebarMenuItem
+            icon={<Copy size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+            onClick={() => handleMarkdown(menu.session, 'copy')}
+          >
+            {t('sidebar.copyMarkdown')}
+          </SidebarMenuItem>
+          <SidebarMenuItem
+            icon={<Download size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+            onClick={() => handleMarkdown(menu.session, 'export')}
+          >
+            {t('sidebar.exportMarkdown')}
           </SidebarMenuItem>
         </div>,
         document.body,

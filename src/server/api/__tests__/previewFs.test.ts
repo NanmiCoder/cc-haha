@@ -19,6 +19,8 @@ describe('contentTypeForPath', () => {
     expect(contentTypeForPath('/x/data.json')).toBe('application/json; charset=utf-8')
     expect(contentTypeForPath('/x/logo.svg')).toBe('image/svg+xml')
     expect(contentTypeForPath('/x/p.png')).toBe('image/png')
+    expect(contentTypeForPath('/x/p.bmp')).toBe('image/bmp')
+    expect(contentTypeForPath('/x/p.avif')).toBe('image/avif')
   })
   it('maps video and audio extensions', () => {
     expect(contentTypeForPath('/x/clip.mp4')).toBe('video/mp4')
@@ -27,7 +29,11 @@ describe('contentTypeForPath', () => {
     expect(contentTypeForPath('/x/clip.m4v')).toBe('video/x-m4v')
     expect(contentTypeForPath('/x/song.mp3')).toBe('audio/mpeg')
     expect(contentTypeForPath('/x/song.wav')).toBe('audio/wav')
+    expect(contentTypeForPath('/x/song.m4a')).toBe('audio/mp4')
     expect(contentTypeForPath('/x/song.ogg')).toBe('audio/ogg')
+    expect(contentTypeForPath('/x/song.flac')).toBe('audio/flac')
+    expect(contentTypeForPath('/x/song.aac')).toBe('audio/aac')
+    expect(contentTypeForPath('/x/song.opus')).toBe('audio/ogg')
   })
   it('falls back to octet-stream for unknown', () => {
     expect(contentTypeForPath('/x/file.bin')).toBe('application/octet-stream')

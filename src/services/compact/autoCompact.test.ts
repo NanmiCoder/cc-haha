@@ -3,6 +3,7 @@ import { describe, expect, test, beforeEach, afterEach } from 'bun:test'
 import {
   estimateFallbackFixedContextTokens,
   getAutoCompactThreshold,
+  getAutoCompactTokenCount,
   getEffectiveContextWindowSize,
   getPostCompactPromptTokens,
   getRapidRefillDecision,
@@ -10,9 +11,11 @@ import {
 } from './autoCompact.js'
 import { getContextWindowForModel, getEffectiveModelContextWindow } from '../../utils/context.js'
 import {
+  AUTO_COMPACT_PERCENT_ENV_KEY,
   MODEL_CONTEXT_WINDOWS_ENV_KEY,
   MODEL_MAX_OUTPUT_TOKENS_ENV_KEY,
 } from '../../utils/model/modelContextWindows.js'
+import { runWithAgentProviderRoute } from '../../utils/model/providerEnvScope.js'
 import { getModelMaxOutputTokens } from '../../utils/context.js'
 import { jsonStringify } from '../../utils/slowOperations.js'
 import {
@@ -23,6 +26,7 @@ import { zodToJsonSchema } from '../../utils/zodToJsonSchema.js'
 import { z } from 'zod/v4'
 
 let originalAutoCompactWindow: string | undefined
+let originalAutoCompactPercent: string | undefined
 let originalContextWindows: string | undefined
 let originalMaxOutputTokens: string | undefined
 let originalDisableCompact: string | undefined
@@ -33,11 +37,13 @@ beforeEach(() => {
   originalToolSchemaCache = [...getToolSchemaCache()]
   clearToolSchemaCache()
   originalAutoCompactWindow = process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW
+  originalAutoCompactPercent = process.env[AUTO_COMPACT_PERCENT_ENV_KEY]
   originalContextWindows = process.env[MODEL_CONTEXT_WINDOWS_ENV_KEY]
   originalMaxOutputTokens = process.env[MODEL_MAX_OUTPUT_TOKENS_ENV_KEY]
   originalDisableCompact = process.env.DISABLE_COMPACT
   originalDisableAutoCompact = process.env.DISABLE_AUTO_COMPACT
   delete process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW
+  delete process.env[AUTO_COMPACT_PERCENT_ENV_KEY]
   delete process.env[MODEL_CONTEXT_WINDOWS_ENV_KEY]
   delete process.env[MODEL_MAX_OUTPUT_TOKENS_ENV_KEY]
   delete process.env.DISABLE_COMPACT
@@ -53,6 +59,11 @@ afterEach(() => {
     delete process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW
   } else {
     process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = originalAutoCompactWindow
+  }
+  if (originalAutoCompactPercent === undefined) {
+    delete process.env[AUTO_COMPACT_PERCENT_ENV_KEY]
+  } else {
+    process.env[AUTO_COMPACT_PERCENT_ENV_KEY] = originalAutoCompactPercent
   }
   if (originalContextWindows === undefined) {
     delete process.env[MODEL_CONTEXT_WINDOWS_ENV_KEY]
@@ -77,6 +88,38 @@ afterEach(() => {
 })
 
 describe('model context window resolution', () => {
+  test('shares snip savings and fixed-prefix fallback without double-counting provider input', () => {
+    const messages = [{ type: 'user', message: { content: '中'.repeat(1_000) } }] as never
+    expect(getAutoCompactTokenCount(messages, 100, 2_000)).toBe(2_900)
+    const providerMessages = [{
+      type: 'assistant',
+      message: {
+        id: 'usage-anchor', model: 'deepseek-flash', content: [{ type: 'text', text: 'done' }],
+        usage: { input_tokens: 10_000, output_tokens: 100, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+      },
+    }] as never
+    expect(getAutoCompactTokenCount(providerMessages, 1_000, 2_000)).toBe(9_100)
+  })
+
+  test('checks the current prompt without reading payloads before its usage anchor', async () => {
+    const historical = {
+      type: 'assistant',
+      message: {
+        id: 'old-qwen', model: 'qwen4.0-max-preview',
+        get content() { throw new Error('Historical payload must not be recounted') },
+        usage: { input_tokens: 990_000, output_tokens: 100 },
+      },
+    }
+    const current = {
+      type: 'assistant',
+      message: {
+        id: 'current-deepseek', model: 'deepseek-flash', content: [{ type: 'text', text: 'done' }],
+        usage: { input_tokens: 235, cache_read_input_tokens: 815_232, output_tokens: 937 },
+      },
+    }
+    expect(await shouldAutoCompact([historical, current] as never, 'deepseek-flash')).toBe(false)
+  })
+
   test('uses built-in windows for current third-party coding models', () => {
     expect(getContextWindowForModel('deepseek-v4-pro')).toBe(1_000_000)
     expect(getContextWindowForModel('MiniMax-M2.7')).toBe(204_800)
@@ -471,5 +514,48 @@ describe('rapid-refill breaker (#1544)', () => {
       assistantWithPrompt(84_000),
       assistantWithPrompt(95_000),
     ] as never)).toBe(84_000)
+  })
+})
+
+describe('percentage-based auto-compact threshold (#2098)', () => {
+  test('computes threshold as percentage of the model context window and recalculates across models', () => {
+    process.env[MODEL_CONTEXT_WINDOWS_ENV_KEY] = JSON.stringify({
+      'group/work': 1_000_000,
+      'group/small': 200_000,
+    })
+    process.env[AUTO_COMPACT_PERCENT_ENV_KEY] = '40'
+
+    expect(getAutoCompactThreshold('group/work')).toBe(400_000)
+    expect(getAutoCompactThreshold('group/small')).toBe(80_000)
+  })
+
+  test('clamps high percentages to the safe default threshold reserving summary and buffer tokens', () => {
+    process.env[MODEL_CONTEXT_WINDOWS_ENV_KEY] = JSON.stringify({
+      'ollama/qwen3.6:27b': 32_768,
+    })
+    process.env[MODEL_MAX_OUTPUT_TOKENS_ENV_KEY] = JSON.stringify({
+      'ollama/qwen3.6:27b': 8_192,
+    })
+    const safeDefault = getAutoCompactThreshold('ollama/qwen3.6:27b')
+    process.env[AUTO_COMPACT_PERCENT_ENV_KEY] = '98'
+
+    expect(getAutoCompactThreshold('ollama/qwen3.6:27b')).toBe(safeDefault)
+  })
+
+  test('honors scoped provider env overrides for subagent routes', () => {
+    process.env[MODEL_CONTEXT_WINDOWS_ENV_KEY] = JSON.stringify({ 'group/work': 1_000_000 })
+    const threshold = runWithAgentProviderRoute(
+      {
+        providerId: 'scoped-provider',
+        providerName: 'Scoped',
+        model: 'scoped/model',
+        env: {
+          [MODEL_CONTEXT_WINDOWS_ENV_KEY]: JSON.stringify({ 'scoped/model': 500_000 }),
+          [AUTO_COMPACT_PERCENT_ENV_KEY]: '30',
+        },
+      },
+      () => getAutoCompactThreshold('scoped/model'),
+    )
+    expect(threshold).toBe(150_000)
   })
 })

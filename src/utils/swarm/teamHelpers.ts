@@ -230,6 +230,7 @@ export async function readTeamFileAsync(
 async function replaceTeamFileAsync(
   teamName: string,
   content: string,
+  assertHeld: () => void,
 ): Promise<void> {
   const targetPath = getTeamFilePath(teamName)
   const temporaryPath = `${targetPath}.${process.pid}.${randomUUID()}.tmp`
@@ -240,6 +241,7 @@ async function replaceTeamFileAsync(
       mode: 0o600,
     })
     for (let attempt = 0; ; attempt++) {
+      assertHeld()
       try {
         await rename(temporaryPath, targetPath)
         break
@@ -260,17 +262,19 @@ async function replaceTeamFileAsync(
 
 async function withTeamFileLock<T>(
   teamName: string,
-  action: () => Promise<T>,
+  action: (assertHeld: () => void) => Promise<T>,
 ): Promise<T> {
   const teamFilePath = getTeamFilePath(teamName)
-  const release = await lockfile.lock(teamFilePath, {
+  const release = await lockfile.lockGuarded(teamFilePath, {
     lockfilePath: `${teamFilePath}.lock`,
     // Initial creation must use the same lock before config.json exists.
     realpath: false,
     retries: { retries: 10, minTimeout: 5, maxTimeout: 100 },
   })
   try {
-    return await action()
+    const result = await action(release.assertHeld)
+    release.assertHeld()
+    return result
   } finally {
     await release()
   }
@@ -286,8 +290,8 @@ export async function writeTeamFileAsync(
 ): Promise<void> {
   const teamDir = getTeamDir(teamName)
   await mkdir(teamDir, { recursive: true })
-  await withTeamFileLock(teamName, () =>
-    replaceTeamFileAsync(teamName, jsonStringify(teamFile, null, 2)),
+  await withTeamFileLock(teamName, assertHeld =>
+    replaceTeamFileAsync(teamName, jsonStringify(teamFile, null, 2), assertHeld),
   )
 }
 
@@ -309,7 +313,7 @@ export async function mutateTeamFileAsync(
     // Avoid lock retries for an absent directory without opening config.json
     // outside the lock (open readers can block rename on Windows).
     await access(getTeamDir(teamName))
-    return await withTeamFileLock(teamName, async () => {
+    return await withTeamFileLock(teamName, async assertHeld => {
       const current = await readTeamFileAsync(teamName)
       if (!isValidTeamFile(current)) {
         throw new TeamFileNotFoundError(teamName)
@@ -319,7 +323,7 @@ export async function mutateTeamFileAsync(
       const next = mutator(current) ?? current
       const nextContent = jsonStringify(next, null, 2)
       if (nextContent !== previousContent) {
-        await replaceTeamFileAsync(teamName, nextContent)
+        await replaceTeamFileAsync(teamName, nextContent, assertHeld)
       }
       return next
     })
@@ -641,7 +645,7 @@ export async function setMemberActive(
  * First attempts to use `git worktree remove`, then falls back to rm -rf.
  * Safe to call on non-existent paths.
  */
-async function destroyWorktree(worktreePath: string): Promise<void> {
+async function destroyWorktree(worktreePath: string, assertHeld: () => void): Promise<void> {
   // Read the .git file in the worktree to find the main repo
   const gitFilePath = join(worktreePath, '.git')
   let mainRepoPath: string | null = null
@@ -663,6 +667,7 @@ async function destroyWorktree(worktreePath: string): Promise<void> {
 
   // Try to remove using git worktree remove command
   if (mainRepoPath) {
+    assertHeld()
     const result = await execFileNoThrowWithCwd(
       gitExe(),
       ['worktree', 'remove', '--force', worktreePath],
@@ -690,6 +695,7 @@ async function destroyWorktree(worktreePath: string): Promise<void> {
   }
 
   // Fallback: manually remove the directory
+  assertHeld()
   try {
     await rm(worktreePath, { recursive: true, force: true })
     logForDebugging(
@@ -785,11 +791,8 @@ export async function cleanupSessionTeams(): Promise<void> {
  * Dynamic imports avoid adding registry/detection to this module's static
  * dep graph — this only runs at shutdown, so the import cost is irrelevant.
  */
-async function killOrphanedTeammatePanes(teamName: string): Promise<void> {
-  const teamFile = readTeamFile(teamName)
-  if (!teamFile) return
-
-  const paneMembers = teamFile.members.filter(
+async function killOrphanedTeammatePanes(members: TeamFile['members'], assertHeld: () => void): Promise<void> {
+  const paneMembers = members.filter(
     m =>
       m.name !== TEAM_LEAD_NAME &&
       m.tmuxPaneId &&
@@ -806,6 +809,7 @@ async function killOrphanedTeammatePanes(teamName: string): Promise<void> {
   await ensureBackendsRegistered()
   const useExternalSession = !(await isInsideTmux())
 
+  assertHeld()
   await Promise.allSettled(
     paneMembers.map(async m => {
       // filter above guarantees these; narrow for the type system
@@ -826,11 +830,13 @@ async function killOrphanedTeammatePanes(teamName: string): Promise<void> {
 async function removeTeamLifecycleDirectories(
   teamName: string,
   taskListId: string,
+  assertHeld: () => void,
 ): Promise<void> {
   // Remove the task directory first. If that fails, retaining the Team config
   // leaves the public cleanup entry retryable instead of stranding an
   // invisible, lifecycle-fenced task directory.
   const tasksDir = getTasksDir(taskListId)
+  assertHeld()
   try {
     await rm(tasksDir, { recursive: true, force: true })
     logForDebugging(`[TeammateTool] Cleaned up tasks directory: ${tasksDir}`)
@@ -845,6 +851,7 @@ async function removeTeamLifecycleDirectories(
   }
 
   const teamDir = getTeamDir(teamName)
+  assertHeld()
   try {
     await rm(teamDir, { recursive: true, force: true })
     logForDebugging(`[TeammateTool] Cleaned up team directory: ${teamDir}`)
@@ -859,15 +866,15 @@ async function removeTeamLifecycleDirectories(
 }
 
 async function cleanupTeamRuntimeResources(
-  teamName: string,
   members: TeamFile['members'],
   options: { killOrphanedPanes?: boolean },
+  assertHeld: () => void,
 ): Promise<void> {
   if (options.killOrphanedPanes) {
-    await killOrphanedTeammatePanes(teamName)
+    await killOrphanedTeammatePanes(members, assertHeld)
   }
   for (const member of members) {
-    if (member.worktreePath) await destroyWorktree(member.worktreePath)
+    if (member.worktreePath) await destroyWorktree(member.worktreePath, assertHeld)
   }
 }
 
@@ -909,7 +916,7 @@ export async function cleanupTeamDirectories(
     throw new Error(`Refusing cleanup after Team ${teamName} changed incarnation`)
   }
 
-  return withTaskListLifecycleLock(sanitizedName, async () => {
+  return withTaskListLifecycleLock(sanitizedName, async assertHeld => {
     const currentLifecycle = await readTaskListLifecycleState(sanitizedName)
     const sameIdentity = currentLifecycle.activeIdentity?.teamName ===
         lifecycle.identity.teamName &&
@@ -944,11 +951,11 @@ export async function cleanupTeamDirectories(
       ))
       if (terminal) {
         await cleanupTeamRuntimeResources(
-          teamName,
           currentTeamFile?.members ?? teamFile?.members ?? [],
           options,
+          assertHeld,
         )
-        await removeTeamLifecycleDirectories(teamName, sanitizedName)
+        await removeTeamLifecycleDirectories(teamName, sanitizedName, assertHeld)
         return terminal
       }
       throw new Error(`Team ${teamName} was deleted without a terminal task frame`)
@@ -970,15 +977,15 @@ export async function cleanupTeamDirectories(
     // receipt exists, retries can finish external and physical cleanup without
     // losing the final DAG or allowing new task writers.
     await cleanupTeamRuntimeResources(
-      teamName,
       currentTeamFile?.members ?? teamFile?.members ?? [],
       options,
+      assertHeld,
     )
 
     // The terminal receipt is durable before physical deletion. A failed rm
     // therefore rejects and remains retryable; a later call reuses the receipt
     // without recreating or rereading the deleted task directory.
-    await removeTeamLifecycleDirectories(teamName, sanitizedName)
+    await removeTeamLifecycleDirectories(teamName, sanitizedName, assertHeld)
 
     return terminalReceipt
   })

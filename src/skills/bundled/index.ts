@@ -27,6 +27,8 @@ export function initBundledSkills(): void {
   require('./batch.js').registerBatchSkill()
   require('./stuck.js').registerStuckSkill()
   require('./computerUse.js').registerComputerUseSkill()
+  require('./browserUse.js').registerBrowserUseSkill()
+  require('./themeDiy.js').registerThemeDiySkill()
   if (feature('KAIROS') || feature('KAIROS_DREAM')) {
     const { registerDreamSkill } = require('./dream.js')
     registerDreamSkill()

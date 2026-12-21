@@ -21,6 +21,9 @@
 
 cc-haha is a **desktop Claude Code workspace** for macOS, Windows, and Linux: multi-session workspaces, global search, branch / Worktree launch, diff review, built-in browser preview, GUI permission approval, any model — Claude, ChatGPT, Grok, presets, or local endpoints — image generation, visual MCP & SubAgent managers, an Agent Teams workbench, dynamic Workflow orchestration, model trace, Computer Use, skill marketplace, colour themes, desktop pets, mobile app and H5 remote access, IM integration, and scheduled tasks, all in one app. **Computer Use keeps the existing native macOS engine and reuses agent-desktop on Windows / Linux. Supported background semantic actions leave the physical pointer alone; physical input still uses the foreground.** The companion Android / iPhone app pairs with your computer by QR code, so you can approve actions and start tasks away from your desk.
 
+> [!TIP]
+> **Antigravity CLI (ACP) integration is now supported!** Connect your local Antigravity CLI directly inside cc-haha across desktop, H5, and mobile to use native Composer, built-in Browser Use, Native Swarm, slash skills, and mid-turn steering out of the box.
+
 <p align="center"><b>Platinum Sponsor · Modelflare</b></p>
 
 <p align="center">
@@ -29,14 +32,14 @@ cc-haha is a **desktop Claude Code workspace** for macOS, Windows, and Linux: mu
   </a>
 </p>
 
-<p><sub>Thanks to <a href="https://modelflare.dev/sign-up?utm_source=github&amp;utm_campaign=cchaha">Modelflare</a> for sponsoring this project! Modelflare: Full strength, stable, nothing watered down. Global SOTA models at a lower cost. Operated by US-based Havenbyte LLC, Modelflare supports GPT, Claude, Gemini, Grok, and other leading models through common compatible protocols, plus 40+ image and video models.</sub></p>
+<p><sub>Thanks to <a href="https://modelflare.dev/sign-up?utm_source=github&amp;utm_campaign=cchaha">Modelflare</a> for sponsoring this project! Modelflare: Full strength, stable, nothing watered down. Global SOTA models at a lower cost. Operated by US-based Havenbyte LLC, Modelflare supports GPT, Claude, Gemini, Grok, and other leading models through common compatible protocols, plus 40+ image and video models, and supports legitimate business cooperation in mainland China.</sub></p>
 
 <p><sub><b>Cache compensation is a highlight:</b> selected OpenAI groups (price-first, stable, and premium) guarantee daily cache hit rates of 65%, 75%, or 85%, and if eligible requests fall short, Modelflare refunds the difference, visible on the usage dashboard after settlement.</sub></p>
 
 <p><sub><b>Special offers:</b> a single top-up of US$20 unlocks the GPT discount group at a 0.015x price multiplier, and a single top-up of US$50 unlocks the Claude discount group at a 0.03x multiplier. Register via <a href="https://modelflare.dev/sign-up?utm_source=github&amp;utm_campaign=cchaha">this exclusive link</a> to get started.</sub></p>
 
 <p align="center">
-  <a href="#feature-preview">Feature Preview</a> · <a href="#install">Install</a> · <a href="#desktop-highlights">Highlights</a> · <a href="#more-documentation">More Docs</a> · <a href="#sponsorship--partnership">Sponsorship</a> · <a href="#user-group">User Group</a>
+  <a href="#feature-preview">Feature Preview</a> · <a href="#install">Install</a> · <a href="#desktop-highlights">Highlights</a> · <a href="#more-documentation">More Docs</a> · <a href="#sponsorship--partnership">Sponsorship</a>
 </p>
 
 ---
@@ -106,22 +109,30 @@ This project is maintained in the author's spare time. Corporate or individual s
     </tr>
     <tr>
       <td align="center" valign="middle">
-        <a href="https://moeapi.cloud/register?utm_source=github&amp;utm_campaign=cchaha">
-          <img src="docs/images/sponsors/moeapi-logo.png" width="180" alt="Moe API">
+        <a href="https://modelgo.ai/?utm_source=cc-haha&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=cc-haha&amp;ad_group_id=readme">
+          <picture>
+            <source media="(prefers-color-scheme: dark)" srcset="docs/images/sponsors/modelgo-logo-white.svg">
+            <source media="(prefers-color-scheme: light)" srcset="docs/images/sponsors/modelgo-logo-black.svg">
+            <img src="docs/images/sponsors/modelgo-logo-black.svg" width="180" alt="ModelGo">
+          </picture>
         </a>
       </td>
       <td valign="middle">
-        Thanks to <a href="https://moeapi.cloud/register?utm_source=github&amp;utm_campaign=cchaha">Moe API</a> for sponsoring this project! Moe API is a unified large language model API platform for developers and teams. A single API key provides access to 120+ models, including GPT, Claude, Gemini, Grok, DeepSeek, Kimi, GLM, and Qwen, with native compatibility with OpenAI (Chat / Responses), Anthropic Messages, and Gemini protocols for direct use with cc-haha, Claude Code, Codex, and other tools. Pricing is CNY 1 per US$1 of credit: multipliers start as low as 0.1x for self-operated Codex account pools, with self-operated Gemini at 0.25x, Grok at 0.2x, third-party Claude Code account pools at 0.35x, and DeepSeek / GLM / Kimi starting at 0.5x. It also supports GPT Image and Gemini image generation. Top up via Alipay or WeChat QR code payments, with credit added in real time. Invoices are available on request and balances are refundable, making team purchasing and reimbursement convenient. Global CDN routing is available; API request and response bodies are not persistently stored on the platform.
+        Thanks to <a href="https://modelgo.ai/?utm_source=cc-haha&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=cc-haha&amp;ad_group_id=readme">ModelGo</a> for sponsoring this project! ModelGo is an all-in-one AI model aggregation platform for developers, teams, and enterprises, offering popular models such as Claude, GPT, Gemini, and DeepSeek alongside the latest multimodal image, audio, and video models. Compatible with both OpenAI and Anthropic protocols, it delivers 99.99% uptime and 24/7 technical support, with per-request cost tracking, visual dashboards, and budget and spending-cap controls. <a href="https://modelgo.ai/?utm_source=cc-haha&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=cc-haha&amp;ad_group_id=readme">Sign up</a> to get 40% off DeepSeek V4.1 Flash and up to US$25 in bonus credits on your first top-up.
       </td>
     </tr>
     <tr>
       <td align="center" valign="middle">
-        <a href="https://www.kk-vibe.top/r/j8d6we">
-          <img src="docs/images/sponsors/kkvibe-logo.png" width="180" alt="kk-vibe">
+        <a href="https://codeduo.ai/?utm_source=github&amp;utm_medium=sponsor&amp;utm_campaign=cc_haha_202612&amp;utm_content=readme">
+          <picture>
+            <source media="(prefers-color-scheme: dark)" srcset="docs/images/sponsors/codeduo-logo-white.png">
+            <source media="(prefers-color-scheme: light)" srcset="docs/images/sponsors/codeduo-logo-black.png">
+            <img src="docs/images/sponsors/codeduo-logo-black.png" width="180" alt="Code Duo">
+          </picture>
         </a>
       </td>
       <td valign="middle">
-        Thanks to <a href="https://www.kk-vibe.top/r/j8d6we">kk-vibe</a> for sponsoring this project! kk-vibe covers leading models including GPT, Claude, Gemini, and DeepSeek, runs round-the-clock "pelican riding a bicycle" tests, and lets you check channel status at any time. Its built-in infinite canvas supports GPT and Nano Banana image generation, serving both coding and visual creation. See how models perform · Create freely on an infinite canvas.
+        Thanks to <a href="https://codeduo.ai/?utm_source=github&amp;utm_medium=sponsor&amp;utm_campaign=cc_haha_202612&amp;utm_content=readme">Code Duo</a> for sponsoring this project! Code Duo is an AI model access platform for developers and teams: one account gives you access to leading models including Claude, GPT, Gemini, Grok, DeepSeek, and Kimi, with one-click CC Switch import. Pricing starts as low as 12% of official rates, with per-project API keys, quota limits, and itemized usage and cost tracking for every call. Contact support to claim 5 trial credits and freely test model authenticity. Corporate invoicing is supported, and enterprise partnerships are welcome.
       </td>
     </tr>
     <tr>
@@ -147,16 +158,6 @@ This project is maintained in the author's spare time. Corporate or individual s
 4. Mobile (optional; the app interface is currently Chinese only): on Android, download `cc-haha-mobile-*.apk` from Releases; on iPhone, install TestFlight and open the [public link](https://testflight.apple.com/join/Nd49JrWZ). The mobile app needs desktop v0.7.6 or later. Pair it by scanning the QR code under **Phone connection** in the desktop app: connect directly on the same Wi-Fi, or through Cloudflare when you are away. See [Mobile app and remote connection](docs/en/desktop/remote.md).
 
 Release trust and privacy: [Code signing policy](docs/en/start/code-signing.md) · [Privacy and network access](docs/en/start/privacy.md)
-
----
-
-## User Group
-
-Scan the QR code below to join the cc-haha user group on WeCom (WeChat Work) — the conversation there is mostly in Chinese. For questions and bug reports in English, [Issues](https://github.com/NanmiCoder/cc-haha/issues) is the better place. For enterprise deployment, customization, or Agent development needs, contact the author [NanmiCoder](https://github.com/NanmiCoder).
-
-<p align="center">
-  <img src="docs/images/community/wechat-group-qr.png" width="300" alt="cc-haha WeCom user group QR code">
-</p>
 
 ---
 
@@ -196,7 +197,7 @@ If this project helps you, consider buying me a coffee — every bit of support 
 - **Bring your own model**: sign in to Claude, ChatGPT, or Grok; use presets for DeepSeek, Kimi, Zhipu GLM and others; or point it at LM Studio and Ollama running locally.
 - **Image generation**: generate and edit images right in the chat — sign in with ChatGPT or Grok for instant use, or plug in any OpenAI-compatible Images API.
 - **Visual MCP manager**: add and edit MCP servers in a GUI — STDIO / Streamable HTTP / SSE, with project, shared, or global scope.
-- **Six colour themes**: white, paper, warm classic, celadon, ink night, and ink blue — optionally following your system's light/dark setting.
+- **Seven colour themes**: white, paper, warm classic, celadon, ink night, ink blue, and Neutral Dark — optionally following your system's light/dark setting.
 - **Skill marketplace**: discover, preview, and install third-party skills from ClawHub / SkillHub, with source and safety status shown up front.
 - **Session activity panel**: track task progress, background tasks, SubAgents, and sources in one side panel.
 - **Visual SubAgent manager**: create and tune SubAgents in a GUI — model, tools, and permission mode.

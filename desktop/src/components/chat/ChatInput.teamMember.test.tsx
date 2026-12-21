@@ -11,9 +11,18 @@ const mocks = vi.hoisted(() => ({
   getWorkbench: vi.fn(),
   sendMemberMessage: vi.fn(),
   updateMemberRuntime: vi.fn(),
+  getRuntimeControl: vi.fn(),
+  resumeRuntime: vi.fn(),
   listReferences: vi.fn(),
   listAgents: vi.fn(),
   wsSend: vi.fn(),
+}))
+
+vi.mock('@/api/promptHistory', () => ({
+  promptHistoryApi: {
+    list: vi.fn(async () => ({ entries: [] })),
+    append: vi.fn(async () => ({ ok: true })),
+  },
 }))
 
 vi.mock('../../api/sessions', () => ({
@@ -31,6 +40,8 @@ vi.mock('../../api/teams', () => ({
     getWorkbench: mocks.getWorkbench,
     sendMemberMessage: mocks.sendMemberMessage,
     updateMemberRuntime: mocks.updateMemberRuntime,
+    getRuntimeControl: mocks.getRuntimeControl,
+    resumeRuntime: mocks.resumeRuntime,
     getWorkbenchForSession: vi.fn(),
     get: vi.fn(),
     list: vi.fn(),
@@ -78,6 +89,7 @@ vi.mock('../../hooks/useMobileViewport', () => ({ useMobileViewport: () => false
 
 import { ApiError } from '../../api/client'
 import { ChatInput } from './ChatInput'
+import { clearComposerPromptHistoryCacheForTesting } from '@/hooks/useComposerPromptHistory'
 import { getComposerElement, getComposerText, setComposerText, stubRangeGeometry } from './composerTestUtils'
 import { useChatStore } from '../../stores/chatStore'
 import { useContextUsageStore } from '../../stores/contextUsageStore'
@@ -90,6 +102,7 @@ import { useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useTabStore } from '../../stores/tabStore'
 import { memberSessionId, useTeamStore } from '../../stores/teamStore'
+import { useTeamRuntimeControlStore } from '../../stores/teamRuntimeControlStore'
 import { useUIStore } from '../../stores/uiStore'
 import type { TeamMember, TeamWorkbenchSnapshot } from '../../types/team'
 
@@ -149,6 +162,14 @@ const baseMember: TeamMember = {
   providerName: 'Zhipu',
 }
 
+function runtimeControl(status: 'running' | 'paused' = 'paused', revision = 5) {
+  return {
+    schemaVersion: 1, teamName: TEAM, leadSessionId: 'lead-session', incarnationId: INCARNATION,
+    revision, epoch: 2, status, updatedAt: 1, resumeEligibleCount: 1,
+    members: [{ agentId: AGENT_ID, sessionId: MEMBER_CLI_SESSION, planId: 'member-plan', memberId: 'reviewer', name: 'reviewer', status: 'paused' }],
+  }
+}
+
 let restoreRangeGeometry: () => void = () => {}
 
 /** Opens the member's conversation the way the workbench does and mounts its composer. */
@@ -167,12 +188,16 @@ async function renderMemberComposer(member: TeamMember = baseMember) {
   expect(useTabStore.getState().activeTabId).toBe(tabId)
   await waitFor(() => expect(useChatStore.getState().sessions[tabId]?.messages.length).toBe(1))
   render(<ChatInput />)
+  await act(async () => {
+    await useTeamRuntimeControlStore.getState().refresh({ teamName: TEAM, leadSessionId: 'lead-session', incarnationId: INCARNATION })
+  })
   return tabId
 }
 
 describe('ChatInput in a team member conversation', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    clearComposerPromptHistoryCacheForTesting()
     restoreRangeGeometry = stubRangeGeometry()
     useSettingsStore.setState({ locale: 'en', effortLevel: 'low' })
     useChatStore.setState(useChatStore.getInitialState(), true)
@@ -209,10 +234,12 @@ describe('ChatInput in a team member conversation', () => {
     mocks.listReferences.mockResolvedValue({ plugins: [], skills: [] })
     mocks.listAgents.mockResolvedValue({ activeAgents: [] })
     mocks.sendMemberMessage.mockResolvedValue({ ok: true })
+    mocks.getRuntimeControl.mockResolvedValue({ control: runtimeControl() })
     mocks.getWorkbench.mockImplementation(async () => snapshotWith({ ...baseMember, model: 'glm-5.1' }))
     mocks.updateMemberRuntime.mockResolvedValue({
       ok: true,
       member: { agentId: AGENT_ID, name: 'reviewer', model: 'glm-5.1', providerId: 'zhipu', providerName: 'Zhipu' },
+      control: runtimeControl('paused', 6),
     })
   })
 
@@ -311,18 +338,31 @@ describe('ChatInput in a team member conversation', () => {
     await waitFor(() => expect(useContextUsageStore.getState().bySession[MEMBER_CLI_SESSION]?.context?.percentage).toBe(95))
   })
 
+  it('requires a confirmed team pause before changing a member model', async () => {
+    mocks.getRuntimeControl.mockResolvedValue({ control: runtimeControl('running') })
+    await renderMemberComposer()
+
+    // Idle in the composer is not evidence that every team process stopped.
+    // Editing stays unavailable until the durable control reports paused.
+    expect(screen.getByRole('button', { name: 'glm-5.3, Zhipu' })).toBeDisabled()
+  })
+
   it('switches the member model through the team runtime, never the session runtime', async () => {
     const setSessionRuntime = vi.fn()
     useChatStore.setState({ setSessionRuntime })
     const tabId = await renderMemberComposer()
 
     fireEvent.click(screen.getByRole('button', { name: 'glm-5.3, Zhipu' }))
-    const choices = await screen.findAllByRole('button', { name: /glm-5\.1/ })
+    const choices = await screen.findAllByRole('option', { name: /glm-5\.1/ })
     fireEvent.click(choices[0]!)
 
+    await waitFor(() => expect(getComposerElement()).toHaveFocus())
     await waitFor(() => expect(mocks.updateMemberRuntime).toHaveBeenCalledTimes(1))
     // The member had no effort of its own, so the composer-wide "low" stays off it.
-    expect(mocks.updateMemberRuntime).toHaveBeenCalledWith(TEAM, AGENT_ID, { providerId: 'zhipu', modelId: 'glm-5.1' })
+    expect(mocks.updateMemberRuntime).toHaveBeenCalledWith(TEAM, AGENT_ID, {
+      providerId: 'zhipu', modelId: 'glm-5.1', leadSessionId: 'lead-session',
+      incarnationId: INCARNATION, expectedRevision: 5, sessionId: MEMBER_CLI_SESSION,
+    })
     expect(setSessionRuntime).not.toHaveBeenCalled()
     expect(mocks.wsSend).not.toHaveBeenCalled()
     expect(useSessionRuntimeStore.getState().selections[tabId]).toBeUndefined()
@@ -333,6 +373,31 @@ describe('ChatInput in a team member conversation', () => {
     await waitFor(() => expect(mocks.getWorkbench).toHaveBeenCalledWith(TEAM))
   })
 
+  it('supports real ModelSelector keyboard select and Escape focus restoration in the composer (#2106)', async () => {
+    await renderMemberComposer()
+
+    const trigger = screen.getByRole('button', { name: 'glm-5.3, Zhipu' })
+    trigger.focus()
+    fireEvent.click(trigger)
+    const search = await screen.findByRole('combobox', { name: 'Search models' })
+    expect(search).toHaveFocus()
+
+    fireEvent.keyDown(search, { key: 'Escape' })
+    expect(screen.queryByTestId('model-selector-dropdown')).not.toBeInTheDocument()
+    expect(trigger).toHaveFocus()
+
+    fireEvent.click(trigger)
+    const reopenedSearch = await screen.findByRole('combobox', { name: 'Search models' })
+    fireEvent.change(reopenedSearch, { target: { value: 'glm-5.1' } })
+    fireEvent.keyDown(reopenedSearch, { key: 'ArrowDown' })
+    fireEvent.keyDown(reopenedSearch, { key: 'Enter' })
+
+    await waitFor(() => expect(getComposerElement()).toHaveFocus())
+    await waitFor(() => expect(mocks.updateMemberRuntime).toHaveBeenCalledWith(TEAM, AGENT_ID, expect.objectContaining({
+      providerId: 'zhipu', modelId: 'glm-5.1',
+    })))
+  })
+
   it('keeps the old model and says why when the switch is refused', async () => {
     mocks.updateMemberRuntime.mockRejectedValueOnce(new ApiError(409, {
       error: 'MEMBER_RUNTIME_BUSY',
@@ -341,7 +406,7 @@ describe('ChatInput in a team member conversation', () => {
     const tabId = await renderMemberComposer()
 
     fireEvent.click(screen.getByRole('button', { name: 'glm-5.3, Zhipu' }))
-    fireEvent.click((await screen.findAllByRole('button', { name: /glm-5\.1/ }))[0]!)
+    fireEvent.click((await screen.findAllByRole('option', { name: /glm-5\.1/ }))[0]!)
 
     await waitFor(() => expect(useUIStore.getState().toasts.at(-1)?.message)
       .toBe("Couldn't switch the teammate's model: The member is in the middle of a turn"))
@@ -356,5 +421,14 @@ describe('ChatInput in a team member conversation', () => {
       'data-placeholder',
       'Its context is full. Type /compact to compact it, then send a message to let it continue',
     )
+  })
+
+  it('does not turn an ordinary member message into resume-all', async () => {
+    await renderMemberComposer()
+    setComposerText('continue this conversation', 26)
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+    await waitFor(() => expect(mocks.sendMemberMessage).toHaveBeenCalledWith(TEAM, AGENT_ID, 'continue this conversation'))
+    expect(mocks.resumeRuntime).not.toHaveBeenCalled()
+    expect(mocks.wsSend).not.toHaveBeenCalled()
   })
 })

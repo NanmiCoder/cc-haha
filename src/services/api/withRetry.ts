@@ -35,7 +35,8 @@ import {
   triggerFastModeCooldown,
 } from '../../utils/fastMode.js'
 import { isNonCustomOpusModel } from '../../utils/model/model.js'
-import { readProviderEnv } from '../../utils/model/providerEnvScope.js'
+import { getRequestProviderRoute, readProviderEnv } from '../../utils/model/providerEnvScope.js'
+import { INVALID_PROVIDER_KEY_HEADER } from '../../shared/providerCredentialError.js'
 import { disableKeepAlive } from '../../utils/proxy.js'
 import { sleep } from '../../utils/sleep.js'
 import type { ThinkingConfig } from '../../utils/thinking.js'
@@ -49,6 +50,7 @@ import {
 } from '../rateLimitMocking.js'
 import {
   isContextOverflowErrorText,
+  isProviderUsageLimitError,
   REPEATED_529_ERROR_MESSAGE,
 } from './errors.js'
 import { extractConnectionErrorDetails } from './errorUtils.js'
@@ -58,6 +60,22 @@ import { StreamWatchdogTimeoutError } from './streamWatchdog.js'
 import { isOpenAIPolicyError } from '../openaiAuth/policyError.js'
 
 const abortError = () => new APIUserAbortError()
+
+function isInvalidSavedProviderKeyError(error: unknown): boolean {
+  if (!(error instanceof APIError) || error.status !== 401 ||
+    error.headers?.get(INVALID_PROVIDER_KEY_HEADER) !== 'true' ||
+    readProviderEnv('ANTHROPIC_API_KEY') !== 'proxy-managed' ||
+    (!getRequestProviderRoute() && !isEnvTruthy(process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST))) return false
+  try {
+    const url = new URL(readProviderEnv('ANTHROPIC_BASE_URL') ?? '')
+    const pathname = url.pathname.replace(/\/+$/, '') || '/'
+    return url.protocol === 'http:' && url.hostname === '127.0.0.1' &&
+      !url.username && !url.password && !url.search && !url.hash &&
+      (pathname === '/proxy' || /^\/proxy\/providers\/[^/]+$/.test(pathname))
+  } catch {
+    return false
+  }
+}
 
 const DEFAULT_MAX_RETRIES = 10
 const FLOOR_OUTPUT_TOKENS = 3000
@@ -84,6 +102,7 @@ const FOREGROUND_529_RETRY_SOURCES = new Set<QuerySource>([
   'hook_prompt',
   'verification_agent',
   'side_question',
+  'prompt_optimize',
   // Security classifiers — must complete for auto-mode correctness.
   // yoloClassifier.ts uses 'auto_mode' (not 'yolo_classifier' — that's
   // type-only). bash_classifier is ant-only; feature-gate so the string
@@ -230,11 +249,12 @@ export class FallbackTriggeredError extends Error {
  *   the response did (reset socket, proxy-reported truncation, clean EOF).
  *   Nothing ruled on the request, so it gets the stream-creation budget.
  * - watchdog: an idle stall. The attempt already burned its idle budget.
+ * - tool_input_watchdog: Codex stopped advancing an uncommitted tool's arguments.
  * - transient: an error the upstream itself reported inside the stream
  *   (api_error/overloaded_error). It is the verdict a 500/529 status would
  *   have carried at stream creation, so it gets that budget too.
  */
-export type StreamRetryKind = 'transport' | 'watchdog' | 'transient'
+export type StreamRetryKind = 'transport' | 'watchdog' | 'tool_input_watchdog' | 'transient'
 
 /**
  * Raised inside the streaming path when a recoverable failure arrives
@@ -393,16 +413,21 @@ export function getStreamRetryKind(input: {
   nonStreamingFallbackAvailable: boolean
   /** Whether an upstream-reported error may re-send this attempt. */
   transientRetryAllowed: boolean
+  /** The Codex transport may replace a stalled, uncommitted tool input once. */
+  toolInputTimeoutRetryAllowed?: boolean
 }): StreamRetryKind | null {
   const { error } = input
   if (!input.canReplay || input.signalAborted || isOpenAIPolicyError(error)) {
     return null
   }
   if (input.streamIdleAborted) {
-    return error instanceof StreamWatchdogTimeoutError &&
-      error.safeToRetryStream()
-      ? 'watchdog'
-      : null
+    if (!(error instanceof StreamWatchdogTimeoutError)) return null
+    if (error.safeToRetryStream()) return 'watchdog'
+    if (input.toolInputTimeoutRetryAllowed && error.reason === 'tool_input_duration' &&
+      error.stalledToolInputProgressed && !error.streamSnapshot.serverToolUseStarted) {
+      return 'tool_input_watchdog'
+    }
+    return null
   }
   if (isRetryableStreamTransportError(error)) return 'transport'
   if (
@@ -447,6 +472,7 @@ export function getMaxStreamTransientRetries(): number {
  * every mid-stream retry.
  */
 export function getMaxStreamRetries(kind: StreamRetryKind): number {
+  if (kind === 'tool_input_watchdog') return Math.min(1, getMaxStreamTransientRetries())
   if (kind === 'watchdog') return getMaxStreamTransientRetries()
   const configured = getDefaultMaxRetries()
   const apiRetries =
@@ -545,9 +571,9 @@ export async function* withRetry<T>(
 
       return await operation(client, attempt, retryContext)
     } catch (error) {
-      // Policy rejection is final even when a gateway labels it 401/429/5xx.
-      // Stop before auth refresh, fast-mode changes or persistent/model fallback.
-      if (isOpenAIPolicyError(error)) {
+      // Policy, exhausted plan/balance and explicitly invalid saved keys are
+      // final. Stop before auth refresh, fast-mode changes or model fallback.
+      if (isOpenAIPolicyError(error) || isProviderUsageLimitError(error) || isInvalidSavedProviderKeyError(error)) {
         throw new CannotRetryError(error, retryContext)
       }
       lastError = error

@@ -1,4 +1,5 @@
 import { api } from './client'
+import type { SessionHistoryPage } from './sessions'
 import type {
   TeamSummary,
   TeamDetail,
@@ -6,6 +7,7 @@ import type {
   TeamWorkbenchSessionTimeline,
 } from '../types/team'
 import type { AgentTaskNotification } from '../types/chat'
+import type { TeamMemberRuntimeIdentity, TeamRuntimeControlAction, TeamRuntimeControlView } from '../../../src/shared/teamRuntimeControl'
 
 type TeamsResponse = { teams: TeamSummary[] }
 
@@ -17,6 +19,7 @@ type TranscriptMessage = {
   model?: string
   parentToolUseId?: string
   toolUseResult?: unknown
+  durationMs?: number
 }
 
 type TranscriptResponse = {
@@ -30,12 +33,14 @@ type TranscriptResponse = {
   signature?: string
   cursor?: string
   afterOrdinal?: number
+  historyPage?: SessionHistoryPage['page']
   reset?: boolean
 }
 
 type TranscriptOptions = {
   signature?: string
   cursor?: string
+  before?: string
   afterOrdinal?: number
   leadSessionId?: string
   incarnationId?: string
@@ -55,7 +60,7 @@ export type MemberRuntimeUpdate = {
   providerId: string | null
   modelId: string
   effortLevel?: string
-}
+} & TeamMemberRuntimeIdentity
 
 export type MemberRuntimeUpdateResponse = {
   ok: true
@@ -66,7 +71,10 @@ export type MemberRuntimeUpdateResponse = {
     providerId?: string | null
     providerName?: string
   }
+  control?: TeamRuntimeControlView
 }
+
+export type TeamRuntimeAction = TeamRuntimeControlAction
 
 export const teamsApi = {
   list() {
@@ -80,6 +88,21 @@ export const teamsApi = {
   getWorkbench(name: string) {
     return api.get<TeamWorkbenchSnapshot>(
       `/api/teams/${encodeURIComponent(name)}/workbench`,
+    )
+  },
+
+  getRuntimeControl(name: string, identity: Pick<TeamRuntimeAction, 'leadSessionId' | 'incarnationId'>) {
+    const params = new URLSearchParams(identity)
+    return api.get<{ control: TeamRuntimeControlView | null }>(
+      `/api/teams/${encodeURIComponent(name)}/runtime-control?${params.toString()}`,
+    )
+  },
+
+  /** A labelled human action resumes the eligible team and its lead together. */
+  resumeRuntime(name: string, action: TeamRuntimeAction) {
+    return api.post<{ control: TeamRuntimeControlView }>(
+      `/api/teams/${encodeURIComponent(name)}/runtime-control/resume`,
+      action,
     )
   },
 
@@ -109,6 +132,7 @@ export const teamsApi = {
       if (options.incarnationId) params.set('incarnationId', options.incarnationId)
       if (options.signature) params.set('signature', options.signature)
       if (options.cursor) params.set('cursor', options.cursor)
+      if (options.before) params.set('before', options.before)
       if (options.afterOrdinal !== undefined) {
         params.set('afterOrdinal', String(options.afterOrdinal))
       }
@@ -127,8 +151,8 @@ export const teamsApi = {
   },
 
   /**
-   * Switches a member's model through the team runtime, which restarts its CLI
-   * as the same member. Never route this through the session runtime path.
+   * Saves a paused member's model through its own team and CLI identity.
+   * Saving does not resume it. Never route this through the session runtime.
    */
   updateMemberRuntime(teamName: string, agentId: string, runtime: MemberRuntimeUpdate) {
     return api.patch<MemberRuntimeUpdateResponse>(

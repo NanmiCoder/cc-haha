@@ -22,14 +22,14 @@ export function TerminalChrome({ label, meta, children, className = '' }: Props)
   return (
     <div
       data-terminal-chrome=""
-      className={`overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-code-bg)] ${className}`}
+      className={`min-w-0 overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-code-bg)] ${className}`}
     >
       <div className="flex h-8 items-center gap-2.5 border-b border-[var(--color-border)] bg-[var(--color-surface-container)] pl-2.5 pr-1.5 text-[var(--color-text-tertiary)]">
         <SquareTerminal size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
         <span className="min-w-0 flex-1 truncate font-mono text-[11px]">{label}</span>
         {meta ? <span className="flex shrink-0 items-center gap-2">{meta}</span> : null}
       </div>
-      <div className="text-[var(--color-code-fg)]">
+      <div className="min-w-0 text-[var(--color-code-fg)]">
         {children}
       </div>
     </div>

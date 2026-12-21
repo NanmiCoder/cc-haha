@@ -38,6 +38,7 @@ vi.mock('../../api/sessions', async (importOriginal) => {
 })
 
 import { ContextUsageIndicator } from './ContextUsageIndicator'
+import { translate } from '../../i18n'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useContextUsageStore } from '@/stores/contextUsageStore'
 
@@ -96,6 +97,144 @@ describe('ContextUsageIndicator request behavior', () => {
     })
   })
 
+  it('updates the closed meter within three seconds without stacking slow requests or polling idle and hidden sessions', async () => {
+    vi.useFakeTimers()
+    try {
+      const slow = deferred<typeof baseInspection>()
+      sessionsApiMock.getInspection
+        .mockResolvedValueOnce(baseInspection)
+        .mockReturnValueOnce(slow.promise)
+        .mockResolvedValue(baseInspection)
+      const { rerender } = render(<ContextUsageIndicator sessionId="session-1" chatState="thinking" messageCount={1} />)
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      expect(sessionsApiMock.getInspection).toHaveBeenLastCalledWith('session-1', expect.objectContaining({ summaryOnly: true }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000) })
+      expect(sessionsApiMock.getInspection).toHaveBeenCalledTimes(2)
+      await act(async () => { await vi.advanceTimersByTimeAsync(9_000) })
+      expect(sessionsApiMock.getInspection).toHaveBeenCalledTimes(2)
+      await act(async () => {
+        slow.resolve({ ...baseInspection, context: { ...baseInspection.context, totalTokens: 44_000, percentage: 22 } })
+        await slow.promise
+      })
+      expect(screen.getByTestId('context-usage-indicator')).toHaveTextContent('22%')
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+      await act(async () => { await vi.advanceTimersByTimeAsync(9_000) })
+      expect(sessionsApiMock.getInspection).toHaveBeenCalledTimes(2)
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+      rerender(<ContextUsageIndicator sessionId="session-1" chatState="idle" messageCount={1} />)
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      const callsAfterCompletion = sessionsApiMock.getInspection.mock.calls.length
+      await act(async () => { await vi.advanceTimersByTimeAsync(9_000) })
+      expect(sessionsApiMock.getInspection).toHaveBeenCalledTimes(callsAfterCompletion)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('loads full details once while the open panel keeps polling cheap summaries', async () => {
+    vi.useFakeTimers()
+    try {
+      sessionsApiMock.getInspection.mockResolvedValue(baseInspection)
+      render(<ContextUsageIndicator sessionId="session-1" chatState="thinking" messageCount={1} />)
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      expect(sessionsApiMock.getInspection).toHaveBeenLastCalledWith('session-1', expect.objectContaining({ summaryOnly: true }))
+      fireEvent.click(screen.getByTestId('context-usage-indicator'))
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      expect(sessionsApiMock.getInspection).toHaveBeenLastCalledWith('session-1', expect.objectContaining({ summaryOnly: false }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000) })
+      expect(sessionsApiMock.getInspection).toHaveBeenLastCalledWith('session-1', expect.objectContaining({ summaryOnly: true }))
+      expect(sessionsApiMock.getInspection.mock.calls.filter(([, options]) => !options.summaryOnly)).toHaveLength(1)
+      fireEvent.click(screen.getByTestId('context-usage-indicator'))
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000) })
+      expect(sessionsApiMock.getInspection).toHaveBeenLastCalledWith('session-1', expect.objectContaining({ summaryOnly: true }))
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('refreshes an open panel while its full breakdown is slow, keeps its newest headline and cancels details on close', async () => {
+    vi.useFakeTimers()
+    try {
+      const full = deferred<typeof baseInspection>()
+      const reopenedFull = deferred<typeof baseInspection>()
+      let summaries = 0
+      let details = 0
+      sessionsApiMock.getInspection.mockImplementation((_id, options) => {
+        if (!options.summaryOnly) return ++details === 1 ? full.promise : reopenedFull.promise
+        const totalTokens = 40_000 + ++summaries * 2_000
+        return Promise.resolve({ ...baseInspection, context: {
+          ...baseInspection.context, summaryOnly: true, categories: [],
+          totalTokens, percentage: totalTokens / 2_000,
+        } })
+      })
+      render(<ContextUsageIndicator sessionId="session-1" chatState="thinking" messageCount={1} />)
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      fireEvent.click(screen.getByTestId('context-usage-indicator'))
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      const initialSummaries = summaries
+      await act(async () => { await vi.advanceTimersByTimeAsync(6_000) })
+      expect(summaries).toBe(initialSummaries + 2)
+      expect(details).toBe(1)
+      const newestPercent = (40_000 + summaries * 2_000) / 2_000
+      expect(screen.getByTestId('context-usage-indicator')).toHaveTextContent(`${newestPercent}%`)
+      const fullSignal = sessionsApiMock.getInspection.mock.calls.find(([, options]) => !options.summaryOnly)?.[1].signal
+      expect(fullSignal?.aborted).toBe(false)
+      await act(async () => {
+        full.resolve({ ...baseInspection, context: { ...baseInspection.context, categories: [
+          { name: 'System prompt', tokens: 6_000, color: '#888888' },
+          { name: 'Messages', tokens: 36_000, color: '#888888' },
+        ] } })
+        await full.promise
+      })
+      expect(screen.getByTestId('context-usage-indicator')).toHaveTextContent(`${newestPercent}%`)
+      fireEvent.click(screen.getByTestId('context-breakdown-toggle'))
+      expect(screen.getByText('System prompt')).toBeInTheDocument()
+      expect(screen.getByText(new Intl.NumberFormat().format(40_000 + summaries * 2_000 - 6_000))).toBeInTheDocument()
+      fireEvent.click(screen.getByTestId('context-usage-indicator'))
+      fireEvent.click(screen.getByTestId('context-usage-indicator'))
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      const reopenedSignal = sessionsApiMock.getInspection.mock.calls.filter(([, options]) => !options.summaryOnly)[1]?.[1].signal
+      fireEvent.click(screen.getByTestId('context-usage-indicator'))
+      expect(reopenedSignal?.aborted).toBe(true)
+      const beforeClosedPoll = summaries
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000) })
+      expect(summaries).toBe(beforeClosedPoll + 1)
+      expect(details).toBe(2)
+      await act(async () => { reopenedFull.resolve(baseInspection); await reopenedFull.promise })
+      expect(screen.getByTestId('context-usage-indicator')).toHaveTextContent(`${(40_000 + summaries * 2_000) / 2_000}%`)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('bounds cached category estimates when a newer summary is smaller than the fixed context estimate', async () => {
+    vi.useFakeTimers()
+    try {
+      let totalTokens = 42_000
+      sessionsApiMock.getInspection.mockImplementation(async (_id, options) => ({
+        ...baseInspection,
+        context: { ...baseInspection.context, totalTokens, percentage: totalTokens / 2_000,
+          categories: options.summaryOnly ? [] : [
+            { name: 'System prompt', tokens: 10_000, color: '#888888' },
+            { name: 'Messages', tokens: 32_000, color: '#888888' },
+          ],
+        },
+      }))
+      render(<ContextUsageIndicator sessionId="session-1" chatState="thinking" messageCount={1} />)
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      fireEvent.click(screen.getByTestId('context-usage-indicator'))
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      totalTokens = 5_000
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000) })
+      fireEvent.click(screen.getByTestId('context-breakdown-toggle'))
+      expect(screen.getByText('System prompt').parentElement).toHaveTextContent('5,000')
+      expect(screen.queryByText('Messages')).not.toBeInTheDocument()
+      expect(screen.getByTestId('context-usage-fill')).toHaveStyle({ width: '2.5%' })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('does not auto-fetch context while the document is hidden', async () => {
     sessionsApiMock.getInspection.mockResolvedValue(baseInspection)
     Object.defineProperty(document, 'visibilityState', {
@@ -132,7 +271,9 @@ describe('ContextUsageIndicator request behavior', () => {
     expect(sessionsApiMock.getInspection).toHaveBeenCalledWith('session-1', {
       includeContext: true,
       contextOnly: true,
-      timeout: 30_000,
+      summaryOnly: true,
+      timeout: 6_000,
+      signal: expect.any(AbortSignal),
     })
   })
 
@@ -407,6 +548,7 @@ describe('ContextUsageIndicator request behavior', () => {
     sessionsApiMock.getInspection
       .mockResolvedValueOnce(baseInspection)
       .mockReturnValueOnce(nextInspection.promise)
+      .mockReturnValueOnce(nextInspection.promise)
 
     const { rerender } = render(
       <ContextUsageIndicator
@@ -622,16 +764,15 @@ describe('ContextUsageIndicator request behavior', () => {
   })
 
   it('does not show context retained from a different session', async () => {
-    sessionsApiMock.getInspection
-      .mockResolvedValueOnce(baseInspection)
-      .mockResolvedValueOnce({
+    sessionsApiMock.getInspection.mockImplementation(async (sessionId: string) => sessionId === 'session-2'
+      ? {
         ...baseInspection,
         status: { ...baseInspection.status, sessionId: 'session-2' },
         context: {
           ...baseInspection.context,
           percentage: 7,
         },
-      })
+      } : baseInspection)
 
     const { rerender } = render(
       <ContextUsageIndicator
@@ -770,7 +911,12 @@ describe('ContextUsageIndicator request behavior', () => {
         sessionsApiMock.getInspection
           .mockResolvedValueOnce(baseInspection)
           .mockReturnValueOnce(failed.promise)
-          .mockResolvedValueOnce({ ...baseInspection, context: { ...baseInspection.context, percentage: 5 } })
+        // The active meter now retries after three seconds as well. Keep
+        // that poll unavailable so this still exercises the boundary retry.
+        if (change === 'streaming state') sessionsApiMock.getInspection.mockResolvedValueOnce({
+          active: true, status: baseInspection.status, errors: { context: 'CLI still settling' },
+        })
+        sessionsApiMock.getInspection.mockResolvedValueOnce({ ...baseInspection, context: { ...baseInspection.context, percentage: 5 } })
         const initialState = change === 'history rows' ? 'idle' as const : 'thinking' as const
         const { rerender } = render(
           <ContextUsageIndicator sessionId="session-1" chatState={initialState} messageCount={1} refreshNonce={0} />,
@@ -792,7 +938,7 @@ describe('ContextUsageIndicator request behavior', () => {
           await failed.promise
           await vi.advanceTimersByTimeAsync(5_000)
         })
-        expect(sessionsApiMock.getInspection).toHaveBeenCalledTimes(3)
+        expect(sessionsApiMock.getInspection).toHaveBeenCalledTimes(change === 'streaming state' ? 4 : 3)
         expect(screen.getByTestId('context-usage-indicator')).toHaveTextContent('5%')
       } finally {
         vi.useRealTimers()
@@ -1064,6 +1210,185 @@ describe('ContextUsageIndicator presentation', () => {
     expect(await screen.findByTestId('context-usage-sheet')).toBeInTheDocument()
     expect(screen.queryByTestId('context-usage-popover')).not.toBeInTheDocument()
   })
+
+  it.each([
+    {
+      locale: 'en' as const,
+      expectedTitle: 'Context: 30% used · 70% remaining',
+      expectedAria: 'Context usage 30%',
+      expectedSummary: 'Used 312,580 (30%) · Window 1,048,576',
+    },
+    {
+      locale: 'zh' as const,
+      expectedTitle: '上下文已用 30% · 剩余 70%',
+      expectedAria: '上下文用量 30%',
+      expectedSummary: '已使用 312,580 (30%) · 窗口 1,048,576',
+    },
+  ])('clarifies used vs remaining percentages on trigger tooltip and details card in $locale (#2079)', async ({
+    locale,
+    expectedTitle,
+    expectedAria,
+    expectedSummary,
+  }) => {
+    useSettingsStore.setState({ locale })
+    sessionsApiMock.getInspection.mockResolvedValue({
+      ...baseInspection,
+      context: {
+        ...baseInspection.context,
+        totalTokens: 312_580,
+        maxTokens: 1_048_576,
+        rawMaxTokens: 1_048_576,
+        percentage: 30,
+      },
+    })
+
+    render(
+      <ContextUsageIndicator
+        sessionId="session-1"
+        chatState="idle"
+        messageCount={1}
+      />,
+    )
+
+    const trigger = screen.getByTestId('context-usage-indicator')
+    await waitFor(() => {
+      expect(within(trigger).getByText('30%')).toBeInTheDocument()
+    })
+    expect(trigger).toHaveAttribute('title', expectedTitle)
+    expect(trigger).toHaveAttribute('aria-label', expectedAria)
+
+    fireEvent.click(trigger)
+    const popover = await screen.findByTestId('context-usage-popover')
+    expect(within(popover).getByTestId('context-remaining')).toHaveTextContent('70%')
+    expect(within(popover).getByTestId('context-usage-summary')).toHaveTextContent(expectedSummary)
+  })
+
+  it('falls back trigger title to the non-ready aria label while loading or unavailable (#2079)', async () => {
+    sessionsApiMock.getInspection.mockImplementationOnce(() => new Promise(() => {}))
+
+    const { unmount } = render(
+      <ContextUsageIndicator
+        sessionId="session-loading"
+        chatState="thinking"
+        messageCount={1}
+      />,
+    )
+
+    const loadingTrigger = screen.getByTestId('context-usage-indicator')
+    expect(loadingTrigger).toHaveAttribute('aria-label', 'Context usage loading')
+    expect(loadingTrigger).toHaveAttribute('title', 'Context usage loading')
+    unmount()
+
+    useSettingsStore.setState({ locale: 'zh' })
+    sessionsApiMock.getInspection.mockResolvedValueOnce({
+      active: true,
+      status: baseInspection.status,
+      errors: { context: 'unavailable' },
+    })
+
+    render(
+      <ContextUsageIndicator
+        sessionId="session-unavailable"
+        chatState="idle"
+        messageCount={1}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByTestId('context-usage-indicator')).toHaveAttribute('title', '上下文用量不可用')
+    })
+    expect(screen.getByTestId('context-usage-indicator')).toHaveAttribute('aria-label', '上下文用量不可用')
+  })
+
+  it.each([
+    { percentage: 0, used: '0%', remaining: '100%' },
+    { percentage: 100, used: '100%', remaining: '0%' },
+    { percentage: 0.4, used: '0.4%', remaining: '99.6%' },
+    { percentage: 2.4, used: '2.4%', remaining: '97.6%' },
+    { percentage: 30.5, used: '31%', remaining: '69%' },
+    { percentage: 99.6, used: '100%', remaining: '0%' },
+  ])('keeps used and remaining percentages exact complements for $percentage% (#2079)', async ({
+    percentage,
+    used,
+    remaining,
+  }) => {
+    sessionsApiMock.getInspection.mockResolvedValue({
+      ...baseInspection,
+      context: {
+        ...baseInspection.context,
+        totalTokens: 50_000,
+        maxTokens: 200_000,
+        rawMaxTokens: 200_000,
+        percentage,
+      },
+    })
+
+    render(
+      <ContextUsageIndicator
+        sessionId="session-1"
+        chatState="idle"
+        messageCount={1}
+      />,
+    )
+
+    const trigger = screen.getByTestId('context-usage-indicator')
+    await waitFor(() => {
+      expect(within(trigger).getByText(used)).toBeInTheDocument()
+    })
+    expect(trigger).toHaveAttribute('title', `Context: ${used} used · ${remaining} remaining`)
+
+    fireEvent.click(trigger)
+    const popover = await screen.findByTestId('context-usage-popover')
+    expect(within(popover).getByTestId('context-remaining')).toHaveTextContent(remaining)
+    expect(within(popover).getByTestId('context-usage-summary')).toHaveTextContent(`Used 50,000 (${used}) · Window 200,000`)
+  })
+
+  it('withholds percentages consistently across trigger, tooltip, headline, and summary when rawMaxTokens is 0 (#2079)', async () => {
+    sessionsApiMock.getInspection.mockResolvedValue({
+      ...baseInspection,
+      context: {
+        ...baseInspection.context,
+        totalTokens: 5_000,
+        maxTokens: 0,
+        rawMaxTokens: 0,
+        percentage: 0,
+      },
+    })
+
+    render(
+      <ContextUsageIndicator
+        sessionId="session-1"
+        chatState="idle"
+        messageCount={1}
+      />,
+    )
+
+    const trigger = screen.getByTestId('context-usage-indicator')
+    await waitFor(() => {
+      expect(trigger).toHaveAttribute('aria-label', 'Context')
+    })
+    expect(within(trigger).getByText('--')).toBeInTheDocument()
+    expect(trigger).toHaveAttribute('title', 'Context')
+    expect(within(trigger).getByTestId('context-usage-ring').querySelectorAll('circle')).toHaveLength(1)
+
+    fireEvent.click(trigger)
+    const popover = await screen.findByTestId('context-usage-popover')
+    expect(within(popover).getByTestId('context-remaining')).toHaveTextContent('--')
+    expect(within(popover).queryByTestId('context-segmented-bar')).not.toBeInTheDocument()
+    const summary = within(popover).getByTestId('context-usage-summary')
+    expect(summary).toHaveTextContent('Used 5,000 · Window --')
+    expect(summary).not.toHaveTextContent('(0%)')
+  })
+
+  it('interpolates contextIndicator.tooltip used and remaining placeholders across all 5 locales (#2079)', () => {
+    for (const locale of ['en', 'zh', 'zh-TW', 'jp', 'kr'] as const) {
+      const text = translate(locale, 'contextIndicator.tooltip', { used: '30%', remaining: '70%' })
+      expect(text, `${locale} tooltip missing translation`).not.toBe('contextIndicator.tooltip')
+      expect(text, `${locale} tooltip missing used%`).toContain('30%')
+      expect(text, `${locale} tooltip missing remaining%`).toContain('70%')
+      expect(text, `${locale} tooltip left unreplaced placeholder`).not.toMatch(/\{used\}|\{remaining\}/)
+    }
+  })
 })
 
 describe('ContextUsageIndicator session usage', () => {
@@ -1082,6 +1407,8 @@ describe('ContextUsageIndicator session usage', () => {
     totalAPIDuration: 42_000,
     totalDecodeDuration: 12_000,
     totalTtftDuration: 3_000,
+    totalTtftCount: 2,
+    lastTtftDuration: 1_200,
     totalDuration: 300,
     totalLinesAdded: 0,
     totalLinesRemoved: 0,
@@ -1135,8 +1462,76 @@ describe('ContextUsageIndicator session usage', () => {
     // 2400 output / 42s API time, including prefill — not the 12s decode span (200 tok/s).
     expect(screen.getByTestId('session-speed')).toHaveTextContent('57')
     expect(screen.getByTestId('session-speed')).toHaveTextContent('tok/s')
+    // 3000ms TTFT summed across 2 requests -> 1.5s average, with tooltip surfacing avg + latest + count.
+    expect(screen.getByTestId('session-ttft')).toHaveTextContent('1.5s')
+    expect(screen.getByTestId('session-ttft')).toHaveAttribute('title', 'Avg TTFT 1.5s · Latest 1.2s (2 requests)')
+    expect(screen.queryByTestId('session-ttft-detail')).not.toBeInTheDocument()
     expect(screen.getByTestId('session-cost')).toHaveTextContent('$1.23')
     expect(sessionsApiMock.getSessionUsage).toHaveBeenCalledWith('session-1', expect.anything())
+  })
+
+  it('renders TTFT detail subline inside the mobile sheet so touch users see latest TTFT without hover', async () => {
+    runtimeMocks.isMobileViewport = true
+    try {
+      render(
+        <ContextUsageIndicator sessionId="session-1" chatState="idle" messageCount={1} />,
+      )
+      await waitFor(() => {
+        expect(screen.getByTestId('context-usage-indicator')).toHaveTextContent('21%')
+      })
+      fireEvent.click(screen.getByTestId('context-usage-indicator'))
+
+      expect(await screen.findByTestId('session-ttft')).toHaveTextContent('1.5s')
+      expect(screen.getByTestId('session-ttft-detail')).toHaveTextContent('Avg TTFT 1.5s · Latest 1.2s (2 requests)')
+    } finally {
+      runtimeMocks.isMobileViewport = false
+    }
+  })
+
+  it('withholds the TTFT reading when totalTtftCount is zero or absent', async () => {
+    sessionsApiMock.getSessionUsage.mockResolvedValue(usageInspection({
+      ...baseUsage,
+      totalTtftDuration: 3_000,
+      totalTtftCount: 0,
+      lastTtftDuration: null,
+    }))
+
+    render(
+      <ContextUsageIndicator sessionId="session-1" chatState="idle" messageCount={1} />,
+    )
+    await waitFor(() => {
+      expect(screen.getByTestId('context-usage-indicator')).toHaveTextContent('21%')
+    })
+    fireEvent.click(screen.getByTestId('context-usage-indicator'))
+
+    expect(await screen.findByTestId('session-ttft')).toHaveTextContent('--')
+    expect(screen.getByTestId('session-ttft')).not.toHaveAttribute('title')
+  })
+
+  it('renders live TTFT mid-turn even before final turn tokens settle', async () => {
+    sessionsApiMock.getSessionUsage.mockResolvedValue(usageInspection({
+      ...baseUsage,
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      totalCacheReadInputTokens: 0,
+      totalAPIDuration: 0,
+      totalDecodeDuration: 0,
+      totalTtftDuration: 640,
+      totalTtftCount: 1,
+      lastTtftDuration: 640,
+    }))
+
+    render(
+      <ContextUsageIndicator sessionId="session-1" chatState="thinking" messageCount={1} />,
+    )
+    await waitFor(() => {
+      expect(screen.getByTestId('context-usage-indicator')).toHaveTextContent('21%')
+    })
+    fireEvent.click(screen.getByTestId('context-usage-indicator'))
+
+    expect(await screen.findByTestId('session-ttft')).toHaveTextContent('640ms')
+    expect(screen.getByTestId('session-ttft')).toHaveAttribute('title', 'Time to first token 640ms (1 request)')
+    expect(screen.getByTestId('session-speed')).toHaveTextContent('--')
   })
 
   it('never reports a partial cache as a perfect one', async () => {
@@ -1186,6 +1581,9 @@ describe('ContextUsageIndicator session usage', () => {
       totalOutputTokens: 0,
       totalCacheReadInputTokens: 0,
       totalDecodeDuration: 0,
+      totalTtftDuration: 0,
+      totalTtftCount: 0,
+      lastTtftDuration: null,
     }))
 
     render(
@@ -1199,6 +1597,7 @@ describe('ContextUsageIndicator session usage', () => {
     await screen.findByTestId('context-usage-popover')
     // An all-zero row would read as a measurement rather than an absence.
     expect(screen.queryByTestId('session-speed')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('session-ttft')).not.toBeInTheDocument()
     expect(screen.queryByTestId('session-cache-hit')).not.toBeInTheDocument()
     expect(screen.queryByTestId('session-cost')).not.toBeInTheDocument()
   })

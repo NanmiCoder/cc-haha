@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { CLAUDE_CODE_20250219_BETA_HEADER } from '../../constants/betas.js'
 import { OAUTH_BETA_HEADER } from '../../constants/oauth.js'
-import { createModelCatalogCache } from '../../services/modelCatalogCache.js'
+import { createModelCatalogCache, type CatalogResolution } from '../../services/modelCatalogCache.js'
 import { MODEL_REASONING_EFFORTS } from '../../shared/modelReasoning.js'
 import { getClaudeCodeUserAgent } from '../../utils/userAgent.js'
 import { hahaOAuthService } from './hahaOAuthService.js'
@@ -17,6 +17,14 @@ export type ClaudeModelCatalogEntry = {
 }
 
 export const CLAUDE_MODEL_CATALOG: ClaudeModelCatalogEntry[] = [
+  {
+    id: 'claude-fable-5-2',
+    name: 'Fable 5.2',
+    description: 'Highest capability for long-running tasks',
+    context: '1m',
+    defaultReasoningEffort: 'medium',
+    supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+  },
   {
     id: 'claude-fable-5-1',
     name: 'Fable 5.1',
@@ -183,23 +191,31 @@ async function fetchClaudeModelCatalog(accessToken: string, fetchOverride: typeo
 }
 
 /** The desktop account alone owns discovery; CLI credentials are never consulted. */
-export async function getDesktopClaudeModelCatalog(options?: {
+export async function resolveDesktopClaudeModelCatalog(options?: {
   forceRefresh?: boolean
+  waitForInitial?: boolean
   throwOnError?: boolean
   fetchOverride?: typeof fetch
-}): Promise<ClaudeModelCatalogEntry[]> {
+}): Promise<CatalogResolution<ClaudeModelCatalogEntry[]>> {
   const tokens = await hahaOAuthService.ensureFreshTokens().catch(() => null)
   if (!tokens?.accessToken) {
     if (options?.forceRefresh && options.throwOnError) throw new Error('Claude OAuth token is unavailable')
-    return CLAUDE_MODEL_CATALOG
+    return { models: CLAUDE_MODEL_CATALOG, isFallback: true }
   }
-  return catalogCache.resolve({
+  return catalogCache.resolveDetailed({
     accountKey: createHash('sha256').update(tokens.accessToken).digest('hex'),
     fetchCatalog: () => fetchClaudeModelCatalog(tokens.accessToken, options?.fetchOverride ?? globalThis.fetch),
     fallback: CLAUDE_MODEL_CATALOG,
     forceRefresh: options?.forceRefresh,
+    waitForInitial: options?.waitForInitial,
     throwOnError: options?.throwOnError,
   })
+}
+
+export async function getDesktopClaudeModelCatalog(
+  options?: Parameters<typeof resolveDesktopClaudeModelCatalog>[0],
+): Promise<ClaudeModelCatalogEntry[]> {
+  return (await resolveDesktopClaudeModelCatalog(options)).models
 }
 
 export function clearDesktopClaudeModelCatalogCache(): void {

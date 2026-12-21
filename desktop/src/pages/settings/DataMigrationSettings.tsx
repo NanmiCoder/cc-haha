@@ -28,9 +28,10 @@ type DataMigrationSettingsProps = {
   environmentControlled: boolean
   disabled?: boolean
   onBusyChange?: (busy: boolean) => void
+  onStatusChange?: (info: { stage: MigrationStatus['stage'] | null; hasError: boolean }) => void
 }
 
-export function DataMigrationSettings({ environmentControlled, disabled = false, onBusyChange }: DataMigrationSettingsProps) {
+export function DataMigrationSettings({ environmentControlled, disabled = false, onBusyChange, onStatusChange }: DataMigrationSettingsProps) {
   const t = useTranslation()
   const host = getDesktopHost()
   const [preview, setPreview] = useState<MigrationPreview | null>(null)
@@ -49,6 +50,12 @@ export function DataMigrationSettings({ environmentControlled, disabled = false,
   useEffect(() => {
     onBusyChange?.(busy)
   }, [busy, onBusyChange])
+
+  const statusStage = status?.stage ?? null
+  const hasMigrationError = Boolean(error || statusError || status?.error)
+  useEffect(() => {
+    onStatusChange?.({ stage: statusStage, hasError: hasMigrationError })
+  }, [hasMigrationError, onStatusChange, statusStage])
 
   useEffect(() => {
     if (!host.isDesktop || !host.capabilities.appMode) return

@@ -211,7 +211,7 @@ async function makeTestQuery() {
       model,
       max_tokens: 1,
       messages,
-      metadata: getAPIMetadata(),
+      metadata: getAPIMetadata({ querySource: 'quota_check' }),
       ...(betas.length > 0 ? { betas } : {}),
     })
     .asResponse()

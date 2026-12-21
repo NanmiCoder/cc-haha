@@ -68,11 +68,13 @@ enum SnapshotProcessGuard {
 @MainActor
 public final class CommandRouter {
     typealias PasteExecutor = @MainActor (pid_t, String, ClipboardPasteFormat) async throws -> Void
+    typealias TargetObserver = @MainActor (ProvenProcessTarget, CGWindowID?) -> Void
     private let cursor: VirtualCursor
     private let capabilities: Capabilities
     private let inputMonitor: PhysicalInputEpochMonitor
     private let foregroundRuntime: ForegroundLeaseRuntime
     private let windowCaptureProvider: (any WindowCaptureProviding)?
+    private let onResolvedTarget: TargetObserver?
     private let pasteExecutor: PasteExecutor
 
     /// After a left `mouse_down` (decomposed drag) the held point is parked
@@ -87,6 +89,7 @@ public final class CommandRouter {
         capabilities: Capabilities,
         inputMonitor: PhysicalInputEpochMonitor,
         windowCaptureProvider: (any WindowCaptureProviding)? = nil,
+        onResolvedTarget: TargetObserver? = nil,
         pasteExecutor: @escaping PasteExecutor = { pid, text, format in
             try await AXAction.pasteText(pid: pid, text, format: format)
         }
@@ -96,6 +99,7 @@ public final class CommandRouter {
         self.inputMonitor = inputMonitor
         self.foregroundRuntime = .live(monitor: inputMonitor)
         self.windowCaptureProvider = windowCaptureProvider
+        self.onResolvedTarget = onResolvedTarget
         self.pasteExecutor = pasteExecutor
     }
 
@@ -721,6 +725,7 @@ public final class CommandRouter {
         )
         if let windowID = snapshotEvidence.keyWindowID {
             object["windowID"] = .int(Int(windowID))
+            onResolvedTarget?(target, windowID)
         }
 
         // A failed or mismatched fresh capture must not leave coordinates from
@@ -1584,6 +1589,7 @@ public final class CommandRouter {
     private func setResolvedTarget(_ target: ProvenProcessTarget) {
         Injection.recordResolvedTarget(target)
         cursor.setVisualTarget(target)
+        onResolvedTarget?(target, nil)
     }
 
     private func withForegroundLease<T>(

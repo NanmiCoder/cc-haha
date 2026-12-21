@@ -10,7 +10,7 @@ import type { ChatState } from '../../types/chat'
 import { useMobileViewport } from '../../hooks/useMobileViewport'
 import { useDismissable } from '../../hooks/useDismissable'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
-import { deriveSessionUsageMetrics } from '../../lib/sessionUsageMetrics'
+import { deriveSessionUsageMetrics, formatTtftMs } from '../../lib/sessionUsageMetrics'
 import { useContextUsageStore, type ContextUsageRevision } from '@/stores/contextUsageStore'
 import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
 import {
@@ -47,7 +47,7 @@ export type ContextUsageIndicatorHandle = {
   open: () => void
 }
 
-const ACTIVE_REFRESH_MS = 30_000
+const ACTIVE_REFRESH_MS = 3_000
 // Lifetime totals only change when a turn completes, but a turn can run for minutes and the
 // user is staring at the panel while it does. Polling is scoped to the open popover/sheet —
 // a closed panel costs nothing — and the request it makes is the single-control `usageOnly`
@@ -72,9 +72,16 @@ type PopoverPosition = {
   maxHeight: number
 }
 
-function formatPercent(value: number | undefined) {
-  const percent = Math.max(0, Math.min(100, value ?? 0))
-  return `${percent.toFixed(percent >= 10 || Number.isInteger(percent) ? 0 : 1)}%`
+function formatPercentPair(value: number | undefined): { used: string; remaining: string } {
+  const raw = Number.isFinite(value) ? (value as number) : 0
+  const clamped = Math.max(0, Math.min(100, raw))
+  const decimals = clamped >= 10 || Number.isInteger(clamped) ? 0 : 1
+  const used = Number(clamped.toFixed(decimals)) || 0
+  const remaining = Number((100 - used).toFixed(decimals)) || 0
+  return {
+    used: `${used}%`,
+    remaining: `${remaining}%`,
+  }
 }
 
 function formatUpdatedAt(timestamp: number | null, t: ReturnType<typeof useTranslation>) {
@@ -85,13 +92,30 @@ function formatUpdatedAt(timestamp: number | null, t: ReturnType<typeof useTrans
   return t('contextIndicator.updatedMinutes', { count: minutes })
 }
 
-function pickUsedContextCategory(context: SessionContextSnapshot) {
+function pickUsedContextCategory(context: SessionContextSnapshot, totalTokens = context.totalTokens) {
   const ignored = new Set(['free space', 'autocompact buffer'])
   // No top-N cap: the segmented bar compresses any count into one strip, and the collapsible
   // breakdown is the diagnostic view where the long tail (MCP tools, memory files) matters.
-  return context.categories
+  const categories = context.categories
     .filter((category) => category.tokens > 0 && !category.isDeferred && !ignored.has(category.name.toLowerCase()))
-    .sort((a, b) => b.tokens - a.tokens)
+    .map((category) => ({ ...category }))
+  if (categories.length === 0) return categories
+  const fixed = categories.filter((category) => category.name !== 'Messages')
+  const fixedTotal = fixed.reduce((sum, category) => sum + category.tokens, 0)
+  if (fixedTotal > totalTokens) {
+    // A newer reading can be smaller than the earlier category estimates.
+    // Keep the breakdown bounded by the same total as the headline meter.
+    let remaining = totalTokens
+    fixed.forEach((category, index) => {
+      category.tokens = index === fixed.length - 1 ? remaining : Math.floor(category.tokens * totalTokens / fixedTotal)
+      remaining -= category.tokens
+    })
+    return fixed.filter((category) => category.tokens > 0).sort((a, b) => b.tokens - a.tokens)
+  }
+  const messages = categories.find((category) => category.name === 'Messages')
+  if (messages) messages.tokens = totalTokens - fixedTotal
+  else if (totalTokens > fixedTotal) categories.push({ name: 'Messages', tokens: totalTokens - fixedTotal, color: 'var(--color-brand)' })
+  return categories.filter((category) => category.tokens > 0).sort((a, b) => b.tokens - a.tokens)
 }
 
 function firstNonEmpty(...values: Array<string | undefined | null>) {
@@ -193,6 +217,7 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
   const [usage, setUsage] = useState<SessionUsageSnapshot | null>(null)
   const usageSessionIdRef = useRef<string | undefined>(undefined)
   const [detailsOpen, setDetailsOpen] = useState(false)
+  const detailsOpenRef = useRef(false)
   const [popoverPosition, setPopoverPosition] = useState<PopoverPosition | null>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const popoverRef = useRef<HTMLDivElement>(null)
@@ -202,29 +227,40 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
   revisionRef.current = { runtimeSelectionKey, refreshNonce, messageCount, contentRevision, chatState }
 
   const closeDetails = useCallback(() => {
+    detailsOpenRef.current = false
     setDetailsOpen(false)
-  }, [])
+    if (sessionId) useContextUsageStore.getState().cancelDetails(sessionId)
+  }, [sessionId])
 
-  const refresh = useCallback(async (mode: 'restore' | 'auto' | 'manual' | 'force' = 'manual'): Promise<boolean> => {
+  const refresh = useCallback(async (mode: 'restore' | 'auto' | 'manual' | 'force' = 'manual', includeDetails = false): Promise<boolean> => {
     if (!contextEnabledRef.current || !sessionId) return false
-    return useContextUsageStore.getState().refresh(sessionId, revisionRef.current, mode, isDocumentVisible())
+    return useContextUsageStore.getState().refresh(sessionId, revisionRef.current, mode, isDocumentVisible(), includeDetails)
+  }, [sessionId])
+
+  useEffect(() => () => {
+    if (sessionId) useContextUsageStore.getState().cancelDetails(sessionId)
   }, [sessionId])
 
   const forceRefreshWithRetry = useCallback(() => {
     if (!contextEnabledRef.current) return () => {}
+    const previousSnapshot = sessionId ? useContextUsageStore.getState().bySession[sessionId]?.snapshotRevision : undefined
     let cancelled = false
     let retryTimer: ReturnType<typeof setTimeout> | null = null
     void refresh('force').then((ok) => {
       if (ok || cancelled) return
       retryTimer = setTimeout(() => {
+        const current = sessionId ? useContextUsageStore.getState().bySession[sessionId] : undefined
+        // The cheap active poll may already have recovered before this retry.
+        if (current?.snapshotRevision && current.snapshotRevision !== previousSnapshot && !current.error) return
         void refresh('force')
       }, FORCED_REFRESH_RETRY_MS)
     })
+    if (detailsOpenRef.current) void refresh('manual', true)
     return () => {
       cancelled = true
       if (retryTimer) clearTimeout(retryTimer)
     }
-  }, [refresh])
+  }, [refresh, sessionId])
 
   const cancelBoundaryRetryRef = useRef<(() => void) | null>(null)
   const cancelBoundaryRetry = useCallback(() => {
@@ -254,6 +290,7 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
       cancelBoundaryRetryRef.current = forceRefreshWithRetry()
     } else if (previous.runtimeSelectionKey !== runtimeSelectionKey) {
       void refresh('restore')
+      if (detailsOpenRef.current) void refresh('manual', true)
     } else if (previous.messageCount !== messageCount || previous.contentRevision !== contentRevision) {
       void refresh('auto')
     }
@@ -275,7 +312,7 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
       void refresh('auto')
     }, ACTIVE_REFRESH_MS)
     return () => clearInterval(timer)
-  }, [chatState, messageCount, refresh])
+  }, [chatState, refresh])
 
   // Lifetime session totals, polled only while the breakdown is on screen. The request is the
   // single-control `usageOnly` one, so a 3s cadence costs far less than the context refresh it
@@ -322,22 +359,23 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
   // If the presentation mode flips (Workbench drag, H5 resize), drop any open
   // shell so we don't leave a desktop popover stranded on a sheet layout.
   useEffect(() => {
-    setDetailsOpen(false)
-  }, [preferSheet])
+    closeDetails()
+  }, [preferSheet, closeDetails])
 
   const details = useMemo(() => {
     if (!context) return []
-    return pickUsedContextCategory(context)
-  }, [context])
+    return pickUsedContextCategory(cached?.detailContext ?? context, context.totalTokens)
+  }, [cached?.detailContext, context])
 
   const displayContext = context
   const hasPlaceholderContext = !displayContext && (
     draft || (!loading && messageCount === 0 && (!error || isCliNotRunningError(error)))
   )
   const isPendingContext = hasPlaceholderContext && !displayContext
-  const percentage = displayContext ? Math.max(0, Math.min(100, displayContext.percentage)) : 0
   const usedTokens = displayContext?.totalTokens ?? 0
   const maxTokens = displayContext?.rawMaxTokens ?? 0
+  const hasKnownWindow = Boolean(displayContext) && maxTokens > 0
+  const percentage = hasKnownWindow && displayContext ? Math.max(0, Math.min(100, displayContext.percentage)) : 0
   // Neutral ink until the window is genuinely tight; only then does the ring
   // borrow a status color (warning near the limit, error at it).
   const strokeColor = percentage >= 90
@@ -345,16 +383,23 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
     : percentage >= 75
       ? 'var(--color-warning)'
       : 'var(--color-text-tertiary)'
-  const displayPercent = displayContext ? formatPercent(percentage) : '--'
+  const percentPair = hasKnownWindow ? formatPercentPair(percentage) : null
+  const displayPercent = percentPair ? percentPair.used : '--'
+  const remainingPercent = percentPair ? percentPair.remaining : '--'
   const displayModel = firstNonEmpty(displayContext?.model, inspectionModel, fallbackModelLabel)
   const modelLabel = displayModel ?? t('contextIndicator.modelUnknown')
-  const ariaLabel = displayContext
-    ? t('contextIndicator.ariaLabel', { percent: formatPercent(percentage) })
+  const ariaLabel = hasKnownWindow
+    ? t('contextIndicator.ariaLabel', { percent: displayPercent })
+    : displayContext
+      ? t('contextIndicator.title')
     : isPendingContext
       ? t('contextIndicator.pendingAria')
     : loading
       ? t('contextIndicator.loadingAria')
       : t('contextIndicator.unavailableAria')
+  const triggerTitle = hasKnownWindow
+    ? t('contextIndicator.tooltip', { used: displayPercent, remaining: remainingPercent })
+    : ariaLabel
 
   const detailsStatus: ContextUsageDetailsStatus = displayContext
     ? 'ready'
@@ -376,6 +421,7 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
     breakdown: t('contextIndicator.breakdown'),
     sessionCacheHit: t('contextIndicator.sessionCacheHit'),
     sessionSpeed: t('contextIndicator.sessionSpeed'),
+    sessionTtft: t('contextIndicator.sessionTtft'),
     sessionCost: t('contextIndicator.sessionCost'),
     sessionSpeedUnit: t('contextIndicator.sessionSpeedUnit'),
   }), [t])
@@ -388,19 +434,40 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
     const metrics = deriveSessionUsageMetrics(displayUsage)
     // A session with nothing produced yet has no honest answer for any of these rows; showing an
     // empty block (or a 0 tok/s) would read as a measurement rather than an absence.
-    if (metrics.totalTokens === 0) return null
+    if (metrics.totalTokens === 0 && metrics.avgTtftMs === null) return null
+    let ttftTooltip: string | undefined
+    if (metrics.avgTtftMs !== null) {
+      const avg = formatTtftMs(metrics.avgTtftMs)
+      if (metrics.ttftCount > 1 && metrics.lastTtftMs !== null) {
+        ttftTooltip = t('contextIndicator.sessionTtftTooltipMulti', {
+          avg,
+          latest: formatTtftMs(metrics.lastTtftMs),
+          count: metrics.ttftCount,
+        })
+      } else if (metrics.ttftCount > 1) {
+        ttftTooltip = t('contextIndicator.sessionTtftTooltipAvg', {
+          avg,
+          count: metrics.ttftCount,
+        })
+      } else {
+        ttftTooltip = t('contextIndicator.sessionTtftTooltipSingle', { avg })
+      }
+    }
     return {
       cacheHitRate: metrics.cacheHitRate,
       tokensPerSecond: metrics.tokensPerSecond,
+      avgTtftMs: metrics.avgTtftMs,
+      ttftTooltip,
       costDisplay: displayUsage.costDisplay,
     }
-  }, [displayUsage])
+  }, [displayUsage, t])
 
   const detailsBody = (
     <ContextUsageDetails
       variant={preferSheet ? 'sheet' : 'popover'}
       modelLabel={modelLabel}
-      remainingLabel={displayContext ? formatPercent(100 - percentage) : '--'}
+      remainingLabel={remainingPercent}
+      usedPercentLabel={percentPair?.used}
       usedTokens={usedTokens}
       maxTokens={maxTokens}
       categories={details}
@@ -474,14 +541,21 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
   })
 
   const handleTriggerClick = () => {
-    setDetailsOpen((open) => !open)
-    void refresh('manual')
+    const open = !detailsOpenRef.current
+    detailsOpenRef.current = open
+    setDetailsOpen(open)
+    if (open) {
+      void refresh('manual')
+      void refresh('manual', true)
+    } else if (sessionId) useContextUsageStore.getState().cancelDetails(sessionId)
   }
 
   useImperativeHandle(handleRef, () => ({
     open: () => {
+      detailsOpenRef.current = true
       setDetailsOpen(true)
       void refresh('manual')
+      void refresh('manual', true)
     },
   }), [refresh])
 
@@ -497,20 +571,20 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
         aria-expanded={detailsOpen}
         aria-haspopup="dialog"
         onClick={handleTriggerClick}
-        title={t('contextIndicator.title')}
+        title={triggerTitle}
         data-testid="context-usage-indicator"
         // Desktop: a 28px toolbar control showing the ring and the percentage
         // side by side. The phone shell keeps a 44px square touch target and
         // leaves the number to the accessible name — it sits between two
         // other 44px buttons and has no width to spare.
-        className={`inline-flex shrink-0 items-center rounded-[var(--radius-sm)] bg-transparent transition-colors duration-150 ease-out hover:bg-[var(--color-surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
+        className={`v6c-pressable inline-flex shrink-0 items-center rounded-[var(--radius-control)] bg-transparent transition-colors duration-150 ease-out hover:bg-[var(--color-surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
           isMobileBrowser ? 'h-11 w-11 justify-center' : 'h-7 gap-1.5 px-1.5'
         } ${detailsOpen ? 'bg-[var(--color-surface-hover)]' : ''}`}
       >
         <ContextRing
           size={isMobileBrowser ? 18 : 16}
           loading={loading && !displayContext}
-          percentage={displayContext ? percentage : null}
+          percentage={hasKnownWindow ? percentage : null}
           color={strokeColor}
         />
         <span
@@ -528,7 +602,7 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
           role="dialog"
           aria-label={t('contextIndicator.title')}
           data-testid="context-usage-popover"
-          className="fixed z-[var(--z-popover)] overflow-y-auto rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-4 text-left shadow-[var(--shadow-dropdown)]"
+          className="dropdown-glass popover-motion scrollbar-autohide fixed z-[var(--z-popover)] overflow-y-auto rounded-[var(--radius-xl)] p-4 text-left"
           style={{
             top: popoverPosition.top,
             bottom: popoverPosition.bottom,

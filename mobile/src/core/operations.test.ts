@@ -5,6 +5,7 @@ import {
   canRestoreCode,
   checkpointDiff,
   dailyCron,
+  isAgent,
   latestRuns,
   listCheckpoints,
   loadSubagentRun,
@@ -192,7 +193,7 @@ test('closing or changing the focused task aborts its fetch and late output cann
   }
 })
 
-test('subagent run reads the by-tool transcript with escaped IDs; taskId is optional', async () => {
+test('subagent run reads by-tool or by-agent transcript with escaped IDs', async () => {
   const urls: string[] = []
   const client = new ApiClient({ id: 'a', name: 'a', url: 'http://192.168.1.2:3456', auth: 'lan' }, 'fixture', { fetch: async (url) => {
     urls.push(url)
@@ -201,8 +202,21 @@ test('subagent run reads the by-tool transcript with escaped IDs; taskId is opti
   const signal = new AbortController().signal
   expect(await loadSubagentRun(client, 'session/a', 'tool/a', 'task?b', signal)).toEqual({ messages: [], status: 'running' })
   await loadSubagentRun(client, 'session/a', 'tool/a', undefined, signal)
+  await loadSubagentRun(client, 'session/a', 'agent:wf-agent?1', 'ignored-task', signal)
   expect(urls).toEqual([
     'http://192.168.1.2:3456/api/sessions/session%2Fa/subagents/by-tool/tool%2Fa?taskId=task%3Fb',
     'http://192.168.1.2:3456/api/sessions/session%2Fa/subagents/by-tool/tool%2Fa',
+    'http://192.168.1.2:3456/api/sessions/session%2Fa/subagents/by-agent/wf-agent%3F1',
   ])
+})
+
+test('isAgent matches agent task types while keeping teammates and shells excluded', () => {
+  expect(isAgent({ taskId: '1', taskType: 'local_agent', status: 'running' })).toBe(true)
+  expect(isAgent({ taskId: '2', taskType: 'remote_agent', status: 'running' })).toBe(true)
+  expect(isAgent({ taskId: '3', taskType: 'subagent', status: 'running' })).toBe(true)
+  expect(isAgent({ taskId: '4', taskType: 'in_process_teammate', status: 'running' })).toBe(false)
+  expect(isAgent({ taskId: '5', taskType: 'teammate_agent', status: 'running' })).toBe(false)
+  expect(isAgent({ taskId: '6', taskType: 'local_bash', status: 'running' })).toBe(false)
+  expect(isAgent({ taskId: '7', taskType: 'local_workflow', status: 'running' })).toBe(false)
+  expect(isAgent({ taskId: '8', status: 'running' })).toBe(false)
 })

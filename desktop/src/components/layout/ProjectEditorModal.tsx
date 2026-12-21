@@ -9,6 +9,7 @@ import { DirectoryPicker } from '@/components/composite/DirectoryPicker'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
 import { Modal } from '@/components/ui/Modal'
+import { useServerConnectionStore } from '../../stores/serverConnectionStore'
 import { useTranslation } from '../../i18n'
 
 export type ProjectEditorSubmission = {
@@ -73,7 +74,8 @@ export function ProjectEditorModal(props: ProjectEditorModalProps) {
     onSubmit,
   } = props
   const host = getDesktopHost()
-  const useNativeFolderDialog = host.isDesktop && host.capabilities.dialogs
+  const remoteMode = useServerConnectionStore((s) => s.activeMode === 'remote')
+  const useNativeFolderDialog = host.isDesktop && host.capabilities.dialogs && !remoteMode
   const sourceFolder = mode === 'create' ? props.sourceFolder : logicalRoot ?? ''
   const suggestedFolderName = suggestedName?.trim() || folderName(logicalRoot || sourceFolder)
   const [name, setName] = useState(() => initialName ?? suggestedFolderName)
@@ -132,14 +134,14 @@ export function ProjectEditorModal(props: ProjectEditorModalProps) {
       return
     }
     setDirectoriesLoading(true)
-    void desktopUiPreferencesApi.getProjectDirectories(sourceFolder)
+    void desktopUiPreferencesApi.getProjectDirectories(sourceFolder, mode === 'create' ? { createProject: true } : undefined)
       .then((project) => { if (!cancelled) setAdditionalDirectories(project.additionalDirectories) })
       .catch((failure: unknown) => {
         if (!cancelled) setDirectoriesError(messageFromError(failure, directoryFailureMessage))
       })
       .finally(() => { if (!cancelled) setDirectoriesLoading(false) })
     return () => { cancelled = true }
-  }, [open, sourceFolder, directoryFailureMessage])
+  }, [mode, open, sourceFolder, directoryFailureMessage])
 
   const addDirectories = (paths: string[]) => {
     setAdditionalDirectories((current) => [...new Set([...current, ...paths.filter((path) => path && path !== sourceFolder)])])

@@ -26,9 +26,10 @@ import {
   type PermissionDecision,
 } from '../common/permission.js'
 import { SessionStore } from '../common/session-store.js'
-import { syncImPermissionState } from '../common/permission-sync.js'
+import { deliverImPermissionPrompt, syncImPermissionState } from '../common/permission-sync.js'
 import { SessionSelectionController } from '../common/session-selection.js'
 import { type RecentProject } from '../common/http-client.js'
+import { formatEmptyProjectListReply, formatProjectListScopeFooter } from '../common/project-scope.js'
 import { createAdapterClient } from '../common/adapter-client.js'
 import {
   formatProjectSelectionOutcome,
@@ -366,7 +367,7 @@ function prettyPath(realPath: string, maxLen = 64): string {
  *  Only 2 columns with one weighted + one auto means the weight distribution
  *  is trivial (auto takes its natural width, weighted takes the rest). This
  *  avoids the layout issues seen in 3-column attempts. */
-function buildProjectPickerCard(projects: RecentProject[]): Record<string, unknown> {
+function buildProjectPickerCard(projects: RecentProject[], outOfScopeCount = 0): Record<string, unknown> {
   const items = projects.slice(0, 10)
   const total = projects.length
   const subtitleText =
@@ -441,7 +442,7 @@ function buildProjectPickerCard(projects: RecentProject[]): Record<string, unkno
         { tag: 'hr', margin: '14px 0 0 0' },
         {
           tag: 'markdown',
-          content: '💡 点击右侧 **选择** 按钮，或发送 `/new <项目名>`',
+          content: `💡 点击右侧 **选择** 按钮，或发送 \`/new <项目名>\`${formatProjectListScopeFooter(outOfScopeCount) ?? ''}`,
           text_size: 'notation',
           margin: '6px 0 0 0',
         },
@@ -707,19 +708,20 @@ async function createSessionForChat(chatId: string, workDir: string): Promise<bo
 async function showProjectPicker(chatId: string): Promise<void> {
   sessionSelectionController.clear(chatId)
   try {
-    const projects = await projectSelectionController.listProjects(chatId)
+    const { projects, outOfScopeCount } = await projectSelectionController.listProjectsWithScope(chatId)
     if (projects.length === 0) {
       await sendText(chatId,
-        `没有找到最近的项目。发送 /new 会使用默认工作目录：${defaultWorkDir}\n也可以发送 /new /path/to/project 指定项目。`)
+        formatEmptyProjectListReply(defaultWorkDir, outOfScopeCount))
       return
     }
-    const cardId = await sendCard(chatId, buildProjectPickerCard(projects))
+    const cardId = await sendCard(chatId, buildProjectPickerCard(projects, outOfScopeCount))
     if (!cardId) {
       // Fallback to text picker if card delivery failed (permissions, etc.)
       const lines = projects.slice(0, 10).map((p, i) =>
         `${i + 1}. **${p.projectName}**${p.branch ? ` (${p.branch})` : ''}\n   ${p.realPath}`
       )
-      await sendText(chatId, `选择项目（回复编号）：\n\n${lines.join('\n\n')}\n\n💡 下次可直接 /new <编号、名称或绝对路径> 快速新建会话`)
+      const footer = formatProjectListScopeFooter(outOfScopeCount) ?? ''
+      await sendText(chatId, `选择项目（回复编号）：\n\n${lines.join('\n\n')}\n\n💡 下次可直接 /new <编号、名称或绝对路径> 快速新建会话${footer}`)
     }
   } catch (err) {
     await sendText(chatId, `❌ 无法获取项目列表: ${err instanceof Error ? err.message : String(err)}`)
@@ -834,25 +836,23 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       break
 
     case 'permission_request': {
-      runtime.pendingPermissionCount += 1
-      runtime.state = 'permission_pending'
-      const pending = pendingPermissions.get(chatId) ?? new Set<string>()
-      pending.add(msg.requestId)
-      pendingPermissions.set(chatId, pending)
-      const stored = sessionStore.get(chatId)
-      const card = buildPermissionCard(
-        msg.toolName,
-        msg.input,
-        msg.requestId,
-        stored?.workDir,
-      )
-      const cardId = await sendCard(chatId, card)
-      if (!cardId) {
-        await sendText(
-          chatId,
-          `${formatPermissionRequest(msg.toolName, msg.input, msg.requestId)}\n\n${formatPermissionInstructions(msg.requestId)}`,
+      await deliverImPermissionPrompt(chatId, msg.requestId, runtime, pendingPermissions, async (isCurrent) => {
+        const stored = sessionStore.get(chatId)
+        const card = buildPermissionCard(
+          msg.toolName,
+          msg.input,
+          msg.requestId,
+          stored?.workDir,
         )
-      }
+        const cardId = await sendCard(chatId, card)
+        if (!cardId && isCurrent()) {
+          const messageId = await sendText(
+            chatId,
+            `${formatPermissionRequest(msg.toolName, msg.input, msg.requestId)}\n\n${formatPermissionInstructions(msg.requestId)}`,
+          )
+          if (!messageId) throw new Error('Failed to deliver Feishu permission prompt')
+        }
+      })
       break
     }
 

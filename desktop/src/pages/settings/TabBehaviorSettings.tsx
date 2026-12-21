@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react'
 import {
   SettingsGroup,
   SettingsRow,
@@ -11,13 +12,16 @@ import { useTabBehaviorStore } from '@/stores/tabBehaviorStore'
 
 const UNLIMITED = 'unlimited'
 
-export function TabBehaviorSettings() {
+export function TabBehaviorSettings({ titleBadge }: { titleBadge?: ReactNode } = {}) {
   const t = useTranslation()
   const behavior = useTabBehaviorStore((s) => s.behavior)
   const setBehavior = useTabBehaviorStore((s) => s.setBehavior)
 
   return (
-    <SettingsSection title={t('settings.tabs.title')} description={t('settings.tabs.description')}>
+    <SettingsSection
+      title={titleBadge ? <span className="inline-flex flex-wrap items-center gap-1.5"><span>{t('settings.tabs.title')}</span>{titleBadge}</span> : t('settings.tabs.title')}
+      description={t('settings.tabs.description')}
+    >
       <SettingsGroup>
         <SettingsRow
           title={t('settings.tabs.limit')}

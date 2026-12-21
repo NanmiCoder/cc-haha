@@ -1,5 +1,7 @@
 ﻿import { getConfiguredProviderOutputBudget, getOutputBudgetHeaders, markOutputBudgetSource } from './outputBudget.js'
+import { resolveOutboundSessionId } from './requestSessionIdentity.js'
 import { OpenAICodexTurnState } from '../openaiAuth/turnState.js';
+import { getOutputBudgetSource, isLocalProtocolProxy } from './outputBudget.js'
 import type {
   BetaContentBlock,
   BetaContentBlockParam,
@@ -67,6 +69,7 @@ import {
 import { getOrCreateUserID } from "../../utils/config.js";
 import {
   CAPPED_DEFAULT_MAX_TOKENS,
+  ESCALATED_MAX_TOKENS,
   getModelMaxOutputTokens,
   getSonnet1mExpTreatmentEnabled,
 } from "../../utils/context.js";
@@ -74,7 +77,7 @@ import { resolveAppliedEffort } from "../../utils/effort.js";
 import { isEnvTruthy } from "../../utils/envUtils.js";
 import { errorMessage } from "../../utils/errors.js";
 import { computeFingerprintFromMessages } from "../../utils/fingerprint.js";
-import { normalizeImagesForAPI } from '../../utils/imageValidation.js'
+import { createImageInputProtection, normalizeImagesForAPI } from '../../utils/imageValidation.js'
 import { captureAPIRequest, logError } from "../../utils/log.js";
 import {
   createSystemStreamingFallbackMessage,
@@ -121,6 +124,7 @@ import {
 } from "@anthropic-ai/sdk/error";
 import { feature } from "bun:bundle";
 import {
+  addToTotalDurationState,
   getAfkModeHeaderLatched,
   getCacheEditingHeaderLatched,
   getFastModeHeaderLatched,
@@ -196,6 +200,7 @@ import {
   resolveOpenAICodexFirstTokenTimeoutMs,
 } from "src/services/openaiAuth/streamPolicy.js";
 import { endQueryProfile, queryCheckpoint } from "src/utils/queryProfiler.js";
+import { getSettings_DEPRECATED } from "src/utils/settings/settings.js";
 import {
   modelSupportsAdaptiveThinking,
   modelUsesBoundThinking,
@@ -247,7 +252,7 @@ import {
   StreamWatchdogTimeoutError,
   createStreamWatchdogState,
 } from "./streamWatchdog.js";
-import { StreamDecodeSpan } from "./streamDecodeSpan.js";
+import { StreamDecodeSpan, isFirstTokenStreamEvent } from "./streamDecodeSpan.js";
 import { jsonStringify } from "../../utils/slowOperations.js";
 import {
   isBetaTracingEnabled,
@@ -297,7 +302,7 @@ import {
 } from "./promptCacheBreakDetection.js";
 import { recordPromptSnapshot } from "./promptSnapshot.js";
 import { withStreamRetry } from "./streamRetry.js";
-import { readProviderEnv, withRequestProviderRoute } from "../../utils/model/providerEnvScope.js";
+import { readProviderEnv, readProviderEnvForModel, withRequestProviderRoute } from "../../utils/model/providerEnvScope.js";
 import {
   type ApiAttemptBudget,
   CannotRetryError,
@@ -603,7 +608,10 @@ export function configureTaskBudgetParams(
   }
 }
 
-export function getAPIMetadata() {
+export function getAPIMetadata(options?: {
+  querySource?: string;
+  agentId?: string;
+}) {
   // https://docs.google.com/document/d/1dURO9ycXXQCBS0V4Vhl4poDBRgkelFc5t2BNPoEgH5Q/edit?tab=t.0#heading=h.5g7nec5b09w5
   let extra: JsonObject = {};
   const extraStr = process.env.CLAUDE_CODE_EXTRA_METADATA;
@@ -625,7 +633,11 @@ export function getAPIMetadata() {
       device_id: getOrCreateUserID(),
       // Only include OAuth account UUID when actively using OAuth authentication
       account_uuid: getOauthAccountUuid(),
-      session_id: getSessionId(),
+      session_id: resolveOutboundSessionId({
+        rootSessionId: getSessionId(),
+        querySource: options?.querySource,
+        agentId: options?.agentId,
+      }),
     }),
   };
 }
@@ -661,7 +673,7 @@ export async function verifyApiKey(
             messages,
             temperature: 1,
             ...(betas.length > 0 && { betas }),
-            metadata: getAPIMetadata(),
+            metadata: getAPIMetadata({ querySource: "verify_api_key" }),
             ...getExtraBodyParams(),
           });
           return true;
@@ -979,13 +991,12 @@ export async function* executeNonStreamingRequest(
     async (anthropic, attempt, context) => {
       const start = Date.now();
       const retryParams = paramsFromContext(context);
-      captureRequest(retryParams);
-      onAttempt(attempt, start, retryParams.max_tokens);
-
-      const adjustedParams = adjustParamsForNonStreaming(
-        retryParams,
-        MAX_NON_STREAMING_TOKENS,
-      );
+      const adjustedParams = markOutputBudgetSource(
+        adjustParamsForNonStreaming(retryParams, MAX_NON_STREAMING_TOKENS),
+        getOutputBudgetSource(retryParams) ?? 'explicit',
+      )
+      captureRequest(adjustedParams)
+      onAttempt(attempt, start, adjustedParams.max_tokens)
 
       try {
         // biome-ignore lint/plugin: non-streaming API call
@@ -997,7 +1008,7 @@ export async function* executeNonStreamingRequest(
           {
             signal: retryOptions.signal,
             timeout: fallbackTimeoutMs,
-            headers: getOutputBudgetHeaders(retryParams),
+            headers: getOutputBudgetHeaders(adjustedParams),
           },
         );
       } catch (err) {
@@ -1442,10 +1453,13 @@ async function* queryModel(
   queryCheckpoint("query_message_normalization_start");
   // Every caller replays history through here (main loop, compaction, away
   // summary), so another model's signed thinking is dropped at this boundary.
+  const messagesToNormalize = stripSignatureBlocksAfterModelChange(messages, options.model)
+  const imageInput = createImageInputProtection(messagesToNormalize)
   let messagesForAPI = normalizeMessagesForAPI(
-    stripSignatureBlocksAfterModelChange(messages, options.model),
+    messagesToNormalize,
     filteredTools,
     options.model,
+    imageInput.mapMessage,
   );
   queryCheckpoint("query_message_normalization_end");
 
@@ -1500,6 +1514,7 @@ async function* queryModel(
   const provider = getAPIProvider()
   messagesForAPI = await normalizeImagesForAPI(messagesForAPI, {
     countDocuments: provider === 'bedrock' || provider === 'vertex',
+    protectedInputImages: imageInput.images,
   })
 
   // A model that recently refused images and then accepted the same request
@@ -1708,6 +1723,7 @@ async function* queryModel(
 
   const startIncludingRetries = Date.now();
   let start = Date.now();
+  let requestSentPerfAt = performance.now();
   let attemptNumber = 0;
   const attemptStartTimes: number[] = [];
   let stream: Stream<BetaRawMessageStreamEvent> | undefined = undefined;
@@ -1785,8 +1801,18 @@ async function* queryModel(
         !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_THINKING),
     )
     const modelCanThink = modelSupportsThinking(options.model)
+    // Prompt-hook evaluators are internal JSON checks, not explicit user
+    // thinking disables. Omit `thinking: { type: 'disabled' }` on non-1P
+    // endpoints unless the provider explicitly opts in, so relays that reject
+    // disabled reasoning do not fail with HTTP 400.
+    const isThirdPartyPromptHook =
+      options.querySource === 'hook_prompt' &&
+      !isFirstPartyAnthropicBaseUrl() &&
+      !shouldSendExplicitDisabledThinking()
     const sendsExplicitDisabledThinking =
-      !hasThinking && (modelCanThink || shouldSendExplicitDisabledThinking())
+      !hasThinking &&
+      !isThirdPartyPromptHook &&
+      (modelCanThink || shouldSendExplicitDisabledThinking())
 
     const outputConfig: BetaOutputConfig = {
       ...((extraBodyParams.output_config as BetaOutputConfig) ?? {}),
@@ -1859,6 +1885,14 @@ async function* queryModel(
           thinkingConfig.budgetTokens !== undefined
         ) {
           thinkingBudget = thinkingConfig.budgetTokens;
+        } else if (
+          options.querySource === 'hook_prompt' &&
+          thinkingConfig.type === 'disabled'
+        ) {
+          // Prompt-hook evaluators only return a small JSON object; when a
+          // model requires manual thinking, keep its budget at the 1024-token
+          // minimum to preserve output headroom and avoid heavy reasoning cost.
+          thinkingBudget = Math.min(thinkingBudget, 1024);
         }
         thinkingBudget = Math.min(maxOutputTokens - 1, thinkingBudget);
         thinking = {
@@ -1975,7 +2009,10 @@ async function* queryModel(
       tools: allTools,
       tool_choice: options.toolChoice,
       ...(betasParams.length > 0 && { betas: betasParams }),
-      metadata: getAPIMetadata(),
+      metadata: getAPIMetadata({
+        querySource: options.querySource,
+        agentId: options.agentId,
+      }),
       max_tokens: maxOutputTokens,
       thinking,
       ...(temperature !== undefined && { temperature }),
@@ -2027,7 +2064,7 @@ async function* queryModel(
     // Keep local tools buffered until we know the response was not truncated.
     deferToolUseCommit: true,
   });
-  let ttftMs = 0;
+  let ttftMs: number | undefined = undefined;
   // Decode span for this request: first generated delta -> message_stop. Deliberately excludes
   // the prefill/TTFT phase, so output_tokens / decodeMs is real generation speed rather than a
   // number diluted by prompt processing. Tool execution happens between API requests, so it
@@ -2050,6 +2087,7 @@ async function* queryModel(
   let didFallBackToNonStreaming = false;
   let fallbackMessage: AssistantMessage | undefined;
   let maxOutputTokens = 0;
+  let outputLimitRetryBudget: number | undefined
   let responseHeaders: globalThis.Headers | undefined = undefined;
   let research: unknown = undefined;
   let isFastModeRequest = isFastMode; // Keep separate state as it may change if falling back
@@ -2072,6 +2110,61 @@ async function* queryModel(
     }
   };
 
+  const captureModelRequest = (params: BetaMessageStreamParams) => {
+    captureAPIRequest(params, options.querySource)
+    maxOutputTokens = params.max_tokens
+    outputLimitRetryBudget = getOutputBudgetSource(params) === 'default'
+      ? getMaxOutputTokensRetryBudget(options.model, maxOutputTokens)
+      : undefined
+  }
+
+  const normalizeAssistantRole = (role: unknown): BetaMessage['role'] => {
+    if (typeof role === 'string') {
+      const trimmed = role.trim()
+      if (trimmed.length > 0) {
+        return trimmed as BetaMessage['role']
+      }
+    }
+    return 'assistant'
+  }
+
+  function* commitFallbackResponse(result: BetaMessage): Generator<AssistantMessage> {
+    const outputLimit = result.stop_reason === 'max_tokens' || result.stop_reason === 'model_context_window_exceeded'
+    const truncatedToolUse = outputLimit && result.content.some(block => block.type === 'tool_use')
+    const message: AssistantMessage = {
+      message: {
+        ...result,
+        role: normalizeAssistantRole(result.role),
+        usage: normalizeUsage(result.usage),
+        content: normalizeContentFromAPI(
+          truncatedToolUse ? result.content.filter(block => block.type !== 'tool_use') : result.content,
+          tools,
+          options.agentId,
+        ),
+      },
+      requestId: streamRequestId ?? undefined,
+      type: 'assistant',
+      uuid: randomUUID(),
+      timestamp: new Date().toISOString(),
+      ...(process.env.USER_TYPE === 'ant' && research !== undefined && { research }),
+      ...(advisorModel && { advisorModel }),
+    }
+    fallbackMessage = message
+    if (!outputLimit || message.message.content.length > 0) {
+      newMessages.push(message)
+      yield message
+    }
+    if (outputLimit) {
+      yield createOutputLimitErrorMessage({
+        stopReason: result.stop_reason as 'max_tokens' | 'model_context_window_exceeded',
+        maxOutputTokens,
+        truncatedToolUse,
+        retryBudget: outputLimitRetryBudget,
+      })
+    }
+  }
+
+  let recordedApiDuration = false;
   try {
     queryCheckpoint("query_client_creation_start");
     const generator = withRetry(
@@ -2102,14 +2195,13 @@ async function* queryModel(
         queryCheckpoint("query_client_creation_end");
 
         const params = paramsFromContext(context);
-        captureAPIRequest(params, options.querySource); // Capture for bug reports
-
-        maxOutputTokens = params.max_tokens;
+        captureModelRequest(params)
 
         // Fire immediately before the fetch is dispatched. .withResponse() below
         // awaits until response headers arrive, so this MUST be before the await
         // or the "Network TTFB" phase measurement is wrong.
         queryCheckpoint("query_api_request_sent");
+        requestSentPerfAt = performance.now();
         if (!options.agentId) {
           headlessProfilerCheckpoint("api_request_sent");
         }
@@ -2182,7 +2274,7 @@ async function* queryModel(
 
     // reset state
     newMessages.length = 0;
-    ttftMs = 0;
+    ttftMs = undefined;
     decodeSpan.reset();
     partialMessage = undefined;
     contentBlocks.length = 0;
@@ -2222,6 +2314,11 @@ async function* queryModel(
         streamResponse as Response | undefined,
         configuredFirstTokenTimeoutMs,
       );
+    // The watchdog releases the response before retry classification runs.
+    const canReplayCodexResponse = canRetryOpenAICodexStreamWithBufferedContent(
+      streamResponse as Response | undefined,
+      false,
+    );
     // The idle watchdog waits the first-token budget until the first chunk
     // arrives, then switches to the shorter mid-stream idle budget (#826).
     let currentStreamIdleTimeoutMs = STREAM_FIRST_TOKEN_TIMEOUT_MS;
@@ -2258,13 +2355,19 @@ async function* queryModel(
     const toolInputDurationGuard = new StreamToolInputDurationGuard({
       enabled: streamWatchdogEnabled,
       timeoutMs: STREAM_TOOL_INPUT_MAX_DURATION_MS,
-      onTimeout: () => {
+      onTimeout: (index) => {
+        if (streamIdleAborted) return;
+        toolInputDurationGuard.clear();
         streamIdleAborted = true;
         streamAbortReason = "tool_input_duration";
         streamWatchdogFiredAt = performance.now();
+        const stalledTool = contentBlocks[index];
         streamWatchdogTimeoutError = streamWatchdogState.createTimeoutError(
           "tool_input_duration",
           STREAM_TOOL_INPUT_MAX_DURATION_MS,
+          stalledTool?.type === "tool_use" &&
+            typeof stalledTool.input === "string" &&
+            stalledTool.input.length > 0,
         );
         releaseStreamResources();
       },
@@ -2288,9 +2391,10 @@ async function* queryModel(
       // with, even if the phase (first-token → idle) flips between arm and fire.
       // While a tool_use input is open, the upstream emits its JSON one complete
       // key/value at a time and only pings in between (the SDK drops pings), so
-      // a long `content` value is legitimately silent. The tool-input guard owns
-      // that gap; the idle budget must not cut it shorter (#1536).
-      const idleMs = toolInputDurationGuard.hasActiveInput()
+      // a long `content` value is legitimately silent (#1536). Keep the idle
+      // warning while the per-tool timers govern when that silence aborts.
+      const toolInputActive = toolInputDurationGuard.hasActiveInput();
+      const idleMs = toolInputActive
         ? Math.max(currentStreamIdleTimeoutMs, STREAM_TOOL_INPUT_MAX_DURATION_MS)
         : currentStreamIdleTimeoutMs;
       const warningMs = idleMs / 2;
@@ -2313,6 +2417,7 @@ async function* queryModel(
         warningMs,
         warningMs,
       );
+      if (toolInputActive) return;
       streamIdleTimer = setTimeout(() => {
         streamIdleAborted = true;
         streamAbortReason = "idle";
@@ -2396,8 +2501,14 @@ async function* queryModel(
         const receivedFirstContentDelta = streamWatchdogState.recordEvent(part);
         resetStreamIdleTimer();
         const now = Date.now();
+        // Measure TTFT on the first real model-generated token (text, thinking, tool call, or
+        // redacted reasoning), never on protocol envelopes such as message_start / response.created.
+        const isFirstToken = ttftMs === undefined && isFirstTokenStreamEvent(part);
+        if (isFirstToken) {
+          ttftMs = Math.round(Math.max(0, performance.now() - requestSentPerfAt));
+        }
 
-        decodeSpan.record(receivedFirstContentDelta, now);
+        decodeSpan.record(receivedFirstContentDelta || isFirstToken, now);
 
         // Detect and log streaming stalls (only after first event to avoid counting TTFB)
         if (lastEventTime !== null) {
@@ -2448,8 +2559,12 @@ async function* queryModel(
 
         switch (part.type) {
           case "message_start": {
-            partialMessage = part.message;
-            ttftMs = Date.now() - start;
+            partialMessage = part.message
+              ? {
+                  ...part.message,
+                  role: normalizeAssistantRole(part.message.role),
+                }
+              : part.message;
             usage = updateUsage(usage, part.message?.usage);
             // Capture research from message_start if available (internal only).
             // Always overwrite with the latest value.
@@ -2782,6 +2897,7 @@ async function* queryModel(
                 stopReason,
                 maxOutputTokens,
                 truncatedToolUse: outputLimitCommit?.truncatedToolUse ?? false,
+                retryBudget: outputLimitRetryBudget,
               });
             }
 
@@ -2808,7 +2924,7 @@ async function* queryModel(
         yield {
           type: "stream_event",
           event: part,
-          ...(part.type === "message_start" ? { ttftMs } : undefined),
+          ...(isFirstToken && ttftMs !== undefined ? { ttftMs } : undefined),
           // message_stop is the last event of the stream, so `now` closes the decode span.
           // Absent when the span never opened (see StreamDecodeSpan).
           ...(part.type === "message_stop"
@@ -3045,12 +3161,8 @@ async function* queryModel(
         nonStreamingFallbackAvailable:
           !disableFallback &&
           !assistantCommitBuffer.hasCrossedSideEffectBoundary(),
-        transientRetryAllowed:
-          newMessages.length === 0 ||
-          canRetryOpenAICodexStreamWithBufferedContent(
-            streamResponse as Response | undefined,
-            !canReplay,
-          ),
+        transientRetryAllowed: newMessages.length === 0 || canReplayCodexResponse,
+        toolInputTimeoutRetryAllowed: canReplayCodexResponse,
       });
 
       // Never replay a response through the non-streaming fallback after it
@@ -3193,6 +3305,9 @@ async function* queryModel(
         { level: "error" },
       );
       didFallBackToNonStreaming = true;
+      // The streaming attempt failed and is being replaced by a non-streaming request, which
+      // cannot measure TTFT; discard the failed stream's first-token timestamp.
+      ttftMs = undefined;
       if (options.onStreamingFallback) {
         options.onStreamingFallback();
       }
@@ -3259,35 +3374,10 @@ async function* queryModel(
           attemptNumber = attempt;
           maxOutputTokens = tokens;
         },
-        (params) => captureAPIRequest(params, options.querySource),
+        captureModelRequest,
         streamRequestId,
       );
-
-      const m: AssistantMessage = {
-        message: {
-          ...result,
-          usage: normalizeUsage(result.usage),
-          content: normalizeContentFromAPI(
-            result.content,
-            tools,
-            options.agentId,
-          ),
-        },
-        requestId: streamRequestId ?? undefined,
-        type: "assistant",
-        uuid: randomUUID(),
-        timestamp: new Date().toISOString(),
-        ...(process.env.USER_TYPE === "ant" &&
-          research !== undefined && {
-            research,
-          }),
-        ...(advisorModel && {
-          advisorModel,
-        }),
-      };
-      newMessages.push(m);
-      fallbackMessage = m;
-      yield m;
+      yield* commitFallbackResponse(result)
     } finally {
       clearStreamIdleTimers();
     }
@@ -3331,6 +3421,9 @@ async function* queryModel(
         { level: "warn" },
       );
       didFallBackToNonStreaming = true;
+      // The streaming attempt failed and is being replaced by a non-streaming request, which
+      // cannot measure TTFT; discard the failed stream's first-token timestamp.
+      ttftMs = undefined;
       if (options.onStreamingFallback) {
         options.onStreamingFallback();
       }
@@ -3367,31 +3460,10 @@ async function* queryModel(
             attemptNumber = attempt;
             maxOutputTokens = tokens;
           },
-          (params) => captureAPIRequest(params, options.querySource),
+          captureModelRequest,
           failedRequestId,
         );
-
-        const m: AssistantMessage = {
-          message: {
-            ...result,
-            usage: normalizeUsage(result.usage),
-            content: normalizeContentFromAPI(
-              result.content,
-              tools,
-              options.agentId,
-            ),
-          },
-          requestId: streamRequestId ?? undefined,
-          type: "assistant",
-          uuid: randomUUID(),
-          timestamp: new Date().toISOString(),
-          ...(process.env.USER_TYPE === "ant" &&
-            research !== undefined && { research }),
-          ...(advisorModel && { advisorModel }),
-        };
-        newMessages.push(m);
-        fallbackMessage = m;
-        yield m;
+        yield* commitFallbackResponse(result)
 
         // Continue to success logging below
       } catch (fallbackError) {
@@ -3543,6 +3615,18 @@ async function* queryModel(
         options.model,
       );
     }
+
+    // Record API duration synchronously beside token/cost accounting so live
+    // usage polls never observe new output tokens with stale API duration, and
+    // early-aborted streams that already accrued tokens still account for time.
+    if (hasStreamingUsage || fallbackMessage) {
+      const now = Date.now();
+      addToTotalDurationState(
+        Math.max(0, now - startIncludingRetries),
+        Math.max(0, now - start),
+      );
+      recordedApiDuration = true;
+    }
   }
 
   // Mark all registered tools as sent to API so they become eligible for deletion
@@ -3582,7 +3666,7 @@ async function* queryModel(
       messageTokens: logMessageTokens,
       requestId: streamRequestId ?? null,
       stopReason,
-      ttftMs,
+      ttftMs: ttftMs ?? null,
       didFallBackToNonStreaming,
       querySource: options.querySource,
       headers: responseHeaders,
@@ -3599,6 +3683,7 @@ async function* queryModel(
       fastMode: isFastModeRequest,
       previousRequestId,
       betas: lastRequestBetas,
+      skipDurationStateUpdate: recordedApiDuration,
     });
   });
 
@@ -4108,9 +4193,33 @@ export function adjustParamsForNonStreaming<
   };
 }
 
-function isMaxTokensCapEnabled(): boolean {
+export function isMaxTokensCapEnabled(): boolean {
+  const mode = getSettings_DEPRECATED().maxOutputTokensEscalationMode;
+  if (mode === "enabled") return true;
+  if (mode === "disabled") return false;
   // 3P default: false (not validated on Bedrock/Vertex)
   return getFeatureValue_CACHED_MAY_BE_STALE("tengu_otk_slot_v1", false);
+}
+
+function canUseMaxTokensCap(model: string): boolean {
+  // Proxy and dedicated OAuth adapters can omit, clamp or replace the local
+  // budget. Until they report the accepted budget, use their native defaults
+  // and continuation rather than claiming an 8k cap or a larger clean replay.
+  return getAPIProvider() !== 'azureOpenAI'
+    && !isOpenAIResponsesModel(model)
+    && !isLocalProtocolProxy(readProviderEnvForModel(model, 'ANTHROPIC_BASE_URL'))
+    && !['CC_HAHA_OPENAI_OAUTH_PROVIDER', 'CC_HAHA_GROK_OAUTH_PROVIDER', 'CC_HAHA_DEEPSEEK_OAUTH_PROVIDER']
+      .some(key => isEnvTruthy(readProviderEnvForModel(model, key)))
+    && !process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS
+    && getConfiguredProviderOutputBudget(undefined, model) === undefined
+}
+
+function getMaxOutputTokensRetryBudget(model: string, requested: number): number | undefined {
+  if (!isMaxTokensCapEnabled() || !canUseMaxTokensCap(model)) return undefined
+  const limits = getModelMaxOutputTokens(model)
+  if (requested !== Math.min(limits.default, CAPPED_DEFAULT_MAX_TOKENS)) return undefined
+  const retryBudget = Math.min(ESCALATED_MAX_TOKENS, limits.upperLimit)
+  return retryBudget > requested ? retryBudget : undefined
 }
 
 export function getMaxOutputTokensForModel(model: string): number {
@@ -4124,13 +4233,13 @@ export function getMaxOutputTokensForModel(model: string): number {
     return providerBudget
   }
 
-  // Slot-reservation cap: drop default to 8k for all models. BQ p99 output
+  // Slot-reservation cap: drop eligible native defaults to 8k. BQ p99 output
   //  = 4,911 tokens; 32k/64k defaults over-reserve 8-16× slot capacity.
-  // Requests hitting the cap get one clean retry at 64k (query.ts
+  // Requests hitting the cap get one model-bounded retry up to 64k (query.ts
   // max_output_tokens_escalate). Math.min keeps models with lower native
   // defaults (e.g. claude-3-opus at 4k) at their native value. Applied
   // before the env-var override so CLAUDE_CODE_MAX_OUTPUT_TOKENS still wins.
-  const defaultTokens = isMaxTokensCapEnabled()
+  const defaultTokens = isMaxTokensCapEnabled() && canUseMaxTokensCap(model)
     ? Math.min(maxOutputTokens.default, CAPPED_DEFAULT_MAX_TOKENS)
     : maxOutputTokens.default;
 

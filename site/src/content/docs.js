@@ -1,9 +1,9 @@
 import { Marked, Renderer } from 'marked'
 import DOMPurify from 'dompurify'
 import { docsContent, docsIndex, imageSizes, sections } from '../generated/docs-index'
-import { getDocHeading } from './docHeading.js'
+import { EXPLICIT_HEADING_ID, getDocHeading, parseHeadingAnchor } from './docHeading.js'
 
-export { slugifyHeading } from './docHeading.js'
+export { parseHeadingAnchor, slugifyHeading } from './docHeading.js'
 
 const EXTERNAL_PROTOCOL = /^(?:[a-z][a-z\d+.-]*:|\/\/)/i
 const SITE_BASE = `/${String(import.meta.env.BASE_URL || '/').replace(/^\/+|\/+$/g, '')}`
@@ -79,6 +79,7 @@ const LEGACY_ROUTES = new Map(Object.entries({
   '/desktop/08-electron-migration-tasks': '/internals/desktop',
   '/desktop/09-electron-migration-validation-checklist': '/internals/desktop',
   '/desktop/10-release-auto-update': '/internals/contributing',
+  '/desktop/cloud-server': '/server',
   '/features/computer-use': '/desktop/computer-use',
   '/features/computer-use-architecture': '/internals/computer-use',
   '/guide/cli-reference': '/cli/reference',
@@ -88,6 +89,12 @@ const LEGACY_ROUTES = new Map(Object.entries({
   '/guide/global-usage': '/cli',
   '/guide/quick-start': '/cli',
   '/guide/third-party-models': '/start/models',
+  '/internals/computer-use-cef-injection': '/internals/computer-use',
+  '/internals/computer-use-codex-parity-review': '/internals/computer-use',
+  '/internals/computer-use-codex-redesign': '/internals/computer-use',
+  '/internals/computer-use-handoff': '/internals/computer-use',
+  '/internals/computer-use-native-manual-qa': '/internals/computer-use',
+  '/internals/computer-use-native-swift-design': '/internals/computer-use',
   '/memory': '/internals/memory',
   '/memory/01-usage-guide': '/internals/memory',
   '/memory/02-implementation': '/internals/memory-internals',
@@ -318,8 +325,10 @@ export function renderMarkdown(doc, markdown) {
   const hljs = highlighter
 
   renderer.heading = function heading({ tokens, depth }) {
-    const content = this.parser.parseInline(tokens)
-    const { text, baseSlug } = getDocHeading(tokens, content)
+    const rawContent = this.parser.parseInline(tokens)
+    const { explicitId } = parseHeadingAnchor(rawContent)
+    const content = explicitId ? rawContent.replace(EXPLICIT_HEADING_ID, '') : rawContent
+    const { text, baseSlug } = getDocHeading(tokens, rawContent)
     const count = headingCounts.get(baseSlug) || 0
     const id = count === 0 ? baseSlug : `${baseSlug}-${count}`
     headingCounts.set(baseSlug, count + 1)

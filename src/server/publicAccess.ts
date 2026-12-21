@@ -5,10 +5,11 @@ import path from 'node:path'
 import type { Server, ServerWebSocket, WebSocketHandler } from 'bun'
 import { isLocalAccessAuthorized } from './localAccessAuth.js'
 import { setResponseHeaders } from './middleware/responseHeaders.js'
-import { projectRemoteAgents, projectRemoteConnectors, projectRemoteSettings, projectRemoteWorkflows, remoteProviderRouteAllowed, remoteSettingsRouteAllowed, type ApiRequestContext } from './remoteBrowserPolicy.js'
+import { projectRemoteAgents, projectRemoteConnectors, projectRemoteSettings, projectRemoteWorkflowRunDetail, projectRemoteWorkflowRuns, projectRemoteWorkflows, remoteBrowserUseRouteAllowed, remoteProviderRouteAllowed, remoteSettingsRouteAllowed, type ApiRequestContext } from './remoteBrowserPolicy.js'
 import type { WebSocketData } from './ws/handler.js'
 import { parseResumeRequest } from './ws/resumableStreams.js'
 import type { TunnelGateway } from './p2p/mux.js'
+import { remoteAccessDiagnosticContext, type RemoteAccessDiagnosticContext } from './services/remoteAccessConnectivity.js'
 
 const PREFIX = '/api/public-access'
 const COOKIE = '__Host-haha-remote'
@@ -72,9 +73,18 @@ export function isPublicBusinessPathAllowed(url: URL, method: string): boolean {
       [...url.searchParams.keys()].every(key => key === 'path')
   }
   // Read-only catalogs for the phone's "+" sheet. Connector detail and every
-  // connector action (authenticate, prepare, remove…) and every workflow
-  // mutation or run detail remain desktop-only.
-  if (parts[1] === 'connectors' || parts[1] === 'workflows') return parts.length === 2 && method === 'GET'
+  // connector action (authenticate, prepare, remove…) remain desktop-only.
+  if (parts[1] === 'connectors') return parts.length === 2 && method === 'GET'
+  // Read-only workflow catalog and run history/details for paired phones.
+  // Saved workflow definitions with scripts (`/api/workflows/:name`) and all
+  // mutations (`/save`, `/validate`, DELETE) remain desktop-only.
+  if (parts[1] === 'workflows') {
+    if (method !== 'GET') return false
+    if (parts.length === 2) return true
+    if (parts[2] === 'session-runs') return parts.length === 4
+    if (parts[2] === 'runs') return parts.length === 3 || parts.length === 5
+    return false
+  }
   if (parts[1] === 'voice') {
     // Phones reuse the host's prepared recognizer. Download, deletion and
     // shared preference changes stay on the desktop's settings surface.
@@ -95,7 +105,33 @@ export function isPublicBusinessPathAllowed(url: URL, method: string): boolean {
       (parts[2] === 'authorized-apps' && (method === 'GET' || method === 'PUT')) ||
       (parts[2] === 'open-permission-card' && method === 'POST')
   }
+  if (parts[1] === 'browser-use') return remoteBrowserUseRouteAllowed(parts, method)
+  if (parts[1] === 'prompt-optimize') {
+    return (parts.length === 2 && method === 'POST') || (parts.length === 3 && method === 'DELETE')
+  }
+  if (parts[1] === 'session-collaboration') {
+    return parts.length === 2 && method === 'GET' &&
+      [...url.searchParams.keys()].every(key => key === 'query' || key === 'limit' || key === 'offset')
+  }
   if (parts[1] === 'sessions' && parts[2] === 'mobile-push') return parts.length === 3 ? method === 'GET' || method === 'PUT' || method === 'DELETE' : parts.length === 4 && (method === 'DELETE' || ((parts[3] === 'test' || parts[3] === 'pull') && method === 'POST'))
+  if (parts[1] === 'mobile-update') {
+    if (url.pathname === '/api/mobile-update/android/latest') {
+      return method === 'GET' && [...url.searchParams.keys()].every(key =>
+        key === 'refresh' && url.searchParams.getAll(key).length === 1 && url.searchParams.get(key) === '1',
+      )
+    }
+    if (url.pathname === '/api/mobile-update/android/prepare') {
+      return (method === 'GET' || method === 'POST') && [...url.searchParams.keys()].every(key =>
+        key === 'sha256' && url.searchParams.getAll(key).length === 1 && /^[a-f0-9]{64}$/.test(url.searchParams.get(key) ?? ''),
+      )
+    }
+    if (url.pathname === '/api/mobile-update/android/apk') {
+      return method === 'GET' && [...url.searchParams.keys()].every(key =>
+        key === 'sha256' && url.searchParams.getAll(key).length === 1 && /^[a-f0-9]{64}$/.test(url.searchParams.get(key) ?? ''),
+      )
+    }
+    return false
+  }
   if (parts[1] === 'providers') return remoteProviderRouteAllowed(parts, method)
   if (parts[1] === 'settings') return remoteSettingsRouteAllowed(parts, method)
   if (parts[1] === 'scheduled-tasks') {
@@ -165,13 +201,16 @@ type Dependencies = {
   serverPort: () => number
   storePath?: string
   now?: () => number
-  resolveProxy?: () => Promise<{ proxyUrl: string | null }>
-  verifyGateway?: (origin: string, gatewayId: string) => Promise<boolean>
+  resolveProxy?: (context?: RemoteAccessDiagnosticContext) => Promise<{ proxyUrl: string | null }>
+  verifyGateway?: (origin: string, gatewayId: string, context?: RemoteAccessDiagnosticContext) => Promise<boolean>
   /**
-   * The public address differs from the one phones were last given (a Quick
-   * Tunnel restarted). `sign` proves the address to one paired device.
+   * The public address was verified reachable and differs from the one phones
+   * were last given (a Quick Tunnel restarted). `sign` proves the address to
+   * one paired device; `isCurrent` checks that the gateway still serves it.
    */
-  onOriginChanged?: (change: { url: string, previous: string, sign: (deviceId: string) => string | undefined }) => void
+  onOriginChanged?: (change: { url: string, previous: string, sign: (deviceId: string) => string | undefined, isCurrent: () => boolean }) => void
+  /** The gateway stopped serving remote traffic; pending address announcements for it can be dropped. */
+  onDisabled?: () => void
   networkInterfaces?: () => NodeJS.Dict<os.NetworkInterfaceInfo[]>
 }
 
@@ -181,6 +220,7 @@ export class PublicAccessServer {
   /** Answers only the address lookup, on every interface (see `lanFetch`). */
   private lan: Server<undefined> | null = null
   private publicUrl: string | null = null
+  private verifiedPublicUrl: string | null = null
   private gatewayId: string | null = null
   private stored: Stored = { version: 1, devices: [] }
   private loaded = false
@@ -299,20 +339,31 @@ export class PublicAccessServer {
       for (const ws of this.sockets) this.closeTerminal(ws, 1008, 'Remote origin changed')
       this.terminateAllStreams()
     }
+    if (this.verifiedPublicUrl !== url.origin) this.verifiedPublicUrl = null
     this.publicUrl = url.origin
+  }
+
+  /**
+   * Commit a public origin only after `/verify` proves the public hostname
+   * reaches this live gateway. Unverified origins must never overwrite
+   * `lastPublicUrl`, trigger mobile pushes, or be returned to LAN locators.
+   */
+  private confirmOriginVerified(origin: string) {
+    this.verifiedPublicUrl = origin
     this.load()
     const previous = typeof this.stored.lastPublicUrl === 'string' ? this.stored.lastPublicUrl : null
-    if (previous === url.origin) return
-    this.stored.lastPublicUrl = url.origin
+    if (previous === origin) return
+    this.stored.lastPublicUrl = origin
     this.persist()
     if (!previous) return
-    const announced = url.origin
+    const gatewayId = this.gatewayId
     try {
       this.deps.onOriginChanged?.({
-        url: announced, previous,
+        url: origin, previous,
+        isCurrent: () => this.server !== null && this.verifiedPublicUrl === origin && this.gatewayId === gatewayId,
         sign: deviceId => {
           const device = this.stored.devices.find(d => d.id === deviceId && d.expiresAt > this.now())
-          return device && deviceMac(device.tokenHash, `cc-haha-host-url\n${announced}`)
+          return device && deviceMac(device.tokenHash, `cc-haha-host-url\n${origin}`)
         },
       })
     } catch { /* announcing is best-effort; the gateway is up either way */ }
@@ -390,12 +441,14 @@ export class PublicAccessServer {
     const listener = this.server
     this.server = null
     this.publicUrl = null
+    this.verifiedPublicUrl = null
     this.gatewayId = null
     this.pairing = null
     this.pending.clear()
     this.rates.clear()
     if (this.timer) clearInterval(this.timer)
     this.timer = null
+    try { this.deps.onDisabled?.() } catch { /* cleanup is best-effort */ }
     // Disabling/rebuilding the tunnel does not revoke the stored device token.
     for (const ws of this.sockets) {
       if (options.restart) ws.close(1012, 'Remote access restarting')
@@ -441,7 +494,7 @@ export class PublicAccessServer {
       if (route === 'network' && request.method === 'GET') {
         try {
           if (!this.deps.resolveProxy) throw new Error('Network settings unavailable')
-          return json(await this.deps.resolveProxy())
+          return json(await this.deps.resolveProxy(remoteAccessDiagnosticContext(request)))
         } catch { return json({ error: 'Network proxy unavailable', code: 'proxy' }, 503) }
       }
       const input = request.method === 'GET' ? {} : await this.readInput(request)
@@ -453,7 +506,15 @@ export class PublicAccessServer {
       if (route === 'origin' && request.method === 'PUT') { this.setOrigin(input.publicUrl); return json(this.status()) }
       if (route === 'verify' && request.method === 'POST') {
         if (!this.server || !this.publicUrl || !this.gatewayId || !this.deps.verifyGateway) return json({ ok: false })
-        return json({ ok: await this.deps.verifyGateway(this.publicUrl, this.gatewayId) })
+        const origin = this.publicUrl
+        const gatewayId = this.gatewayId
+        const context = remoteAccessDiagnosticContext(request)
+        if (input.quiet === true) context.quiet = true
+        const ok = await this.deps.verifyGateway(origin, gatewayId, context)
+        if (ok && this.server !== null && this.publicUrl === origin && this.gatewayId === gatewayId) {
+          this.confirmOriginVerified(origin)
+        }
+        return json({ ok })
       }
       if (route === 'disable' && request.method === 'POST') return json(this.disable({ restart: input.reason === 'restart' }))
       if (route === 'pairing' && request.method === 'POST') {
@@ -504,7 +565,7 @@ export class PublicAccessServer {
       const id = url.searchParams.get('id') ?? ''
       const nonce = url.searchParams.get('nonce') ?? ''
       if (!/^[a-f0-9]{64}$/.test(id) || !/^[A-Za-z0-9_-]{16,128}$/.test(nonce)) return json({ error: 'Invalid request' }, 400)
-      const publicUrl = this.publicUrl
+      const publicUrl = this.verifiedPublicUrl
       const device = this.stored.devices.find(d => d.expiresAt > this.now() && hash(d.tokenHash) === id)
       if (!device || !publicUrl) return json({ error: 'Not found' }, 404)
       return json({ url: publicUrl, mac: deviceMac(device.tokenHash, `cc-haha-locate\n${nonce}\n${publicUrl}`) })
@@ -599,6 +660,10 @@ export class PublicAccessServer {
         }
         if (route === 'api/connectors' && request.method === 'GET' && response.ok) return json(projectRemoteConnectors(await response.json() as Record<string, unknown>))
         if (route === 'api/workflows' && request.method === 'GET' && response.ok) return json(projectRemoteWorkflows(await response.json() as Record<string, unknown>))
+        if (route === 'api/workflows/runs' && request.method === 'GET' && response.ok) return json(projectRemoteWorkflowRuns(await response.json() as Record<string, unknown>))
+        if (request.method === 'GET' && response.ok && /^api\/workflows\/runs\/[^/]+\/[^/]+$/.test(route)) {
+          return json(projectRemoteWorkflowRunDetail(await response.json() as Record<string, unknown>))
+        }
         // Native apps authenticate with a bearer; browsers use the cookie and keep the full agent view.
         if (request.headers.get('Authorization') !== null && request.method === 'GET' && response.ok &&
           /^api\/agents(\/|$)/.test(route)) {

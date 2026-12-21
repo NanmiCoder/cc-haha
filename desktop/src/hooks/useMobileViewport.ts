@@ -1,11 +1,39 @@
 import { useEffect, useState } from 'react'
-import { isTouchH5Document } from '../lib/touchH5'
+import {
+  COARSE_POINTER_QUERY,
+  FINE_POINTER_QUERY,
+  isTouchPrimaryPointer,
+} from '../lib/touchH5'
 
 const MOBILE_VIEWPORT_QUERY = '(max-width: 767px)'
 
+function safeMatchMedia(query: string): MediaQueryList | null {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return null
+  try {
+    return window.matchMedia(query)
+  } catch {
+    return null
+  }
+}
+
+function subscribeMediaQuery(
+  mediaQuery: MediaQueryList | null,
+  listener: (event: MediaQueryListEvent) => void,
+): () => void {
+  if (!mediaQuery) return () => {}
+  if (typeof mediaQuery.addEventListener === 'function') {
+    mediaQuery.addEventListener('change', listener)
+    return () => mediaQuery.removeEventListener('change', listener)
+  }
+  if (typeof mediaQuery.addListener === 'function') {
+    mediaQuery.addListener(listener)
+    return () => mediaQuery.removeListener?.(listener)
+  }
+  return () => {}
+}
+
 function getInitialMobileViewport() {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
-  return window.matchMedia(MOBILE_VIEWPORT_QUERY).matches
+  return safeMatchMedia(MOBILE_VIEWPORT_QUERY)?.matches ?? false
 }
 
 /**
@@ -13,33 +41,39 @@ function getInitialMobileViewport() {
  * any touch H5 browser. A tablet is wide enough for the desktop sizes but has
  * no hover and no precise pointer, so it gets the same 44px targets and bottom
  * sheets as a phone; only the page layout around them differs.
+ *
+ * Subscribes to `(pointer: coarse)` and `(pointer: fine)` alongside viewport
+ * width so 2-in-1 / tablet dock-undock transitions stay in lockstep with
+ * `useMobileShellLayout`.
  */
 export function useMobileViewport() {
-  const [isMobile, setIsMobile] = useState(getInitialMobileViewport)
+  const [narrow, setNarrow] = useState(getInitialMobileViewport)
+  const [, setPointerRevision] = useState(0)
 
   useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const widthQuery = safeMatchMedia(MOBILE_VIEWPORT_QUERY)
+    const coarseQuery = safeMatchMedia(COARSE_POINTER_QUERY)
+    const fineQuery = safeMatchMedia(FINE_POINTER_QUERY)
+    if (!widthQuery && !coarseQuery && !fineQuery) return
 
-    const mediaQuery = window.matchMedia(MOBILE_VIEWPORT_QUERY)
-    const handleChange = (event: MediaQueryListEvent) => {
-      setIsMobile(event.matches)
+    const handleWidthChange = (event: MediaQueryListEvent) => {
+      setNarrow(event.matches)
+    }
+    const handlePointerChange = () => {
+      setPointerRevision((count) => count + 1)
     }
 
-    setIsMobile(mediaQuery.matches)
-    if (typeof mediaQuery.addEventListener === 'function') {
-      mediaQuery.addEventListener('change', handleChange)
-    } else {
-      mediaQuery.addListener(handleChange)
-    }
+    if (widthQuery) setNarrow(widthQuery.matches)
+    const unsubs = [
+      subscribeMediaQuery(widthQuery, handleWidthChange),
+      subscribeMediaQuery(coarseQuery, handlePointerChange),
+      subscribeMediaQuery(fineQuery, handlePointerChange),
+    ]
 
     return () => {
-      if (typeof mediaQuery.removeEventListener === 'function') {
-        mediaQuery.removeEventListener('change', handleChange)
-      } else {
-        mediaQuery.removeListener(handleChange)
-      }
+      for (const unsubscribe of unsubs) unsubscribe()
     }
   }, [])
 
-  return isMobile || isTouchH5Document()
+  return narrow || isTouchPrimaryPointer()
 }

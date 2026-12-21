@@ -449,4 +449,90 @@ describe('native desktop CLI bridge', () => {
     expect(text(alreadyAborted).error.disposition).toEqual({ delivery: 'not_delivered', retry: 'safe' })
     expect((await f.calls()).length).toBe(before)
   })
+
+  test('propagates resolved windowId and appName from agent-desktop responses to live preview', async () => {
+    const {
+      __resetLivePreviewBridgeForTests,
+      beginComputerUsePreviewToolCall,
+      endComputerUsePreviewTurn,
+      registerInProcessComputerUsePreviewRuntime,
+    } = await import('./livePreviewBridge.js')
+    const published: Array<Record<string, unknown>> = []
+    registerInProcessComputerUsePreviewRuntime({
+      isEnabled: () => true,
+      publish: (event) => {
+        published.push(event as unknown as Record<string, unknown>)
+      },
+    })
+
+    const f = await fixture()
+    const backend = createAgentDesktopBackend({
+      ...f.options,
+      runner: async (request) => {
+        if (request.args.includes('snapshot')) {
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              command: 'snapshot',
+              data: {
+                window: { id: 'w-0x9988', app: 'Notepad', title: 'Untitled - Notepad' },
+                refs: [],
+              },
+            }),
+            stderr: '',
+            exitCode: 0,
+          }
+        }
+        if (request.args.includes('focus-window')) {
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              command: 'focus-window',
+              data: {
+                focused: { id: 'w-0x7766', app: 'Calculator', title: 'Calculator' },
+              },
+            }),
+            stderr: '',
+            exitCode: 0,
+          }
+        }
+        return f.options.runner(request)
+      },
+    })
+
+    try {
+      await beginComputerUsePreviewToolCall({
+        sessionId: 'sess-ad-meta',
+        toolName: 'desktop',
+        args: { command: 'snapshot' },
+      })
+      const res = await backend.execute({ command: 'snapshot' })
+      expect(res.isError).toBeUndefined()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(published).toContainEqual(
+        expect.objectContaining({
+          sessionId: 'sess-ad-meta',
+          appName: 'Notepad',
+          windowId: 'w-0x9988',
+        }),
+      )
+
+      const focusRes = await backend.execute({
+        command: 'focus-window',
+        args: ['--window-id', 'w-0x7766'],
+      })
+      expect(focusRes.isError).toBeUndefined()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(published).toContainEqual(
+        expect.objectContaining({
+          sessionId: 'sess-ad-meta',
+          appName: 'Calculator',
+          windowId: 'w-0x7766',
+        }),
+      )
+      await endComputerUsePreviewTurn('sess-ad-meta')
+    } finally {
+      __resetLivePreviewBridgeForTests()
+    }
+  })
 })

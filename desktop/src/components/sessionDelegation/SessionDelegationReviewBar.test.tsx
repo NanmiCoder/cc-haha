@@ -64,3 +64,26 @@ it('will not start a session whose model is no longer available', async () => {
   fireEvent.click(screen.getByRole('button', { name: 'Cancel assignment' }))
   await waitFor(() => expect(sessionCollaborationApi.act).toHaveBeenCalledWith('parent', data.batches[0], 'cancel'))
 })
+
+it('shows a non-blocking shared-directory notice when direct tasks overlap and hides it when isolated', () => {
+  const shared = fixture()
+  shared.workspace = {
+    workDir: '/repo/main',
+    isGitRepo: true,
+    worktrees: [
+      { path: '/repo/main', branch: 'main', current: true },
+      { path: '/repo/feat-ui', branch: 'feat/ui', current: false },
+    ],
+  }
+  show(shared)
+  expect(screen.getByTestId('delegation-shared-workdir-notice')).toHaveTextContent('new temporary worktree')
+  expect(screen.getByRole('button', { name: 'Start sessions' })).toBeEnabled()
+
+  cleanup()
+  const isolated = fixture()
+  isolated.workspace = shared.workspace
+  isolated.batches[0]!.sessions[1]!.workDir = '/repo/feat-ui'
+  isolated.batches[0]!.sessions[1]!.worktreeMode = 'direct'
+  show(isolated)
+  expect(screen.queryByTestId('delegation-shared-workdir-notice')).not.toBeInTheDocument()
+})

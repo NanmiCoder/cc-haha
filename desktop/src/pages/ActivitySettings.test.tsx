@@ -637,4 +637,55 @@ describe('ActivitySettings', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Share image' }))
     expect(screen.getByText('Share usage image')).toBeInTheDocument()
   })
+
+  it('switches between All, Claude, and Antigravity usage sources', async () => {
+    const antigravityResponse = {
+      ...activityResponse,
+      source: 'antigravity' as const,
+      totalSessions: 4,
+      activeDays: 2,
+      dailyActivity: [
+        { date: '2026-05-09', sessionCount: 4, messageCount: 16, toolCallCount: 0 },
+      ],
+      dailyModelTokens: [
+        { date: '2026-05-09', tokensByModel: { 'gemini-4-carbon': 5_000_000 } },
+      ],
+      modelUsage: {
+        'gemini-4-carbon': {
+          inputTokens: 1_000_000,
+          outputTokens: 500_000,
+          cacheReadInputTokens: 3_500_000,
+          cacheCreationInputTokens: 0,
+        },
+      },
+      unpricedModels: ['gemini-4-carbon'],
+    }
+    const claudeOnlyResponse = {
+      ...activityResponse,
+      source: 'claude' as const,
+    }
+    getStatsMock
+      .mockResolvedValueOnce(activityResponse)
+      .mockResolvedValueOnce(antigravityResponse)
+      .mockResolvedValueOnce(claudeOnlyResponse)
+
+    render(<ActivitySettings />)
+    await flushActivityLoad()
+
+    expect(getStatsMock).toHaveBeenLastCalledWith('all')
+
+    const sourceGroup = screen.getByRole('radiogroup', { name: 'Usage source' })
+    fireEvent.click(within(sourceGroup).getByRole('radio', { name: 'Antigravity' }))
+    await flushActivityLoad()
+
+    expect(getStatsMock).toHaveBeenLastCalledWith('all', 'antigravity')
+    expect(screen.getByTestId('token-total-value')).toHaveTextContent('5')
+    expect(screen.getAllByText('Gemini 4 Carbon').length).toBeGreaterThanOrEqual(2)
+
+    fireEvent.click(within(sourceGroup).getByRole('radio', { name: 'Claude' }))
+    await flushActivityLoad()
+
+    expect(getStatsMock).toHaveBeenLastCalledWith('all', 'claude')
+    expect(screen.getByTestId('token-total-value')).toHaveTextContent('2.9')
+  })
 })

@@ -10,6 +10,7 @@ type DirEntry = {
 type BrowseResult = {
   currentPath: string
   parentPath: string
+  roots?: string[]
   entries: DirEntry[]
   query?: string
 }
@@ -21,6 +22,10 @@ export const filesystemApi = {
     if (options?.includeFiles) q.set('includeFiles', 'true')
     const qs = q.toString()
     return api.get<BrowseResult>(`/api/filesystem/browse${qs ? `?${qs}` : ''}`, options)
+  },
+
+  mkdir(path: string, options?: ApiRequestOptions) {
+    return api.post<{ path: string; created: boolean }>('/api/filesystem/mkdir', { path }, options)
   },
 
   search(query: string, cwd?: string, options?: ApiRequestOptions) {

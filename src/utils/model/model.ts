@@ -132,7 +132,7 @@ export function getDefaultFableModel(): ModelName {
   if (shouldUseThirdPartyAnthropicModelDefaults()) {
     return getDefaultOpusModel()
   }
-  return getModelStrings().fable5
+  return getModelStrings().fable52
 }
 
 // @[MODEL LAUNCH]: Update the default Opus model (3P providers may lag so keep defaults unchanged).
@@ -208,11 +208,6 @@ export function getRuntimeMainLoopModel(params: {
     return getDefaultOpusModel()
   }
 
-  // sonnetplan by default
-  if (getUserSpecifiedModelSetting() === 'haiku' && permissionMode === 'plan') {
-    return getDefaultSonnetModel()
-  }
-
   return mainLoopModel
 }
 
@@ -281,24 +276,28 @@ export function firstPartyNameToCanonical(name: ModelName): ModelShortName {
   name = name.toLowerCase()
   // Special cases for Claude 4+ models to differentiate versions
   // Order matters: check more specific versions first (4-5 before 4).
-  // OpenRouter uses dotted 5.5 IDs; canonicalize only the internal identity,
-  // leaving the namespaced outbound model ID untouched.
-  if (name.includes('claude-fable-5-1')) {
+  // Gateways such as OpenRouter and ModelGo use dotted version IDs
+  // (e.g. claude-opus-5.5, claude-fable-5.2); canonicalize only the internal
+  // identity, leaving the outbound model ID untouched.
+  if (name.includes('claude-fable-5-2') || name.includes('claude-fable-5.2')) {
+    return 'claude-fable-5-2'
+  }
+  if (name.includes('claude-fable-5-1') || name.includes('claude-fable-5.1')) {
     return 'claude-fable-5-1'
   }
   if (name.includes('claude-fable-5')) {
     return 'claude-fable-5'
   }
-  if (name.includes('claude-opus-5-5') || name.includes('anthropic/claude-opus-5.5')) {
+  if (name.includes('claude-opus-5-5') || name.includes('claude-opus-5.5')) {
     return 'claude-opus-5-5'
   }
   if (name.includes('claude-opus-5')) {
     return 'claude-opus-5'
   }
-  if (name.includes('claude-opus-4-8')) {
+  if (name.includes('claude-opus-4-8') || name.includes('claude-opus-4.8')) {
     return 'claude-opus-4-8'
   }
-  if (name.includes('claude-opus-4-7')) {
+  if (name.includes('claude-opus-4-7') || name.includes('claude-opus-4.7')) {
     return 'claude-opus-4-7'
   }
   if (name.includes('claude-opus-4-5')) {
@@ -310,13 +309,13 @@ export function firstPartyNameToCanonical(name: ModelName): ModelShortName {
   if (name.includes('claude-opus-4')) {
     return 'claude-opus-4'
   }
-  if (name.includes('claude-sonnet-5-5') || name.includes('anthropic/claude-sonnet-5.5')) {
+  if (name.includes('claude-sonnet-5-5') || name.includes('claude-sonnet-5.5')) {
     return 'claude-sonnet-5-5'
   }
   if (name.includes('claude-sonnet-5')) {
     return 'claude-sonnet-5'
   }
-  if (name.includes('claude-sonnet-4-6')) {
+  if (name.includes('claude-sonnet-4-6') || name.includes('claude-sonnet-4.6')) {
     return 'claude-sonnet-4-6'
   }
   if (name.includes('claude-sonnet-4-5')) {
@@ -325,7 +324,7 @@ export function firstPartyNameToCanonical(name: ModelName): ModelShortName {
   if (name.includes('claude-sonnet-4')) {
     return 'claude-sonnet-4'
   }
-  if (name.includes('claude-haiku-5-5') || name.includes('anthropic/claude-haiku-5.5')) {
+  if (name.includes('claude-haiku-5-5') || name.includes('claude-haiku-5.5')) {
     return 'claude-haiku-5-5'
   }
   if (name.includes('claude-haiku-4-5')) {
@@ -452,6 +451,10 @@ export function getPublicModelDisplayName(model: ModelName): string | null {
     return openAIModelName
   }
   switch (model) {
+    case getModelStrings().fable52:
+      return 'Fable 5.2'
+    case getModelStrings().fable52 + '[1m]':
+      return 'Fable 5.2 (1M context)'
     case getModelStrings().fable51:
       return 'Fable 5.1'
     case getModelStrings().fable51 + '[1m]':
@@ -718,6 +721,9 @@ export function getMarketingNameForModel(modelId: string): string | undefined {
   const has1m = modelId.toLowerCase().includes('[1m]')
   const canonical = getCanonicalName(modelId)
 
+  if (canonical.includes('claude-fable-5-2')) {
+    return has1m ? 'Fable 5.2 (with 1M context)' : 'Fable 5.2'
+  }
   if (canonical.includes('claude-fable-5-1')) {
     return has1m ? 'Fable 5.1 (with 1M context)' : 'Fable 5.1'
   }

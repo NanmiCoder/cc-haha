@@ -96,7 +96,7 @@ export default function SearchDialog({ locale = 'zh', onClose }) {
   const searching = terms.length > 0
   const matches = useMemo(() => searchEntries(index, locale, terms), [index, locale, terms])
   const suggestions = useMemo(() => {
-    const routes = ['/start/install', '/start/first-session', '/desktop', '/desktop/computer-use']
+    const routes = ['/start/install', '/start/first-session', '/server', '/desktop', '/desktop/computer-use']
     const docs = getAllDocs(locale)
     return routes.map((route) => docs.find((doc) => doc.path === `${locale === 'en' ? '/en' : ''}${route}`))
       .filter(Boolean)

@@ -6,6 +6,8 @@ import type { ToolUseContext } from '../../Tool.js'
 import type { Message } from '../../types/message.js'
 import { getGlobalConfig } from '../../utils/config.js'
 import { getEffectiveModelContextWindow } from '../../utils/context.js'
+import { AUTO_COMPACT_PERCENT_ENV_KEY } from '../../utils/model/modelContextWindows.js'
+import { readProviderEnvForModel } from '../../utils/model/providerEnvScope.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
 import { hasExactErrorMessage } from '../../utils/errors.js'
@@ -17,7 +19,7 @@ import { jsonStringify } from '../../utils/slowOperations.js'
 import { getToolSchemaCache } from '../../utils/toolSchemaCache.js'
 import {
   getTokenUsage,
-  hasUsableContextUsage,
+  getCurrentUsage,
   isUsableContextUsage,
   tokenCountWithEstimation,
 } from '../../utils/tokens.js'
@@ -146,6 +148,7 @@ export function getRapidRefillDecision(
 }
 
 export function getAutoCompactThreshold(model: string): number {
+  const contextWindow = getEffectiveModelContextWindow(model, getSdkBetas())
   const effectiveContextWindow = getEffectiveContextWindowSize(model)
 
   // The fixed 13K buffer is larger than some supported context windows. Cap it
@@ -157,13 +160,16 @@ export function getAutoCompactThreshold(model: string): number {
   )
   const autocompactThreshold = effectiveContextWindow - autoCompactBuffer
 
-  // Override for easier testing of autocompact
-  const envPercent = process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE
+  // Percentage threshold (provider setting or env override): compute against
+  // the model's context window (so 40% of 1M = 400K, matching the UI meter)
+  // while clamping to autocompactThreshold so compaction always keeps summary
+  // output and buffer headroom (#2098).
+  const envPercent = readProviderEnvForModel(model, AUTO_COMPACT_PERCENT_ENV_KEY)
   if (envPercent) {
     const parsed = parseFloat(envPercent)
     if (!isNaN(parsed) && parsed > 0 && parsed <= 100) {
       const percentageThreshold = Math.floor(
-        effectiveContextWindow * (parsed / 100),
+        contextWindow * (parsed / 100),
       )
       return Math.min(percentageThreshold, autocompactThreshold)
     }
@@ -270,6 +276,18 @@ export function estimateFallbackFixedContextTokens(
   }))
 }
 
+/** The shared context count for compaction decisions and the desktop meter. */
+export function getAutoCompactTokenCount(
+  messages: Message[],
+  snipTokensFreed = 0,
+  fallbackFixedContextTokens = 0,
+): number {
+  const fixedContextTokens = fallbackFixedContextTokens > 0 && !getCurrentUsage(messages)
+    ? fallbackFixedContextTokens
+    : 0
+  return tokenCountWithEstimation(messages) + fixedContextTokens - snipTokensFreed
+}
+
 export async function shouldAutoCompact(
   messages: Message[],
   model: string,
@@ -336,13 +354,10 @@ export async function shouldAutoCompact(
     }
   }
 
-  const fixedContextTokens = hasUsableContextUsage(messages)
-    ? 0
-    : fallbackFixedContextTokens
-  const tokenCount =
-    tokenCountWithEstimation(messages) +
-    fixedContextTokens -
-    snipTokensFreed
+  const fixedContextTokens = fallbackFixedContextTokens > 0 && !getCurrentUsage(messages)
+    ? fallbackFixedContextTokens
+    : 0
+  const tokenCount = getAutoCompactTokenCount(messages, snipTokensFreed, fixedContextTokens)
   const threshold = getAutoCompactThreshold(model)
   const effectiveWindow = getEffectiveContextWindowSize(model)
 
@@ -392,7 +407,7 @@ export async function autoCompactIfNeeded(
     model,
     querySource,
     snipTokensFreed,
-    estimateFallbackFixedContextTokens(cacheSafeParams),
+    getCurrentUsage(messages) ? 0 : estimateFallbackFixedContextTokens(cacheSafeParams),
   )
 
   if (!shouldCompact) {

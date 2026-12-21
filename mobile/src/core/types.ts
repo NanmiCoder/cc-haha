@@ -51,7 +51,17 @@ export type CreateSessionInput = {
   workDir?: string
   permissionMode?: PermissionMode
   agentProfile?: 'standard' | 'lean'
+  providerId?: string | null
+  modelId?: string
+  effortLevel?: string
   repository?: { branch?: string | null; worktree?: boolean }
+}
+export type SessionReference = { sessionId: string; title?: string }
+export type BrowserTakeover = {
+  takeoverId?: string
+  reason?: string
+  message?: string
+  url?: string
 }
 export type HistoryEntry = {
   id: string
@@ -62,6 +72,7 @@ export type HistoryEntry = {
   model?: string
   parentToolUseId?: string
   isSidechain?: boolean
+  sessionReferences?: SessionReference[]
 }
 export type HistoryPage = {
   messages: HistoryEntry[]
@@ -94,7 +105,12 @@ export type PairClaim =
 export type PermissionRequest = Extract<
   ServerMessage,
   { type: 'permission_request' }
->
+> & {
+  /** Optional subagent / swarm worker attribution when forwarded from a child run. */
+  subagentName?: string
+  /** Explicitly false when the underlying runtime (e.g. agy acp default mode) does not offer allow_always. */
+  supportsAllowAlways?: boolean
+}
 export type ComputerUsePermissionRequest = Extract<
   ServerMessage,
   { type: 'computer_use_permission_request' }
@@ -128,6 +144,8 @@ export type ChatItem = {
   teammateFrom?: string
   /** 工具结果里的图片（读取截图等）。 */
   images?: ToolImage[]
+  /** 用户消息显式引用的其他会话（@引用）。 */
+  sessionReferences?: SessionReference[]
 }
 /**
  * 工具结果里的一张图。电脑按引用给出地址，用到时才下载；
@@ -135,8 +153,10 @@ export type ChatItem = {
  */
 export type ToolImage = {
   mimeType: string
-  /** 电脑上的读取地址（/api/sessions/:id/tool-images/...）。 */
+  /** 电脑上的读取地址（/api/sessions/:id/tool-images/... 或 /media-image?...）。 */
   url?: string
+  /** 本地内存缓存分代键（如所属消息 id），用于同名覆盖截图在不同消息中重新拉取。 */
+  version?: string
   /** 旧版电脑内联的 base64。 */
   data?: string
   width?: number
@@ -181,13 +201,23 @@ export type ChatState = {
   backgroundTaskIds: string[]
   /** 子 Agent 实时轨迹，键见 core/subagentLive.ts；没有事件时不存在。 */
   subagents?: Record<string, SubagentLive>
+  /** 工作流实时运行状态，键为 taskId；没有事件时不存在。 */
+  workflows?: Record<string, import('./workflows').WorkflowLiveRun>
   runtime?: RuntimeConfig
   permissionMode?: PermissionMode
+  /** Target permission mode queued on the server to take effect after the running turn ends. */
+  pendingPermissionMode?: PermissionMode
   usage?: TokenUsage
   error?: { message: string; code: string; retryable?: boolean }
   title?: string
   /** 电脑推来的团队方案变化（planId:revision:state）；变了就重新读取方案。 */
   teamPlanSignal?: string
+  /** 浏览器操作等待用户在电脑端接管（登录、验证码、支付等）。 */
+  browserTakeover?: BrowserTakeover | null
+  /** CLI 侧上报的会话运行态（session_state_changed），不写入消息流。 */
+  cliRunState?: 'running' | 'idle'
+  /** 需要以轻提示展示的系统通知（如 Antigravity 账号切换），不写入消息流。 */
+  systemNotice?: { id: number; text: string }
   nextId: number
   activeTextId?: string
   activeThinkingId?: string

@@ -13,6 +13,7 @@ import type { OpenTarget } from '../stores/openTargetStore'
 import { workspaceOpen } from './workspace/openTarget'
 import { useOpenTargetStore } from '../stores/openTargetStore'
 import { reportOpenFailure } from './systemFileOpen'
+import { getSideChatWorkDir, resolveWorkspaceSessionId } from './sideChatSessions'
 import type { PreviewLinkTarget } from './previewLinkRouter'
 
 type Translate = (key: string, vars?: Record<string, string>) => string
@@ -44,13 +45,14 @@ export function openWithMenuDeps(
   ctx: OpenWithContext,
   { sessionId, t, omitCopyPath }: OpenWithMenuOptions,
 ): OpenWithDeps {
+  const workspaceSessionId = resolveWorkspaceSessionId(sessionId)
   return {
-    openInAppBrowser: (url) => { workspaceOpen.browser(sessionId, url) },
+    openInAppBrowser: (url) => { workspaceOpen.browser(workspaceSessionId, url) },
     openSystem: (target) => {
       void getDesktopHost().shell.openPath(target).catch(() => window.open(target, '_blank'))
     },
     openWorkspacePreview: (relPath) => {
-      workspaceOpen.file(sessionId, relPath)
+      workspaceOpen.file(workspaceSessionId, relPath)
     },
     openTarget: (id, absolutePath) => {
       void useOpenTargetStore.getState().openTarget(id, absolutePath)
@@ -74,7 +76,7 @@ export function openWithMenuDeps(
               }),
           copyFileContent: (path: string) => {
             void (async () => {
-              const result = await sessionsApi.getWorkspaceFile(sessionId, path)
+              const result = await sessionsApi.getWorkspaceFile(workspaceSessionId, path)
               if (result.state !== 'ok' || typeof result.content !== 'string') return
               await copyTextToClipboard(result.content)
             })().catch(() => {})
@@ -102,10 +104,11 @@ export async function buildOpenWithMenuItemsForHref(
   href: PreviewLinkTarget,
   opts: OpenWithMenuOptions & { workDir?: string },
 ): Promise<OpenWithItem[]> {
+  const workspaceSessionId = resolveWorkspaceSessionId(opts.sessionId)
   const ctx = openWithContextForHref(href, {
-    sessionId: opts.sessionId,
+    sessionId: workspaceSessionId,
     serverBaseUrl: getServerBaseUrl(),
-    workDir: opts.workDir,
+    workDir: opts.workDir ?? getSideChatWorkDir(opts.sessionId),
   })
   if (!ctx) return []
 

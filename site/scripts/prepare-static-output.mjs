@@ -206,9 +206,13 @@ const legacyRoutes = [
   '/desktop/04-installation', '/desktop/05-FAQ', '/desktop/06-h5-access',
   '/desktop/07-electron-migration-research', '/desktop/08-electron-migration-tasks',
   '/desktop/09-electron-migration-validation-checklist', '/desktop/10-release-auto-update',
+  '/desktop/cloud-server',
   '/docs', '/features/computer-use', '/features/computer-use-architecture',
   '/guide/cli-reference', '/guide/contributing', '/guide/env-vars', '/guide/faq',
   '/guide/global-usage', '/guide/quick-start', '/guide/third-party-models',
+  '/internals/computer-use-cef-injection', '/internals/computer-use-codex-parity-review',
+  '/internals/computer-use-codex-redesign', '/internals/computer-use-handoff',
+  '/internals/computer-use-native-manual-qa', '/internals/computer-use-native-swift-design',
   '/memory', '/memory/01-usage-guide', '/memory/02-implementation', '/memory/03-autodream',
   '/reference/fixes', '/reference/local-server', '/reference/project-structure',
   '/skills', '/skills/01-usage-guide', '/skills/02-implementation'

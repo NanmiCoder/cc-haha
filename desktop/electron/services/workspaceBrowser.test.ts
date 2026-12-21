@@ -7,9 +7,11 @@ import type { WorkspaceBrowserMenuFactory } from './workspaceBrowserMenu'
 import type { WorkspaceBrowserEvent, WorkspaceBrowserMenuOptions } from '../../src/lib/desktopHost/types'
 import {
   ElectronWorkspaceBrowserService,
+  isAllowedWorkspaceBrowserNavigationUrl,
   WORKSPACE_BROWSER_PARTITION,
   workspaceBrowserPdfFilename,
   type WorkspaceBrowserDownloadItemLike,
+  type WorkspaceBrowserInternalPorts,
   type WorkspaceBrowserSessionLike,
   type WorkspaceBrowserWebContentsLike,
 } from './workspaceBrowser'
@@ -83,6 +85,9 @@ class FakeWebContents implements WorkspaceBrowserWebContentsLike {
   scripts: string[] = []
   zoomFactors: number[] = []
   zoomFactor = 1
+  backgroundThrottlingCalls: boolean[] = []
+  osProcessId = 0
+  forcefullyCrashed = 0
   finds: Array<{ text: string, options?: unknown }> = []
   stopFinds: string[] = []
   reloads: string[] = []
@@ -191,6 +196,18 @@ class FakeWebContents implements WorkspaceBrowserWebContentsLike {
 
   getZoomFactor() {
     return this.zoomFactor
+  }
+
+  setBackgroundThrottling(allowed: boolean) {
+    this.backgroundThrottlingCalls.push(allowed)
+  }
+
+  getOSProcessId() {
+    return this.osProcessId
+  }
+
+  forcefullyCrashRenderer() {
+    this.forcefullyCrashed += 1
   }
 
   close() {
@@ -1431,5 +1448,338 @@ describe('webview guest parity with the native page', () => {
     const before = guest.zoomFactors.length
     h.flushDeferred()
     expect(guest.zoomFactors).toHaveLength(before)
+  })
+})
+
+describe('browser use CDP lease integration and agent control hygiene', () => {
+  it('routes full-page capture through DebuggerLeaseManager without detaching an active Browser Use lease', async () => {
+    const h = createHarness()
+    const guest = await h.open('tab-a', { url: 'https://example.test/' })
+    let attached = false
+    const attach = vi.fn(() => { attached = true })
+    const detach = vi.fn(() => { attached = false })
+    guest.debugger = {
+      isAttached: () => attached,
+      attach,
+      detach,
+      sendCommand: vi.fn(async (method: string) => {
+        if (method === 'Page.getLayoutMetrics') {
+          return { cssContentSize: { x: 0, y: 0, width: 800, height: 1600 } }
+        }
+        return { data: 'FULL_SHARED' }
+      }),
+    }
+
+    const lease = h.service.getCdpManager().acquire('tab-a')
+    expect(attach).toHaveBeenCalledTimes(1)
+    await h.service.capture('tab-a', 'full')
+    // Active Browser Use lease keeps debugger attached across full-page capture!
+    expect(attached).toBe(true)
+    expect(detach).not.toHaveBeenCalled()
+    expect(h.events.at(-1)).toMatchObject({
+      type: 'screenshot',
+      tabId: 'tab-a',
+      dataUrl: 'data:image/png;base64,FULL_SHARED',
+      kind: 'full',
+    })
+
+    h.service.getCdpManager().release('tab-a', lease.leaseId)
+    h.service.closeAll()
+  })
+
+  it('exposes live page zoom and app zoom factors for coordinate math', async () => {
+    const h = createHarness()
+    const guest = await h.open('tab-a', { url: 'https://zoom.test/' })
+    guest.zoomFactor = 1.5
+    ;(h.parent.webContents as { getZoomFactor?: () => number }).getZoomFactor = () => 1.25
+    expect(h.service.getPageZoomFactor('tab-a')).toBe(1.5)
+    expect(h.service.getAppZoomFactor()).toBe(1.25)
+    expect(h.service.getPageInfo('tab-a')).toMatchObject({
+      tabId: 'tab-a',
+      zoomFactor: 1.5,
+      appZoomFactor: 1.25,
+    })
+  })
+
+  it('syncs agent-control-state, blocks picker entry while active, and re-applies after reload', async () => {
+    const h = createHarness()
+    const guest = await h.open('tab-a', { url: 'https://agent.test/' })
+    await h.service.message('tab-a', { v: 1, type: 'enter-picker', persistent: true })
+    expect(h.events.filter(event => event.type === 'state').at(-1)).toMatchObject({ annotationActive: true })
+
+    await h.service.setAgentControlActive('tab-a', true)
+    expect(h.events.filter(event => event.type === 'state').at(-1)).toMatchObject({ annotationActive: false })
+    expect(guest.scripts.some(script => script.includes('agent-control-state') && script.includes('true'))).toBe(true)
+
+    // Attempting to arm picker while agent control is active is ignored.
+    const scriptsBefore = guest.scripts.length
+    await h.service.message('tab-a', { v: 1, type: 'enter-picker', persistent: true })
+    expect(guest.scripts.length).toBe(scriptsBefore)
+    expect(h.events.filter(event => event.type === 'state').at(-1)).toMatchObject({ annotationActive: false })
+
+    // Navigating while agent control is active re-syncs agent-control-state after injecting preview-agent.
+    guest.scripts.length = 0
+    guest.emit('did-finish-load')
+    await new Promise(resolve => setImmediate(resolve))
+    expect(guest.scripts.some(script => script.includes('agent-control-state') && script.includes('true'))).toBe(true)
+
+    await h.service.setAgentControlActive('tab-a', false)
+    expect(guest.scripts.some(script => script.includes('agent-control-state') && script.includes('false'))).toBe(true)
+  })
+
+  it('blocks cloud metadata, local server /api/*, and internal bridge/proxy ports while allowing previews and dev servers', async () => {
+    const internalPorts: WorkspaceBrowserInternalPorts = {
+      serverPort: 49_321,
+      blockedPorts: [54_321, 54_322],
+    }
+
+    for (const blocked of [
+      'http://169.254.169.254/latest/meta-data/',
+      'http://169.254.170.2/v2/credentials',
+      'http://[fd00:ec2::254]/latest/meta-data/',
+      'http://[::ffff:169.254.169.254]/latest/meta-data/',
+      'http://metadata.google.internal/computeMetadata/v1/',
+      'http://100.100.100.200/latest/meta-data/',
+      'http://127.0.0.1:49321/api/sessions',
+      'http://localhost:49321/API/browser-use/config',
+      'http://127.0.0.1:49321/%61pi/sessions',
+      'http://127.0.0.1:49321/preview-fs/../api/sessions',
+      'http://[::1]:49321/api',
+      'http://127.0.0.1:54321/rpc',
+      'http://localhost:54322/',
+    ]) {
+      expect(isAllowedWorkspaceBrowserNavigationUrl(blocked, internalPorts), blocked).toBe(false)
+    }
+
+    for (const allowed of [
+      'https://example.com/docs',
+      'http://127.0.0.1:49321/preview-fs/session-1/index.html',
+      'http://127.0.0.1:49321/local-file/report.html',
+      'http://127.0.0.1:3000/api/users',
+      'http://localhost:5173/',
+    ]) {
+      expect(isAllowedWorkspaceBrowserNavigationUrl(allowed, internalPorts), allowed).toBe(true)
+    }
+
+    // Wire into ElectronWorkspaceBrowserService and verify will-navigate, will-redirect, setWindowOpenHandler, and navigate().
+    const guests: FakeWebContents[] = []
+    const events: WorkspaceBrowserEvent[] = []
+    const service = new ElectronWorkspaceBrowserService({
+      resolveGuest: id => guests.find(g => g.id === id)!,
+      previewScriptPath: previewScript(),
+      emit: event => events.push(event),
+      getInternalPorts: () => internalPorts,
+    })
+    const guest = new FakeWebContents()
+    guest.id = 1
+    guests.push(guest)
+    await service.create(fakeParent(), 'tab-ssrf', { storageId: 'store-ssrf', webContentsId: 1 })
+
+    const blockedNav = vi.fn()
+    guest.emit('will-navigate', { preventDefault: blockedNav }, 'http://169.254.169.254/latest/meta-data/')
+    guest.emit('will-navigate', { preventDefault: blockedNav }, 'http://127.0.0.1:49321/api/sessions')
+    guest.emit('will-navigate', { preventDefault: blockedNav }, 'http://127.0.0.1:54321/rpc')
+    expect(blockedNav).toHaveBeenCalledTimes(3)
+
+    const blockedRedirect = vi.fn()
+    guest.emit('will-redirect', { preventDefault: blockedRedirect }, 'http://metadata.google.internal/')
+    guest.emit('will-redirect', { preventDefault: blockedRedirect }, 'http://127.0.0.1:49321/api/browser-use/config')
+    expect(blockedRedirect).toHaveBeenCalledTimes(2)
+
+    const allowedNav = vi.fn()
+    guest.emit('will-navigate', { preventDefault: allowedNav }, 'http://127.0.0.1:49321/preview-fs/s1/index.html')
+    guest.emit('will-redirect', { preventDefault: allowedNav }, 'http://127.0.0.1:3000/api/items')
+    expect(allowedNav).not.toHaveBeenCalled()
+
+    events.length = 0
+    expect(guest.windowOpenHandler?.({ url: 'http://169.254.169.254/' })).toEqual({ action: 'deny' })
+    expect(guest.windowOpenHandler?.({ url: 'http://127.0.0.1:49321/api/sessions' })).toEqual({ action: 'deny' })
+    expect(events.filter(e => e.type === 'new-window')).toEqual([])
+
+    expect(guest.windowOpenHandler?.({ url: 'http://127.0.0.1:49321/local-file/demo.html' })).toEqual({ action: 'deny' })
+    expect(events.filter(e => e.type === 'new-window')).toEqual([
+      { type: 'new-window', tabId: 'tab-ssrf', url: 'http://127.0.0.1:49321/local-file/demo.html' },
+    ])
+
+    await expect(service.navigate('tab-ssrf', 'http://169.254.169.254/latest/meta-data/')).rejects.toThrow('blocked')
+    await expect(service.navigate('tab-ssrf', 'http://127.0.0.1:49321/api/sessions')).rejects.toThrow('blocked')
+    await expect(service.navigate('tab-ssrf', 'http://127.0.0.1:49321/preview-fs/s1/app.html')).resolves.toBeUndefined()
+    service.closeAll()
+  })
+
+  it('tracks owning sessionId per page and filters listPages by sessionId', async () => {
+    const guests: FakeWebContents[] = []
+    const service = new ElectronWorkspaceBrowserService({
+      resolveGuest: id => guests.find(g => g.id === id)!,
+      previewScriptPath: previewScript(),
+      emit: () => {},
+    })
+    const guestA = new FakeWebContents()
+    guestA.id = 11
+    guestA.url = 'https://session-a.test/'
+    const guestB = new FakeWebContents()
+    guestB.id = 12
+    guestB.url = 'https://session-b.test/'
+    guests.push(guestA, guestB)
+
+    await service.create(fakeParent(), 'wb-a', { sessionId: 'sess-a', storageId: 'store-a', webContentsId: 11 })
+    await service.create(fakeParent(), 'wb-b', { sessionId: 'sess-b', storageId: 'store-b', webContentsId: 12 })
+
+    expect(service.getPageInfo('wb-a')).toMatchObject({ tabId: 'wb-a', sessionId: 'sess-a' })
+    expect(service.getPageInfo('wb-b')).toMatchObject({ tabId: 'wb-b', sessionId: 'sess-b' })
+    expect(service.listPages({ sessionId: 'sess-a' }).map(p => p.tabId)).toEqual(['wb-a'])
+    expect(service.listPages({ sessionId: 'sess-b' }).map(p => p.tabId)).toEqual(['wb-b'])
+    expect(service.listPages().map(p => p.tabId).sort()).toEqual(['wb-a', 'wb-b'])
+    service.closeAll()
+  })
+
+  it('throttles background guests, evicts excess/idle hidden pages, and preserves active or downloading pages', async () => {
+    let clock = 1_000
+    const guests: FakeWebContents[] = []
+    const events: WorkspaceBrowserEvent[] = []
+    const service = new ElectronWorkspaceBrowserService({
+      resolveGuest: id => guests.find(g => g.id === id)!,
+      previewScriptPath: previewScript(),
+      emit: event => events.push(event),
+      now: () => clock,
+      maxBackgroundPages: 2,
+      backgroundIdleEvictMs: 60_000,
+      healthCheckIntervalMs: 0,
+    })
+
+    const makeGuest = (id: number, url: string) => {
+      const g = new FakeWebContents()
+      g.id = id
+      g.url = url
+      guests.push(g)
+      return g
+    }
+
+    const g1 = makeGuest(1, 'https://one.test/')
+    const g2 = makeGuest(2, 'https://two.test/')
+    const g3 = makeGuest(3, 'https://three.test/')
+    const g4 = makeGuest(4, 'https://four.test/')
+
+    await service.create(fakeParent(), 'wb-1', { storageId: 's1', webContentsId: 1 })
+    expect(g1.backgroundThrottlingCalls).toEqual([true])
+    clock += 1_000
+    await service.create(fakeParent(), 'wb-2', { storageId: 's2', webContentsId: 2 })
+    clock += 1_000
+    // Start a download on wb-1 so LRU skips it and evicts wb-2 instead when wb-3 exceeds maxBackgroundPages=2.
+    const dl = new FakeDownloadItem('report.pdf', 100)
+    g1.session.startDownload(dl, g1)
+    await service.create(fakeParent(), 'wb-3', { storageId: 's3', webContentsId: 3 })
+
+    expect(service.getPageInfo('wb-1')).not.toBeNull()
+    expect(service.getPageInfo('wb-2')).toBeNull()
+    expect(service.getPageInfo('wb-3')).not.toBeNull()
+    expect(g2.closed).toBeGreaterThan(0)
+    expect(events).toContainEqual({ type: 'destroyed', tabId: 'wb-2', reason: 'suspended' })
+
+    // Agent control temporarily disables throttling and protects wb-3 from both LRU and idle eviction.
+    await service.setAgentControlActive('wb-3', true)
+    expect(g3.backgroundThrottlingCalls.at(-1)).toBe(false)
+    clock += 1_000
+    await service.create(fakeParent(), 'wb-4', { storageId: 's4', webContentsId: 4 })
+    // Neither wb-1 (downloading), wb-3 (agent-controlled), nor wb-4 (just created) is eligible yet.
+    expect(service.getPageInfo('wb-1')).not.toBeNull()
+    expect(service.getPageInfo('wb-3')).not.toBeNull()
+    expect(service.getPageInfo('wb-4')).not.toBeNull()
+
+    dl.advance(100, 'completed')
+    clock += 65_000
+    service.runHealthCheck()
+
+    expect(service.getPageInfo('wb-3')).not.toBeNull()
+    expect(service.getPageInfo('wb-1')).toBeNull()
+    expect(service.getPageInfo('wb-4')).toBeNull()
+    expect(events).toContainEqual({ type: 'destroyed', tabId: 'wb-1', reason: 'suspended' })
+    expect(events).toContainEqual({ type: 'destroyed', tabId: 'wb-4', reason: 'suspended' })
+
+    await service.setAgentControlActive('wb-3', false)
+    expect(g3.backgroundThrottlingCalls.at(-1)).toBe(true)
+    expect(g4.closed).toBeGreaterThan(0)
+    service.closeAll()
+  })
+
+  it('terminates runaway memory or sustained hidden CPU guests without ever touching the host process', async () => {
+    const guests: FakeWebContents[] = []
+    const events: WorkspaceBrowserEvent[] = []
+    const diagnostics: string[] = []
+    let metrics: Array<{ pid: number, cpu?: { percentCPUUsage?: number }, memory?: { workingSetSize?: number, privateBytes?: number } }> = []
+    const service = new ElectronWorkspaceBrowserService({
+      resolveGuest: id => guests.find(g => g.id === id)!,
+      previewScriptPath: previewScript(),
+      emit: event => events.push(event),
+      healthCheckIntervalMs: 0,
+      maxBackgroundPages: 10,
+      backgroundIdleEvictMs: 0,
+      hiddenMemoryLimitKb: 1_000_000,
+      activeMemoryLimitKb: 2_000_000,
+      hardMemoryLimitKb: 3_500_000,
+      hiddenCpuLimitPercent: 120,
+      memoryStrikeThreshold: 2,
+      cpuStrikeThreshold: 3,
+      getProcessMetrics: () => metrics,
+      getHostProcessId: () => 9000,
+      onDiagnostic: msg => diagnostics.push(msg),
+    })
+
+    const memGuest = new FakeWebContents()
+    memGuest.id = 1
+    memGuest.osProcessId = 8001
+    memGuest.url = 'http://127.0.0.1:1429/'
+    const cpuGuest = new FakeWebContents()
+    cpuGuest.id = 2
+    cpuGuest.osProcessId = 8002
+    cpuGuest.url = 'https://spinner.test/'
+    const hardGuest = new FakeWebContents()
+    hardGuest.id = 3
+    hardGuest.osProcessId = 8003
+    hardGuest.url = 'https://leak.test/'
+    const hostSamePidGuest = new FakeWebContents()
+    hostSamePidGuest.id = 4
+    hostSamePidGuest.osProcessId = 9000
+    hostSamePidGuest.url = 'https://safe.test/'
+    guests.push(memGuest, cpuGuest, hardGuest, hostSamePidGuest)
+
+    await service.create(fakeParent(), 'wb-mem', { storageId: 'm', webContentsId: 1 })
+    await service.create(fakeParent(), 'wb-cpu', { storageId: 'c', webContentsId: 2 })
+    await service.create(fakeParent(), 'wb-hard', { storageId: 'h', webContentsId: 3 })
+    await service.create(fakeParent(), 'wb-host', { storageId: 'x', webContentsId: 4 })
+
+    // Sample 1: hardGuest exceeds hard ceiling -> killed immediately; memGuest gets 1 strike; cpuGuest gets 1 strike; host PID ignored.
+    metrics = [
+      { pid: 8001, memory: { workingSetSize: 1_200_000 }, cpu: { percentCPUUsage: 10 } },
+      { pid: 8002, memory: { workingSetSize: 100_000 }, cpu: { percentCPUUsage: 180 } },
+      { pid: 8003, memory: { privateBytes: 4_000_000 }, cpu: { percentCPUUsage: 20 } },
+      { pid: 9000, memory: { workingSetSize: 9_000_000 }, cpu: { percentCPUUsage: 400 } },
+    ]
+    service.runHealthCheck()
+    expect(service.getPageInfo('wb-hard')).toBeNull()
+    expect(hardGuest.forcefullyCrashed).toBe(1)
+    expect(service.getPageInfo('wb-mem')).not.toBeNull()
+    expect(service.getPageInfo('wb-cpu')).not.toBeNull()
+    expect(service.getPageInfo('wb-host')).not.toBeNull()
+
+    // Sample 2: memGuest hits 2 strikes -> terminated; cpuGuest hits 2 strikes -> still alive.
+    service.runHealthCheck()
+    expect(service.getPageInfo('wb-mem')).toBeNull()
+    expect(memGuest.forcefullyCrashed).toBe(1)
+    expect(service.getPageInfo('wb-cpu')).not.toBeNull()
+
+    // Sample 3: cpuGuest hits 3 strikes -> terminated; host PID still untouched.
+    service.runHealthCheck()
+    expect(service.getPageInfo('wb-cpu')).toBeNull()
+    expect(cpuGuest.forcefullyCrashed).toBe(1)
+    expect(service.getPageInfo('wb-host')).not.toBeNull()
+    expect(hostSamePidGuest.forcefullyCrashed).toBe(0)
+
+    expect(events.filter(e => e.type === 'destroyed' && e.reason === 'resource-limit').map(e => e.tabId))
+      .toEqual(['wb-hard', 'wb-mem', 'wb-cpu'])
+    expect(diagnostics.length).toBe(3)
+    expect(diagnostics[1]).toContain('cause=memory')
+    expect(diagnostics[2]).toContain('cause=cpu')
+    service.closeAll()
   })
 })

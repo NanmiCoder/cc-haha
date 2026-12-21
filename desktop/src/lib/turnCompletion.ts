@@ -103,3 +103,49 @@ export function buildTurnCompletionByMessageId(
 
   return completions
 }
+
+/**
+ * 每一轮的完整回复文本，挂在收尾那条助手回复上：这轮里全部助手文本段按
+ * 顺序拼接。一轮回答常被工具调用、思考或记忆卡片切成好几段，而复制按钮
+ * 只出现在收尾那条回复上——它应该复制的是整轮回答，而不是只有最后一段。
+ *
+ * 只收以回复收尾的轮次，和 {@link buildTurnCompletionByMessageId} 的落点
+ * 一一对应：按钮出现的地方才需要整轮文本；轮中途的段落照旧复制自己。
+ */
+export function buildTurnReplyTextByMessageId(messages: UIMessage[]): Map<string, string> {
+  const replyTexts = new Map<string, string>()
+  let segments: string[] = []
+  let lastAssistantTextId: string | null = null
+  let hasWorkAfterLastReply = false
+  let inTurn = false
+
+  const closeTurn = () => {
+    if (inTurn && lastAssistantTextId && !hasWorkAfterLastReply) {
+      const joined = segments.join('\n\n')
+      if (joined.trim()) replyTexts.set(lastAssistantTextId, joined)
+    }
+    segments = []
+    lastAssistantTextId = null
+    hasWorkAfterLastReply = false
+  }
+
+  for (const message of messages) {
+    if (isTurnStart(message)) {
+      closeTurn()
+      inTurn = true
+      continue
+    }
+    if (!inTurn) continue
+    if (isTrailingCard(message)) continue
+    if (message.type === 'assistant_text') {
+      if (message.content.trim()) segments.push(message.content)
+      lastAssistantTextId = message.id
+      hasWorkAfterLastReply = false
+    } else {
+      hasWorkAfterLastReply = true
+    }
+  }
+  closeTurn()
+
+  return replyTexts
+}

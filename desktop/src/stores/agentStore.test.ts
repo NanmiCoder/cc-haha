@@ -1022,4 +1022,32 @@ describe('agentStore', () => {
     useAgentStore.getState().selectAgent(null, 'plugins')
     expect(useAgentStore.getState()).toMatchObject({ selectedAgent: null, selectedAgentReturnTab: 'agents' })
   })
+
+  it('treats unsupported_runtime session reload as a non-failure without showing a retry warning banner', async () => {
+    const createdAgent = makeAgent({ target: 'reviewer.md' })
+    apiCreateMock.mockResolvedValue({ agent: createdAgent })
+    apiListMock.mockResolvedValue({
+      activeAgents: [createdAgent],
+      allAgents: [createdAgent],
+    })
+    apiReloadMock.mockResolvedValue({
+      ok: true,
+      session: {
+        applied: false,
+        reason: 'unsupported_runtime',
+        commands: 0,
+        agents: 0,
+        plugins: 0,
+        mcpServers: 0,
+        errors: 0,
+      },
+    })
+
+    await useAgentStore.getState().createAgent(makeInput(), 'antigravity-session-1')
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(apiReloadMock).toHaveBeenCalledWith('antigravity-session-1')
+    expect(useAgentStore.getState().mutationWarning).toBeNull()
+  })
 })

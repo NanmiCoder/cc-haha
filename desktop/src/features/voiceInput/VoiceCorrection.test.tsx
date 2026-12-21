@@ -601,6 +601,46 @@ describe('the change notice', () => {
     expect(draft()).toBe(CORRECTED)
   })
 
+  it('dismisses immediately on the close button without changing the draft', async () => {
+    await corrected()
+    const dismissButton = within(notice()!).getByRole('button', { name: en('voice.composer.dismiss') })
+    fireEvent.click(dismissButton)
+
+    expect(notice()).toBeNull()
+    expect(draft()).toBe(CORRECTED)
+  })
+
+  it('resumes auto-hide when the window blurs or Esc closes a hovered panel', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    await corrected()
+
+    // Hovering pauses auto-hide, but window blur releases the lock so a missed
+    // pointerleave cannot keep the notice pinned forever.
+    fireEvent.pointerEnter(notice()!)
+    await act(async () => { vi.advanceTimersByTime(CORRECTION_NOTICE_MS + 1_000) })
+    expect(notice()).not.toBeNull()
+
+    fireEvent(window, new Event('blur'))
+    await act(async () => { vi.advanceTimersByTime(CORRECTION_NOTICE_MS - 1) })
+    expect(notice()).not.toBeNull()
+
+    // Re-hover, open the panel, and close it with Esc without moving the pointer.
+    fireEvent.pointerEnter(notice()!)
+    openPanel()
+    expect(screen.getByTestId('voice-correction-panel')).toBeInTheDocument()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.queryByTestId('voice-correction-panel')).toBeNull()
+
+    await act(async () => { vi.advanceTimersByTime(CORRECTION_NOTICE_MS) })
+    expect(notice()).toBeNull()
+    expect(draft()).toBe(CORRECTED)
+  })
+
+  it('does not establish a relative containing block on the microphone wrapper', async () => {
+    await corrected()
+    expect(screen.getByTestId('voice-input')).not.toHaveClass('relative')
+  })
+
   it('goes away when a new dictation starts', async () => {
     await corrected()
     await act(async () => {

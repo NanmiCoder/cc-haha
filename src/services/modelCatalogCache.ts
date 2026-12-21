@@ -1,9 +1,7 @@
 /**
  * Shared caching strategy for provider model catalogs.
  *
- * A model catalog only decides which rows appear in the model picker, so a
- * refresh must never be a precondition for anything the user is waiting on.
- * The desktop shell learned this the hard way: `/api/models` sits inside the
+ * Model pickers must not wait for a catalog refresh. `/api/models` sits inside the
  * `settingsStore.fetchAll` gate that blocks the first paint, so an unreachable
  * upstream turned every cold start into a full request timeout before the UI
  * would render — and the value finally handed back was the bundled fallback
@@ -34,12 +32,23 @@ export interface ResolveCatalogInput<T> {
   fallback: T
   /** Await the upstream request instead of refreshing in the background. */
   forceRefresh?: boolean
+  /** Wait for the first listing when runtime configuration needs its metadata. */
+  waitForInitial?: boolean
   /** An explicit user refresh must report failures instead of claiming fallback data is fresh. */
   throwOnError?: boolean
 }
 
+export interface CatalogResolution<T> {
+  models: T
+  /** True when serving the bundled fallback rather than an account-verified listing. */
+  isFallback: boolean
+}
+
 export interface ModelCatalogCache<T> {
   resolve(input: ResolveCatalogInput<T>): Promise<T>
+  resolveDetailed(input: ResolveCatalogInput<T>): Promise<CatalogResolution<T>>
+  /** Last accepted listing for this account, without starting a refresh. */
+  peek(accountKey: string): T | undefined
   /** Drops the cached entry and any failure backoff. */
   clear(): void
 }
@@ -79,38 +88,71 @@ export function createModelCatalogCache<T>(
     return inFlight
   }
 
+  const resolveDetailed = async ({
+    accountKey,
+    fetchCatalog,
+    fallback,
+    forceRefresh,
+    waitForInitial,
+    throwOnError,
+  }: ResolveCatalogInput<T>): Promise<CatalogResolution<T>> => {
+    if (activeAccountKey !== accountKey) {
+      activeAccountKey = accountKey
+      revision += 1
+      cached = null
+      inFlight = null
+      retryAfter = 0
+      onChange?.(fallback)
+    }
+    if (forceRefresh) {
+      // A refresh supersedes any earlier request, including a startup fetch
+      // still in flight. Its late response must not restore an older listing.
+      revision += 1
+      inFlight = null
+      try {
+        return { models: await revalidate(accountKey, fetchCatalog), isFallback: false }
+      } catch (error) {
+        if (throwOnError) throw error
+        // The last listing this account got still beats the bundled catalog.
+        return cached?.accountKey === accountKey
+          ? { models: cached.models, isFallback: false }
+          : { models: fallback, isFallback: true }
+      }
+    }
+
+    const usable = cached?.accountKey === accountKey ? cached : null
+    if (usable && usable.expiresAt > Date.now()) {
+      return { models: usable.models, isFallback: false }
+    }
+
+    if (Date.now() >= retryAfter) {
+      void revalidate(accountKey, fetchCatalog).catch(() => {})
+    }
+    if (!usable && waitForInitial) {
+      // Backoff blocks new background requests, not a manual refresh already
+      // in progress. Follow a replacement request if the first was superseded.
+      while (activeAccountKey === accountKey && !cached && inFlight) {
+        await inFlight.catch(() => {})
+      }
+      return cached?.accountKey === accountKey
+        ? { models: cached.models, isFallback: false }
+        : { models: fallback, isFallback: true }
+    }
+    // Stale data still beats the bundled fallback for the account in question.
+    return usable
+      ? { models: usable.models, isFallback: false }
+      : { models: fallback, isFallback: true }
+  }
+
   return {
-    async resolve({ accountKey, fetchCatalog, fallback, forceRefresh, throwOnError }) {
-      if (activeAccountKey !== accountKey) {
-        activeAccountKey = accountKey
-        revision += 1
-        cached = null
-        inFlight = null
-        retryAfter = 0
-        onChange?.(fallback)
-      }
-      if (forceRefresh) {
-        // A refresh supersedes any earlier request, including a startup fetch
-        // still in flight. Its late response must not restore an older listing.
-        revision += 1
-        inFlight = null
-        try {
-          return await revalidate(accountKey, fetchCatalog)
-        } catch (error) {
-          if (throwOnError) throw error
-          // The last listing this account got still beats the bundled catalog.
-          return cached?.accountKey === accountKey ? cached.models : fallback
-        }
-      }
+    async resolve(input) {
+      return (await resolveDetailed(input)).models
+    },
 
-      const usable = cached?.accountKey === accountKey ? cached : null
-      if (usable && usable.expiresAt > Date.now()) return usable.models
+    resolveDetailed,
 
-      if (Date.now() >= retryAfter) {
-        void revalidate(accountKey, fetchCatalog).catch(() => {})
-      }
-      // Stale data still beats the bundled fallback for the account in question.
-      return usable ? usable.models : fallback
+    peek(accountKey) {
+      return cached?.accountKey === accountKey ? cached.models : undefined
     },
 
     clear() {

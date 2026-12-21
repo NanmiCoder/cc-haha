@@ -21,3 +21,10 @@ test('heading labels follow nested markup and keep punctuation in inline code', 
     'Choose this and that (foo_bar).'
   )
 })
+
+test('explicit heading anchors override slug while stripping the marker from readable text', () => {
+  assert.deepEqual(heading('## Use `ANTHROPIC_BASE_URL` here {#env-setup}'), {
+    text: 'Use ANTHROPIC_BASE_URL here',
+    baseSlug: 'env-setup'
+  })
+})

@@ -103,14 +103,14 @@ function createController(overrides?: Record<string, unknown>) {
           },
         ],
       })),
-      listRecentProjects: mock(async () => [
+      listRecentProjectsWithScope: mock(async () => ({ projects: [
         {
           projectName: 'repo',
           realPath: '/work/repo',
           branch: 'main',
           sessionCount: 2,
         },
-      ]),
+      ], outOfScopeCount: 0 })),
       listSessions: mock(async () => ({
         sessions: [
           {
@@ -381,7 +381,7 @@ describe('Telegram command controller helpers', () => {
         getCurrentModel: mock(async () => ({ model: { id: 'none' } })),
         setCurrentModel: mock(async () => { throw new Error('bad model') }),
         listSkills: mock(async () => ({ skills: [] })),
-        listRecentProjects: mock(async () => []),
+        listRecentProjectsWithScope: mock(async () => ({ projects: [], outOfScopeCount: 0 })),
         listSessions: mock(async () => ({ sessions: [], total: 0 })),
       },
     })
@@ -446,7 +446,7 @@ describe('Telegram command controller helpers', () => {
         ...createController().deps.httpClient,
         listModels: mock(async () => { throw new Error('models down') }),
         listSkills: mock(async () => { throw new Error('skills down') }),
-        listRecentProjects: mock(async () => { throw new Error('projects down') }),
+        listRecentProjectsWithScope: mock(async () => { throw new Error('projects down') }),
       },
     })
     await listFailures.controller.handleModelCommand(createCommandContext().ctx)
@@ -697,7 +697,7 @@ describe('Telegram command controller helpers', () => {
   it('clears an older menu before a new resume list fails to load', async () => {
     const { controller, deps } = createController()
     await controller.handleResumeCommand(createCommandContext().ctx)
-    deps.httpClient.listRecentProjects.mockRejectedValueOnce(new Error('offline'))
+    deps.httpClient.listRecentProjectsWithScope.mockRejectedValueOnce(new Error('offline'))
     await controller.handleResumeCommand(createCommandContext().ctx)
     const callback = createCommandContext()
     await controller.handleSelectionCallback(callback.ctx, {

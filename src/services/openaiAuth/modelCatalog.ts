@@ -8,7 +8,7 @@ import {
   clearOpenAICodexClientVersionCache,
   resolveOpenAICodexClientVersion,
 } from './clientVersion.js'
-import { createModelCatalogCache } from '../modelCatalogCache.js'
+import { createModelCatalogCache, type CatalogResolution } from '../modelCatalogCache.js'
 import { ensureFreshOpenAITokens } from './index.js'
 import { getOpenAIOAuthTokens } from './storage.js'
 import {
@@ -44,7 +44,18 @@ type RemoteModelInfo = {
   supported_reasoning_levels?: unknown
   visibility?: unknown
   context_window?: unknown
+  max_context_window?: unknown
   effective_context_window_percent?: unknown
+}
+
+/** A catalog window scaled by the effective-context percent, or undefined when absent. */
+function effectiveWindow(window: unknown, percent: unknown): number | undefined {
+  if (typeof window !== 'number' || !Number.isFinite(window)) return undefined
+  return Math.floor(
+    window *
+      (typeof percent === 'number' ? percent : OPENAI_CODEX_EFFECTIVE_CONTEXT_PERCENT) /
+      100,
+  )
 }
 
 function normalizeRemoteModel(model: RemoteModelInfo): OpenAIModelCatalogEntry | null {
@@ -69,15 +80,11 @@ function normalizeRemoteModel(model: RemoteModelInfo): OpenAIModelCatalogEntry |
     ? model.default_reasoning_level
     : fallback?.defaultReasoningEffort ?? supportedReasoningEfforts[0] ?? 'medium'
   const contextWindow =
-    typeof model.context_window === 'number' && Number.isFinite(model.context_window)
-      ? Math.floor(
-          model.context_window *
-            (typeof model.effective_context_window_percent === 'number'
-              ? model.effective_context_window_percent
-              : OPENAI_CODEX_EFFECTIVE_CONTEXT_PERCENT) /
-            100,
-        )
-      : fallback?.contextWindow
+    effectiveWindow(model.context_window, model.effective_context_window_percent)
+    ?? fallback?.contextWindow
+  const maxContextWindow =
+    effectiveWindow(model.max_context_window, model.effective_context_window_percent)
+    ?? fallback?.maxContextWindow
 
   return {
     value: model.slug,
@@ -95,6 +102,7 @@ function normalizeRemoteModel(model: RemoteModelInfo): OpenAIModelCatalogEntry |
         ? supportedReasoningEfforts
         : fallback?.supportedReasoningEfforts ?? ['low', 'medium', 'high'],
     ...(contextWindow ? { contextWindow } : {}),
+    ...(maxContextWindow ? { maxContextWindow } : {}),
   }
 }
 
@@ -102,6 +110,16 @@ export type OpenAIModelCatalogTokens = {
   accessToken: string
   accountId?: string | null
   email?: string | null
+}
+
+function modelCatalogAccountKey(tokens: OpenAIModelCatalogTokens | null) {
+  return tokens
+    ? createHash('sha256').update(JSON.stringify([tokens.accessToken, tokens.accountId ?? null])).digest('hex')
+    : 'logged-out'
+}
+
+export function readCachedOpenAICodexModelCatalog(tokens: OpenAIModelCatalogTokens | null) {
+  return catalogCache.peek(modelCatalogAccountKey(tokens)) ?? OPENAI_CODEX_MODEL_CATALOG
 }
 
 export async function fetchOpenAICodexModelCatalog(
@@ -155,20 +173,18 @@ export async function fetchOpenAICodexModelCatalog(
     .filter((model): model is OpenAIModelCatalogEntry => model !== null)
 }
 
-export async function getOpenAICodexModelCatalog(options?: {
+export async function resolveOpenAICodexModelCatalog(options?: {
   fetchOverride?: typeof fetch
   forceRefresh?: boolean
+  waitForInitial?: boolean
   throwOnError?: boolean
   resolveProxyUrl?: () => Promise<string | null | undefined>
   /** Explicit desktop credentials; null must never fall through to CLI storage. */
   tokens?: OpenAIModelCatalogTokens | null
-}): Promise<OpenAIModelCatalogEntry[]> {
+}): Promise<CatalogResolution<OpenAIModelCatalogEntry[]>> {
   const tokens = options?.tokens === undefined ? getOpenAIOAuthTokens() : options.tokens
-  const accountKey = tokens
-    ? createHash('sha256').update(tokens.accessToken).digest('hex')
-    : 'logged-out'
-  return catalogCache.resolve({
-    accountKey,
+  return catalogCache.resolveDetailed({
+    accountKey: modelCatalogAccountKey(tokens),
     fetchCatalog: async () => {
       const models = await fetchOpenAICodexModelCatalog(
         options?.fetchOverride, options?.tokens, await options?.resolveProxyUrl?.(),
@@ -181,8 +197,15 @@ export async function getOpenAICodexModelCatalog(options?: {
     },
     fallback: OPENAI_CODEX_MODEL_CATALOG,
     ...(options?.forceRefresh ? { forceRefresh: true } : {}),
+    ...(tokens && options?.waitForInitial ? { waitForInitial: true } : {}),
     ...(options?.throwOnError ? { throwOnError: true } : {}),
   })
+}
+
+export async function getOpenAICodexModelCatalog(
+  options?: Parameters<typeof resolveOpenAICodexModelCatalog>[0],
+): Promise<OpenAIModelCatalogEntry[]> {
+  return (await resolveOpenAICodexModelCatalog(options)).models
 }
 
 export function clearOpenAICodexModelCatalogCache(): void {

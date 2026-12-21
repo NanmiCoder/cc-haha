@@ -673,7 +673,9 @@ it('explains a proxy failure and links to the existing network settings', async 
   expect(await screen.findByRole('alert')).toHaveTextContent('Could not connect through the proxy')
   fireEvent.click(screen.getByRole('button', { name: 'Network proxy settings' }))
   expect(openSettings).toHaveBeenCalledWith('general')
+  expect(useUIStore.getState().pendingGeneralSettingsCategory).toBe('network')
   expect(mocks.start).not.toHaveBeenCalled()
+  useUIStore.setState({ pendingGeneralSettingsCategory: null })
 })
 
 it('direct phone connections are on by default and can be switched off', async () => {

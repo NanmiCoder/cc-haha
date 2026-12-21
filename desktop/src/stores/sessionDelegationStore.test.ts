@@ -1,6 +1,9 @@
-import { beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { renderHook, act } from '@testing-library/react'
 import { sessionCollaborationApi, type SessionDelegationSnapshot } from '@/api/sessionCollaboration'
-import { EMPTY_DELEGATED_SESSION_ROWS, useSessionDelegationStore } from './sessionDelegationStore'
+import { t } from '@/i18n'
+import { EMPTY_DELEGATED_SESSION_ROWS, useSessionDelegationStore, useSessionDelegationSync } from './sessionDelegationStore'
+import { useUIStore } from './uiStore'
 
 vi.mock('@/api/sessionCollaboration', () => ({ sessionCollaborationApi: { get: vi.fn() } }))
 
@@ -18,6 +21,37 @@ function snapshot(state: string): SessionDelegationSnapshot {
 beforeEach(() => {
   vi.clearAllMocks()
   useSessionDelegationStore.setState({ bySession: {} })
+  useUIStore.setState({ toasts: [] })
+})
+
+it('notifies once per backed-up file across polls and sessions without failing the read', async () => {
+  const empty = { batches: [], models: [], changes: [], sessions: [] }
+  const first = { ...empty, stateResetBackup: 'state.json.corrupt-1' }
+  const second = { ...empty, stateResetBackup: 'state.json.corrupt-2' }
+  // Each GET decodes a new object; only the backup filename identifies the event.
+  const read = vi.mocked(sessionCollaborationApi.get).mockImplementation(async () => ({ ...first }))
+  const { refresh } = useSessionDelegationStore.getState()
+  const toasts = () => useUIStore.getState().toasts
+
+  read.mockResolvedValueOnce(empty)
+  await refresh('parent')
+  expect(toasts()).toEqual([]) // An ordinary empty snapshot is not a reset.
+
+  await refresh('parent')
+  expect(useSessionDelegationStore.getState().bySession.parent).toMatchObject({ snapshot: first, error: null })
+  expect(toasts()).toMatchObject([{ type: 'info', message: t('delegation.stateReset', { backup: first.stateResetBackup }) }])
+  useUIStore.getState().removeToast(toasts()[0]!.id)
+
+  read.mockResolvedValueOnce(empty)
+  await refresh('parent')
+  await refresh('parent')
+  await refresh('other')
+  expect(toasts()).toEqual([])
+
+  read.mockResolvedValueOnce(second)
+  await refresh('other')
+  await refresh('parent') // Replaying the first event after the second must still be silent.
+  expect(toasts()).toMatchObject([{ type: 'info', message: t('delegation.stateReset', { backup: second.stateResetBackup }) }])
 })
 
 it('keeps the rows array while a poll returns the same state, so the Activity model cache holds', async () => {
@@ -73,4 +107,32 @@ it('keeps the last snapshot when a poll fails and shares one empty array for ses
   const entry = useSessionDelegationStore.getState().bySession.parent!
   expect(entry.error).toBe('offline')
   expect(entry.rows.map(row => row.title)).toEqual(['A'])
+})
+
+afterEach(() => {
+  vi.useRealTimers()
+})
+
+it('backs off delegation polling on consecutive failures and skips ticks while hidden', async () => {
+  vi.useFakeTimers()
+  vi.mocked(sessionCollaborationApi.get).mockRejectedValue(new Error('offline'))
+  const { unmount } = renderHook(() => useSessionDelegationSync('backoff-session'))
+
+  // Initial tick runs immediately -> 1st failure schedules next poll at 4s (2s * 2^1).
+  await act(async () => { await Promise.resolve() })
+  expect(sessionCollaborationApi.get).toHaveBeenCalledTimes(1)
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(2_000) })
+  expect(sessionCollaborationApi.get).toHaveBeenCalledTimes(1)
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(2_000) })
+  expect(sessionCollaborationApi.get).toHaveBeenCalledTimes(2)
+
+  // 2nd failure backs off to 8s.
+  await act(async () => { await vi.advanceTimersByTimeAsync(4_000) })
+  expect(sessionCollaborationApi.get).toHaveBeenCalledTimes(2)
+  await act(async () => { await vi.advanceTimersByTimeAsync(4_000) })
+  expect(sessionCollaborationApi.get).toHaveBeenCalledTimes(3)
+
+  unmount()
 })

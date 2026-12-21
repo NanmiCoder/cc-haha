@@ -129,4 +129,97 @@ describe('durable team plan review', () => {
     expect(useTeamPlanStore.getState().bySession.session!.plan?.state).toBe(action === 'save' ? 'review_pending' : 'launching')
   })
 
+  it('drops session entries and discards in-flight reads on clearSession and reset', async () => {
+    await load()
+    let resolveClearRead!: (value: { plan: TeamPlanRecord }) => void
+    vi.mocked(teamPlansApi.get).mockReturnValueOnce(new Promise(resolve => { resolveClearRead = resolve }))
+    const clearRead = useTeamPlanStore.getState().refresh('session')
+    useTeamPlanStore.getState().clearSession('session')
+    expect(useTeamPlanStore.getState().bySession.session).toBeUndefined()
+    resolveClearRead({ plan: { ...plan(2), state: 'running' } })
+    await clearRead
+    expect(useTeamPlanStore.getState().bySession.session).toBeUndefined()
+
+    let resolveResetRead!: (value: { plan: TeamPlanRecord }) => void
+    vi.mocked(teamPlansApi.get).mockReturnValueOnce(new Promise(resolve => { resolveResetRead = resolve }))
+    const resetRead = useTeamPlanStore.getState().refresh('session')
+    useTeamPlanStore.getState().reset()
+    expect(useTeamPlanStore.getState().bySession).toEqual({})
+    resolveResetRead({ plan: { ...plan(3), state: 'running' } })
+    await resetRead
+    expect(useTeamPlanStore.getState().bySession).toEqual({})
+  })
+
+  it('supersedes a pre-delete in-flight refresh when force-refreshing on team_deleted', async () => {
+    let resolveStale!: (value: { plan: TeamPlanRecord | null }) => void
+    let resolveFresh!: (value: { plan: TeamPlanRecord | null }) => void
+    vi.mocked(teamPlansApi.get)
+      .mockReturnValueOnce(new Promise(resolve => { resolveStale = resolve }))
+      .mockReturnValueOnce(new Promise(resolve => { resolveFresh = resolve }))
+
+    const staleRead = useTeamPlanStore.getState().refresh('session')
+    const forcedRead = useTeamPlanStore.getState().refresh('session', { force: true })
+    expect(vi.mocked(teamPlansApi.get)).toHaveBeenCalledTimes(2)
+
+    resolveFresh({ plan: null })
+    await forcedRead
+    expect(useTeamPlanStore.getState().bySession.session?.plan).toBeNull()
+
+    resolveStale({ plan: { ...plan(2), state: 'running' } })
+    await staleRead
+    expect(useTeamPlanStore.getState().bySession.session?.plan).toBeNull()
+  })
+
+  it('does not strand busy=true when a forced team_deleted refresh overlaps an in-flight act or save', async () => {
+    await load()
+    let resolveAct!: (value: { plan: TeamPlanRecord }) => void
+    let resolveForcedRead!: (value: { plan: TeamPlanRecord | null }) => void
+    vi.mocked(teamPlansApi.act).mockReturnValueOnce(new Promise(resolve => { resolveAct = resolve }))
+    vi.mocked(teamPlansApi.get).mockReturnValueOnce(new Promise(resolve => { resolveForcedRead = resolve }))
+
+    const cancelling = useTeamPlanStore.getState().act('session', 'cancel')
+    expect(useTeamPlanStore.getState().bySession.session?.busy).toBe(true)
+
+    // `team_deleted` arrives while the cancel HTTP response is still in flight.
+    const forcedRead = useTeamPlanStore.getState().refresh('session', { force: true })
+    resolveForcedRead({ plan: { ...plan(2), state: 'cancelled' } })
+    await forcedRead
+
+    // Now the cancel response resolves; it must clear `busy` instead of being discarded.
+    resolveAct({ plan: { ...plan(2), state: 'cancelled' } })
+    await expect(cancelling).resolves.toBe(true)
+    expect(useTeamPlanStore.getState().bySession.session?.busy).toBe(false)
+    expect(useTeamPlanStore.getState().bySession.session?.plan?.state).toBe('cancelled')
+
+    // Subsequent mutations on a new plan in the same session remain actionable.
+    vi.mocked(teamPlansApi.get).mockResolvedValueOnce({ plan: { ...plan(1), planId: 'plan-2', state: 'review_pending' } })
+    await useTeamPlanStore.getState().refresh('session', { force: true })
+    vi.mocked(teamPlansApi.act).mockResolvedValueOnce({ plan: { ...plan(2), planId: 'plan-2', state: 'launching' } })
+    await expect(useTeamPlanStore.getState().act('session', 'approve')).resolves.toBe(true)
+    expect(useTeamPlanStore.getState().bySession.session?.busy).toBe(false)
+    expect(useTeamPlanStore.getState().bySession.session?.plan?.state).toBe('launching')
+  })
+
+  it('also clears busy=false when an overlapping forced refresh finishes after save resolves', async () => {
+    await load()
+    useTeamPlanStore.getState().edit('session', { members: [{ ...plan().members[0]!, prompt: 'Updated' }] })
+    let resolveSave!: (value: { plan: TeamPlanRecord }) => void
+    let resolveForcedRead!: (value: { plan: TeamPlanRecord | null }) => void
+    vi.mocked(teamPlansApi.save).mockReturnValueOnce(new Promise(resolve => { resolveSave = resolve }))
+    vi.mocked(teamPlansApi.get).mockReturnValueOnce(new Promise(resolve => { resolveForcedRead = resolve }))
+
+    const saving = useTeamPlanStore.getState().save('session')
+    const forcedRead = useTeamPlanStore.getState().refresh('session', { force: true })
+
+    resolveSave({ plan: plan(2) })
+    await expect(saving).resolves.toBe(true)
+    expect(useTeamPlanStore.getState().bySession.session?.busy).toBe(false)
+    expect(useTeamPlanStore.getState().bySession.session?.plan?.revision).toBe(2)
+
+    // The read started before `save` resolved is stale and must not overwrite revision 2.
+    resolveForcedRead({ plan: plan(1) })
+    await forcedRead
+    expect(useTeamPlanStore.getState().bySession.session?.plan?.revision).toBe(2)
+  })
+
 })

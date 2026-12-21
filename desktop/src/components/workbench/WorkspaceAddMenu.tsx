@@ -14,13 +14,14 @@ export type WorkspaceAddMenuProps = {
   initialFocus?: 'first' | 'last'
   reviewUnavailableReason?: string | null
   sideChatAvailable?: boolean
+  remoteBrowserAvailable?: boolean
   onSelect: (kind: WorkspaceTabKind) => void
   onClose: () => void
 }
 
 /** The empty dock owns a launcher; the + button owns a menu over its current content. */
 export function WorkspaceAddMenu({
-  id, anchorRef, dock, initialFocus, reviewUnavailableReason, sideChatAvailable, onSelect, onClose,
+  id, anchorRef, dock, initialFocus, reviewUnavailableReason, sideChatAvailable, remoteBrowserAvailable, onSelect, onClose,
 }: WorkspaceAddMenuProps) {
   const t = useTranslation()
   const menuRef = useRef<HTMLDivElement>(null)
@@ -56,9 +57,9 @@ export function WorkspaceAddMenu({
       data-placement={position.placement}
       onKeyDown={onKeyDown}
       style={position.style}
-      className="z-[var(--z-dropdown)] w-[260px] max-w-[calc(100vw-12px)] overflow-y-auto rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-dropdown)]"
+      className="dropdown-glass popover-motion z-[var(--z-dropdown)] w-[260px] max-w-[calc(100vw-12px)] overflow-y-auto rounded-[var(--radius-xl)] p-[5px]"
     >
-      <WorkspaceLauncher variant="menu" dock={dock} onSelect={onSelect} reviewUnavailableReason={reviewUnavailableReason} sideChatAvailable={sideChatAvailable} />
+      <WorkspaceLauncher variant="menu" dock={dock} onSelect={onSelect} reviewUnavailableReason={reviewUnavailableReason} sideChatAvailable={sideChatAvailable} remoteBrowserAvailable={remoteBrowserAvailable} />
     </div>,
     document.body,
   )

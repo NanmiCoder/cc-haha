@@ -17,7 +17,7 @@ function fixture(configured = true) {
   const service = new MobilePushService({ directory, transport, activities: async () => activities, summary: async () => ({ title: 'fixture session' }), now: () => now })
   service.start(() => remoteActive)
   cleanups.push(() => { service.stop(); rmSync(directory, { recursive: true, force: true }) })
-  return { service, directory, sent, transport, state: (value: MobileActivity[]) => { activities = value }, advance: (ms: number) => { now += ms }, revoke: () => { remoteActive = false } }
+  return { service, directory, sent, transport, now: () => now, state: (value: MobileActivity[]) => { activities = value }, advance: (ms: number) => { now += ms }, revoke: () => { remoteActive = false } }
 }
 
 test('configuration absence is normal unavailability and never records successful registration', () => {
@@ -197,7 +197,7 @@ test('stores written before relay providers load unchanged and keep using direct
   const migrated = migrateMobilePushStore(legacy)
   expect(migrated.registrations).toHaveLength(1)
   expect(migrateMobilePushStore({ ...legacy, registrations: [{ ...legacy.registrations[0], provider: 'carrier-pigeon' }] }).registrations).toEqual([])
-  const restarted = new MobilePushService({ directory: f.directory, transport: f.transport, activities: async () => [{ id: 's', activityState: 'waiting', requestId: 'q1', toolName: 'Bash' }], summary: async () => null })
+  const restarted = new MobilePushService({ directory: f.directory, transport: f.transport, activities: async () => [{ id: 's', activityState: 'waiting', requestId: 'q1', toolName: 'Bash' }], summary: async () => null, now: f.now })
   await restarted.tick()
   restarted.stop()
   expect(f.sent).toHaveLength(1)
@@ -398,7 +398,7 @@ test('v1 registration extensions survive reload and re-registration', () => {
   const stored = JSON.parse(readFileSync(file, 'utf8'))
   stored.registrations[0].future = { keep: true }
   writeFileSync(file, JSON.stringify(stored))
-  const next = new MobilePushService({ directory: f.directory, transport: f.transport, activities: () => [], summary: async () => null })
+  const next = new MobilePushService({ directory: f.directory, transport: f.transport, activities: () => [], summary: async () => null, now: f.now })
   expect(next.register(input(), {}).id).toBe(registered.id)
   expect(JSON.parse(readFileSync(file, 'utf8')).registrations[0].future).toEqual({ keep: true })
   void next.stop()
@@ -565,7 +565,7 @@ test('delivery preferences persist with the registration, survive reload, and ar
   const registered = f.service.register(input({ delivery }), {})
   const file = path.join(f.directory, 'mobile-push.json')
   expect(JSON.parse(readFileSync(file, 'utf8')).registrations[0].delivery).toEqual(delivery)
-  const next = new MobilePushService({ directory: f.directory, transport: f.transport, activities: () => [], summary: async () => null })
+  const next = new MobilePushService({ directory: f.directory, transport: f.transport, activities: () => [], summary: async () => null, now: f.now })
   expect(migrateMobilePushStore(JSON.parse(readFileSync(file, 'utf8'))).registrations[0]!.delivery).toEqual(delivery)
   expect(next.register(input({ delivery: { timeSensitive: false } }), {}).id).toBe(registered.id)
   expect(JSON.parse(readFileSync(file, 'utf8')).registrations[0].delivery).toEqual({ timeSensitive: false })
@@ -682,20 +682,20 @@ test('explicit push test reports notConfigured and failures without credentials'
   const f = fixture()
   f.service.register(input(), {})
   let configured = false
-  const broken = new MobilePushService({ directory: f.directory, transport: { configured: () => configured, send: async () => { throw new Error(`APNs rejected ${input().token} bearer secret-jwt`) } }, activities: () => [], summary: async () => null })
+  const broken = new MobilePushService({ directory: f.directory, transport: { configured: () => configured, send: async () => { throw new Error(`APNs rejected ${input().token} bearer secret-jwt`) } }, activities: () => [], summary: async () => null, now: f.now })
   expect(await broken.sendTest(input().token, undefined, {})).toEqual({ status: 'notConfigured' })
   configured = true
   const result = await broken.sendTest(input().token, undefined, {})
   expect(result.status).toBe('failed')
   expect(JSON.stringify(result)).not.toContain(input().token)
   expect(JSON.stringify(result)).not.toContain('secret-jwt')
-  const invalid = new MobilePushService({ directory: f.directory, transport: { configured: () => true, send: async () => 'invalidToken' }, activities: () => [], summary: async () => null })
+  const invalid = new MobilePushService({ directory: f.directory, transport: { configured: () => true, send: async () => 'invalidToken' }, activities: () => [], summary: async () => null, now: f.now })
   expect((await invalid.sendTest(input().token, undefined, {})).status).toBe('failed')
   expect(await invalid.sendTest(input().token, undefined, {})).toEqual({ status: 'noRegistration' })
   void broken.stop(); void invalid.stop()
 })
 
-test('a changed public address goes to remotely paired phones that do not pull from the old one, signed per pairing', async () => {
+test('a changed public address goes quietly to remotely paired phones that do not pull from the old one, signed per pairing', async () => {
   const f = relayFixture()
   f.service.register(input({ provider: 'expo', token: expoToken, hostId: 'host-on-phone-a', hostName: 'Studio Mac' }), { remoteDeviceId: 'phone-a' })
   f.service.register(input({ provider: 'expo', token: 'ExponentPushToken[fixture-device-b]', hostId: 'host-on-phone-b' }), { remoteDeviceId: 'phone-revoked' })
@@ -707,7 +707,153 @@ test('a changed public address goes to remotely paired phones that do not pull f
     payload: {
       title: '电脑地址已更新 · cc-haha', body: 'Studio Mac重新建立了外出连接，打开 App 会自动换到新地址。',
       data: { hostId: 'host-on-phone-a', eventType: 'hostUrl', url: 'https://new-name.trycloudflare.com', mac: 'mac-for-phone-a' },
-      categoryId: 'cchahaResult', sound: 'default', priority: 'high', ttl: 300,
+      categoryId: 'cchahaResult', priority: 'default', ttl: 300,
     },
   }])
+})
+
+test('direct APNs address changes omit sound and set a per-host collapseId', async () => {
+  const f = fixture()
+  f.service.register(input({ hostId: 'host-direct' }), { remoteDeviceId: 'phone-a' })
+  await f.service.notifyAddressChanged('https://new-name.trycloudflare.com', id => id === 'phone-a' ? 'mac-direct' : undefined)
+  expect(f.sent).toHaveLength(1)
+  expect(f.sent[0]).toMatchObject({
+    platform: 'ios',
+    kind: 'notification',
+    collapseId: 'host-url-host-direct',
+    payload: {
+      aps: {
+        alert: { title: '电脑地址已更新 · cc-haha', body: '电脑重新建立了外出连接，打开 App 会自动换到新地址。' },
+        category: 'cchahaResult',
+      },
+      hostId: 'host-direct',
+      eventType: 'hostUrl',
+      url: 'https://new-name.trycloudflare.com',
+      mac: 'mac-direct',
+    },
+  })
+  expect((f.sent[0]!.payload as { aps: Record<string, unknown> }).aps.sound).toBeUndefined()
+})
+
+test('rapid address changes coalesce within cooldown and drop if cancelled before delivery', async () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'mobile-push-cooldown-'))
+  cleanups.push(() => rmSync(directory, { recursive: true, force: true }))
+  const sent: PushDelivery[] = []
+  let now = Date.parse('2026-10-24T04:00:00Z')
+  const service = new MobilePushService({
+    directory,
+    now: () => now,
+    addressChangeCooldownMs: 40,
+    transport: { configured: (_p, provider) => provider === 'expo', send: async d => { sent.push(d); return 'sent' } },
+    activities: () => [],
+    summary: async () => null,
+  })
+  cleanups.push(() => { void service.stop() })
+  service.register(input({ provider: 'expo', token: expoToken, hostId: 'host-a' }), { remoteDeviceId: 'phone-a' })
+
+  await service.notifyAddressChanged('https://url-1.trycloudflare.com', () => 'mac-1', () => true)
+  expect(sent.map(d => (d.payload as { data: { url: string } }).data.url)).toEqual(['https://url-1.trycloudflare.com'])
+
+  // Rapid subsequent changes within cooldown coalesce so only the latest URL is sent after cooldown.
+  now += 10
+  await service.notifyAddressChanged('https://url-2.trycloudflare.com', () => 'mac-2', () => true)
+  now += 10
+  await service.notifyAddressChanged('https://url-3.trycloudflare.com', () => 'mac-3', () => true)
+  expect(sent).toHaveLength(1)
+
+  now += 40
+  await new Promise(resolve => setTimeout(resolve, 60))
+  expect(sent.map(d => (d.payload as { data: { url: string } }).data.url)).toEqual([
+    'https://url-1.trycloudflare.com',
+    'https://url-3.trycloudflare.com',
+  ])
+
+  // A pending change cancelled when the gateway disables is never sent.
+  now += 5
+  let live = true
+  await service.notifyAddressChanged('https://url-4.trycloudflare.com', () => 'mac-4', () => live)
+  live = false
+  service.cancelPendingAddressChange()
+  now += 50
+  await new Promise(resolve => setTimeout(resolve, 60))
+  expect(sent).toHaveLength(2)
+})
+
+test('pending browser takeover delivers decision push, Android pull, and Live Activity updates without tool quick actions', async () => {
+  const f = relayFixture()
+  f.service.register(input({ provider: 'expo', token: expoToken, delivery: { timeSensitive: true } }), {})
+  f.service.register(input({ provider: 'desktop', platform: 'android', token: pullToken, delivery: { channels: 'split' } }), {})
+  f.state([{ id: 's', activityState: 'running' }]); await f.service.tick()
+
+  const takeoverOne: MobileActivity = {
+    id: 's',
+    activityState: 'waiting',
+    decision: 'browser_takeover',
+    preview: 'Complete login in browser',
+    browserTakeover: { takeoverId: 'tk-1', reason: 'login' },
+  }
+  f.state([takeoverOne]); await f.service.tick(); await f.service.tick()
+  expect(f.sent).toHaveLength(1)
+  expect(f.sent[0]).toEqual({
+    platform: 'ios',
+    kind: 'notification',
+    provider: 'expo',
+    token: expoToken,
+    payload: {
+      title: 'fixture session',
+      body: 'Complete login in browser',
+      data: {
+        hostId: 'local-phone-host-a',
+        sessionId: 's',
+        decision: 'browser_takeover',
+        takeoverId: 'tk-1',
+        eventType: 'decision',
+      },
+      categoryId: 'cchahaDecision',
+      sound: 'default',
+      priority: 'high',
+      ttl: 300,
+      interruptionLevel: 'time-sensitive',
+    },
+  })
+  const pulled = await f.service.pull(pullToken, undefined, {}, new AbortController().signal)
+  expect(pulled).toMatchObject([{
+    title: 'fixture session',
+    body: 'Complete login in browser',
+    category: 'cchahaDecision',
+    channelId: 'cc-haha-decisions',
+    data: {
+      hostId: 'local-phone-host-a',
+      sessionId: 's',
+      decision: 'browser_takeover',
+      takeoverId: 'tk-1',
+      eventType: 'decision',
+    },
+  }])
+
+  // A distinct takeoverId fires a fresh decision push while identical state stays deduplicated.
+  const takeoverTwo: MobileActivity = {
+    id: 's',
+    activityState: 'waiting',
+    decision: 'browser_takeover',
+    preview: 'Solve captcha in browser',
+    browserTakeover: { takeoverId: 'tk-2', reason: 'captcha' },
+  }
+  expect(pushEvent(takeoverOne, takeoverOne)).toBeUndefined()
+  expect(pushEvent(takeoverOne, takeoverTwo)).toBe('decision')
+  f.state([takeoverTwo]); await f.service.tick()
+  expect(f.sent).toHaveLength(2)
+  expect(f.sent[1]?.payload).toMatchObject({ body: 'Solve captcha in browser', categoryId: 'cchahaDecision' })
+
+  // Direct Live Activity updates without allowUrl/denyUrl and honors showCommand privacy.
+  const la = fixture()
+  la.service.register(live({ delivery: { liveActivity: 'decisions', showCommand: false } }), {})
+  la.state([takeoverOne]); await la.service.tick()
+  expect(la.sent[0]?.payload.aps).toMatchObject({ event: 'update' })
+  const laProps = props(la.sent[0]!)
+  expect(laProps).toMatchObject({ status: 'waiting', detail: '需要你做决定' })
+  expect(laProps.allowUrl).toBeUndefined()
+  expect(laProps.denyUrl).toBeUndefined()
+  la.state([{ id: 's', activityState: 'running' }]); await la.service.tick()
+  expect(la.sent[1]?.payload.aps).toMatchObject({ event: 'end' })
 })

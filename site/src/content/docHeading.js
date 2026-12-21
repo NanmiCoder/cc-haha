@@ -23,8 +23,19 @@ function inlineText(tokens) {
   }).join('')
 }
 
+export const EXPLICIT_HEADING_ID = /\s*\{#([A-Za-z][A-Za-z0-9_-]*)\}\s*$/
+
+export function parseHeadingAnchor(value) {
+  const match = value.match(EXPLICIT_HEADING_ID)
+  if (!match) return { explicitId: null, text: value }
+  return {
+    explicitId: match[1],
+    text: value.slice(0, match.index).trimEnd()
+  }
+}
+
 export function slugifyHeading(value) {
-  return plainText(value)
+  return plainText(parseHeadingAnchor(value).text)
     .toLowerCase()
     .replace(/[^\p{L}\p{M}\p{N}\p{Pc}\- ]/gu, '')
     .trim()
@@ -32,10 +43,14 @@ export function slugifyHeading(value) {
 }
 
 export function getDocHeading(tokens, content) {
+  const { explicitId } = parseHeadingAnchor(content)
   // Published fragment URLs used the old per-token trimming, including for inline code.
-  const legacyText = legacyHeadingText(tokens) || plainText(content)
+  const rawLegacyText = legacyHeadingText(tokens) || plainText(content)
+  const legacyText = rawLegacyText.replace(EXPLICIT_HEADING_ID, '').trimEnd()
+  const rawText = inlineText(tokens).trim() || legacyText
+  const text = rawText.replace(EXPLICIT_HEADING_ID, '').trimEnd()
   return {
-    text: inlineText(tokens).trim() || legacyText,
-    baseSlug: slugifyHeading(legacyText) || 'section'
+    text,
+    baseSlug: explicitId || slugifyHeading(legacyText) || 'section'
   }
 }

@@ -148,6 +148,60 @@ describe('history with media=ref', () => {
     expect((await api(`${base}?variant=huge`)).status).toBe(400)
     expect((await api(`/api/sessions/${sessionId}/tool-images/toolu_shot_2/x`)).status).toBe(400)
   })
+
+  it('projects and serves top-level sibling image blocks alongside tool_result in media=ref history', async () => {
+    const sessionId = 'a1b2c3d4-0000-4000-8000-000000000003'
+    const encoded = png.toString('base64')
+    const at = (n: number) => `2026-10-30T15:00:${String(n).padStart(2, '0')}.000Z`
+    const entries: Json[] = [
+      { type: 'user', uuid: 'prompt', timestamp: at(0), message: { role: 'user', content: 'Review this layout' } },
+      {
+        type: 'assistant',
+        uuid: 'ask-use',
+        timestamp: at(1),
+        message: {
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: 'toolu_ask_1', name: 'AskUserQuestion', input: { questions: [{ question: 'Pick one?', options: [{ label: 'A' }] }] } }],
+        },
+      },
+      {
+        type: 'user',
+        uuid: 'ask-result',
+        timestamp: at(2),
+        message: {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'toolu_ask_1', is_error: true, content: 'The user wants to clarify or discuss your questions before answering.' },
+            { type: 'image', source: { type: 'base64', media_type: 'image/png', data: encoded } },
+            { type: 'text', text: '[Image source: /tmp/uploads/ask-ref.png]' },
+          ],
+        },
+      },
+      { type: 'assistant', uuid: 'done', timestamp: at(3), message: { role: 'assistant', content: [{ type: 'text', text: 'Got it' }] } },
+    ]
+    const dir = path.join(tmpDir, 'projects', '-tmp-ask-shots')
+    await fs.mkdir(dir, { recursive: true })
+    await fs.writeFile(path.join(dir, `${sessionId}.jsonl`), entries.map(entry => JSON.stringify(entry)).join('\n') + '\n')
+
+    const response = await api(`/api/sessions/${sessionId}/messages?media=ref`)
+    const text = await response.text()
+    expect(text).not.toContain(encoded.slice(0, 64))
+    const page = JSON.parse(text) as Json
+    expect(page.messages.map((message: Json) => message.id)).toEqual(['prompt', 'ask-use', 'ask-result', 'done'])
+    const askResult = page.messages.find((message: Json) => message.id === 'ask-result')
+    expect(askResult.content[1].source).toMatchObject({
+      type: 'ref',
+      media_type: 'image/png',
+      url: `/api/sessions/${sessionId}/tool-images/toolu_ask_1/0`,
+      width: 900,
+      height: 600,
+    })
+
+    const full = await api(`/api/sessions/${sessionId}/tool-images/toolu_ask_1/0?variant=full`)
+    expect(full.status).toBe(200)
+    expect(full.headers.get('Content-Type')).toBe('image/png')
+    expect(Buffer.from(await full.arrayBuffer()).equals(png)).toBe(true)
+  })
 })
 
 function makeClientSocket(sessionId: string, mediaRefs: boolean) {
@@ -194,5 +248,141 @@ describe('live tool results', () => {
 
     ws.handleWebSocket.close(desktop, 1000, '')
     ws.handleWebSocket.close(phone, 1000, '')
+  })
+
+  it('projects inline base64 attachments on structured live AskUserQuestion tool_results for media=ref clients', async () => {
+    const sessionId = `live-ask-images-${crypto.randomUUID()}`
+    const data = png.toString('base64')
+    const projected = media.projectLiveToolResult({
+      type: 'tool_result',
+      toolUseId: 'toolu_ask_live',
+      content: {
+        handedOff: true,
+        message: 'The user wants to clarify or discuss your questions before answering.',
+        attachments: [
+          {
+            type: 'image',
+            name: 'shot.png',
+            mimeType: 'image/png',
+            data: `data:image/png;base64,${data}`,
+          },
+        ],
+      },
+      isError: true,
+    }, sessionId)
+
+    expect(JSON.stringify(projected)).not.toContain(data.slice(0, 64))
+    expect((projected.content as Json).attachments).toEqual([
+      {
+        type: 'image',
+        name: 'shot.png',
+        mimeType: 'image/png',
+        previewUrl: `/api/sessions/${sessionId}/tool-images/toolu_ask_live/0`,
+      },
+    ])
+
+    const full = await media.loadRenderedToolImage(sessionId, 'toolu_ask_live', 0, 'full', async () => null)
+    expect(full?.bytes.equals(png)).toBe(true)
+  })
+})
+
+describe('session-scoped media-image endpoint', () => {
+  it('serves workspace and Antigravity brain screenshots as thumb/full and enforces security boundaries', async () => {
+    const sessionId = 'a1b2c3d4-0000-4000-8000-000000000099'
+    const workDir = path.join(tmpDir, 'workspace-media')
+    const brainRoot = path.join(tmpDir, 'agy-appdata')
+    const shotInWork = path.join(workDir, 'shots', 'preview.png')
+    const svgInWork = path.join(workDir, 'shots', 'vector.svg')
+    const shotInBrain = path.join(brainRoot, 'brain', 'fdca3164-417f-4fcc-9a48-da9790aa29b5', 'screenshots', '01-light.png')
+    await fs.mkdir(path.dirname(shotInWork), { recursive: true })
+    await fs.mkdir(path.dirname(shotInBrain), { recursive: true })
+    await fs.writeFile(shotInWork, png)
+    await fs.writeFile(svgInWork, '<svg xmlns="http://www.w3.org/2000/svg"></svg>')
+    await fs.writeFile(shotInBrain, png)
+
+    const sessionDir = path.join(tmpDir, 'projects', '-tmp-media-test')
+    await fs.mkdir(sessionDir, { recursive: true })
+    await fs.writeFile(
+      path.join(sessionDir, `${sessionId}.jsonl`),
+      JSON.stringify({ type: 'user', uuid: 'u1', cwd: workDir, timestamp: '2026-10-30T15:00:00.000Z', message: { role: 'user', content: '截几张图' } }) + '\n',
+    )
+
+    const prevAppData = process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR
+    process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR = brainRoot
+    try {
+      spyOn(conversationService, 'getSessionWorkDir').mockReturnValue(workDir)
+
+      // 1. Relative workspace image -> WebP thumb + full PNG
+      const relThumb = await api(`/api/sessions/${sessionId}/media-image?path=${encodeURIComponent('shots/preview.png')}&variant=thumb`)
+      expect(relThumb.status).toBe(200)
+      expect(relThumb.headers.get('Content-Type')).toBe('image/webp')
+      const relFull = await api(`/api/sessions/${sessionId}/media-image?path=${encodeURIComponent('shots/preview.png')}&variant=full`)
+      expect(relFull.status).toBe(200)
+      expect(relFull.headers.get('Content-Type')).toBe('image/png')
+      expect(Buffer.from(await relFull.arrayBuffer()).equals(png)).toBe(true)
+
+      // 2. Antigravity brain screenshot via POSIX path and file:// URL
+      const brainPosix = await api(`/api/sessions/${sessionId}/media-image?path=${encodeURIComponent(shotInBrain)}&variant=full`)
+      expect(brainPosix.status).toBe(200)
+      expect(Buffer.from(await brainPosix.arrayBuffer()).equals(png)).toBe(true)
+      const brainFileUrl = await api(`/api/sessions/${sessionId}/media-image?path=${encodeURIComponent(`file://${shotInBrain}`)}&variant=thumb`)
+      expect(brainFileUrl.status).toBe(200)
+      expect(brainFileUrl.headers.get('Content-Type')).toBe('image/webp')
+
+      // 3. Rejects SVG, remote URLs, relative traversal outside workDir, and invalid variant
+      expect((await api(`/api/sessions/${sessionId}/media-image?path=${encodeURIComponent('shots/vector.svg')}`)).status).toBe(400)
+      expect((await api(`/api/sessions/${sessionId}/media-image?path=${encodeURIComponent('https://example.com/a.png')}`)).status).toBe(400)
+      expect((await api(`/api/sessions/${sessionId}/media-image?path=${encodeURIComponent('../agy-appdata/brain/fdca3164-417f-4fcc-9a48-da9790aa29b5/screenshots/01-light.png')}`)).status).toBe(403)
+      expect((await api(`/api/sessions/${sessionId}/media-image?path=${encodeURIComponent('shots/preview.png')}&variant=huge`)).status).toBe(400)
+      expect((await api(`/api/sessions/${sessionId}/media-image?path=${encodeURIComponent('/etc/passwd')}`)).status).toBe(400)
+      expect((await api(`/api/sessions/${sessionId}/media-image?path=${encodeURIComponent('/etc/secret.png')}`)).status).toBe(404)
+
+      // 4. Literal `%` and `%20` in real filenames survive without double URL-decoding
+      const pctShot = path.join(workDir, 'shots', '100%_pass.png')
+      const encShot = path.join(workDir, 'shots', 'a%20b.png')
+      await fs.writeFile(pctShot, png)
+      await fs.writeFile(encShot, png)
+      expect((await api(`/api/sessions/${sessionId}/media-image?path=${encodeURIComponent('shots/100%_pass.png')}&variant=full`)).status).toBe(200)
+      expect((await api(`/api/sessions/${sessionId}/media-image?path=${encodeURIComponent('shots/a%20b.png')}&variant=full`)).status).toBe(200)
+
+      // 5. Percent-encoded `$HOME` file:// screenshot referenced in transcript is allowed; unreferenced `$HOME` file is forbidden
+      const homeFixtureDir = await fs.mkdtemp(path.join(os.homedir(), '.cchaha-media-test-'))
+      try {
+        const spacedShot = path.join(homeFixtureDir, 'Screenshot 2026 at 03.39.png')
+        const unrefShot = path.join(homeFixtureDir, 'private.png')
+        await fs.writeFile(spacedShot, png)
+        await fs.writeFile(unrefShot, png)
+        const encodedUri = `file://${spacedShot.split('/').map((s) => (s ? encodeURIComponent(s) : '')).join('/')}`
+        await fs.appendFile(
+          path.join(sessionDir, `${sessionId}.jsonl`),
+          JSON.stringify({
+            type: 'assistant',
+            uuid: 'a-home-shot',
+            timestamp: '2026-10-30T15:01:00.000Z',
+            message: { role: 'assistant', content: [{ type: 'text', text: `![桌面截图](${encodedUri})` }] },
+          }) + '\n',
+        )
+        const allowedHome = await api(`/api/sessions/${sessionId}/media-image?path=${encodeURIComponent(spacedShot)}&variant=full`)
+        expect(allowedHome.status).toBe(200)
+        expect(Buffer.from(await allowedHome.arrayBuffer()).equals(png)).toBe(true)
+        const forbiddenHome = await api(`/api/sessions/${sessionId}/media-image?path=${encodeURIComponent(unrefShot)}&variant=full`)
+        // Sandboxed test runs place HOME inside the OS temp dir, and the endpoint
+        // deliberately trusts tmp roots for tool screenshots, so an unreferenced HOME
+        // file there can never be observed as "unowned". Only assert the 403 boundary
+        // when HOME lives outside those trusted roots.
+        const canonicalFixtureDir = await fs.realpath(homeFixtureDir)
+        const trustedTmpRoots = [os.tmpdir(), '/tmp', ...(process.platform === 'darwin' ? ['/private/tmp'] : [])]
+        const fixtureInTrustedTmp = trustedTmpRoots.some((root) => {
+          const canonicalRoot = root.length > 1 && root.endsWith('/') ? root.slice(0, -1) : root
+          return canonicalFixtureDir === canonicalRoot || canonicalFixtureDir.startsWith(`${canonicalRoot}/`)
+        })
+        if (!fixtureInTrustedTmp) expect(forbiddenHome.status).toBe(403)
+      } finally {
+        await fs.rm(homeFixtureDir, { recursive: true, force: true })
+      }
+    } finally {
+      if (prevAppData === undefined) delete process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR
+      else process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR = prevAppData
+    }
   })
 })

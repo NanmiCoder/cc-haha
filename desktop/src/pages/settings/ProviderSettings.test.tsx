@@ -11,6 +11,7 @@ import { MAGPIE_BANNER_DISMISSED_KEY, useMagpieStore } from '../../stores/magpie
 import { BUNDLED_PROVIDER_PRESETS } from '../../config/providerPresets'
 import type { SavedProvider } from '../../types/provider'
 import { ProviderSettings } from './ProviderSettings'
+import { translate } from '../../i18n'
 
 vi.mock('../../components/settings/ClaudeOfficialLogin', () => ({ ClaudeOfficialLogin: () => null }))
 vi.mock('../../components/settings/ChatGPTOfficialLogin', () => ({ ChatGPTOfficialLogin: () => null }))
@@ -156,7 +157,7 @@ describe('image generation protocol settings', () => {
     fireEvent.click(dialog.getByRole('button', { name: 'AruHub' }))
     expect(dialog.getByRole('combobox', { name: 'Image API protocol' })).toHaveValue('xai_images')
     expect(dialog.getByRole('textbox', { name: /Image model/ })).toHaveValue('grok-image-fixture')
-    fireEvent.click(dialog.getByRole('button', { name: 'Atlas Cloud' }))
+    fireEvent.click(dialog.getByRole('button', { name: 'Modelflare' }))
     expect(dialog.getByRole('switch', { name: 'Enable image generation' })).not.toBeChecked()
     fireEvent.click(dialog.getByRole('switch', { name: 'Enable image generation' }))
     expect(dialog.getByRole('combobox', { name: 'Image API protocol' })).toHaveValue('openai_images')
@@ -187,10 +188,10 @@ describe('active sponsor providers', () => {
     const dialog = within(screen.getByRole('dialog'))
     const sponsor = dialog.getByRole('button', { name: 'AruHub' })
     expect(sponsor.parentElement?.firstElementChild).toBe(sponsor)
-    expect(sponsor.parentElement).toBe(dialog.getByRole('button', { name: 'Atlas Cloud' }).parentElement)
+    expect(sponsor.parentElement).toBe(dialog.getByRole('button', { name: 'Modelflare' }).parentElement)
     expect(within(sponsor).getByText('New')).toBeInTheDocument()
     expect(within(sponsor).getByLabelText('Sponsor')).toBeInTheDocument()
-    expect(within(dialog.getByRole('button', { name: 'Atlas Cloud' })).queryByLabelText('Sponsor')).not.toBeInTheDocument()
+    expect(dialog.queryByRole('button', { name: 'Atlas Cloud' })).not.toBeInTheDocument()
     fireEvent.click(sponsor)
     expect(dialog.getByDisplayValue('https://agent.aruhub.com')).toBeInTheDocument()
     expect(dialog.getAllByDisplayValue('claude-opus-5-5')).toHaveLength(2)
@@ -253,12 +254,12 @@ describe('active sponsor providers', () => {
     const dialog = within(screen.getByRole('dialog'))
     const sponsor = dialog.getByRole('button', { name: 'Modelflare' })
     expect(sponsor.previousElementSibling).toBe(dialog.getByRole('button', { name: 'AruHub' }))
-    expect(sponsor.nextElementSibling).toBe(dialog.getByRole('button', { name: 'Atlas Cloud' }))
+    expect(sponsor.nextElementSibling).toBe(dialog.getByRole('button', { name: 'ModelGo' }))
     expect(within(sponsor).getByText('New')).toBeInTheDocument()
     expect(within(sponsor).getByLabelText('Sponsor')).toBeInTheDocument()
     expect(sponsor.querySelector('img')?.getAttribute('src')).toContain('modelflare-logo')
     expect(dialog.getByRole('button', { name: 'AruHub' }).querySelector('img')?.getAttribute('src')).toContain('aruhub-logo')
-    expect(dialog.getByRole('button', { name: 'Atlas Cloud' }).querySelector('img')).toBeNull()
+    expect(dialog.queryByRole('button', { name: 'Atlas Cloud' })).not.toBeInTheDocument()
     expect(dialog.queryByRole('button', { name: 'ApiSmart' })).not.toBeInTheDocument()
 
     fireEvent.click(sponsor)
@@ -289,6 +290,132 @@ describe('active sponsor providers', () => {
       },
       modelContextWindows: {
         'claude-opus-5-5': 1000000, 'claude-sonnet-5-5': 1000000, 'claude-haiku-5-5': 1000000,
+      },
+    })))
+  })
+
+  it('adds ModelGo from the third sponsor pill with badges, logo, model discovery and Claude defaults', async () => {
+    const create = vi.spyOn(providersApi, 'create').mockImplementation(async (input) => ({
+      provider: { ...input, id: 'saved-modelgo', apiFormat: input.apiFormat ?? 'anthropic' },
+    }))
+    const fetchModels = vi.spyOn(providersApi, 'fetchModels').mockResolvedValue({
+      ok: true,
+      endpoint: 'https://api.modelgo.ai/v1/models',
+      models: [
+        { id: 'claude-fable-5.2' },
+        { id: 'claude-opus-5.5' },
+        { id: 'claude-sonnet-5.5' },
+      ],
+    })
+    const open = vi.spyOn(getDesktopHost().shell, 'open').mockResolvedValue()
+    render(<ProviderSettings />)
+    fireEvent.click(await screen.findByRole('button', { name: /Add Model/ }))
+    const dialog = within(screen.getByRole('dialog'))
+    const sponsor = dialog.getByRole('button', { name: 'ModelGo' })
+    expect(sponsor.previousElementSibling).toBe(dialog.getByRole('button', { name: 'Modelflare' }))
+    expect(sponsor.nextElementSibling).toBe(dialog.getByRole('button', { name: 'Code Duo' }))
+    expect(within(sponsor).getByText('New')).toBeInTheDocument()
+    expect(within(sponsor).getByLabelText('Sponsor')).toBeInTheDocument()
+    expect(sponsor.querySelector('img')?.getAttribute('src')).toContain('modelgo-logo')
+
+    fireEvent.click(sponsor)
+    expect(dialog.getByDisplayValue('https://api.modelgo.ai')).toBeInTheDocument()
+    expect(dialog.getAllByDisplayValue('claude-opus-5.5')).toHaveLength(2)
+    expect(dialog.getAllByDisplayValue('claude-sonnet-5.5')).toHaveLength(2)
+    expect(dialog.getByDisplayValue('claude-fable-5.2')).toBeInTheDocument()
+    expect(dialog.getByRole('button', { name: 'Fetch models' })).toBeDisabled()
+    fireEvent.click(dialog.getByRole('button', { name: /通过 cc-haha 链接注册 ModelGo 并充值最高可享25美元赠金/ }))
+    expect(open).toHaveBeenCalledWith('https://modelgo.ai/?utm_source=cc-haha&utm_medium=sponsorship&utm_content=app&campaign_id=cc-haha&ad_group_id=app')
+    fireEvent.click(dialog.getByRole('button', { name: /Get API Key/ }))
+    expect(open).toHaveBeenCalledTimes(2)
+
+    fireEvent.change(dialog.getAllByPlaceholderText('sk-...')[0]!, { target: { value: 'fake-modelgo-key' } })
+    fireEvent.click(dialog.getByRole('button', { name: 'Fetch models' }))
+    await waitFor(() => expect(fetchModels).toHaveBeenCalledWith({
+      baseUrl: 'https://api.modelgo.ai', apiKey: 'fake-modelgo-key',
+    }))
+    await dialog.findByText(/Model list loaded \(3\)/)
+    fireEvent.click(dialog.getByRole('button', { name: 'Add' }))
+    await waitFor(() => expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      presetId: 'modelgo',
+      baseUrl: 'https://api.modelgo.ai',
+      apiFormat: 'anthropic',
+      authStrategy: 'auth_token',
+      apiKey: 'fake-modelgo-key',
+      models: {
+        main: 'claude-opus-5.5',
+        fable: 'claude-fable-5.2',
+        haiku: 'claude-sonnet-5.5',
+        sonnet: 'claude-sonnet-5.5',
+        opus: 'claude-opus-5.5',
+      },
+      modelContextWindows: {
+        'claude-opus-5.5': 1000000,
+        'claude-fable-5.2': 1000000,
+        'claude-sonnet-5.5': 1000000,
+      },
+    })))
+  })
+
+  it('adds Code Duo from the fourth sponsor pill with badges, logo, model discovery and Claude defaults', async () => {
+    const create = vi.spyOn(providersApi, 'create').mockImplementation(async (input) => ({
+      provider: { ...input, id: 'saved-codeduo', apiFormat: input.apiFormat ?? 'anthropic' },
+    }))
+    const fetchModels = vi.spyOn(providersApi, 'fetchModels').mockResolvedValue({
+      ok: true,
+      endpoint: 'https://api.codeduo.ai/v1/models',
+      models: [
+        { id: 'claude-fable-5-2' },
+        { id: 'claude-opus-5-5' },
+        { id: 'claude-sonnet-5-5' },
+      ],
+    })
+    const open = vi.spyOn(getDesktopHost().shell, 'open').mockResolvedValue()
+    render(<ProviderSettings />)
+    fireEvent.click(await screen.findByRole('button', { name: /Add Model/ }))
+    const dialog = within(screen.getByRole('dialog'))
+    const sponsor = dialog.getByRole('button', { name: 'Code Duo' })
+    expect(sponsor.previousElementSibling).toBe(dialog.getByRole('button', { name: 'ModelGo' }))
+    expect(sponsor.nextElementSibling).toBeNull()
+    expect(within(sponsor).getByText('New')).toBeInTheDocument()
+    expect(within(sponsor).getByLabelText('Sponsor')).toBeInTheDocument()
+    expect(sponsor.querySelector('img')?.getAttribute('src')).toMatch(/codeduo-logo|%23f47a45/)
+
+    fireEvent.click(sponsor)
+    expect(dialog.getByDisplayValue('https://api.codeduo.ai')).toBeInTheDocument()
+    expect(dialog.getAllByDisplayValue('claude-opus-5-5')).toHaveLength(2)
+    expect(dialog.getAllByDisplayValue('claude-sonnet-5-5')).toHaveLength(2)
+    expect(dialog.getByDisplayValue('claude-fable-5-2')).toBeInTheDocument()
+    expect(dialog.getByRole('button', { name: 'Fetch models' })).toBeDisabled()
+    fireEvent.click(dialog.getByRole('button', { name: /添加客服即可领取 5 额度体验金/ }))
+    expect(open).toHaveBeenCalledWith('https://codeduo.ai/?utm_source=github&utm_medium=sponsor&utm_campaign=cc_haha_202612&utm_content=app')
+    fireEvent.click(dialog.getByRole('button', { name: /Get API Key/ }))
+    expect(open).toHaveBeenCalledTimes(2)
+
+    fireEvent.change(dialog.getAllByPlaceholderText('sk-...')[0]!, { target: { value: 'fake-codeduo-key' } })
+    fireEvent.click(dialog.getByRole('button', { name: 'Fetch models' }))
+    await waitFor(() => expect(fetchModels).toHaveBeenCalledWith({
+      baseUrl: 'https://api.codeduo.ai', apiKey: 'fake-codeduo-key',
+    }))
+    await dialog.findByText(/Model list loaded \(3\)/)
+    fireEvent.click(dialog.getByRole('button', { name: 'Add' }))
+    await waitFor(() => expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      presetId: 'codeduo',
+      baseUrl: 'https://api.codeduo.ai',
+      apiFormat: 'anthropic',
+      authStrategy: 'auth_token',
+      apiKey: 'fake-codeduo-key',
+      models: {
+        main: 'claude-opus-5-5',
+        fable: 'claude-fable-5-2',
+        haiku: 'claude-sonnet-5-5',
+        sonnet: 'claude-sonnet-5-5',
+        opus: 'claude-opus-5-5',
+      },
+      modelContextWindows: {
+        'claude-opus-5-5': 1000000,
+        'claude-fable-5-2': 1000000,
+        'claude-sonnet-5-5': 1000000,
       },
     })))
   })
@@ -325,13 +452,33 @@ describe('active sponsor providers', () => {
   })
 
   it('does not warn about the endpoint while a preset keeps its own protocol', async () => {
-    render(<ProviderSettings />)
-    fireEvent.click(await screen.findByRole('button', { name: /Add Model/ }))
-    const dialog = within(screen.getByRole('dialog'))
-    fireEvent.click(dialog.getByRole('button', { name: 'Atlas Cloud' }))
+    const originalPresets = useProviderStore.getState().presets
+    useProviderStore.setState({
+      presets: [
+        ...BUNDLED_PROVIDER_PRESETS,
+        {
+          id: 'openai-chat-fixture',
+          name: 'OpenAI Chat Fixture',
+          baseUrl: 'https://openai-fixture.invalid',
+          apiFormat: 'openai_chat',
+          defaultModels: { main: 'fixture-model', haiku: 'fixture-model', sonnet: 'fixture-model', opus: 'fixture-model' },
+          needsApiKey: true,
+          websiteUrl: '',
+        },
+      ],
+    })
+    try {
+      render(<ProviderSettings />)
+      fireEvent.click(await screen.findByRole('button', { name: /Add Model/ }))
+      const dialog = within(screen.getByRole('dialog'))
+      fireEvent.click(dialog.getByRole('button', { name: 'OpenAI Chat Fixture' }))
 
-    expect(dialog.getByRole('button', { name: /OpenAI Chat Completions \(proxy\)/ })).toBeInTheDocument()
-    expect(dialog.queryByText(/point the base URL at an endpoint that serves it/)).not.toBeInTheDocument()
+      expect(dialog.getByRole('button', { name: /OpenAI Chat Completions \(proxy\)/ })).toBeInTheDocument()
+      expect(dialog.queryByText(/point the base URL at an endpoint that serves it/)).not.toBeInTheDocument()
+    } finally {
+      cleanup()
+      useProviderStore.setState({ presets: originalPresets })
+    }
   })
 
   it('preserves image generation disabled on an older saved ApiSmart provider', async () => {
@@ -356,8 +503,30 @@ describe('active sponsor providers', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /Add Model/ }))
     const dialog = within(screen.getByRole('dialog'))
-    expect(dialog.getByRole('button', { name: 'Atlas Cloud' })).toBeInTheDocument()
+    expect(dialog.getByRole('button', { name: 'Modelflare' })).toBeInTheDocument()
+    expect(dialog.queryByRole('button', { name: 'Atlas Cloud' })).not.toBeInTheDocument()
     expect(dialog.queryByRole('button', { name: 'ApiSmart' })).not.toBeInTheDocument()
+  })
+
+  it('keeps a saved Atlas Cloud provider editable while no longer offering it as a new provider', async () => {
+    vi.mocked(providersApi.list).mockResolvedValue({ providers: [{
+      ...savedProviders[0]!, id: 'old-atlascloud', presetId: 'atlascloud', name: 'Atlas Cloud',
+      baseUrl: 'https://api.atlascloud.ai', apiFormat: 'openai_chat',
+    }], activeId: null })
+    render(<ProviderSettings />)
+    const card = await screen.findByTestId('provider-old-atlascloud')
+    expect(card).toHaveTextContent('Atlas Cloud')
+
+    fireEvent.click(within(card).getByRole('button', { name: 'Edit' }))
+    const editDialog = within(screen.getByRole('dialog'))
+    expect(editDialog.getByDisplayValue('https://api.atlascloud.ai')).toBeInTheDocument()
+    expect(editDialog.queryByRole('button', { name: /Get API Key/ })).not.toBeInTheDocument()
+    fireEvent.click(editDialog.getByRole('button', { name: 'Cancel' }))
+
+    fireEvent.click(screen.getByRole('button', { name: /Add Model/ }))
+    const addDialog = within(screen.getByRole('dialog'))
+    expect(addDialog.getByRole('button', { name: 'Modelflare' })).toBeInTheDocument()
+    expect(addDialog.queryByRole('button', { name: 'Atlas Cloud' })).not.toBeInTheDocument()
   })
 })
 
@@ -461,7 +630,8 @@ describe('retired sponsor providers', () => {
     for (const provider of savedProviders) {
       expect(dialog.queryByRole('button', { name: provider.name })).not.toBeInTheDocument()
     }
-    expect(dialog.getByRole('button', { name: 'Atlas Cloud' })).toBeInTheDocument()
+    expect(dialog.getByRole('button', { name: 'Modelflare' })).toBeInTheDocument()
+    expect(dialog.queryByRole('button', { name: 'Atlas Cloud' })).not.toBeInTheDocument()
     expect(dialog.getByRole('button', { name: 'Custom API' })).toBeInTheDocument()
   })
 
@@ -713,6 +883,74 @@ describe('default provider settings ownership', () => {
     expect(saved).not.toHaveProperty('modelContext')
   })
 
+  it('edits autoCompactPercent in Context & Auto-Compaction and syncs CLAUDE_AUTOCOMPACT_PCT_OVERRIDE (#2098)', async () => {
+    vi.spyOn(providersApi, 'list').mockResolvedValue({ providers: savedProviders, activeId: null })
+    vi.spyOn(providersApi, 'getSettings').mockResolvedValue({ env: {} })
+    const update = vi.spyOn(providersApi, 'update').mockImplementation(async (id, input) => ({
+      provider: { ...savedProviders.find((saved) => saved.id === id)!, ...input } as SavedProvider,
+    }))
+
+    render(<ProviderSettings />)
+    const card = await screen.findByTestId('provider-saved-fennoai')
+    fireEvent.click(within(card).getByRole('button', { name: 'Edit' }))
+    const dialog = within(screen.getByRole('dialog'))
+    await waitFor(() => expect(settingsJsonOf(dialog)).toContain('https://api.fenno.ai'))
+
+    fireEvent.click(dialog.getByRole('button', { name: /Context and auto-compact/i }))
+    const percentInput = dialog.getByLabelText('Auto-compact threshold (%)')
+    fireEvent.change(percentInput, { target: { value: '5' } })
+    expect(dialog.getByText('Must be between 10 and 100.')).toBeInTheDocument()
+    expect(dialog.getByRole('button', { name: 'Save' })).toBeDisabled()
+
+    fireEvent.change(percentInput, { target: { value: '40' } })
+    expect(dialog.getByRole('button', { name: 'Save' })).toBeEnabled()
+    expect(JSON.parse(settingsJsonOf(dialog)).env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE).toBe('40')
+
+    fireEvent.click(dialog.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(update).toHaveBeenCalledWith('saved-fennoai', expect.objectContaining({
+      autoCompactPercent: 40,
+    })))
+  })
+
+  it.each([
+    ['saved-fennoai', 'fixture-subagent'],
+    ['saved-xuanshuapi', 'fixture-subagent'],
+    ['saved-xuanshuapi', 'inherit'],
+    ['saved-xuanshuapi', ''],
+  ])('retains the active provider %s subagent override %j when reopening and saving JSON', async (activeId, subagentModel) => {
+    vi.spyOn(providersApi, 'list').mockResolvedValue({ providers: savedProviders, activeId })
+    vi.spyOn(providersApi, 'getSettings').mockResolvedValue({
+      providerEnvOwner: activeId,
+      env: { CLAUDE_CODE_SUBAGENT_MODEL: subagentModel },
+    })
+    vi.spyOn(providersApi, 'update').mockImplementation(async (id, input) => ({
+      provider: { ...savedProviders.find((saved) => saved.id === id)!, ...input } as SavedProvider,
+    }))
+
+    render(<ProviderSettings />)
+    fireEvent.click(within(await screen.findByTestId(`provider-${activeId}`)).getByRole('button', { name: 'Edit' }))
+    const dialog = within(screen.getByRole('dialog'))
+    await waitFor(() => expect(settingsJsonOf(dialog)).toContain('ANTHROPIC_BASE_URL'))
+    expect(JSON.parse(settingsJsonOf(dialog)).env.CLAUDE_CODE_SUBAGENT_MODEL).toBe(subagentModel)
+    expect(JSON.parse(settingsJsonOf(dialog))).not.toHaveProperty('providerEnvOwner')
+    fireEvent.click(dialog.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(providersApi.updateSettings).toHaveBeenCalledWith(expect.objectContaining({
+      env: expect.objectContaining({ CLAUDE_CODE_SUBAGENT_MODEL: subagentModel }),
+    }), activeId))
+  })
+
+  it('does not preview a previous provider override while activation settings are stale', async () => {
+    vi.spyOn(providersApi, 'list').mockResolvedValue({ providers: savedProviders, activeId: 'saved-fennoai' })
+    vi.spyOn(providersApi, 'getSettings').mockResolvedValue({
+      providerEnvOwner: 'saved-xuanshuapi', env: { CLAUDE_CODE_SUBAGENT_MODEL: 'old-provider-only' },
+    })
+    render(<ProviderSettings />)
+    fireEvent.click(within(await screen.findByTestId('provider-saved-fennoai')).getByRole('button', { name: 'Edit' }))
+    const dialog = within(screen.getByRole('dialog'))
+    await waitFor(() => expect(settingsJsonOf(dialog)).toContain('ANTHROPIC_BASE_URL'))
+    expect(JSON.parse(settingsJsonOf(dialog)).env).not.toHaveProperty('CLAUDE_CODE_SUBAGENT_MODEL')
+  })
+
   it.each([null, 'saved-xuanshuapi'])('keeps the draft and refreshes the default after a settings ownership conflict (default=%s)', async (destination) => {
     let serverActive: string | null = 'saved-fennoai'
     vi.spyOn(providersApi, 'list').mockImplementation(async () => ({ providers: savedProviders, activeId: serverActive }))
@@ -890,7 +1128,10 @@ describe('OpenCode Go provider', () => {
     }], activeId: null })
     render(<ProviderSettings />)
     const card = await screen.findByTestId('provider-saved-opencode-go')
-    expect(within(card).getByText('Multi-protocol')).toBeInTheDocument()
+    const formatBadge = within(card).getByText('Multi-protocol')
+    expect(formatBadge).toBeInTheDocument()
+    expect(formatBadge).toHaveClass('border-[var(--color-border)]', 'text-[var(--color-text-secondary)]')
+    expect(formatBadge).not.toHaveClass('bg-[var(--color-warning-container)]')
     expect(within(card).queryByText('OpenAI Chat')).not.toBeInTheDocument()
   })
 
@@ -900,8 +1141,13 @@ describe('OpenCode Go provider', () => {
     const dialog = within(screen.getByRole('dialog'))
     fireEvent.click(dialog.getByRole('button', { name: 'OpenCode Go' }))
 
-    expect(dialog.getByText('OpenAI Chat Completions (proxy)')).toBeInTheDocument()
+    const fixedFormat = dialog.getByText('OpenAI Chat Completions (proxy)')
+    expect(fixedFormat).toBeInTheDocument()
+    expect(fixedFormat).toHaveClass('rounded-[var(--radius-card-inner)]')
     expect(dialog.getByText(/picks the protocol per model/)).toBeInTheDocument()
+    // Info help IconButtons use the standard control radius rather than shape="circle".
+    expect(dialog.getByRole('button', { name: 'Base URL help' })).not.toHaveClass('rounded-full')
+    expect(dialog.getByRole('button', { name: 'Network proxy mode setting help' })).not.toHaveClass('rounded-full')
     // A record-level format cannot express the per-model split, so the server
     // ignores it; leaving a dropdown here would offer a switch that does nothing.
     expect(dialog.queryByRole('button', { name: /OpenAI Chat Completions \(proxy\)|Anthropic Messages/ })).toBeNull()
@@ -1065,7 +1311,15 @@ describe('provider list tabs and search', () => {
 
     const match = screen.getByTestId('provider-saved-qiniuai')
     expect(screen.queryByTestId('provider-saved-fennoai')).not.toBeInTheDocument()
-    expect(within(match).getAllByText(/^deepseek$/i, { selector: 'mark' })).toHaveLength(2)
+    const marks = within(match).getAllByText(/^deepseek$/i, { selector: 'mark' })
+    expect(marks).toHaveLength(2)
+    for (const mark of marks) {
+      expect(mark).toHaveClass(
+        'rounded-[var(--radius-xs)]',
+        'bg-[var(--color-search-highlight)]',
+        'text-[var(--color-on-search-highlight)]',
+      )
+    }
     expect(screen.getByRole('tab', { name: /API Key/ })).toHaveTextContent(/API Key\s*1/)
     // A filtered list is not an order to drag within.
     expect(screen.queryByRole('button', { name: 'Drag to reorder' })).not.toBeInTheDocument()
@@ -1216,5 +1470,463 @@ describe('Magpie on the provider list', () => {
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Magpie' }))
     expect(await screen.findByRole('dialog', { name: 'Connect Magpie' })).toBeInTheDocument()
     expect(screen.queryByRole('dialog', { name: 'Add Model' })).not.toBeInTheDocument()
+  })
+})
+
+describe('Google Gemini API format in ProviderSettings', () => {
+  let originalPresets = useProviderStore.getState().presets
+
+  beforeEach(() => {
+    originalPresets = useProviderStore.getState().presets
+    useSettingsStore.setState({ locale: 'en' })
+    vi.spyOn(useSettingsStore.getState(), 'fetchAll').mockResolvedValue()
+    vi.spyOn(providersApi, 'getSettings').mockResolvedValue({})
+    vi.spyOn(useMagpieStore.getState(), 'refresh').mockResolvedValue(null)
+    useProviderStore.setState({
+      providers: [], activeId: null, hasLoadedProviders: false, isLoading: false, providerOrder: [],
+      presets: BUNDLED_PROVIDER_PRESETS,
+    })
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+    useProviderStore.setState({ presets: originalPresets })
+  })
+
+  it('shows a Gemini badge for saved Gemini providers and submits apiFormat=gemini with model fetching', async () => {
+    const geminiSaved: SavedProvider = {
+      id: 'saved-gemini',
+      presetId: 'custom',
+      name: 'Gemini Gateway',
+      baseUrl: 'http://127.0.0.1:3425',
+      apiKey: 'fake-gemini-key',
+      apiFormat: 'gemini',
+      models: {
+        main: 'devin/gemini-4-neon',
+        haiku: 'devin/gemini-4-neon',
+        sonnet: 'devin/gemini-4-neon',
+        opus: 'devin/gemini-4-neon',
+      },
+    }
+    vi.spyOn(providersApi, 'list').mockResolvedValue({ providers: [geminiSaved], activeId: null })
+    const fetchModels = vi.spyOn(providersApi, 'fetchModels').mockResolvedValue({
+      ok: true,
+      models: [{ id: 'devin/gemini-4-neon' }],
+      endpoint: 'http://127.0.0.1:3425/v1beta/models',
+    })
+    const create = vi.spyOn(providersApi, 'create').mockImplementation(async (input) => ({
+      provider: { ...input, id: 'created-gemini', apiFormat: input.apiFormat ?? 'anthropic' },
+    }))
+
+    render(<ProviderSettings />)
+
+    const card = await screen.findByTestId('provider-saved-gemini')
+    expect(card).toHaveTextContent('Gemini')
+    expect(card).not.toHaveTextContent('OpenAI Responses')
+
+    fireEvent.click(screen.getByRole('button', { name: /Add Model/ }))
+    const dialog = await screen.findByRole('dialog', { name: 'Add Model' })
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Custom API' }))
+    fireEvent.change(within(dialog).getByRole('textbox', { name: /^Base URL/ }), { target: { value: 'http://127.0.0.1:3425' } })
+    fireEvent.change(within(dialog).getAllByPlaceholderText('sk-...')[0]!, { target: { value: 'magpie-test-key' } })
+    fireEvent.change(within(dialog).getByLabelText(/Main Model/, { selector: 'input' }), { target: { value: 'devin/gemini-4-neon' } })
+
+    fireEvent.click(within(dialog).getByRole('button', { name: /Anthropic Messages \(native\)/ }))
+    fireEvent.click(await screen.findByRole('option', { name: /Google Gemini \(proxy\)/ }))
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Fetch models' }))
+    await waitFor(() => {
+      expect(fetchModels).toHaveBeenCalledWith({
+        baseUrl: 'http://127.0.0.1:3425',
+        apiKey: 'magpie-test-key',
+        apiFormat: 'gemini',
+      })
+    })
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add' }))
+    await waitFor(() => {
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({
+        apiFormat: 'gemini',
+        baseUrl: 'http://127.0.0.1:3425',
+      }))
+    })
+  })
+
+  it('displays cloud protocol badges and saves Vertex AI / Bedrock / Azure OpenAI providers', async () => {
+    const savedCloudProviders: SavedProvider[] = [
+      {
+        id: 'saved-vertex',
+        presetId: 'custom',
+        name: 'GCP Vertex',
+        baseUrl: 'https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1',
+        apiKey: 'ya29.mock',
+        apiFormat: 'google_vertex',
+        models: { main: 'gemini-3-pro', haiku: 'gemini-3-pro', sonnet: 'gemini-3-pro', opus: 'gemini-3-pro' },
+      },
+      {
+        id: 'saved-bedrock',
+        presetId: 'custom',
+        name: 'AWS Bedrock',
+        baseUrl: 'https://bedrock-runtime.us-east-1.amazonaws.com',
+        apiKey: 'ABSKmock',
+        apiFormat: 'bedrock_converse',
+        models: { main: 'us.anthropic.claude-sonnet-4-6-v1:0', haiku: 'us.anthropic.claude-sonnet-4-6-v1:0', sonnet: 'us.anthropic.claude-sonnet-4-6-v1:0', opus: 'us.anthropic.claude-sonnet-4-6-v1:0' },
+      },
+      {
+        id: 'saved-azure',
+        presetId: 'custom',
+        name: 'Azure OpenAI',
+        baseUrl: 'https://res.openai.azure.com/openai/deployments/gpt-4o?api-version=2024-10-21',
+        apiKey: 'azure-key',
+        apiFormat: 'azure_openai',
+        models: { main: 'gpt-4o', haiku: 'gpt-4o', sonnet: 'gpt-4o', opus: 'gpt-4o' },
+      },
+    ]
+    vi.spyOn(providersApi, 'list').mockResolvedValue({ providers: savedCloudProviders, activeId: null })
+    const fetchModels = vi.spyOn(providersApi, 'fetchModels').mockResolvedValue({
+      ok: true,
+      models: [{ id: 'us.anthropic.claude-sonnet-4-6-v1:0' }],
+      endpoint: 'https://bedrock.us-east-1.amazonaws.com/foundation-models',
+    })
+    const create = vi.spyOn(providersApi, 'create').mockImplementation(async (input) => ({
+      provider: { ...input, id: 'created-bedrock', apiFormat: input.apiFormat ?? 'anthropic' },
+    }))
+
+    render(<ProviderSettings />)
+
+    expect(await screen.findByTestId('provider-saved-vertex')).toHaveTextContent('Vertex AI')
+    expect(screen.getByTestId('provider-saved-bedrock')).toHaveTextContent('Bedrock')
+    expect(screen.getByTestId('provider-saved-azure')).toHaveTextContent('Azure OpenAI')
+
+    fireEvent.click(screen.getByRole('button', { name: /Add Model/ }))
+    const dialog = await screen.findByRole('dialog', { name: 'Add Model' })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Custom API' }))
+    fireEvent.change(within(dialog).getByRole('textbox', { name: /^Base URL/ }), {
+      target: { value: 'https://bedrock-runtime.us-east-1.amazonaws.com' },
+    })
+    fireEvent.change(within(dialog).getAllByPlaceholderText('sk-...')[0]!, { target: { value: 'ABSKmock-key' } })
+    fireEvent.change(within(dialog).getByLabelText(/Main Model/, { selector: 'input' }), {
+      target: { value: 'us.anthropic.claude-sonnet-4-6-v1:0' },
+    })
+
+    fireEvent.click(within(dialog).getByRole('button', { name: /Anthropic Messages \(native\)/ }))
+    expect(await screen.findByRole('option', { name: /Google Vertex AI \/ GCP \(proxy\)/ })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: /Azure OpenAI \/ Foundry \(proxy\)/ })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('option', { name: /AWS Bedrock Converse \(proxy\)/ }))
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Fetch models' }))
+    await waitFor(() => {
+      expect(fetchModels).toHaveBeenCalledWith({
+        baseUrl: 'https://bedrock-runtime.us-east-1.amazonaws.com',
+        apiKey: 'ABSKmock-key',
+        apiFormat: 'bedrock_converse',
+      })
+    })
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add' }))
+    await waitFor(() => {
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({
+        apiFormat: 'bedrock_converse',
+      }))
+    })
+  })
+
+  it('allows creating, fetching models, and testing google_vertex and bedrock_converse without an API key for ambient credentials', async () => {
+    vi.spyOn(providersApi, 'list').mockResolvedValue({ providers: [], activeId: null })
+    const fetchModels = vi.spyOn(providersApi, 'fetchModels').mockResolvedValue({
+      ok: true,
+      models: [{ id: 'gemini-3-pro' }],
+      endpoint: 'https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/publishers/google/models',
+    })
+    const testConfig = vi.spyOn(providersApi, 'testConfig').mockResolvedValue({
+      result: {
+        connectivity: { success: true, latencyMs: 12 },
+        proxy: { success: true, latencyMs: 15 },
+      },
+    })
+    const create = vi.spyOn(providersApi, 'create').mockImplementation(async (input) => ({
+      provider: { ...input, id: 'created-vertex-adc', apiFormat: input.apiFormat ?? 'anthropic' },
+    }))
+
+    render(<ProviderSettings />)
+
+    fireEvent.click(screen.getByRole('button', { name: /Add Model/ }))
+    const dialog = await screen.findByRole('dialog', { name: 'Add Model' })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Custom API' }))
+    fireEvent.change(within(dialog).getByRole('textbox', { name: /^Base URL/ }), {
+      target: { value: 'https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1' },
+    })
+    fireEvent.change(within(dialog).getByLabelText(/Main Model/, { selector: 'input' }), {
+      target: { value: 'gemini-3-pro' },
+    })
+
+    // Switch to Google Vertex AI without filling an API key
+    fireEvent.click(within(dialog).getByRole('button', { name: /Anthropic Messages \(native\)/ }))
+    fireEvent.click(await screen.findByRole('option', { name: /Google Vertex AI \/ GCP \(proxy\)/ }))
+    expect(within(dialog).getByText(/leave blank for local GCP ADC/i)).toBeInTheDocument()
+
+    // Fetch models works with empty apiKey
+    const fetchBtn = within(dialog).getByRole('button', { name: 'Fetch models' })
+    expect(fetchBtn).not.toBeDisabled()
+    fireEvent.click(fetchBtn)
+    await waitFor(() => {
+      expect(fetchModels).toHaveBeenCalledWith({
+        baseUrl: 'https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1',
+        apiKey: '',
+        apiFormat: 'google_vertex',
+      })
+    })
+
+    // Test connection sends empty apiKey (not 'local')
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Test Connection' }))
+    await waitFor(() => {
+      expect(testConfig).toHaveBeenCalledWith(expect.objectContaining({
+        apiKey: '',
+        apiFormat: 'google_vertex',
+      }))
+    })
+
+    // Add button is enabled and saves with empty apiKey
+    const addBtn = within(dialog).getByRole('button', { name: 'Add' })
+    expect(addBtn).not.toBeDisabled()
+    fireEvent.click(addBtn)
+    await waitFor(() => {
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({
+        apiKey: '',
+        apiFormat: 'google_vertex',
+      }))
+    })
+  })
+
+  it('shows Vertex-specific Base URL placeholder, tooltip, aria-describedby hint, and API Format guidance for google_vertex and restores default copy for anthropic (#2074)', async () => {
+    vi.spyOn(providersApi, 'list').mockResolvedValue({ providers: [], activeId: null })
+    render(<ProviderSettings />)
+
+    fireEvent.click(await screen.findByRole('button', { name: /Add Model/ }))
+    const dialog = await screen.findByRole('dialog', { name: 'Add Model' })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Custom API' }))
+
+    const baseUrlInput = within(dialog).getByRole('textbox', { name: /^Base URL/ })
+    const baseUrlHelp = within(dialog).getByRole('button', { name: 'Base URL help' })
+
+    // Default anthropic format shows the generic /v1 guidance and Anthropic placeholder
+    expect(baseUrlInput).toHaveAttribute('placeholder', 'https://api.example.com/anthropic')
+    expect(baseUrlInput).not.toHaveAttribute('aria-describedby')
+    expect(within(dialog).queryByTestId('vertex-api-format-base-url-hint')).not.toBeInTheDocument()
+    fireEvent.focus(baseUrlHelp)
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(
+      'Enter the endpoint before /v1. The remaining path is added automatically.',
+    )
+    fireEvent.blur(baseUrlHelp)
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument()
+
+    // Switching to Google Vertex updates placeholder, tooltip, aria-describedby hint, and API Format guidance
+    fireEvent.click(within(dialog).getByRole('button', { name: /Anthropic Messages \(native\)/ }))
+    fireEvent.click(await screen.findByRole('option', { name: /Google Vertex AI \/ GCP \(proxy\)/ }))
+
+    expect(baseUrlInput).toHaveAttribute(
+      'placeholder',
+      'https://aiplatform.googleapis.com/v1/projects/<PROJECT_ID>/locations/global',
+    )
+    const describedById = baseUrlInput.getAttribute('aria-describedby')
+    expect(describedById).toBeTruthy()
+    const baseUrlHint = document.getElementById(describedById!)
+    expect(baseUrlHint).toHaveTextContent('https://aiplatform.googleapis.com/v1/projects/<PROJECT_ID>/locations/global')
+    expect(baseUrlHint).toHaveTextContent('https://<REGION>-aiplatform.googleapis.com/v1/projects/<PROJECT_ID>/locations/<REGION>')
+    expect(baseUrlHint).toHaveTextContent('Express Mode: https://aiplatform.googleapis.com')
+
+    const apiFormatHint = within(dialog).getByTestId('vertex-api-format-base-url-hint')
+    expect(apiFormatHint).toHaveTextContent('<REGION>-aiplatform.googleapis.com')
+    expect(apiFormatHint).not.toHaveClass('bg-[var(--color-warning-container)]')
+
+    fireEvent.focus(baseUrlHelp)
+    const vertexTooltip = await screen.findByRole('tooltip')
+    expect(vertexTooltip).toHaveTextContent('https://aiplatform.googleapis.com/v1/projects/<PROJECT_ID>/locations/global')
+    expect(vertexTooltip).toHaveTextContent('https://<REGION>-aiplatform.googleapis.com/v1/projects/<PROJECT_ID>/locations/<REGION>')
+    expect(vertexTooltip).toHaveTextContent('https://aiplatform.googleapis.com')
+    expect(vertexTooltip).not.toHaveTextContent('Enter the endpoint before /v1.')
+    fireEvent.blur(baseUrlHelp)
+
+    // Switching back to Anthropic restores the default Base URL copy
+    fireEvent.click(within(dialog).getByRole('button', { name: /Google Vertex AI \/ GCP \(proxy\)/ }))
+    fireEvent.click(await screen.findByRole('option', { name: /Anthropic Messages \(native\)/ }))
+
+    expect(baseUrlInput).toHaveAttribute('placeholder', 'https://api.example.com/anthropic')
+    expect(baseUrlInput).not.toHaveAttribute('aria-describedby')
+    expect(within(dialog).queryByTestId('vertex-api-format-base-url-hint')).not.toBeInTheDocument()
+    fireEvent.focus(baseUrlHelp)
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(
+      'Enter the endpoint before /v1. The remaining path is added automatically.',
+    )
+  })
+
+  it('warns right under API Format when top-to-bottom entry fills a bare Vertex URL before selecting google_vertex (#2074)', async () => {
+    vi.spyOn(providersApi, 'list').mockResolvedValue({ providers: [], activeId: null })
+    render(<ProviderSettings />)
+
+    fireEvent.click(await screen.findByRole('button', { name: /Add Model/ }))
+    const dialog = await screen.findByRole('dialog', { name: 'Add Model' })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Custom API' }))
+
+    // Top-to-bottom trap: user fills Base URL first while API Format is still default anthropic
+    const baseUrlInput = within(dialog).getByRole('textbox', { name: /^Base URL/ })
+    fireEvent.change(baseUrlInput, { target: { value: 'https://aiplatform.googleapis.com' } })
+
+    // Then scrolls down and selects Google Vertex AI
+    fireEvent.click(within(dialog).getByRole('button', { name: /Anthropic Messages \(native\)/ }))
+    fireEvent.click(await screen.findByRole('option', { name: /Google Vertex AI \/ GCP \(proxy\)/ }))
+
+    const warning = within(dialog).getByTestId('vertex-api-format-base-url-hint')
+    expect(warning).toHaveClass('bg-[var(--color-warning-container)]', 'text-[var(--color-on-warning-container)]')
+    expect(warning).toHaveTextContent('/v1/projects/<PROJECT_ID>/locations/<LOCATION>')
+    expect(warning).toHaveTextContent('https://aiplatform.googleapis.com/v1/projects/<PROJECT_ID>/locations/global')
+    expect(warning).toHaveTextContent('https://<REGION>-aiplatform.googleapis.com/v1/projects/<PROJECT_ID>/locations/<REGION>')
+    expect(baseUrlInput).toHaveAttribute('aria-describedby')
+
+    // Incomplete or malformed official Vertex paths must keep the warning visible
+    for (const badVertexUrl of [
+      'https://aiplatform.googleapis.com/projects/my-proj/locations/global',
+      'https://aiplatform.googleapis.com/v1/projects/my-proj/locations/?foo=1',
+      'https://aiplatform.googleapis.com/v1/projects/my-proj/locations/global/publishers/google/models/gemini-4-neon',
+    ]) {
+      fireEvent.change(baseUrlInput, { target: { value: badVertexUrl } })
+      expect(
+        within(dialog).getByTestId('vertex-api-format-base-url-hint'),
+        `expected warning for ${badVertexUrl}`,
+      ).toHaveClass('bg-[var(--color-warning-container)]')
+    }
+
+    // Valid versioned Vertex project/location roots and custom non-Google gateways stay on the calm hint
+    for (const calmUrl of [
+      'https://us-central1-aiplatform.googleapis.com/v1/projects/my-proj/locations/us-central1',
+      'https://aiplatform.googleapis.com/v1/projects/my-proj/locations/global/publishers/google',
+      'https://aiplatform.googleapis.com/v1/projects/my-proj/locations/global/publishers/google/models/gemini-4-neon:generateContent',
+      'https://my-gateway.example.com/v1',
+      'https://my-gateway.example.com/v1/models',
+    ]) {
+      fireEvent.change(baseUrlInput, { target: { value: calmUrl } })
+      const calmHint = within(dialog).getByTestId('vertex-api-format-base-url-hint')
+      expect(calmHint, `expected no warning for ${calmUrl}`).not.toHaveClass('bg-[var(--color-warning-container)]')
+      expect(calmHint).toHaveTextContent('<REGION>-aiplatform.googleapis.com')
+    }
+  })
+
+  it('shows Vertex Base URL guidance when editing an existing google_vertex provider (#2074)', async () => {
+    const savedVertexProviders: SavedProvider[] = [
+      {
+        id: 'saved-vertex-regional',
+        presetId: 'custom',
+        name: 'Vertex Regional',
+        baseUrl: 'https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1',
+        apiKey: 'ya29.mock',
+        apiFormat: 'google_vertex',
+        models: { main: 'gemini-3-pro', haiku: 'gemini-3-pro', sonnet: 'gemini-3-pro', opus: 'gemini-3-pro' },
+      },
+      {
+        id: 'saved-vertex-express',
+        presetId: 'custom',
+        name: 'Vertex Express',
+        baseUrl: 'https://aiplatform.googleapis.com',
+        apiKey: 'AIza-mock',
+        apiFormat: 'google_vertex',
+        models: { main: 'gemini-3-pro', haiku: 'gemini-3-pro', sonnet: 'gemini-3-pro', opus: 'gemini-3-pro' },
+      },
+    ]
+    vi.spyOn(providersApi, 'list').mockResolvedValue({ providers: savedVertexProviders, activeId: null })
+    render(<ProviderSettings />)
+
+    // Regional saved provider: Vertex hint attached via aria-describedby, calm API Format hint
+    fireEvent.click(within(await screen.findByTestId('provider-saved-vertex-regional')).getByRole('button', { name: 'Edit' }))
+    const regionalDialog = within(screen.getByRole('dialog'))
+    const regionalInput = regionalDialog.getByRole('textbox', { name: /^Base URL/ })
+    expect(regionalInput).toHaveAttribute('placeholder', 'https://aiplatform.googleapis.com/v1/projects/<PROJECT_ID>/locations/global')
+    expect(regionalInput).toHaveAttribute('aria-describedby')
+    expect(regionalDialog.getByTestId('vertex-api-format-base-url-hint')).not.toHaveClass('bg-[var(--color-warning-container)]')
+    fireEvent.click(regionalDialog.getByRole('button', { name: 'Cancel' }))
+
+    // Bare Express Mode saved provider: warning callout reminds about regional/project path
+    fireEvent.click(within(screen.getByTestId('provider-saved-vertex-express')).getByRole('button', { name: 'Edit' }))
+    const expressDialog = within(screen.getByRole('dialog'))
+    expect(expressDialog.getByTestId('vertex-api-format-base-url-hint')).toHaveClass('bg-[var(--color-warning-container)]')
+  })
+
+  it('localizes Vertex Base URL guidance in zh and covers global, regional, and Express Mode across all 5 locales (#2074)', async () => {
+    for (const locale of ['en', 'zh', 'zh-TW', 'jp', 'kr'] as const) {
+      expect(translate(locale, 'settings.providers.baseUrlPlaceholderGoogleVertex')).toBe(
+        'https://aiplatform.googleapis.com/v1/projects/<PROJECT_ID>/locations/global',
+      )
+      for (const key of [
+        'settings.providers.baseUrlTooltipGoogleVertex',
+        'settings.providers.baseUrlHintGoogleVertex',
+        'settings.providers.apiFormatGoogleVertexBareUrlHint',
+      ] as const) {
+        const text = translate(locale, key)
+        expect(text, `${locale} missing ${key}`).not.toBe(key)
+        expect(text, `${locale} ${key} missing global URL`).toContain(
+          'https://aiplatform.googleapis.com/v1/projects/<PROJECT_ID>/locations/global',
+        )
+        expect(text, `${locale} ${key} missing regional host`).toContain(
+          'https://<REGION>-aiplatform.googleapis.com/v1/projects/<PROJECT_ID>/locations/<REGION>',
+        )
+      }
+      const bareUrlHint = translate(locale, 'settings.providers.apiFormatGoogleVertexBareUrlHint')
+      expect(bareUrlHint, `${locale} bareUrlHint missing /v1 path`).toContain('/v1/projects/<PROJECT_ID>/locations/<LOCATION>')
+      const formatHint = translate(locale, 'settings.providers.apiFormatGoogleVertexBaseUrlHint')
+      expect(formatHint, `${locale} missing apiFormatGoogleVertexBaseUrlHint`).not.toBe('settings.providers.apiFormatGoogleVertexBaseUrlHint')
+      expect(formatHint, `${locale} formatHint missing regional host`).toContain('<REGION>-aiplatform.googleapis.com')
+      expect(formatHint, `${locale} formatHint missing Express Mode URL`).toContain('https://aiplatform.googleapis.com')
+    }
+
+    useSettingsStore.setState({ locale: 'zh' })
+    vi.spyOn(providersApi, 'list').mockResolvedValue({ providers: [], activeId: null })
+    render(<ProviderSettings />)
+
+    fireEvent.click(await screen.findByRole('button', { name: /添加模型/ }))
+    const dialog = await screen.findByRole('dialog', { name: '添加模型' })
+    fireEvent.click(within(dialog).getByRole('button', { name: '自定义模型 API' }))
+    fireEvent.change(within(dialog).getByRole('textbox', { name: /^接口地址/ }), {
+      target: { value: 'https://aiplatform.googleapis.com' },
+    })
+    fireEvent.click(within(dialog).getByRole('button', { name: /Anthropic Messages \(原生\)/ }))
+    fireEvent.click(await screen.findByRole('option', { name: /Google Vertex AI \/ GCP \(代理转换\)/ }))
+
+    const baseUrlInput = within(dialog).getByRole('textbox', { name: /^接口地址/ })
+    expect(baseUrlInput).toHaveAttribute(
+      'placeholder',
+      'https://aiplatform.googleapis.com/v1/projects/<PROJECT_ID>/locations/global',
+    )
+    const hintEl = document.getElementById(baseUrlInput.getAttribute('aria-describedby')!)
+    expect(hintEl).toHaveTextContent('https://<REGION>-aiplatform.googleapis.com/v1/projects/<PROJECT_ID>/locations/<REGION>')
+    expect(hintEl).toHaveTextContent('Express Mode：https://aiplatform.googleapis.com')
+    expect(within(dialog).getByTestId('vertex-api-format-base-url-hint')).toHaveTextContent(
+      '未包含完整的 /v1/projects/<PROJECT_ID>/locations/<LOCATION> 路径',
+    )
+
+    fireEvent.focus(within(dialog).getByRole('button', { name: '接口地址填写说明' }))
+    const tooltip = await screen.findByRole('tooltip')
+    expect(tooltip).toHaveTextContent('https://<REGION>-aiplatform.googleapis.com/v1/projects/<PROJECT_ID>/locations/<REGION>')
+    expect(tooltip).not.toHaveTextContent('请填写 /v1 之前的接口地址')
+  })
+
+  it('renders the Local agent runtimes Antigravity card when the server returns antigravity status', async () => {
+    vi.spyOn(providersApi, 'list').mockResolvedValue({
+      providers: [],
+      activeId: null,
+      antigravity: {
+        id: 'antigravity-acp',
+        kind: 'acp',
+        status: 'ready',
+        models: [{ id: 'gemini-3.8-pro', name: 'Gemini 3.8 Pro' }],
+        version: '1.5.17',
+      },
+    })
+    render(<ProviderSettings />)
+
+    const card = await screen.findByTestId('antigravity-provider-card')
+    expect(within(card).getByText('Antigravity')).toBeInTheDocument()
+    expect(within(card).getByText('1.5.17')).toBeInTheDocument()
+    expect(within(card).getByText('Ready')).toBeInTheDocument()
   })
 })

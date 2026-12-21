@@ -28,6 +28,7 @@ import {
 import type { ToolUseContext } from '../../Tool.js'
 import { buildTool, type ToolDef } from '../../Tool.js'
 import { getCwd } from '../../utils/cwd.js'
+import { shouldIncludeCyberRiskInstruction } from '../../utils/cyberRiskSettings.js'
 import { getClaudeConfigHomeDir, isEnvTruthy } from '../../utils/envUtils.js'
 import { resolveRelocatedAttachmentPath } from '../../utils/storageRelocations.js'
 import { getErrnoCode, isENOENT } from '../../utils/errors.js'
@@ -49,6 +50,7 @@ import {
   type ImageDimensions,
   ImageResizeError,
   maybeResizeAndDownsampleImageBuffer,
+  optimizeImageForContext,
 } from '../../utils/imageResizer.js'
 import { lazySchema } from '../../utils/lazySchema.js'
 import { logError } from '../../utils/log.js'
@@ -743,6 +745,7 @@ export const CYBER_RISK_MITIGATION_REMINDER =
 const MITIGATION_EXEMPT_MODELS = new Set(['claude-opus-4-7'])
 
 function shouldIncludeFileReadMitigation(): boolean {
+  if (!shouldIncludeCyberRiskInstruction()) return false
   const shortName = getCanonicalName(getMainLoopModel())
   return !MITIGATION_EXEMPT_MODELS.has(shortName)
 }
@@ -842,6 +845,7 @@ async function callInner(
 }> {
   // --- Notebook ---
   if (ext === 'ipynb') {
+    const beforeRead = await getFsImplementation().stat(resolvedFilePath)
     const cells = await readNotebook(resolvedFilePath)
     const cellsJson = jsonStringify(cells)
 
@@ -859,8 +863,13 @@ async function callInner(
 
     await validateContentTokens(cellsJson, ext, maxTokens)
 
-    // Get mtime via async stat (single call, no prior existence check)
     const stats = await getFsImplementation().stat(resolvedFilePath)
+    // The edit guard must describe the bytes returned to the model. A stat
+    // acquired only after Read could authorize unseen concurrent changes.
+    if (stats.mtimeMs !== beforeRead.mtimeMs || stats.size !== beforeRead.size || stats.ino !== beforeRead.ino) {
+      readFileState.delete(fullFilePath)
+      throw new Error('Notebook changed while reading. Read it again before editing.')
+    }
     readFileState.set(fullFilePath, {
       content: cellsJson,
       timestamp: Math.floor(stats.mtimeMs),
@@ -1156,7 +1165,7 @@ export async function readImageWithTokenBudget(
   // Try standard resize
   let result: ImageResult
   try {
-    const resized = await maybeResizeAndDownsampleImageBuffer(
+    const resized = await optimizeImageForContext(
       imageBuffer,
       originalSize,
       detectedFormat,

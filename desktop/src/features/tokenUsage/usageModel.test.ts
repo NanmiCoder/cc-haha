@@ -63,6 +63,9 @@ describe('formatModelName', () => {
     expect(formatModelName('glm-4.6')).toBe('GLM 4.6')
     expect(formatModelName('gpt-5-codex')).toBe('GPT 5 Codex')
     expect(formatModelName('kimi-k3')).toBe('Kimi K3')
+    expect(formatModelName('gemini-4-carbon')).toBe('Gemini 4 Carbon')
+    expect(formatModelName('models/gemini-4-neon')).toBe('Gemini 4 Neon')
+    expect(formatModelName('gpt-oss-120b-medium')).toBe('GPT OSS 120b Medium')
   })
 })
 
