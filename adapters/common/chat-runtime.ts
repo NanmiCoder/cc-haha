@@ -27,6 +27,7 @@ import {
 import { formatImHelp, formatImStatus, formatPermissionRequest } from './format.js'
 import type { AdapterHttpClient } from './http-client.js'
 import { MessageBuffer } from './message-buffer.js'
+import { formatEmptyProjectListReply, formatOutOfScopePathReply, formatProjectListScopeFooter } from './project-scope.js'
 import type { MessageDedup } from './message-dedup.js'
 import { isAllowedUser, tryPair, type ImPlatform } from './pairing.js'
 import {
@@ -585,11 +586,11 @@ export class ImChatRuntime {
   async showProjectPicker(chatId: string): Promise<void> {
     this.sessionSelection.clear(chatId)
     try {
-      const projects = await this.httpClient.listRecentProjects()
+      const { projects, outOfScopeCount } = await this.httpClient.listRecentProjectsWithScope()
       if (projects.length === 0) {
         await this.port.sendNotice(
           chatId,
-          `没有找到最近的项目。发送 /new 会使用默认工作目录：${this.defaultWorkDir}\n也可以发送 /new /path/to/project 指定项目。`,
+          formatEmptyProjectListReply(this.defaultWorkDir, outOfScopeCount),
         )
         return
       }
@@ -599,7 +600,7 @@ export class ImChatRuntime {
       this.pendingProjectSelection.add(chatId)
       await this.port.sendNotice(
         chatId,
-        `选择项目（回复编号）：\n\n${lines.join('\n\n')}\n\n下次可直接 /new <编号、名称或绝对路径> 快速新建会话`,
+        `选择项目（回复编号）：\n\n${lines.join('\n\n')}\n\n下次可直接 /new <编号、名称或绝对路径> 快速新建会话${formatProjectListScopeFooter(outOfScopeCount) ?? ''}`,
       )
     } catch (err) {
       await this.port.sendNotice(
@@ -627,7 +628,7 @@ export class ImChatRuntime {
     }
 
     try {
-      const { project, ambiguous } = await this.httpClient.matchProject(query)
+      const { project, ambiguous, outOfScope } = await this.httpClient.matchProject(query)
       if (project) {
         const ok = await this.createSessionForChat(chatId, project.realPath)
         if (ok) {
@@ -641,6 +642,10 @@ export class ImChatRuntime {
       if (ambiguous) {
         const list = ambiguous.map((p, i) => `${i + 1}. ${p.projectName} - ${p.realPath}`).join('\n')
         await this.port.sendNotice(chatId, `匹配到多个项目，请更精确：\n\n${list}`)
+        return
+      }
+      if (outOfScope) {
+        await this.port.sendNotice(chatId, formatOutOfScopePathReply(outOfScope))
         return
       }
       await this.port.sendNotice(

@@ -73,6 +73,13 @@ const memberRefreshRequests = new Map<string, {
 }>()
 const initialMemberSessionLoads = new Map<string, Promise<void>>()
 const workbenchRefreshGenerations = new Map<string, number>()
+const workbenchRefreshRequests = new Map<string, {
+  storeGeneration: number
+  lifecycleGeneration: number
+  startClearSequence: number
+  dirty: boolean
+  promise: Promise<void>
+}>()
 type AwaitingMemberReply = {
   content: string
   sentAt: number
@@ -1637,79 +1644,124 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
     const storeGeneration = teamStoreGeneration
     const lifecycleGeneration = teamLifecycleGenerations.get(teamName) ?? 0
     const startClearSequence = sessionClearSequence
-    const generation = (workbenchRefreshGenerations.get(teamName) ?? 0) + 1
-    workbenchRefreshGenerations.set(teamName, generation)
-    const knownSessionId = Object.entries(get().workbenchesBySession)
-      .find(([, timeline]) => timeline?.teamName === teamName)?.[0]
-    if (knownSessionId) {
-      set((state) => ({
-        workbenchesBySession: {
-          ...state.workbenchesBySession,
-          [knownSessionId]: {
-            ...state.workbenchesBySession[knownSessionId]!,
-            loading: true,
-            error: null,
-          },
-        },
-      }))
+    const existing = workbenchRefreshRequests.get(teamName)
+    if (
+      existing &&
+      existing.storeGeneration === storeGeneration &&
+      existing.lifecycleGeneration === lifecycleGeneration &&
+      existing.startClearSequence === startClearSequence
+    ) {
+      existing.dirty = true
+      return existing.promise
     }
 
-    try {
-      const raw = await teamsApi.getWorkbench(teamName)
-      const team = toTeamDetail(raw.team as unknown as Record<string, unknown>)
-      const sessionId = team.leadSessionId
-      if (
-        workbenchRefreshGenerations.get(teamName) !== generation ||
-        teamStoreGeneration !== storeGeneration ||
-        (teamLifecycleGenerations.get(teamName) ?? 0) !== lifecycleGeneration ||
-        teamIsDeleted(team) ||
-        !sessionId ||
-        (sessionClearedAtSequence.get(sessionId) ?? 0) > startClearSequence
-      ) return
-      const snapshot: TeamWorkbenchSnapshot = { ...raw, team }
-      absentWorkbenchCheckedAt.delete(sessionId)
-
-      set((state) => ({
-        activeTeam: team,
-        memberColors: memberColorsForTeam(team),
-        ...updateActiveTeamScope(
-          state.teamNameBySession,
-          state.activeTeamStartedAtBySession,
-          sessionId,
-          snapshot.deletedAt ? undefined : team.name,
-          teamTimestamp(team.createdAt),
-        ),
-        workbenchesBySession: boundWorkbenchesBySession({
-          ...state.workbenchesBySession,
-          [sessionId]: appendWorkbenchSnapshot(
-            state.workbenchesBySession[sessionId],
-            snapshot,
-          ),
-        }, sessionId),
-      }))
-      syncTeamMemberSessions(team, snapshot)
-    } catch (err) {
-      if (
-        workbenchRefreshGenerations.get(teamName) !== generation ||
-        teamStoreGeneration !== storeGeneration ||
-        (teamLifecycleGenerations.get(teamName) ?? 0) !== lifecycleGeneration ||
-        deletedTeamNames.has(teamName)
-      ) return
-      const message = err instanceof Error ? err.message : String(err)
-      const sessionId = Object.entries(get().workbenchesBySession)
+    const runSingleWorkbenchFetch = async (generation: number) => {
+      const knownSessionId = Object.entries(get().workbenchesBySession)
         .find(([, timeline]) => timeline?.teamName === teamName)?.[0]
-      if (!sessionId) return
-      set((state) => ({
-        workbenchesBySession: {
-          ...state.workbenchesBySession,
-          [sessionId]: {
-            ...state.workbenchesBySession[sessionId]!,
-            loading: false,
-            error: message,
+      if (knownSessionId) {
+        set((state) => ({
+          workbenchesBySession: {
+            ...state.workbenchesBySession,
+            [knownSessionId]: {
+              ...state.workbenchesBySession[knownSessionId]!,
+              loading: true,
+              error: null,
+            },
           },
-        },
-      }))
+        }))
+      }
+
+      try {
+        const raw = await teamsApi.getWorkbench(teamName)
+        const team = toTeamDetail(raw.team as unknown as Record<string, unknown>)
+        const sessionId = team.leadSessionId
+        if (
+          workbenchRefreshGenerations.get(teamName) !== generation ||
+          teamStoreGeneration !== storeGeneration ||
+          (teamLifecycleGenerations.get(teamName) ?? 0) !== lifecycleGeneration ||
+          teamIsDeleted(team) ||
+          !sessionId ||
+          (sessionClearedAtSequence.get(sessionId) ?? 0) > startClearSequence
+        ) return
+        const snapshot: TeamWorkbenchSnapshot = { ...raw, team }
+        absentWorkbenchCheckedAt.delete(sessionId)
+
+        set((state) => ({
+          activeTeam: team,
+          memberColors: memberColorsForTeam(team),
+          ...updateActiveTeamScope(
+            state.teamNameBySession,
+            state.activeTeamStartedAtBySession,
+            sessionId,
+            snapshot.deletedAt ? undefined : team.name,
+            teamTimestamp(team.createdAt),
+          ),
+          workbenchesBySession: boundWorkbenchesBySession({
+            ...state.workbenchesBySession,
+            [sessionId]: appendWorkbenchSnapshot(
+              state.workbenchesBySession[sessionId],
+              snapshot,
+            ),
+          }, sessionId),
+        }))
+        syncTeamMemberSessions(team, snapshot)
+      } catch (err) {
+        if (
+          workbenchRefreshGenerations.get(teamName) !== generation ||
+          teamStoreGeneration !== storeGeneration ||
+          (teamLifecycleGenerations.get(teamName) ?? 0) !== lifecycleGeneration ||
+          deletedTeamNames.has(teamName)
+        ) return
+        const message = err instanceof Error ? err.message : String(err)
+        const sessionId = Object.entries(get().workbenchesBySession)
+          .find(([, timeline]) => timeline?.teamName === teamName)?.[0]
+        if (!sessionId) return
+        set((state) => ({
+          workbenchesBySession: {
+            ...state.workbenchesBySession,
+            [sessionId]: {
+              ...state.workbenchesBySession[sessionId]!,
+              loading: false,
+              error: message,
+            },
+          },
+        }))
+      }
     }
+
+    const entry = {
+      storeGeneration,
+      lifecycleGeneration,
+      startClearSequence,
+      dirty: false,
+      promise: Promise.resolve(),
+    }
+    entry.promise = (async () => {
+      try {
+        let generation = (workbenchRefreshGenerations.get(teamName) ?? 0) + 1
+        workbenchRefreshGenerations.set(teamName, generation)
+        await runSingleWorkbenchFetch(generation)
+        while (
+          entry.dirty &&
+          !deletedTeamNames.has(teamName) &&
+          teamStoreGeneration === storeGeneration &&
+          (teamLifecycleGenerations.get(teamName) ?? 0) === lifecycleGeneration &&
+          sessionClearSequence === startClearSequence &&
+          workbenchRefreshGenerations.get(teamName) === generation
+        ) {
+          entry.dirty = false
+          generation = (workbenchRefreshGenerations.get(teamName) ?? 0) + 1
+          workbenchRefreshGenerations.set(teamName, generation)
+          await runSingleWorkbenchFetch(generation)
+        }
+      } finally {
+        if (workbenchRefreshRequests.get(teamName) === entry) {
+          workbenchRefreshRequests.delete(teamName)
+        }
+      }
+    })()
+    workbenchRefreshRequests.set(teamName, entry)
+    return entry.promise
   },
 
   setWorkbenchHistoryIndex: (sessionId, index) => set((state) => {
@@ -2284,6 +2336,7 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
     if (teamName && !teamReferencedElsewhere) {
       teamLifecycleGenerations.set(teamName, (teamLifecycleGenerations.get(teamName) ?? 0) + 1)
       workbenchRefreshGenerations.set(teamName, (workbenchRefreshGenerations.get(teamName) ?? 0) + 1)
+      workbenchRefreshRequests.delete(teamName)
       clearTeamRetryTimers(teamName)
     }
     useTeamRuntimeControlStore.getState().clearSession?.(sessionId)
@@ -2395,6 +2448,7 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
     memberRefreshRequests.clear()
     initialMemberSessionLoads.clear()
     workbenchRefreshGenerations.clear()
+    workbenchRefreshRequests.clear()
     awaitingMemberReplies.clear()
     teamLifecycleGenerations.clear()
     teamDiscoveryGenerations.clear()
@@ -2697,6 +2751,7 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
       )
       clearTeamRetryTimers(teamName)
       workbenchRefreshGenerations.delete(teamName)
+      workbenchRefreshRequests.delete(teamName)
     }
     if (leadSessionId && !hasConflictingNewIncarnation) {
       teamDiscoveryGenerations.set(
