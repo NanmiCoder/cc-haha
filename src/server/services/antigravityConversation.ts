@@ -3355,6 +3355,16 @@ export class AntigravityConversation {
     this.cancelPermissions(turn)
     this.turn = undefined
     const failed = !turn.cancelled && error
+    if (failed) {
+      // An errored prompt can end without final tool updates. Retire foreground
+      // calls so a late update cannot attach to the next turn or keep it waiting.
+      // Daemons intentionally outlive the prompt and still report their results.
+      for (const [id, tool] of this.tools) {
+        if (!tool || acpObject(tool.rawInput)?.IsDaemon === true) continue
+        this.tools.set(id, null)
+        this.toolStartedAt.delete(id)
+      }
+    }
     const forkSeedDelivered = Boolean(
       turn.usedForkSeed && (turn.hasOutput || turn.replyOpen || (!error && !turn.cancelled)),
     )

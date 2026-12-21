@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { approveTeamPlan, cancelTeamPlan, ensureTeamDraft, findTeamPlanForSession, isTeamExecutionApproved, listTeamPlansAwaitingReview, mutateTeamPlan, readTeamPlan, replaceTeamPlan, setRunningMemberRuntime, stageMember, submitTeamPlan } from './teamPlanStore.js'
 import { getTeamDir, writeTeamFileAsync } from './teamHelpers.js'
-import type { TeamPlanRecord } from '../../shared/teamPlan.js'
+import { canRecoverTeamPlan, TEAM_PLAN_OWNER_LOST, type TeamPlanRecord } from '../../shared/teamPlan.js'
 let root: string
 const saved = { home: process.env.HOME, config: process.env.CLAUDE_CONFIG_DIR }
 beforeEach(async () => {
@@ -37,6 +37,20 @@ test('legacy team has no inferred plan or approval; additive plan preserves unkn
   expect(JSON.parse(await readFile(path, 'utf8')).schemaVersion).toBe(1)
   expect((await findTeamPlanForSession('session'))?.planId).toBe(plan.planId)
 })
+test('only a previously launched team with its original member sessions can recover', async () => {
+  const original = await draft()
+  const pending = await submitTeamPlan('review', identity(original))
+  const { plan } = await approveTeamPlan('review', identity(pending), 'approve', pending)
+  const interrupted: TeamPlanRecord = {
+    ...plan, state: 'interrupted', launch: { status: 'failed', error: TEAM_PLAN_OWNER_LOST, memberIds: { worker: 'original-worker' } },
+  }
+  await writeFile(join(getTeamDir('review'), 'plan.json'), JSON.stringify(interrupted))
+  expect(canRecoverTeamPlan((await readTeamPlan('review'))!)).toBe(true)
+  expect(canRecoverTeamPlan({ ...interrupted, state: 'cancelled' })).toBe(false)
+  expect(canRecoverTeamPlan({ ...interrupted, launch: { ...interrupted.launch, status: 'failed', memberIds: {} } })).toBe(false)
+  expect(canRecoverTeamPlan({ ...interrupted, launch: { ...interrupted.launch, status: 'failed', error: 'Launch ownership was lost.' } })).toBe(false)
+})
+
 test('staged edits reject stale revisions and graph corruption without partial writes', async () => {
   const plan = await draft()
   await expect(replaceTeamPlan('review', identity(plan), { tasks: [{ id: 't', subject: 'cycle', dependencies: ['t'] }] })).rejects.toThrow('cycle')

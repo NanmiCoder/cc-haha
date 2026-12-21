@@ -5615,4 +5615,95 @@ describe('Sidebar', () => {
       expect(within(runningGroup).queryByText('Connected Idle')).not.toBeInTheDocument()
     })
   })
+
+  describe('Windows project path casing (#2201)', () => {
+    it('merges mixed-case Windows groups, sums totals, resolves cross-case metadata, and keeps POSIX separate', async () => {
+      act(() => {
+        hydrateProjectDisplayNames({ 'd:\\ai-game2': 'AI Game Renamed' }, Number.MAX_SAFE_INTEGER)
+      })
+      useSessionStore.setState({
+        sessions: [
+          makeSession('win-upper', 'Win Upper', 'D:\\AI-Game2', '2026-08-02T00:00:00.000Z'),
+          makeSession('win-lower', 'Win Lower', 'd:\\ai-game2', '2026-08-01T00:00:00.000Z'),
+          makeSession('posix-upper', 'POSIX Upper', '/Users/A/repo', '2026-08-04T00:00:00.000Z'),
+          makeSession('posix-lower', 'POSIX Lower', '/users/a/repo', '2026-08-03T00:00:00.000Z'),
+        ],
+        projectSessionTotals: {
+          'D:\\AI-Game2': 3,
+          'd:\\ai-game2': 2,
+        },
+        projectArchivedTotals: {
+          'd:\\ai-game2': 4,
+          'D:\\Archive-Only': 1,
+          'd:\\archive-only': 2,
+        },
+      })
+
+      render(
+        <Sidebar
+          desktopUiPreferencesRequest={Promise.resolve(makeDesktopUiPreferencesResponse({
+            sidebar: {
+              projectOrder: ['d:\\ai-game2'],
+              pinnedProjects: ['d:\\ai-game2'],
+              hiddenProjects: [],
+              projectOrganization: 'recentProject',
+              projectSortBy: 'updatedAt',
+            },
+          }))}
+        />,
+      )
+
+      await waitFor(() => {
+        const groups = Array.from(document.querySelectorAll<HTMLElement>('[data-sidebar-project-key]'))
+        expect(groups.map((el) => el.getAttribute('data-sidebar-project-key'))).toEqual([
+          'D:\\AI-Game2',
+          '/Users/A/repo',
+          '/users/a/repo',
+          'D:\\Archive-Only',
+        ])
+      })
+
+      const winGroup = document.querySelector<HTMLElement>('[data-sidebar-project-key="D:\\\\AI-Game2"]')!
+      expect(within(winGroup).getByText('AI Game Renamed')).toBeInTheDocument()
+      expect(within(winGroup).getByText('Win Upper')).toBeInTheDocument()
+      expect(within(winGroup).getByText('Win Lower')).toBeInTheDocument()
+      expect(within(winGroup).getByTestId('sidebar-project-count-D-AI-Game2')).toHaveTextContent('5')
+    })
+
+    it('hides and orders mixed-case Windows groups from persisted opposite-case keys', async () => {
+      useSessionStore.setState({
+        sessions: [
+          makeSession('win-upper', 'Win Upper', 'D:\\AI-Game2', '2026-08-01T00:00:00.000Z'),
+          makeSession('other-win', 'Other Win', 'C:\\Work\\Other', '2026-08-03T00:00:00.000Z'),
+          makeSession('hidden-win', 'Hidden Win', 'E:\\Secret-App', '2026-08-05T00:00:00.000Z'),
+        ],
+        projectArchivedTotals: {
+          'e:\\secret-app': 2,
+        },
+      })
+
+      render(
+        <Sidebar
+          desktopUiPreferencesRequest={Promise.resolve(makeDesktopUiPreferencesResponse({
+            sidebar: {
+              projectOrder: ['d:\\ai-game2', 'c:\\work\\other'],
+              pinnedProjects: [],
+              hiddenProjects: ['e:\\secret-app'],
+              projectOrganization: 'recentProject',
+              projectSortBy: 'updatedAt',
+            },
+          }))}
+        />,
+      )
+
+      await waitFor(() => {
+        const groups = Array.from(document.querySelectorAll<HTMLElement>('[data-sidebar-project-key]'))
+        expect(groups.map((el) => el.getAttribute('data-sidebar-project-key'))).toEqual([
+          'D:\\AI-Game2',
+          'C:\\Work\\Other',
+        ])
+      })
+      expect(screen.queryByText('Hidden Win')).not.toBeInTheDocument()
+    })
+  })
 })

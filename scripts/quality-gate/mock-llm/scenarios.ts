@@ -12,6 +12,7 @@ import { dirname, join } from 'node:path'
 import { PROVIDER_PRESETS } from '../../../src/server/config/providerPresets'
 import type { CollaborationMessage, CollaborationSnapshot, CollaborationState } from '../../../src/server/services/sessionCollaborationService'
 import { formatSessionCollaborationPrompt } from '../../../src/utils/sessionCollaborationEnvelope'
+import type { SessionSocket } from '../agent-flow/execute'
 import type { LiveScenarioRunner } from '../agent-flow/live'
 import { LIVE_AGENT_FLOW_SCENARIOS } from '../agent-flow/liveScenarios'
 import { MOCK_IMAGE_PNG_BASE64, type MockLlmServer, type RecordedRequest } from './server'
@@ -103,7 +104,7 @@ export const MOCK_AGENT_SCENARIOS: readonly MockAgentScenario[] = [
   ...MOCK_ONLY_SCENARIOS,
 ]
 
-type ToolResultBlock = { type: 'tool_result'; content?: unknown; is_error?: boolean }
+type ToolResultBlock = { type: 'tool_result'; tool_use_id?: string; content?: unknown; is_error?: boolean }
 
 /** tool_result blocks the CLI sent upstream after `since`. */
 export function toolResultsSentUpstream(requests: readonly RecordedRequest[], since = 0): ToolResultBlock[] {
@@ -117,6 +118,26 @@ export function toolResultsSentUpstream(requests: readonly RecordedRequest[], si
     }
   }
   return found
+}
+
+export async function waitForCollaborationTool(
+  socket: SessionSocket, tool: string, start: number, timeoutMs: number,
+  requests: readonly RecordedRequest[], since: number,
+) {
+  // A child's background report can finish a turn on the sender after we send
+  // our prompt. Only accept completion after this tool's own result frame.
+  let toolUseId: string | undefined
+  let sawResult = false
+  await socket.waitFor(message => {
+    if (message.type === 'content_start' && message.toolName === tool && typeof message.toolUseId === 'string') {
+      toolUseId = message.toolUseId
+    }
+    if (message.type === 'tool_result' && toolUseId && message.toolUseId === toolUseId) sawResult = true
+    return sawResult && message.type === 'message_complete'
+  }, timeoutMs, `${tool} result and completion`, start)
+  const result = toolResultsSentUpstream(requests, since).find(block => block.tool_use_id === toolUseId)
+  if (!result) throw new Error(`${tool} produced no tool result`)
+  return result
 }
 
 function contentText(content: unknown): string {
@@ -761,10 +782,7 @@ export function createMockOnlyRunners(
         const since = requests.length
         const start = socket.messages.length
         socket.send({ type: 'user_message', content: `MOCK_SESSION_COLLABORATION ${tool} ${JSON.stringify(input)}`, ...extra })
-        await socket.waitFor(message => message.type === 'message_complete', ctx.stepTimeoutMs, tool, start)
-        const result = toolResultsSentUpstream(requests, since).at(-1)
-        if (!result) throw new Error(`${tool} produced no tool result`)
-        return result
+        return waitForCollaborationTool(socket, tool, start, ctx.stepTimeoutMs, requests, since)
       }
 
       // Establish a real collaboration group via CreateSessions + user confirmation so

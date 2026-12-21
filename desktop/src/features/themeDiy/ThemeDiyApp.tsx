@@ -5,7 +5,7 @@ import { initializeDesktopServerUrl } from '@/lib/desktopRuntime'
 import { ToastContainer } from '@/components/layout/Toast'
 import { Spinner } from '@/components/ui/Spinner'
 import { useTranslation } from '@/i18n'
-import { useCustomThemeStore } from '@/stores/customThemeStore'
+import { attachThemeStateBroadcastSync, useCustomThemeStore } from '@/stores/customThemeStore'
 import { useProviderStore } from '@/stores/providerStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { ThemeDiyStudio } from './ThemeDiyStudio'
@@ -15,6 +15,8 @@ export function ThemeDiyApp() {
   const t = useTranslation()
   const [ready, setReady] = useState(false)
   const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => attachThemeStateBroadcastSync(), [])
 
   useEffect(() => {
     let cancelled = false

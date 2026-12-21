@@ -25,6 +25,11 @@ export const EMPTY_TEAM_RUNTIME_CONTROL: TeamRuntimeControlEntry = {
   control: null, loading: false, busy: false, operation: null, pauseRequested: false, error: null,
 }
 
+export function editableTeamRuntimeMembers(control: TeamRuntimeControlView | null | undefined): TeamRuntimeControlView['members'] {
+  if (!control) return []
+  return control.members.filter(member => member.status !== 'unavailable' && (member.modelEditable ?? (control.status === 'paused')))
+}
+
 export function teamRuntimeScope(team: Pick<TeamDetail, 'name' | 'leadSessionId' | 'incarnationId'> | null | undefined): TeamRuntimeScope | null {
   return team?.leadSessionId && team.incarnationId
     ? { teamName: team.name, leadSessionId: team.leadSessionId, incarnationId: team.incarnationId }
@@ -190,8 +195,9 @@ export const useTeamRuntimeControlStore = create<TeamRuntimeControlState>((set, 
       const key = teamRuntimeControlKey(scope)
       const entry = get().byTeam[key]
       const control = entry?.control
-      if (!control || !sameScope(control, scope) || control.status !== 'paused' || entry?.busy || entry?.pauseRequested || entry?.error) throw new Error(t('agentTeams.runtime.pauseToEdit'))
-      if (!control.members.some(member => member.agentId === agentId && member.sessionId === sessionId)) throw new Error(t('agentTeams.runtime.changed'))
+      const editable = editableTeamRuntimeMembers(control)
+      if (!control || !sameScope(control, scope) || editable.length === 0 || entry?.busy || entry?.pauseRequested || entry?.error) throw new Error(t('agentTeams.runtime.pauseToEdit'))
+      if (!editable.some(member => member.agentId === agentId && member.sessionId === sessionId)) throw new Error(t('agentTeams.runtime.changed'))
       const storeEpoch = storeGeneration
       const actionGeneration = beginAction(key)
       update(key, current => ({ ...current, busy: true, operation: 'save', error: null }))

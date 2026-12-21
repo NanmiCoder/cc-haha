@@ -138,7 +138,7 @@ export function ThemeVisualBackdrop({
         <div
           aria-hidden="true"
           data-testid="theme-mascot-corner"
-          className="pointer-events-none absolute right-5 bottom-4 z-[2] hidden select-none transition-opacity duration-300 sm:block"
+          className="pointer-events-none absolute right-5 bottom-4 z-[4] hidden select-none transition-opacity duration-300 sm:block"
           style={{
             width: CORNER_MASCOT_WIDTH[mascot.scale ?? 'md'],
             opacity: mascot.opacity ?? 0.36,

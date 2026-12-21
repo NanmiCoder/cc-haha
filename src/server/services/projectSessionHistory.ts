@@ -39,6 +39,7 @@ const EMPTY_PINNED_IDS: ReadonlySet<string> = new Set()
 export class ProjectSessionHistory {
   private catalog: { key: string; expiresAt: number; rows: ProjectHistoryRow[] } | null = null
   private readonly requests = new Map<string, Promise<ProjectHistoryRow[]>>()
+  private readonly previewRequests = new Map<string, Promise<ProjectSessionPreviews>>()
   private readonly snapshots = new Map<string, Snapshot>()
 
   constructor(private readonly source: {
@@ -189,6 +190,30 @@ export class ProjectSessionHistory {
     const limit = Math.min(20, requestedLimit)
     const scope = this.source.scope()
     const alwaysIncludeIds = options?.alwaysIncludeIds
+    const sortedAlwaysInclude = alwaysIncludeIds && alwaysIncludeIds.size > 0
+      ? [...alwaysIncludeIds].sort()
+      : []
+    const requestKey = JSON.stringify([scope, limit, sortedAlwaysInclude])
+    const existing = this.previewRequests.get(requestKey)
+    if (existing) return existing
+
+    const request = this.runListPreviews(scope, limit, sortedAlwaysInclude)
+    this.previewRequests.set(requestKey, request)
+    try {
+      return await request
+    } finally {
+      if (this.previewRequests.get(requestKey) === request) {
+        this.previewRequests.delete(requestKey)
+      }
+    }
+  }
+
+  private async runListPreviews(
+    scope: string,
+    limit: number,
+    sortedAlwaysInclude: readonly string[],
+  ): Promise<ProjectSessionPreviews> {
+    const alwaysIncludeIds = sortedAlwaysInclude.length > 0 ? new Set(sortedAlwaysInclude) : undefined
 
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const mutation = this.source.mutation()
@@ -289,7 +314,9 @@ export class ProjectSessionHistory {
       }
       if (key !== this.source.revision()) continue
       rows.sort((a, b) => Date.parse(b.modifiedAt) - Date.parse(a.modifiedAt) || a.id.localeCompare(b.id) || a.transcriptPath.localeCompare(b.transcriptPath))
-      this.catalog = { key, expiresAt: this.source.now() + 5000, rows }
+      // A building index can commit its first row before its revision changes.
+      // Let the next sidebar poll see it rather than caching an empty launch.
+      this.catalog = rows.length ? { key, expiresAt: this.source.now() + 5000, rows } : null
       return rows
     }
     throw new ApiError(409, 'Project history changed during loading; retry from the first page', 'PROJECT_HISTORY_CHANGED')

@@ -552,7 +552,7 @@ test('content suggestions fill metadata pages without duplicate metadata hits or
   const title = { id: 'title', title: 'Project match', workDir: '/fixture', projectPath: '修复-project', modifiedAt: 'now' }
   const body = { id: 'body', title: 'Older discussion', workDir: '/fixture', projectPath: 'project', modifiedAt: 'before' }
   spyOn(sessionService, 'searchSessionMetadata').mockImplementation(async (_query, options) => ({ sessions: options?.offset ? [] : [title], total: 1 }))
-  spyOn(sessionService, 'getSessionSuggestionMetadata').mockReturnValue([title, body])
+  const indexed = spyOn(sessionService, 'getSessionSuggestionMetadata').mockReturnValue([title, body])
   const fullText = spyOn(SearchService.prototype, 'searchSessions').mockRejectedValue(new Error('Must not scan files'))
   spyOn(SearchService.prototype, 'searchSessionSuggestions').mockResolvedValue({
     sessions: [title, body, body].map(item => ({ sessionId: item.id, projectPath: item.projectPath, modifiedAt: item.modifiedAt, ownerTranscriptPath: `/fixture/${item.id}.jsonl` })),
@@ -561,6 +561,11 @@ test('content suggestions fill metadata pages without duplicate metadata hits or
   try {
     const service = await getSessionCollaborationService()
     expect((await service.candidates('修复')).sessions.map(item => item.sessionId)).toEqual(['title', 'body'])
+    // File-mode metadata already supplied the title, even when the index
+    // cannot enrich any of the content matches.
+    indexed.mockReturnValue([])
+    expect((await service.candidates('修复')).sessions.map(item => [item.sessionId, item.title]))
+      .toEqual([['title', title.title], ['body', body.id]])
     expect(await service.list({ callerSessionId: 'isolated-caller', query: '修复', offset: 0, limit: 5 })).toEqual({ sessions: [], total: 0 })
     expect(fullText).not.toHaveBeenCalled()
   } finally {

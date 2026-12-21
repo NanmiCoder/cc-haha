@@ -125,7 +125,7 @@ export function SessionChatSurface({
             activityRailOpen ? 'pr-[352px]' : '',
             chatColumnHidden ? 'hidden' : '',
             compact
-              ? compactColumnClassName ?? 'min-w-[400px] flex-1 bg-[var(--color-surface)]'
+              ? compactColumnClassName ?? 'session-chat-column-compact min-w-[400px] flex-1 bg-[var(--color-surface)]'
               : isMobileLayout
                 ? 'flex-1'
                 : 'min-w-[360px] flex-1',

@@ -42,7 +42,7 @@ function harness() {
         fetches.push(offset)
         return { sessions: state.sessions.slice(offset, offset + (options?.limit ?? 20)), total: state.sessions.length }
       },
-      async listRecentProjects() { return state.projects },
+      async listRecentProjectsWithScope() { return { projects: state.projects, outOfScopeCount: 0 } },
       async matchProject(query) {
         const matches = state.projects.filter((p) => p.projectName === query || p.realPath === query)
         return matches.length === 1 ? { project: matches[0] } : matches.length ? { ambiguous: matches } : {}
