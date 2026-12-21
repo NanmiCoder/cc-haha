@@ -23,6 +23,7 @@ import { SessionStore } from '../common/session-store.js'
 import { deliverImPermissionPrompt, syncImPermissionState } from '../common/permission-sync.js'
 import { SessionSelectionController } from '../common/session-selection.js'
 import { type RecentProject } from '../common/http-client.js'
+import { formatEmptyProjectListReply, formatProjectListScopeFooter } from '../common/project-scope.js'
 import { createAdapterClient } from '../common/adapter-client.js'
 import {
   formatProjectSelectionOutcome,
@@ -384,12 +385,12 @@ function formatProjectList(projects: RecentProject[]): string {
 async function showProjectPicker(chatId: string): Promise<void> {
   sessionSelectionController.clear(chatId)
   try {
-    const projects = await projectSelectionController.listProjects(chatId)
+    const { projects, outOfScopeCount } = await projectSelectionController.listProjectsWithScope(chatId)
     if (projects.length === 0) {
-      await sendText(chatId, `没有找到最近的项目。发送 /new 会使用默认工作目录：${defaultWorkDir}\n也可以发送 /new /path/to/project 指定项目。`)
+      await sendText(chatId, formatEmptyProjectListReply(defaultWorkDir, outOfScopeCount))
       return
     }
-    await sendText(chatId, formatProjectList(projects))
+    await sendText(chatId, formatProjectList(projects) + (formatProjectListScopeFooter(outOfScopeCount) ?? ''))
   } catch (err) {
     await sendText(chatId, `❌ 无法获取项目列表: ${err instanceof Error ? err.message : String(err)}`)
   }
