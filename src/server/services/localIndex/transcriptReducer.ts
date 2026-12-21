@@ -724,8 +724,9 @@ function applyEntry(state: ReducerState, entry: ReducerEntry): void {
     }
   }
 
-  if (entry.type === 'custom-title' && entry.customTitle) {
-    state.customTitle = String(entry.customTitle)
+  // An external writer can explicitly clear an earlier title with "".
+  if (entry.type === 'custom-title' && typeof entry.customTitle === 'string') {
+    state.customTitle = entry.customTitle
   }
 
   if (!state.goalTitle) {

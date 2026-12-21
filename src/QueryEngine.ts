@@ -208,6 +208,14 @@ type WorkerPresetState = { runtime?: Awaited<ReturnType<typeof import('./utils/s
 // ask() creates an engine per turn; SDK state accessors live for the worker session.
 const workerPresetSessions = new WeakMap<QueryEngineConfig['getAppState'], WorkerPresetState>()
 
+export type ExtraPromptInput = {
+  prompt: string | ContentBlockParam[]
+  uuid?: string
+  isMeta?: boolean
+  isSynthetic?: boolean
+  origin?: MessageOrigin
+}
+
 export class QueryEngine {
   private config: QueryEngineConfig
   private mutableMessages: Message[]
@@ -240,7 +248,13 @@ export class QueryEngine {
 
   async *submitMessage(
     prompt: string | ContentBlockParam[],
-    options?: { uuid?: string; isMeta?: boolean; origin?: MessageOrigin },
+    options?: {
+      uuid?: string
+      isMeta?: boolean
+      isSynthetic?: boolean
+      origin?: MessageOrigin
+      extraPrompts?: ExtraPromptInput[]
+    },
   ): AsyncGenerator<SDKMessage, void, unknown> {
     const {
       cwd,
@@ -530,7 +544,7 @@ export class QueryEngine {
       ? prompt
       : lastInputBlock?.type === 'text' ? lastInputBlock.text : null
     const parsedCommand = commandInput?.startsWith('/') ? parseSlashCommand(commandInput) : null
-    const localCommand = parsedCommand && !isPendingSessionMessage(options?.uuid)
+    const localCommand = parsedCommand && !options?.isSynthetic && !isPendingSessionMessage(options?.uuid)
       ? findCommand(parsedCommand.commandName, commands)
       : undefined
     if (parsedCommand && localCommand?.type === 'local' && !localCommand.isSensitive) {
@@ -543,49 +557,83 @@ export class QueryEngine {
       } as SDKMessage
     }
 
-    const {
-      messages: messagesFromUserInput,
-      shouldQuery,
-      allowedTools,
-      model: modelFromUserInput,
-      resultText,
-    }: ProcessUserInputBaseResult = await processUserInput({
-      input: prompt,
-      mode: 'prompt',
-      setToolJSX: () => {},
-      context: {
-        ...processUserInputContext,
-        messages: this.mutableMessages,
+    const segments: ExtraPromptInput[] = [
+      {
+        prompt,
+        uuid: options?.uuid,
+        isMeta: options?.isMeta,
+        isSynthetic: options?.isSynthetic,
+        origin: options?.origin,
       },
-      messages: this.mutableMessages,
-      uuid: options?.uuid,
-      isMeta: options?.isMeta,
-      skipSlashCommands: isPendingSessionMessage(options?.uuid),
-      skipAttachments: isPendingSessionMessage(options?.uuid),
-      querySource: 'sdk',
-    })
+      ...(options?.extraPrompts ?? []),
+    ]
+    const messagesFromUserInput: ProcessUserInputBaseResult['messages'] = []
+    let shouldQuery = false
+    let allowedTools: string[] | undefined
+    let modelFromUserInput: string | undefined
+    let resultText: string | undefined
+    const consumedSessionMessageUuids: string[] = []
 
-    const isSessionMessage = isPendingSessionMessage(options?.uuid)
-    const scheduledTask = getPendingScheduledTask(options?.uuid)
-    // A prompt that is not the human's own input (a task notification starting
-    // its own turn, a channel message) keeps its origin on the messages it
-    // produces, as handlePromptSubmit does for the REPL. Without it the turn
-    // reads as the user's: a lean session would take a `/skill` the model wrote
-    // into a notification for the user's explicit selection.
-    const origin: MessageOrigin | undefined = isSessionMessage
-      ? { kind: 'channel', server: scheduledTask ? 'scheduled-task' : 'session-collaboration' }
-      : options?.origin
-    if (origin) {
-      for (const message of messagesFromUserInput) {
-        if (message.type === 'user') {
-          message.origin = origin
-          if (scheduledTask) {
-            message.scheduledTask = scheduledTask
-            message.isMeta = false
+    for (const seg of segments) {
+      const segIsSessionMessage = isPendingSessionMessage(seg.uuid)
+      const segScheduledTask = getPendingScheduledTask(seg.uuid)
+      const skipNonHumanProcessing = Boolean(seg.isSynthetic) || segIsSessionMessage
+      const segmentResult: ProcessUserInputBaseResult = await processUserInput({
+        input: seg.prompt,
+        mode: 'prompt',
+        setToolJSX: () => {},
+        context: {
+          ...processUserInputContext,
+          messages: this.mutableMessages,
+        },
+        messages: this.mutableMessages,
+        uuid: seg.uuid,
+        isMeta: seg.isMeta,
+        skipSlashCommands: skipNonHumanProcessing,
+        skipAttachments: skipNonHumanProcessing,
+        querySource: 'sdk',
+      })
+
+      // A prompt that is not the human's own input (a task notification starting
+      // its own turn, a channel message, or a synthetic host notice) keeps its
+      // provenance on the messages it produces, as handlePromptSubmit does for
+      // the REPL. Without it the turn reads as the user's: a lean session would
+      // take a `/skill` the model wrote into a notification for the user's
+      // explicit selection, and transcript readers could not distinguish host
+      // notices from human prompts.
+      const segOrigin: MessageOrigin | undefined = segIsSessionMessage
+        ? { kind: 'channel', server: segScheduledTask ? 'scheduled-task' : 'session-collaboration' }
+        : seg.origin
+      if (seg.isSynthetic || segOrigin) {
+        for (const message of segmentResult.messages) {
+          if (message.type === 'user') {
+            if (seg.isSynthetic) {
+              message.isSynthetic = true
+            }
+            if (segOrigin) {
+              message.origin = segOrigin
+              if (segScheduledTask) {
+                message.scheduledTask = segScheduledTask
+                message.isMeta = false
+              }
+            }
           }
         }
       }
+
+      messagesFromUserInput.push(...segmentResult.messages)
+      shouldQuery = shouldQuery || segmentResult.shouldQuery
+      if (segmentResult.allowedTools) {
+        allowedTools = allowedTools
+          ? [...new Set([...allowedTools, ...segmentResult.allowedTools])]
+          : segmentResult.allowedTools
+      }
+      if (segmentResult.model !== undefined) modelFromUserInput = segmentResult.model
+      if (segmentResult.resultText !== undefined) resultText = segmentResult.resultText
+      if (segIsSessionMessage && seg.uuid) consumedSessionMessageUuids.push(seg.uuid)
     }
+
+    const isSessionMessage = consumedSessionMessageUuids.length > 0
 
     // Push new messages, including user input and any attachments
     this.mutableMessages.push(...messagesFromUserInput)
@@ -623,7 +671,9 @@ export class QueryEngine {
       }
     }
 
-    if (isSessionMessage && options?.uuid) consumeSessionMessage(options.uuid)
+    for (const uuid of consumedSessionMessageUuids) {
+      consumeSessionMessage(uuid)
+    }
 
     // Filter messages that should be acknowledged after transcript
     const replayableMessages = messagesFromUserInput.filter(
@@ -761,7 +811,7 @@ export class QueryEngine {
             uuid: msg.uuid,
             timestamp: msg.timestamp,
             isReplay: !msg.isCompactSummary,
-            isSynthetic: msg.isMeta || msg.isVisibleInTranscriptOnly,
+            isSynthetic: msg.isSynthetic || msg.isMeta || msg.isVisibleInTranscriptOnly,
           } as SDKUserMessageReplay
         }
 
@@ -974,6 +1024,7 @@ export class QueryEngine {
                 parent_tool_use_id: null,
                 uuid: msgToAck.uuid,
                 timestamp: msgToAck.timestamp,
+                ...(msgToAck.isSynthetic ? { isSynthetic: true } : {}),
                 ...(msgToAck.scheduledTask ? { scheduledTask: msgToAck.scheduledTask } : {}),
                 isReplay: true,
               } as SDKUserMessageReplay
@@ -1554,7 +1605,9 @@ export async function* ask({
   prompt,
   promptUuid,
   isMeta,
+  isSynthetic,
   origin,
+  extraPrompts,
   cwd,
   tools,
   mcpClients,
@@ -1587,7 +1640,9 @@ export async function* ask({
   prompt: string | Array<ContentBlockParam>
   promptUuid?: string
   isMeta?: boolean
+  isSynthetic?: boolean
   origin?: MessageOrigin
+  extraPrompts?: ExtraPromptInput[]
   cwd: string
   tools: Tools
   verbose?: boolean
@@ -1659,7 +1714,9 @@ export async function* ask({
     yield* engine.submitMessage(prompt, {
       uuid: promptUuid,
       isMeta,
+      isSynthetic,
       origin,
+      extraPrompts,
     })
   } finally {
     setReadFileCache(engine.getReadFileState())

@@ -99,16 +99,6 @@ This project is maintained in the author's spare time. Corporate or individual s
   <tbody>
     <tr>
       <td align="center" valign="middle">
-        <a href="https://aruhub.com/sign-up?aff=Z54g">
-          <img src="docs/images/sponsors/aruhub-logo.png" width="180" alt="AruHub">
-        </a>
-      </td>
-      <td valign="middle">
-        Thanks to <a href="https://aruhub.com/sign-up?aff=Z54g">AruHub</a> for sponsoring this project! AruHub focuses on providing developers with a stable, long-term primary API upstream service. Built for high-frequency AI coding workflows such as Codex and Claude Code, it offers official GPT API access through enterprise groups and stable Claude enterprise groups for sustained use, with support for leading models including GPT and Claude. Image 2 / 2.5 is available around the clock, starting at CNY 0.04 per image. Pay-as-you-go billing supports high-volume enterprise usage, invoicing, and refunds. Register through the <a href="https://aruhub.com/sign-up?aff=Z54g">exclusive link</a> to receive US$1 in credit usable across all models, with no model restrictions.
-      </td>
-    </tr>
-    <tr>
-      <td align="center" valign="middle">
         <a href="https://modelgo.ai/?utm_source=cc-haha&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=cc-haha&amp;ad_group_id=readme">
           <picture>
             <source media="(prefers-color-scheme: dark)" srcset="docs/images/sponsors/modelgo-logo-white.svg">
@@ -119,16 +109,6 @@ This project is maintained in the author's spare time. Corporate or individual s
       </td>
       <td valign="middle">
         Thanks to <a href="https://modelgo.ai/?utm_source=cc-haha&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=cc-haha&amp;ad_group_id=readme">ModelGo</a> for sponsoring this project! ModelGo is an all-in-one AI model aggregation platform for developers, teams, and enterprises, offering popular models such as Claude, GPT, Gemini, and DeepSeek alongside the latest multimodal image, audio, and video models. Compatible with both OpenAI and Anthropic protocols, it delivers 99.99% uptime and 24/7 technical support, with per-request cost tracking, visual dashboards, and budget and spending-cap controls. <a href="https://modelgo.ai/?utm_source=cc-haha&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=cc-haha&amp;ad_group_id=readme">Sign up</a> to get 40% off DeepSeek V4.1 Flash and up to US$25 in bonus credits on your first top-up.
-      </td>
-    </tr>
-    <tr>
-      <td align="center" valign="middle">
-        <a href="https://www.dynadot.com/zh/market?utm_source=github&amp;utm_medium=display&amp;utm_campaign=dm&amp;drefid=5638">
-          <img src="docs/images/sponsors/dynadot-logo.png" width="180" alt="Dynadot">
-        </a>
-      </td>
-      <td valign="middle">
-        Dynadot is an ICANN-accredited domain registrar, ranks among the world's top five registrars by domains under management, and is a leading international domain marketplace. It offers quality domain-focused services, including domain registration, trading, management, business email, and website building. All users can access a variety of domain promotions and submit domain backorder requests for free. Visit the <a href="https://www.dynadot.com/zh/market?utm_source=github&amp;utm_medium=display&amp;utm_campaign=dm&amp;drefid=5638">Dynadot domain marketplace</a>, featuring a wide selection of domains, low commissions, installment payments, and no-reserve listings, to find your ideal domain.
       </td>
     </tr>
     <tr>

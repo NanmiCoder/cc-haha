@@ -269,13 +269,13 @@ export function ServerEnvironmentSwitcher({ expanded, activeLayer = true }: Serv
         <ActionDialog
           open={pendingBusySwitch !== null}
           onClose={cancelPendingBusySwitch}
-          title={t('serverConnection.busyDialogTitle')}
+          title={pendingBusySwitch?.busy.activeTasks === null
+            ? t('serverConnection.unknownTasksTitle')
+            : t('serverConnection.busyDialogTitle')}
           body={
-            pendingBusySwitch
-              ? t('serverConnection.busyDialogBody', {
-                  tasks: pendingBusySwitch.busy.activeTasks,
-                })
-              : ''
+            !pendingBusySwitch ? '' : pendingBusySwitch.busy.activeTasks === null
+              ? t('serverConnection.unknownTasksBody')
+              : t('serverConnection.busyDialogBody', { tasks: pendingBusySwitch.busy.activeTasks })
           }
           loading={switching}
           width={500}

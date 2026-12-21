@@ -443,6 +443,66 @@ describe('teamStore incremental transcript polling', () => {
     ).toEqual(['slow-message', 'next-message'])
   })
 
+  it.each(['active stream', 'history mutation'])('replaces obsolete durable rows on reset during a %s', async (race) => {
+    vi.useFakeTimers()
+    const timestamp = '2026-01-01T00:00:00.000Z'
+    const cursor = { signature: 'old-signature', cursor: 'old-cursor', afterOrdinal: 1 }
+    const replacement = {
+      reset: true,
+      signature: 'new-signature', cursor: 'new-cursor', afterOrdinal: 0,
+      messages: [{ id: 'replacement', type: 'assistant', content: 'Replacement answer', timestamp }],
+    }
+    const reset = deferred<typeof replacement>()
+    getMemberTranscriptMock.mockResolvedValueOnce({
+      ...cursor,
+      messages: [
+        { id: 'obsolete', type: 'assistant', content: 'Obsolete answer', timestamp },
+        {
+          id: 'old-call', type: 'assistant', timestamp,
+          content: [{ type: 'tool_use', id: 'reused-tool', name: 'Read', input: {} }],
+        },
+      ],
+    })
+    useTeamStore.setState({ activeTeam: {
+      name: 'reset-team',
+      members: [{ agentId: 'reset-worker', role: 'worker', status: 'running', activity: 'active' }],
+    } })
+    const sessionId = memberSessionId('reset-worker')
+    const { refreshMemberSession } = useTeamStore.getState()
+    await refreshMemberSession(sessionId)
+    const oldToolId = useChatStore.getState().sessions[sessionId]!.messages.find(message => message.type === 'tool_use')!.id
+
+    if (race === 'active stream') {
+      useChatStore.getState().applyBoundedUpdate(({ sessions }) => ({
+        sessions: { ...sessions, [sessionId]: { ...sessions[sessionId]!, agentStreamRevision: 1 } },
+      }))
+      // A poll during the stream must not turn unchanged durable rows into live rows.
+      getMemberTranscriptMock.mockResolvedValueOnce({ ...cursor, messages: [] })
+      await refreshMemberSession(sessionId)
+    }
+    getMemberTranscriptMock.mockReturnValueOnce(reset.promise)
+    const refresh = refreshMemberSession(sessionId)
+    const pending = userMessage('pending-send', 'Follow-up', Date.parse(timestamp), true)
+    useChatStore.getState().applyBoundedUpdate(({ sessions }) => ({
+      sessions: { ...sessions, [sessionId]: {
+        ...sessions[sessionId]!,
+        messages: [...sessions[sessionId]!.messages, pending],
+        historyMutationEpoch: race === 'history mutation' ? 1 : 0,
+      } },
+    }))
+    useChatStore.getState().handleServerMessage(sessionId, {
+      type: 'content_start', blockType: 'tool_use', toolName: 'Read', toolUseId: 'reused-tool',
+    })
+    reset.resolve(replacement)
+    await refresh
+
+    expect(useChatStore.getState().sessions[sessionId]?.messages).toEqual([
+      expect.objectContaining({ id: 'replacement' }),
+      pending,
+      expect.objectContaining({ id: oldToolId, toolUseId: 'reused-tool', isPending: true }),
+    ])
+  })
+
   it('does not let a deleted team transcript overwrite a same-name recreation', async () => {
     const oldTranscript = deferred<any>()
     getMemberTranscriptMock
@@ -1841,6 +1901,25 @@ describe('teamStore workbench timeline', () => {
     })
   })
 
+  it('refreshes stopped workers without adding a replay frame', async () => {
+    const frame = workbench('v1', 'in_progress')
+    const stoppedWorkerIds = ['worker@team-workbench']
+    getWorkbenchMock
+      .mockResolvedValueOnce(frame)
+      .mockResolvedValueOnce({ ...frame, stoppedWorkerIds })
+      .mockResolvedValueOnce(frame)
+
+    await useTeamStore.getState().fetchWorkbench('team-workbench')
+    await useTeamStore.getState().fetchWorkbench('team-workbench')
+    expect(useTeamStore.getState().workbenchesBySession['lead-session']?.snapshots)
+      .toMatchObject([{ version: 'v1', stoppedWorkerIds }])
+
+    await useTeamStore.getState().fetchWorkbench('team-workbench')
+    const snapshots = useTeamStore.getState().workbenchesBySession['lead-session']?.snapshots
+    expect(snapshots).toHaveLength(1)
+    expect(snapshots?.[0]?.stoppedWorkerIds).toBeUndefined()
+  })
+
   it('deduplicates unchanged snapshots and appends a durable disbanded tombstone', async () => {
     getWorkbenchMock
       .mockResolvedValueOnce(workbench('v1', 'completed'))
@@ -3040,5 +3119,47 @@ describe('teamStore execution provider snapshots', () => {
     expect(tightlyCapped.other?.snapshots).toHaveLength(1)
     expect(tightlyCapped.prio?.snapshots.length).toBeLessThan(3)
     expect(tightlyCapped.prio?.snapshots.at(-1)?.version).toBe('prio-v2')
+  })
+
+  it('coalesces concurrent fetchWorkbench bursts into one active plus one dirty trailing refresh (#2235)', async () => {
+    useTeamStore.getState().clearTeam()
+    getWorkbenchMock.mockReset()
+    const first = deferred<TeamWorkbenchSnapshot>()
+    const second = deferred<TeamWorkbenchSnapshot>()
+    getWorkbenchMock
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise)
+
+    const p1 = useTeamStore.getState().fetchWorkbench('team-burst')
+    const p2 = useTeamStore.getState().fetchWorkbench('team-burst')
+    const p3 = useTeamStore.getState().fetchWorkbench('team-burst')
+    const p4 = useTeamStore.getState().fetchWorkbench('team-burst')
+    expect(getWorkbenchMock).toHaveBeenCalledTimes(1)
+
+    first.resolve(workbench('burst-v1', 'in_progress'))
+    await vi.waitFor(() => expect(getWorkbenchMock).toHaveBeenCalledTimes(2))
+
+    second.resolve(workbench('burst-v2', 'completed'))
+    await Promise.all([p1, p2, p3, p4])
+    expect(getWorkbenchMock).toHaveBeenCalledTimes(2)
+    expect(
+      useTeamStore.getState().workbenchesBySession['lead-session']?.snapshots.map((entry) => entry.version),
+    ).toEqual(['burst-v1', 'burst-v2'])
+  })
+
+  it('cancels a queued trailing workbench refresh when the team is deleted mid-flight (#2235)', async () => {
+    useTeamStore.getState().clearTeam()
+    getWorkbenchMock.mockReset()
+    const first = deferred<TeamWorkbenchSnapshot>()
+    getWorkbenchMock.mockReturnValueOnce(first.promise)
+
+    const p1 = useTeamStore.getState().fetchWorkbench('team-delete-mid')
+    const p2 = useTeamStore.getState().fetchWorkbench('team-delete-mid')
+    expect(getWorkbenchMock).toHaveBeenCalledTimes(1)
+
+    useTeamStore.getState().handleTeamDeleted('team-delete-mid', 'lead-session')
+    first.resolve(workbench('deleted-v1', 'completed'))
+    await Promise.all([p1, p2])
+    expect(getWorkbenchMock).toHaveBeenCalledTimes(1)
   })
 })

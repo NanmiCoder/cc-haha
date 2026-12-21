@@ -1,4 +1,5 @@
 import { api } from './client'
+import type { SessionHistoryPage } from './sessions'
 import type {
   TeamSummary,
   TeamDetail,
@@ -32,12 +33,14 @@ type TranscriptResponse = {
   signature?: string
   cursor?: string
   afterOrdinal?: number
+  historyPage?: SessionHistoryPage['page']
   reset?: boolean
 }
 
 type TranscriptOptions = {
   signature?: string
   cursor?: string
+  before?: string
   afterOrdinal?: number
   leadSessionId?: string
   incarnationId?: string
@@ -129,6 +132,7 @@ export const teamsApi = {
       if (options.incarnationId) params.set('incarnationId', options.incarnationId)
       if (options.signature) params.set('signature', options.signature)
       if (options.cursor) params.set('cursor', options.cursor)
+      if (options.before) params.set('before', options.before)
       if (options.afterOrdinal !== undefined) {
         params.set('afterOrdinal', String(options.afterOrdinal))
       }

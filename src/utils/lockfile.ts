@@ -30,6 +30,27 @@ export function lock(
   return getLockfile().lock(file, options)
 }
 
+export type GuardedLock = (() => Promise<void>) & { assertHeld(): void }
+
+/** Report a lost lock to the operation that owns it, not the renewal timer. */
+export async function lockGuarded(
+  file: string,
+  options?: Omit<LockOptions, 'onCompromised'>,
+): Promise<GuardedLock> {
+  let lost: Error | undefined
+  const release = await lock(file, {
+    ...options,
+    onCompromised: error => { lost = error },
+  })
+  return Object.assign(async () => {
+    // proper-lockfile already released its ownership on compromise. The
+    // successor may now own this path; never try to unlock it by name.
+    if (!lost) await release()
+  }, {
+    assertHeld() { if (lost) throw lost },
+  })
+}
+
 export function lockSync(file: string, options?: LockOptions): () => void {
   return getLockfile().lockSync(file, options)
 }

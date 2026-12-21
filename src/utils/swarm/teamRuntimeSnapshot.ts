@@ -13,7 +13,7 @@ export function buildTeamRuntimeSnapshot(
     throw new Error('Stale or foreign team runtime snapshot')
   }
   return {
-    teamName: team.name, teamFilePath, leadAgentId: team.leadAgentId, isLeader: true,
+    teamName: team.name, teamFilePath, createdAt: team.createdAt, leadAgentId: team.leadAgentId, isLeader: true,
     teammates: Object.fromEntries(team.members.map(member => [member.agentId, {
       name: member.name, agentType: member.agentType, cwd: member.cwd,
       tmuxSessionName: member.backendType === 'process' ? 'process' : '', tmuxPaneId: member.tmuxPaneId,

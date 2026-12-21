@@ -297,6 +297,17 @@ describe('splitMessageByBytes', () => {
     expect(chunks.length).toBeGreaterThan(1)
     expect(chunks.join('')).toBe('这是一个没有空格的超长中文串')
   })
+  it('keeps surrogate pairs intact when the byte budget is smaller than one emoji', () => {
+    const text = '🙂a🙂b'
+
+    const chunks = splitMessageByBytes(text, 3)
+
+    for (const chunk of chunks) {
+      expect(chunk).not.toContain('\uFFFD')
+      expect(Buffer.from(chunk, 'utf8').toString('utf8')).toBe(chunk)
+    }
+    expect(chunks.join('')).toBe(text)
+  })
 })
 
 describe('utf8Length', () => {

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
-import type { ChangeEvent, ClipboardEvent, KeyboardEvent } from 'react'
+import { useCallback, useEffect, useId, useImperativeHandle, useMemo, useRef, useState } from 'react'
+import type { ChangeEvent, ClipboardEvent, KeyboardEvent, RefObject, TextareaHTMLAttributes } from 'react'
 import {
   listPendingPermissions,
   useChatStore,
@@ -29,12 +29,62 @@ import { formatBytes } from '../../lib/formatBytes'
 import { checkUserMessageBudget } from '../../lib/userMessageBudget'
 import type { AttachmentRef, ClientMessage } from '../../types/chat'
 import { AttachmentGallery, type AttachmentPreview } from './AttachmentGallery'
+import { useComposerDictation, type DictationEditor } from '@/features/voiceInput/useComposerDictation'
+import { VoiceInputButton } from '@/features/voiceInput/VoiceInputButton'
+import { VoiceRecordingBar } from '@/features/voiceInput/VoiceRecordingBar'
 import { PendingDecisionMarker } from './PendingDecisionMarker'
 import { useComposerFileDrop } from './useComposerFileDrop'
 import {
   ASK_USER_QUESTION_CLARIFY_WITH_QUESTIONS_PREFIX,
   ASK_USER_QUESTION_EXPIRED_ANSWER_PREFIX,
 } from '../../../../src/constants/messages'
+
+function QuestionReply({
+  textareaRef, contextKey, value, onEdit, onCompositionStart, onCompositionEnd, ...props
+}: TextareaHTMLAttributes<HTMLTextAreaElement> & {
+  textareaRef: RefObject<HTMLTextAreaElement>
+  contextKey: string | null
+  value: string
+  onEdit: (value: string) => void
+}) {
+  const editor = useRef<DictationEditor>(null)
+  useImperativeHandle(editor, () => ({
+    focus: () => textareaRef.current?.focus(),
+    hasFocus: () => document.activeElement === textareaRef.current,
+    getSelectionOffsets: () => ({
+      start: textareaRef.current!.selectionStart,
+      end: textareaRef.current!.selectionEnd,
+    }),
+    insertTextAtOffsets: (start, end, text) => {
+      const field = textareaRef.current!
+      field.setRangeText(text, start, end, 'end')
+      onEdit(field.value)
+    },
+  }), [textareaRef, onEdit])
+  const dictation = useComposerDictation({
+    composerRef: editor, draft: value, blocked: !contextKey, contextKey,
+  })
+
+  return (
+    <>
+      <textarea
+        {...props}
+        ref={textareaRef}
+        value={value}
+        onChange={event => onEdit(event.target.value)}
+        onCompositionStart={event => { onCompositionStart?.(event); dictation.compositionHandlers.onCompositionStart() }}
+        onCompositionEnd={event => { onCompositionEnd?.(event); dictation.compositionHandlers.onCompositionEnd() }}
+      />
+      {contextKey && (
+        <div className="relative flex items-center justify-end px-2">
+          {dictation.phase === 'idle'
+            ? <VoiceInputButton dictation={dictation} />
+            : <VoiceRecordingBar dictation={dictation} showSend={false} />}
+        </div>
+      )}
+    </>
+  )
+}
 
 type QuestionOption = {
   label: string
@@ -1189,11 +1239,14 @@ export function AskUserQuestion({
                     />
                   </div>
                 )}
-                <textarea
-                  ref={textareaRef}
+                <QuestionReply
+                  textareaRef={textareaRef}
+                  contextKey={pendingRequest && targetSessionId === activeTabId && isDesktopRuntime()
+                    ? JSON.stringify([targetSessionId, pendingRequest.requestId, safeActiveTab])
+                    : null}
                   id={textareaId}
                   value={freeTexts[safeActiveTab] ?? ''}
-                  onChange={(e) => handleFreeTextChange(safeActiveTab, e.target.value)}
+                  onEdit={value => handleFreeTextChange(safeActiveTab, value)}
                   onPaste={(e) => handlePaste(safeActiveTab, e)}
                   onCompositionStart={() => { composingRef.current = true }}
                   onCompositionEnd={() => { composingRef.current = false }}

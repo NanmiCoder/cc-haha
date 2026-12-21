@@ -370,4 +370,38 @@ describe('ArchivedSessionsPanel', () => {
     expect(screen.getByText('Session new')).toBeInTheDocument()
     expect(mocks.history).toHaveBeenCalledTimes(2)
   })
+
+  it('merges Windows sessions differing only by path case and sums their archived totals', async () => {
+    mocks.projectArchivedTotals = {
+      'D:\\AI-Game2': 2,
+      'd:\\ai-game2': 3,
+    }
+    mocks.list.mockResolvedValueOnce({
+      sessions: [
+        session('win-upper', 'D:\\AI-Game2'),
+        session('win-lower', 'd:\\ai-game2'),
+      ],
+      total: 2,
+    })
+
+    render(<ArchivedSessionsPanel onBack={vi.fn()} />)
+    await screen.findByText('Session win-upper')
+    expect(screen.getByText('Session win-lower')).toBeInTheDocument()
+
+    const sections = screen.getByTestId('sidebar-archive-view').querySelectorAll('section')
+    expect(sections).toHaveLength(1)
+    expect(within(sections[0] as HTMLElement).getByText('5')).toBeInTheDocument()
+  })
+
+  it('resolves project archive total across Windows path casing', async () => {
+    mocks.projectArchivedTotals = { 'd:\\ai-game2': 4 }
+    mocks.history.mockResolvedValueOnce({
+      sessions: [session('win-upper', 'D:\\AI-Game2')],
+      nextCursor: null,
+    })
+
+    render(<ArchivedSessionsPanel projectRoot="D:\\AI-Game2" onBack={vi.fn()} />)
+    await screen.findByText('Session win-upper')
+    expect(screen.getByText('4')).toBeInTheDocument()
+  })
 })

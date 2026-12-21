@@ -4,7 +4,10 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { handleSessionsApi } from '../api/sessions.js'
 import { SessionService } from '../services/sessionService.js'
-import type { IndexedSessionRow, LocalIndexGateway } from '../services/localIndex/sessionIndex.js'
+import { createLocalIndexCoordinator } from '../services/localIndex/coordinator.js'
+import { openLocalIndexDatabase, type LocalIndexWriteOperation } from '../services/localIndex/database.js'
+import { createSessionIndex, type IndexedSessionRow, type LocalIndexGateway } from '../services/localIndex/sessionIndex.js'
+import { createSessionProjector } from '../services/localIndex/sessionProjector.js'
 import type { LocalIndexMode, LocalIndexStatus } from '../services/localIndex/types.js'
 import { sanitizePath } from '../../utils/sessionStoragePortable.js'
 
@@ -70,7 +73,128 @@ function sidebarRequest(params: Record<string, string>) {
   return handleSessionsApi(new Request(url), url, ['api', 'sessions'])
 }
 
+async function newerIndex(rows: IndexedSessionRow[], customize: (db: LocalIndexWriteOperation) => void) {
+  const databasePath = path.join(configDir, 'cc-haha', 'db', 'index-v1.sqlite')
+  const database = openLocalIndexDatabase({ path: databasePath, scope: configDir })
+  try {
+    const index = createSessionIndex(database)
+    const projector = createSessionProjector({ database, index, scope: configDir, parserVersion: 18 })
+    for (const row of rows) {
+      await projector.projectSource({
+        path: row.transcriptPath, sessionId: row.id, projectPath: row.projectPath,
+        fallbackCreatedAt: row.createdAt, fallbackModifiedAt: row.modifiedAt,
+        fallbackWorkDir: row.workDir, modifiedAtMs: Date.parse(row.modifiedAt),
+      })
+    }
+    database.write(db => {
+      db.exec('ALTER TABLE sessions ADD COLUMN session_kind TEXT; PRAGMA user_version = 10')
+      customize(db)
+    })
+  } finally { database.close() }
+  const clock = { now: 0 }
+  const log: string[] = []
+  const coordinator = createLocalIndexCoordinator({
+    resolveMode: () => ({ mode: 'on', warningCode: null }),
+    resolveScope: () => configDir,
+    resolveDatabasePath: () => databasePath,
+    now: () => clock.now,
+    log: line => log.push(line),
+  })
+  const service = new SessionService(coordinator)
+  const internals = service as unknown as { scanSessionListSummary: (file: string, ...args: unknown[]) => Promise<unknown> }
+  const scan = spyOn(internals, 'scanSessionListSummary')
+  return { service, coordinator, databasePath, clock, log, scan }
+}
+
 describe('logical project session history', () => {
+  it('reuses only unchanged file summaries for sidebar, reference search and tab restore with a newer additive index', async () => {
+    const rows = await Promise.all([0, 1, 2, 3, 4].map(n => seed(n)))
+    const { service, coordinator, databasePath, clock, log, scan } = await newerIndex(rows, db => {
+      db.run('UPDATE source_files SET prefix_hash = ? WHERE path = ?', 'unknown', rows[4]!.transcriptPath)
+    })
+    const before = await fs.readFile(databasePath)
+    await fs.appendFile(rows[1]!.transcriptPath, JSON.stringify({ type: 'custom-title', customTitle: 'Updated' }) + '\n')
+    await fs.unlink(rows[2]!.transcriptPath)
+    const added = await seed(5)
+    try {
+      await coordinator.start()
+      await coordinator.start()
+      expect(coordinator.getPublicStatus()).toMatchObject({ state: 'degraded', lastErrorCode: 'SCHEMA_UNSUPPORTED' })
+      const [sidebar, tabs] = await Promise.all([service.listProjectPreviews(), service.listSessions({ limit: 200 })])
+      for (const result of [sidebar, tabs]) {
+        expect(result.sessions.map(row => row.title)).toEqual(['History 0', 'Updated', 'History 3', 'History 4', 'History 5'])
+        expect(result.total).toBe(5)
+      }
+      expect(scan.mock.calls.map(call => call[0]).sort()).toEqual([rows[1]!.transcriptPath, rows[4]!.transcriptPath, added.transcriptPath].sort())
+      expect(log.filter(line => line.startsWith('opening '))).toHaveLength(1)
+      expect(coordinator.isSessionScopeReady()).toBe(false)
+      expect(coordinator.getSessionEntryLocators?.(rows[0]!.transcriptPath)).toBeNull()
+      // An older saved tab outside the first page and the time-limited picker
+      // must not start another transcript pass after startup.
+      scan.mockClear()
+      expect((await service.listSessions({ limit: 1 })).sessions.map(row => row.id)).toEqual([idFor(0)])
+      expect((await service.getSessionSummary(idFor(3)))?.title).toBe('History 3')
+      expect((await service.searchSessionMetadata(idFor(0))).sessions.map(row => row.id)).toEqual([idFor(0)])
+      expect(scan).not.toHaveBeenCalled()
+      clock.now += 5001
+      await coordinator.start()
+      expect(log.filter(line => line.startsWith('opening '))).toHaveLength(2)
+      await fs.appendFile(rows[0]!.transcriptPath, JSON.stringify({ type: 'custom-title', customTitle: 'Changed later' }) + '\n')
+      expect((await service.searchSessionMetadata('Changed later')).sessions.map(row => row.id)).toEqual([idFor(0)])
+      expect(scan.mock.calls.map(call => call[0])).toEqual([rows[0]!.transcriptPath])
+    } finally {
+      scan.mockRestore()
+      await coordinator.stop()
+    }
+    expect((await fs.readFile(databasePath)).equals(before)).toBe(true)
+  })
+
+  it('falls back per file when newer index rows contain invalid workspace or search metadata', async () => {
+    const rows = await Promise.all([0, 1, 2, 3, 4].map(n => seed(n)))
+    const { service, coordinator, scan } = await newerIndex(rows, db => {
+      db.run('UPDATE sessions SET repository_json = ? WHERE session_id = ?', '{"repoRoot":42}', idFor(1))
+      db.run('UPDATE sessions SET worktree_session_json = ? WHERE session_id = ?', '{"originalCwd":[]}', idFor(2))
+      db.run('UPDATE sessions SET repository_json = ? WHERE session_id = ?', '{', idFor(3))
+      db.run('UPDATE sessions SET title = ? WHERE session_id = ?', new Uint8Array([1]), idFor(4))
+    })
+    try {
+      await coordinator.start()
+      for (const result of [await service.listProjectPreviews(), await service.listSessions()]) {
+        expect(result.sessions.map(item => item.title)).toEqual(rows.map(row => row.title))
+        expect(result.sessions.every(item => item.projectRoot === projectRoot)).toBe(true)
+      }
+      expect((await service.searchSessionMetadata('History')).total).toBe(rows.length)
+      expect(scan.mock.calls.map(call => call[0]).sort()).toEqual(rows.slice(1).map(row => row.transcriptPath).sort())
+    } finally {
+      scan.mockRestore()
+      await coordinator.stop()
+    }
+  })
+
+  it('ignores a stale projected title after an external title clear in an existing newer index', async () => {
+    const rows = await Promise.all([0, 1].map(n => seed(n)))
+    const title = (customTitle: string) => JSON.stringify({ type: 'custom-title', customTitle }) + '\n'
+    const staleTitle = 'Cleared custom title'
+    await fs.appendFile(rows[0]!.transcriptPath, title(staleTitle) + title(''))
+    await fs.appendFile(rows[1]!.transcriptPath, title('Kept'))
+    const { service, coordinator, scan } = await newerIndex(rows, db => {
+      // Simulate an already persisted projection from a writer that ignored empty titles.
+      db.run('UPDATE sessions SET title = ? WHERE session_id = ?', staleTitle, idFor(0))
+    })
+    try {
+      await coordinator.start()
+      for (const result of [await service.listProjectPreviews(), await service.listSessions()]) {
+        expect(result.sessions.map(row => row.title)).toEqual(['History 0', 'Kept'])
+      }
+      expect((await service.getSessionSummary(idFor(0)))?.title).toBe('History 0')
+      expect((await service.searchSessionMetadata(staleTitle)).total).toBe(0)
+      expect(scan.mock.calls.map(call => call[0])).toEqual([rows[0]!.transcriptPath])
+    } finally {
+      scan.mockRestore()
+      await coordinator.stop()
+    }
+  })
+
   it('hydrates only a bounded preview for every logical project', async () => {
     const anotherRoot = path.join(configDir, 'another-project')
     const rows = await Promise.all([
@@ -232,6 +356,18 @@ describe('logical project session history', () => {
       expect(page.sessions.map(session => session.id)).toEqual([rows[0]!.id])
       expect(scan).not.toHaveBeenCalled()
     } finally { scan.mockRestore() }
+  })
+
+  it('shows the first indexed row on the next sidebar poll before the sweep finishes', async () => {
+    let now = 0
+    const rows: IndexedSessionRow[] = []
+    const index = gateway(rows, 'on', 'building')
+    const service = new SessionService(index, { now: () => now })
+    expect((await service.listProjectPreviews()).sessions).toEqual([])
+    rows.push(await seed(0))
+    // lastUpdatedAt only changes at the end of the sweep.
+    now += 1500
+    expect((await service.listProjectPreviews()).sessions.map(row => row.id)).toEqual([idFor(0)])
   })
 
   it('discards a catalog built across a metadata mutation from another service', async () => {

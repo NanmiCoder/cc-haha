@@ -69,6 +69,8 @@ type SessionStore = {
   activeSessionId: string | null
   isLoading: boolean
   error: string | null
+  consecutiveRefreshFailures: number
+  lastRefreshErrorCode: string | null
   indexStatus: LocalIndexStatus | null
   sessionListRequestId: number
   isBatchMode: boolean
@@ -129,6 +131,16 @@ type SessionStore = {
 }
 
 let fetchSessionsRequestId = 0
+let sessionListMutationEpoch = 0
+const fetchSessionsInFlight = new Map<string, {
+  key: string
+  project: string | undefined
+  generation: number
+  requestId: number
+  mutationEpoch: number
+  trailingRequested: boolean
+  promise: Promise<void>
+}>()
 let projectHistoryRequestId = 0
 let recentHistoryRequestId = 0
 let recentHistoryGeneration = 0
@@ -238,11 +250,29 @@ function sameStringList(a: readonly string[], b: readonly string[]): boolean {
 const pendingSessionTitles = new Map<string, string>()
 const pendingSessionWorkDirs = new Map<string, string>()
 
+function extractSessionListErrorCode(error: unknown): string | null {
+  if (error instanceof ApiError) {
+    if (error.body && typeof error.body === 'object') {
+      if ('code' in error.body && typeof error.body.code === 'string' && error.body.code) {
+        return error.body.code
+      }
+      if ('error' in error.body && typeof error.body.error === 'string' && error.body.error) {
+        return error.body.error
+      }
+    }
+    return `HTTP_${error.status}`
+  }
+  if (error instanceof Error && error.name) return error.name
+  return 'UNKNOWN_ERROR'
+}
+
 export const useSessionStore = create<SessionStore>((set, get) => ({
   sessions: [],
   activeSessionId: null,
   isLoading: false,
   error: null,
+  consecutiveRefreshFailures: 0,
+  lastRefreshErrorCode: null,
   indexStatus: null,
   sessionListRequestId: 0,
   isBatchMode: false,
@@ -260,6 +290,8 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   resetForServerSwitch: () => {
     pinSyncGeneration += 1
     fetchSessionsRequestId += 1
+    sessionListMutationEpoch += 1
+    fetchSessionsInFlight.clear()
     recentHistoryGeneration += 1
     pinMutationQueue = Promise.resolve()
     pendingPinMutations.length = 0
@@ -293,6 +325,8 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       sessionListRequestId: fetchSessionsRequestId,
       isLoading: false,
       error: null,
+      consecutiveRefreshFailures: 0,
+      lastRefreshErrorCode: null,
     })
   },
 
@@ -422,6 +456,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
           const olderThanPreviewBoundary = !pinned
             && Boolean(session && boundary && isSessionOlderThanBoundary(session, boundary))
           if (hasUnloadedInProject || olderThanPreviewBoundary) {
+            sessionListMutationEpoch += 1
             void get().fetchSessions()
           }
         }
@@ -481,19 +516,33 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     await get().setSessionPinned(newSessionId, true, { replaceSessionId: oldSessionId })
   },
 
-  fetchSessions: async (project?: string) => {
+  fetchSessions: (project?: string) => {
+    const key = project ? `project:${project}` : 'sidebar'
     const generation = pinSyncGeneration
-    const requestId = ++fetchSessionsRequestId
-    const runtimeSelections = useSessionRuntimeStore.getState().selections
-    const shouldRefreshRecentHead = !project
-      && get().recentHistory.initialized
-      && typeof sessionsApi.listRecentHistory === 'function'
-    const capturedRecentGeneration = recentHistoryGeneration
-    // A failed refresh must not clear the list or surface a banner. The sidebar
-    // polls this endpoint, so painting the failure and clearing it on the next
-    // attempt makes the whole pane flicker.
-    set({ isLoading: true, sessionListRequestId: requestId })
-    try {
+    const currentRequestId = get().sessionListRequestId
+    const existing = fetchSessionsInFlight.get(key)
+    if (
+      existing &&
+      existing.generation === generation &&
+      existing.requestId === currentRequestId
+    ) {
+      if (existing.mutationEpoch !== sessionListMutationEpoch) {
+        existing.trailingRequested = true
+      }
+      return existing.promise
+    }
+
+    const executeOnce = async (requestId: number) => {
+      const runtimeSelections = useSessionRuntimeStore.getState().selections
+      const shouldRefreshRecentHead = !project
+        && get().recentHistory.initialized
+        && typeof sessionsApi.listRecentHistory === 'function'
+      const capturedRecentGeneration = recentHistoryGeneration
+      // A failed refresh must not clear the list or surface a banner. The sidebar
+      // polls this endpoint, so painting the failure and clearing it on the next
+      // attempt makes the whole pane flicker.
+      set({ isLoading: true, sessionListRequestId: requestId })
+      try {
       const recentHeadPromise = shouldRefreshRecentHead
         ? Promise.resolve(sessionsApi.listRecentHistory({ limit: RECENT_HISTORY_PAGE_SIZE }))
             .catch(() => null)
@@ -655,6 +704,8 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
             : {},
           indexStatus,
           isLoading: indexStatus?.state === 'building' && sessions.length === 0,
+          consecutiveRefreshFailures: 0,
+          lastRefreshErrorCode: null,
         }
       })
       if (pinnedToCache !== null) {
@@ -662,10 +713,49 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       }
       syncOpenSessionTabTitles(syncedSessions)
     } catch (err) {
-      if (requestId !== get().sessionListRequestId) return
+      if (generation !== pinSyncGeneration || requestId !== get().sessionListRequestId) return
       console.error('[session-list] refresh failed', err)
-      set({ isLoading: false })
+      const errorCode = extractSessionListErrorCode(err)
+      set((state) => ({
+        isLoading: false,
+        consecutiveRefreshFailures: state.consecutiveRefreshFailures + 1,
+        lastRefreshErrorCode: errorCode,
+      }))
     }
+    }
+
+    const entry = {
+      key,
+      project,
+      generation,
+      requestId: 0,
+      mutationEpoch: sessionListMutationEpoch,
+      trailingRequested: false,
+      promise: Promise.resolve(),
+    }
+    entry.promise = (async () => {
+      try {
+        let shouldRun = true
+        while (shouldRun) {
+          if (generation !== pinSyncGeneration) break
+          const requestId = ++fetchSessionsRequestId
+          entry.requestId = requestId
+          entry.mutationEpoch = sessionListMutationEpoch
+          entry.trailingRequested = false
+          await executeOnce(requestId)
+          shouldRun =
+            entry.trailingRequested &&
+            generation === pinSyncGeneration &&
+            fetchSessionsInFlight.get(key) === entry
+        }
+      } finally {
+        if (fetchSessionsInFlight.get(key) === entry) {
+          fetchSessionsInFlight.delete(key)
+        }
+      }
+    })()
+    fetchSessionsInFlight.set(key, entry)
+    return entry.promise
   },
 
   loadMoreProjectSessions: async (projectRoot) => {
@@ -993,6 +1083,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       }
     })
 
+    sessionListMutationEpoch += 1
     void get().fetchSessions()
     return id
   },
@@ -1047,6 +1138,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       activeSessionId: result.sessionId,
     }))
 
+    sessionListMutationEpoch += 1
     void get().fetchSessions()
     return {
       sessionId: result.sessionId,
@@ -1059,6 +1151,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     await sessionsApi.delete(id)
     await releaseDeletedSessions([id])
     removePinMutationsForSessions([id])
+    fetchSessionsInFlight.clear()
     let nextPinnedToCache: string[] | null = null
     set((s) => {
       const nextPinned = s.pinnedSessionIds.filter((pinnedId) => pinnedId !== id)
@@ -1084,6 +1177,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     const result = await sessionsApi.batchDelete(sessionIds)
     await releaseDeletedSessions(result.successes)
     removePinMutationsForSessions(result.successes)
+    if (result.successes.length > 0) fetchSessionsInFlight.clear()
     const removedSet = new Set(result.successes)
     let nextPinnedToCache: string[] | null = null
     set((s) => {
@@ -1214,6 +1308,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       sessionListRequestId: ++fetchSessionsRequestId,
       isLoading: false,
     }))
+    fetchSessionsInFlight.clear()
     await get().fetchSessions()
     return { successes, failures }
   },

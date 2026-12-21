@@ -1,6 +1,7 @@
 import '@testing-library/jest-dom/vitest'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiError } from '@/api/client'
 import { teamPlansApi } from '@/api/teamPlans'
 import { useChatStore } from '@/stores/chatStore'
 import { useTeamPlanStore } from '@/stores/teamPlanStore'
@@ -8,7 +9,7 @@ import { useSettingsStore } from '@/stores/settingsStore'
 import { useSessionRuntimeStore } from '@/stores/sessionRuntimeStore'
 import { useProviderStore } from '@/stores/providerStore'
 import { AgentTeamsPlanCard } from './AgentTeamsPlanCard'
-import type { TeamPlanRecord } from '../../../../src/shared/teamPlan'
+import { TEAM_PLAN_OWNER_LOST, type TeamPlanRecord } from '../../../../src/shared/teamPlan'
 
 vi.mock('@/api/teamPlans', () => ({ teamPlansApi: { get: vi.fn(), save: vi.fn(), act: vi.fn() } }))
 vi.mock('@/components/controls/ModelSelector', () => ({
@@ -327,10 +328,39 @@ describe('AgentTeamsPlanCard', () => {
     const { container } = render(<AgentTeamsPlanCard sessionId="session" />)
     fireEvent.click(await screen.findByRole('button', { name: 'Review configuration' }))
     expect(screen.queryByRole('button', { name: 'Cancel team' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Recover original team' })).not.toBeInTheDocument()
     vi.mocked(teamPlansApi.act).mockResolvedValue({ plan: { ...fixture(), revision: 2, state: 'cancelled' } })
     fireEvent.click(screen.getByRole('button', { name: 'End team' }))
     await waitFor(() => expect(container).toBeEmptyDOMElement())
     expect(vi.mocked(teamPlansApi.act).mock.calls[0]!.slice(1)).toEqual(['end', expect.any(String), undefined])
+  })
+
+  it('keeps the original team available after a failed recovery and closes review after retry', async () => {
+    const original = fixture()
+    const plan: TeamPlanRecord = {
+      ...original, state: 'interrupted', revision: 3,
+      approvedSnapshot: { ...original, approvedAt: 1, requestId: 'initial-approval' },
+      launch: { status: 'failed', error: TEAM_PLAN_OWNER_LOST, memberIds: { build: 'saved-builder', review: 'saved-reviewer' } },
+    }
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan })
+    vi.mocked(teamPlansApi.act)
+      .mockRejectedValueOnce(new ApiError(422, { error: 'original roster unavailable' }))
+      .mockRejectedValueOnce(new ApiError(503, { error: 'mailbox unavailable' }))
+      .mockResolvedValueOnce({ plan: { ...plan, revision: 4, state: 'running', launch: { ...plan.launch, status: 'running', error: undefined } } })
+    await open()
+    expect(screen.queryByText(TEAM_PLAN_OWNER_LOST)).not.toBeInTheDocument()
+    const recover = screen.getByRole('button', { name: 'Recover original team' })
+    fireEvent.click(recover)
+    expect(await screen.findByText('Original member records are incomplete. Your team is still saved.')).toBeInTheDocument()
+    fireEvent.click(recover)
+    expect(await screen.findByText("Couldn't recover the team. Try again.")).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'End team' })).toBeEnabled()
+    fireEvent.click(recover)
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(vi.mocked(teamPlansApi.act).mock.calls.map(([record, action]) => [record.planId, record.revision, action])).toEqual([
+      ['plan', 3, 'recover'], ['plan', 3, 'recover'], ['plan', 3, 'recover'],
+    ])
+    expect(useTeamPlanStore.getState().bySession.session?.plan?.launch?.memberIds).toEqual(plan.launch?.memberIds)
   })
 
   it('shows nothing for a cancelled team plan', async () => {
