@@ -10,6 +10,9 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileS
 import { dirname, join } from 'node:path'
 
 import { PROVIDER_PRESETS } from '../../../src/server/config/providerPresets'
+import type { CollaborationMessage, CollaborationSnapshot, CollaborationState } from '../../../src/server/services/sessionCollaborationService'
+import { formatSessionCollaborationPrompt } from '../../../src/utils/sessionCollaborationEnvelope'
+import type { SessionSocket } from '../agent-flow/execute'
 import type { LiveScenarioRunner } from '../agent-flow/live'
 import { LIVE_AGENT_FLOW_SCENARIOS } from '../agent-flow/liveScenarios'
 import { MOCK_IMAGE_PNG_BASE64, type MockLlmServer, type RecordedRequest } from './server'
@@ -44,6 +47,7 @@ export const MOCK_ONLY_SCENARIOS: readonly MockAgentScenario[] = [
   { id: 'mock-deepseek-web-search', title: 'DeepSeek standalone search returns summaries through the real CLI to the model' },
   { id: 'mock-mcp-late-reconnect', title: 'Reconnect a late-starting MCP service into an already running CLI session' },
   { id: 'mock-session-delegation-review', title: 'Real CLI yields for model allocation and starts a child only after UI confirmation' },
+  { id: 'mock-session-message-handoff', title: 'A completed conversation runs a peer handoff in the background while a stopped conversation waits for user input' },
   { id: 'mock-scheduled-task-roundtrip', title: 'Real CLI creates a desktop schedule and reads a persisted execution result through the scheduled task tool' },
   { id: 'mock-scheduled-task-session-resume', title: 'Desktop scheduler resumes the actual original CLI conversation and persists scheduled provenance' },
   { id: 'mock-scheduled-task-default-runtime', title: 'A task-page new conversation without model overrides runs on the active custom provider' },
@@ -100,7 +104,7 @@ export const MOCK_AGENT_SCENARIOS: readonly MockAgentScenario[] = [
   ...MOCK_ONLY_SCENARIOS,
 ]
 
-type ToolResultBlock = { type: 'tool_result'; content?: unknown; is_error?: boolean }
+type ToolResultBlock = { type: 'tool_result'; tool_use_id?: string; content?: unknown; is_error?: boolean }
 
 /** tool_result blocks the CLI sent upstream after `since`. */
 export function toolResultsSentUpstream(requests: readonly RecordedRequest[], since = 0): ToolResultBlock[] {
@@ -114,6 +118,26 @@ export function toolResultsSentUpstream(requests: readonly RecordedRequest[], si
     }
   }
   return found
+}
+
+export async function waitForCollaborationTool(
+  socket: SessionSocket, tool: string, start: number, timeoutMs: number,
+  requests: readonly RecordedRequest[], since: number,
+) {
+  // A child's background report can finish a turn on the sender after we send
+  // our prompt. Only accept completion after this tool's own result frame.
+  let toolUseId: string | undefined
+  let sawResult = false
+  await socket.waitFor(message => {
+    if (message.type === 'content_start' && message.toolName === tool && typeof message.toolUseId === 'string') {
+      toolUseId = message.toolUseId
+    }
+    if (message.type === 'tool_result' && toolUseId && message.toolUseId === toolUseId) sawResult = true
+    return sawResult && message.type === 'message_complete'
+  }, timeoutMs, `${tool} result and completion`, start)
+  const result = toolResultsSentUpstream(requests, since).find(block => block.tool_use_id === toolUseId)
+  if (!result) throw new Error(`${tool} produced no tool result`)
+  return result
 }
 
 function contentText(content: unknown): string {
@@ -731,6 +755,159 @@ export function createMockOnlyRunners(
           await fetch(`${ctx.baseUrl}/api/session-collaboration/${explicitId}/stop`, { method: 'POST' })
         } finally { explicitSocket.close() }
       } finally { socket.close() }
+    },
+    async 'mock-session-message-handoff'(ctx) {
+      const source = await ctx.createSession()
+      const outsider = await ctx.createSession()
+      let target!: string
+      const waitForTarget = async (state: CollaborationState, consumedId?: string) => {
+        const deadline = Date.now() + ctx.stepTimeoutMs
+        let snapshot: CollaborationSnapshot
+        do {
+          const response = await fetch(`${ctx.baseUrl}/api/session-collaboration/${target}/status`)
+          if (!response.ok) throw new Error(`Target status failed: ${response.status}`)
+          snapshot = await response.json() as CollaborationSnapshot
+          if (snapshot.members.find(member => member.sessionId === target)?.state === state &&
+            (!consumedId || snapshot.messages.some(message => message.id === consumedId && message.status === 'consumed'))) return
+          await Bun.sleep(50)
+        } while (Date.now() < deadline)
+        throw new Error(`Target did not reach ${state} with receipt ${consumedId ?? 'n/a'}: ${JSON.stringify(snapshot)}`)
+      }
+      const runTool = async (
+        socket: Awaited<ReturnType<typeof ctx.openSocket>>,
+        tool: 'ListSessions' | 'ReadSession' | 'SendSessionMessage' | 'WaitSessions',
+        input: object,
+        extra: Record<string, unknown> = {},
+      ) => {
+        const since = requests.length
+        const start = socket.messages.length
+        socket.send({ type: 'user_message', content: `MOCK_SESSION_COLLABORATION ${tool} ${JSON.stringify(input)}`, ...extra })
+        return waitForCollaborationTool(socket, tool, start, ctx.stepTimeoutMs, requests, since)
+      }
+
+      // Establish a real collaboration group via CreateSessions + user confirmation so
+      // source and target share a group, while outsider remains an isolated session.
+      const initialSender = await ctx.openSocket(source)
+      try {
+        ctx.pinRuntime(initialSender)
+        const start = initialSender.messages.length
+        initialSender.send({ type: 'user_message', content: 'MOCK_SESSION_DELEGATION' })
+        await initialSender.waitFor(message => message.type === 'message_complete', ctx.stepTimeoutMs, 'handoff delegation review', start)
+        const delegationUrl = `${ctx.baseUrl}/api/session-collaboration/${source}/delegation`
+        const snapshot = await (await fetch(delegationUrl)).json() as any
+        const batch = snapshot.batches.find((item: any) => item.requestId === 'mock-delegation')
+        if (!batch || batch.state !== 'review') throw new Error(`Expected pending delegation batch: ${JSON.stringify(snapshot)}`)
+        const confirmRes = await fetch(`${ctx.baseUrl}/api/session-collaboration/${source}/batches/${encodeURIComponent(batch.id)}/confirm`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedRevision: batch.revision }),
+        })
+        if (!confirmRes.ok) throw new Error(`Failed to confirm handoff child: ${confirmRes.status}`)
+        const deadline = Date.now() + ctx.stepTimeoutMs
+        let launched: any
+        while (Date.now() < deadline) {
+          const current = await (await fetch(delegationUrl)).json() as any
+          launched = current.batches.find((item: any) => item.id === batch.id)
+          if (launched?.state === 'launched' && launched.sessions[0]?.sessionId) break
+          await Bun.sleep(100)
+        }
+        if (launched?.state !== 'launched' || !launched.sessions[0]?.sessionId) throw new Error(`Handoff child did not launch: ${JSON.stringify(launched)}`)
+        target = launched.sessions[0].sessionId
+        await waitForTarget('completed')
+      } finally { initialSender.close() }
+
+      if (!ctx.restartServer) throw new Error('The handoff scenario requires a real server restart')
+      await ctx.restartServer()
+
+      // Verify default isolation on an unrelated session before and after explicit @ reference.
+      const outsiderSocket = await ctx.openSocket(outsider)
+      try {
+        ctx.pinRuntime(outsiderSocket)
+        const isolatedList = await runTool(outsiderSocket, 'ListSessions', { limit: 10 })
+        if (isolatedList.is_error) throw new Error(`Isolated ListSessions failed: ${contentText(isolatedList.content)}`)
+        const isolatedRaw = contentText(isolatedList.content)
+        let isolatedSessions: Array<{ id: string }>
+        try {
+          isolatedSessions = (JSON.parse(isolatedRaw) as { sessions: Array<{ id: string }> }).sessions
+        } catch (error) {
+          throw new Error(`Isolated ListSessions returned non-JSON (${isolatedRaw.slice(0, 200)}): ${error}`)
+        }
+        if (isolatedSessions.length !== 0) throw new Error(`Isolated session enumerated unrelated sessions: ${JSON.stringify(isolatedSessions)}`)
+
+        const deniedRead = await runTool(outsiderSocket, 'ReadSession', { sessionId: target })
+        if (!deniedRead.is_error || !contentText(deniedRead.content).includes('isolated by default')) {
+          throw new Error(`Unreferenced ReadSession must be rejected: ${JSON.stringify(deniedRead)}`)
+        }
+        const deniedSend = await runTool(outsiderSocket, 'SendSessionMessage', { targetSessionId: target, content: 'Unauthorized ping' })
+        if (!deniedSend.is_error) throw new Error(`Unrelated SendSessionMessage must be rejected: ${JSON.stringify(deniedSend)}`)
+
+        // Explicit @ reference grants read-only access (ReadSession + ListSessions) but never SendSessionMessage.
+        const referencedRead = await runTool(outsiderSocket, 'ReadSession', { sessionId: target }, { sessionReferences: [{ sessionId: target }] })
+        if (referencedRead.is_error || !contentText(referencedRead.content).includes('Ready')) {
+          throw new Error(`Explicit @ reference ReadSession failed: ${contentText(referencedRead.content)}`)
+        }
+        const deniedSendAfterRef = await runTool(outsiderSocket, 'SendSessionMessage', { targetSessionId: target, content: 'Read-only ref cannot message' })
+        if (!deniedSendAfterRef.is_error) throw new Error(`@ reference must remain read-only for SendSessionMessage: ${JSON.stringify(deniedSendAfterRef)}`)
+      } finally { outsiderSocket.close() }
+
+      const sender = await ctx.openSocket(source)
+      try {
+        ctx.pinRuntime(sender)
+        const parseToolJson = <T>(tool: string, raw: string): T => {
+          const cleaned = raw.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim()
+          try {
+            return JSON.parse(cleaned) as T
+          } catch (error) {
+            throw new Error(`${tool} returned non-JSON (${raw.slice(0, 400)}): ${error}`)
+          }
+        }
+        const call = async <T>(tool: 'ListSessions' | 'ReadSession' | 'SendSessionMessage' | 'WaitSessions', input: object): Promise<T> => {
+          const result = await runTool(sender, tool, input)
+          const raw = contentText(result.content)
+          if (result.is_error) throw new Error(`${tool} did not return data: ${raw}`)
+          return parseToolJson<T>(tool, raw)
+        }
+        const send = (id: string, content: string) => call<CollaborationMessage & { targetState: CollaborationState }>('SendSessionMessage', { targetSessionId: target, content, messageId: id })
+        const listedState = async () => {
+          const page = await call<{ sessions: Array<{ id: string; state: CollaborationState }> }>('ListSessions', { limit: 10 })
+          return page.sessions.find(session => session.id === target)?.state
+        }
+        const wasSentUpstream = (id: string, text: string) => requests.some(request =>
+          contentText(request.body.messages?.at(-1)?.content).includes(formatSessionCollaborationPrompt({ senderSessionId: source, messageId: id, text })))
+        if (await listedState() !== 'completed') throw new Error('ListSessions did not report the completed target after restart')
+        const completedMessage = { id: `${target}:completed`, text: 'Run the peer handoff in the background.' }
+        const activeReceipt = await send(completedMessage.id, completedMessage.text)
+        if (!['accepted', 'consumed'].includes(activeReceipt.status)) throw new Error(`A completed session did not accept the handoff: ${JSON.stringify(activeReceipt)}`)
+        await waitForTarget('completed', completedMessage.id)
+        if (!wasSentUpstream(completedMessage.id, completedMessage.text)) throw new Error('The cold target did not receive the handoff in its real CLI turn')
+
+        const beforeStop = await ctx.openSocket(target)
+        try {
+          const start = beforeStop.messages.length
+          beforeStop.send({ type: 'user_message', content: 'Count from 1 to 200.' })
+          await beforeStop.waitFor(message => message.type === 'content_delta', ctx.stepTimeoutMs, 'target is generating', start)
+          beforeStop.send({ type: 'stop_generation' })
+          await waitForTarget('stopped')
+        } finally { beforeStop.close() }
+        const pausedMessage = { id: `${target}:paused`, text: 'Wait for the human to resume before running this handoff.' }
+        const receipt = await send(pausedMessage.id, pausedMessage.text)
+        if (receipt.status !== 'queued' || receipt.targetState !== 'stopped') throw new Error(`The stopped session must leave the handoff queued: ${JSON.stringify(receipt)}`)
+        if (await listedState() !== 'stopped') throw new Error('ListSessions did not report the stopped target')
+
+        const reopened = await ctx.openSocket(target)
+        try {
+          const waiting = await call<CollaborationSnapshot>('WaitSessions', { afterRevision: 0, sessionIds: [target] })
+          if (waiting.members.find(member => member.sessionId === target)?.state !== 'stopped' ||
+            waiting.messages.find(message => message.id === pausedMessage.id)?.status !== 'queued' || wasSentUpstream(pausedMessage.id, pausedMessage.text)) {
+            throw new Error(`Opening a stopped session must not consume the handoff: ${JSON.stringify(waiting)}`)
+          }
+          ctx.pinRuntime(reopened)
+          reopened.send({ type: 'user_message', content: 'Resume the target session.' })
+          await waitForTarget('completed', pausedMessage.id)
+          const delivered = await call<CollaborationSnapshot>('WaitSessions', { afterRevision: receipt.revision, sessionIds: [target] })
+          if (!delivered.messages.some(message => message.id === pausedMessage.id && message.status === 'consumed') || !wasSentUpstream(pausedMessage.id, pausedMessage.text)) {
+            throw new Error('The explicit user turn did not consume the queued handoff in the target CLI')
+          }
+        } finally { reopened.close() }
+      } finally { sender.close() }
     },
     async 'mock-image-provider-protocols'(ctx) {
       const providerUrl = `${ctx.baseUrl}/api/providers/${ctx.target.providerId}`

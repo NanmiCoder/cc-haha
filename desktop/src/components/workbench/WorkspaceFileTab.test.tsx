@@ -113,8 +113,8 @@ vi.mock('../../lib/systemFileOpen', async (importOriginal) => ({
 }))
 
 vi.mock('../workspace/surfaces/MarkdownSurface', () => ({
-  MarkdownSurface: ({ value }: { value: string }) => (
-    <div data-testid="markdown-surface">{value}</div>
+  MarkdownSurface: ({ value, path }: { value: string; path: string }) => (
+    <div data-testid="markdown-surface" data-path={path}>{value}</div>
   ),
 }))
 
@@ -279,6 +279,44 @@ describe('content states', () => {
     )
   })
 
+  it('renders a video payload through the workspace video preview', () => {
+    seedEntry('outputs/demo.mp4', {
+      state: 'ok',
+      previewType: 'video',
+      watchPath: 'outputs/demo.mp4',
+      mimeType: 'video/mp4',
+      size: 2048,
+      version: '123-2048',
+    })
+    const { container } = renderTab('outputs/demo.mp4')
+
+    const video = container.querySelector('video')
+    expect(video).not.toBeNull()
+    expect(video).toHaveAttribute('aria-label', 'outputs/demo.mp4')
+    expect(video?.getAttribute('src')).toContain(`/preview-fs/${SESSION}/outputs/demo.mp4?v=123-2048`)
+    expect(screen.queryByTestId('code-surface')).toBeNull()
+    expect(screen.queryByTestId('document-surface')).toBeNull()
+  })
+
+  it('renders an audio payload through the workspace audio preview', () => {
+    seedEntry('outputs/take.wav', {
+      state: 'ok',
+      previewType: 'audio',
+      watchPath: 'outputs/take.wav',
+      mimeType: 'audio/wav',
+      size: 4096,
+      version: '456-4096',
+    })
+    const { container } = renderTab('outputs/take.wav')
+
+    const audio = container.querySelector('audio')
+    expect(audio).not.toBeNull()
+    expect(audio).toHaveAttribute('aria-label', 'outputs/take.wav')
+    expect(audio?.getAttribute('src')).toContain(`/preview-fs/${SESSION}/outputs/take.wav?v=456-4096`)
+    expect(screen.queryByTestId('code-surface')).toBeNull()
+    expect(screen.queryByTestId('document-surface')).toBeNull()
+  })
+
   it('leaves a zoomed picture\'s scroll position to the picture, which has nothing to scroll until it has loaded', () => {
     // Restoring it here would be clamped to 0 by a picture not yet laid out at its zoom,
     // and the panel would then record that 0 over the position it was trying to restore.
@@ -300,7 +338,32 @@ describe('content states', () => {
     renderTab('docs/README.md')
 
     expect(screen.getByTestId('markdown-surface')).toHaveTextContent('# Title')
+    expect(screen.getByTestId('markdown-surface')).toHaveAttribute('data-path', 'docs/README.md')
     expect(screen.queryByTestId('code-surface')).toBeNull()
+  })
+
+  it('passes the canonical workspace-relative path to MarkdownSurface when opened by absolute chat link', () => {
+    seedEntry('/repo/README_ZH.md', {
+      state: 'ok',
+      previewType: 'text',
+      watchPath: 'README_ZH.md',
+      content: '<img src="./assets/readme/hero.png">',
+    })
+    renderTab('/repo/README_ZH.md')
+
+    expect(screen.getByTestId('markdown-surface')).toHaveAttribute('data-path', 'README_ZH.md')
+  })
+
+  it('keeps an outside-workspace markdown path rooted when handing it to MarkdownSurface', () => {
+    seedEntry('/Users/me/notes/README.md', {
+      state: 'ok',
+      previewType: 'text',
+      watchPath: '/Users/me/notes/README.md',
+      content: '<img src="./shot.png">',
+    })
+    renderTab('/Users/me/notes/README.md')
+
+    expect(screen.getByTestId('markdown-surface')).toHaveAttribute('data-path', '/Users/me/notes/README.md')
   })
 
   describe('documents', () => {

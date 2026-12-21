@@ -609,6 +609,81 @@ describe('paged transcript normalization', () => {
     older.page!.contentTruncated = true
     expect(mergeHistoryPages(current, older).page?.historyComplete).toBe(false)
   })
+
+  test('direct tool_use_complete without content_start (Antigravity ACP) activates tool_executing status', () => {
+    const started = run([
+      { type: 'tool_use_complete', toolUseId: 'agy-1', toolName: 'Edit', input: { file_path: '/repo/a.ts' } },
+    ])
+    expect(started.turnActive).toBe(true)
+    expect(started.status).toBe('tool_executing')
+    expect(started.items[0]).toMatchObject({ type: 'tool', toolUseId: 'agy-1', toolName: 'Edit', pending: true })
+
+    // Late enrichment updates the same tool item in place without losing its result.
+    const enriched = [
+      { type: 'tool_result' as const, toolUseId: 'agy-1', content: 'ok', isError: false },
+      {
+        type: 'tool_use_complete' as const,
+        toolUseId: 'agy-1',
+        toolName: 'Edit',
+        input: { file_path: '/repo/a.ts', old_string: 'a', new_string: 'b' },
+      },
+    ].reduce(chatReducer, started)
+    expect(enriched.items).toHaveLength(1)
+    expect(enriched.items[0]).toMatchObject({
+      pending: false,
+      text: 'ok',
+      input: { file_path: '/repo/a.ts', old_string: 'a', new_string: 'b' },
+    })
+  })
+
+  test('subagent tool_use_complete with parentToolUseId never hijacks idle turnActive or splits active text stream', () => {
+    // 1. Idle main session + background subagent tool activity must remain idle.
+    const idleAfterSubagent = run([
+      {
+        type: 'tool_use_complete',
+        toolUseId: 'sub-1',
+        parentToolUseId: 'parent-agent',
+        toolName: 'Read',
+        input: { file_path: '/repo/a.ts' },
+      },
+      {
+        type: 'tool_result',
+        toolUseId: 'sub-1',
+        parentToolUseId: 'parent-agent',
+        content: 'ok',
+        isError: false,
+      },
+    ])
+    expect(idleAfterSubagent.turnActive).toBe(false)
+    expect(idleAfterSubagent.status).toBe('idle')
+
+    // 2. Streaming root text interrupted by a parallel subagent tool_use_complete stays one intact bubble.
+    const streamed = run([
+      { type: 'content_start', blockType: 'text' },
+      { type: 'content_delta', text: '![对比图](/Users/nanmi/' },
+      {
+        type: 'tool_use_complete',
+        toolUseId: 'sub-2',
+        parentToolUseId: 'parent-agent',
+        toolName: 'Bash',
+        input: { command: 'ls' },
+      },
+      { type: 'content_delta', text: 'brain/01.png)' },
+    ])
+    const assistantTexts = streamed.items.filter((item) => item.type === 'assistant').map((item) => item.text)
+    expect(assistantTexts).toEqual(['![对比图](/Users/nanmi/brain/01.png)'])
+  })
+
+  test('switching from streaming text to a root tool clears activeTextId so earlier settled reply stops streaming', () => {
+    const state = run([
+      { type: 'content_start', blockType: 'text' },
+      { type: 'content_delta', text: '![图](/Users/nanmi/brain/01.png)' },
+      { type: 'tool_use_complete', toolUseId: 'root-1', toolName: 'TodoWrite', input: { todos: [] } },
+    ])
+    const assistant = state.items.find((item) => item.type === 'assistant')
+    expect(assistant).toBeDefined()
+    expect(state.activeTextId).toBeUndefined()
+  })
 })
 
 describe('Agent 团队成员之间的消息', () => {
@@ -707,5 +782,157 @@ describe('appending a follow read', () => {
     const merged = mergeHistoryPages(loaded, page([at('a', 'one')]))
     expect(merged.messages.map((entry) => entry.id)).toEqual(['a', 'b', 'c'])
     expect(merged.page?.tailCursor).toBe('t2')
+  })
+})
+
+describe('out-of-order child tool_result, browser takeover, session references & system notifications', () => {
+  test('out-of-order child tool_result with parentToolUseId does not split active assistant text', () => {
+    const streamed = run([
+      { type: 'content_start', blockType: 'text' },
+      { type: 'content_delta', text: '第一段' },
+      {
+        type: 'tool_result',
+        toolUseId: 'orphan-sub-1',
+        parentToolUseId: 'parent-agent',
+        content: 'done',
+        isError: false,
+      },
+      { type: 'content_delta', text: '第二段' },
+    ])
+    const assistantTexts = streamed.items
+      .filter((item) => item.type === 'assistant')
+      .map((item) => item.text)
+    expect(assistantTexts).toEqual(['第一段第二段'])
+    expect(streamed.activeTextId).toBeDefined()
+  })
+
+  test('parses and tracks browser_use_takeover lifecycle across turn completion and resume/abort', () => {
+    const rawPending = {
+      type: 'browser_use_takeover',
+      takeover: {
+        takeoverId: 'tk-1',
+        tabId: 'tab-1',
+        target: 'chrome',
+        sessionId: 'session',
+        reason: 'login',
+        message: '请先登录 GitHub',
+        url: 'https://github.com/login',
+        createdAt: 1000,
+        status: 'pending',
+      },
+    }
+    const parsed = parseServerEvent(rawPending)
+    expect(parsed?.type).toBe('browser_use_takeover')
+    expect(parseServerEvent({ type: 'browser_use_takeover', takeover: { status: 'invalid' } })).toBeNull()
+
+    let state = chatReducer(createChatState('session'), parsed!)
+    expect(state.browserTakeover).toEqual({
+      takeoverId: 'tk-1',
+      reason: 'login',
+      message: '请先登录 GitHub',
+      url: 'https://github.com/login',
+    })
+
+    // A takeover belonging to another session must be ignored.
+    state = chatReducer(state, {
+      type: 'browser_use_takeover',
+      takeover: { ...rawPending.takeover, sessionId: 'other-session', status: 'aborted' },
+    } as ServerEvent)
+    expect(state.browserTakeover?.takeoverId).toBe('tk-1')
+
+    // Turn ending while waiting on human takeover keeps the banner visible.
+    state = chatReducer(state, {
+      type: 'message_complete',
+      usage: { input_tokens: 10, output_tokens: 5 },
+    })
+    expect(state.browserTakeover?.takeoverId).toBe('tk-1')
+
+    // Resuming clears it.
+    state = chatReducer(state, {
+      type: 'browser_use_takeover',
+      takeover: { ...rawPending.takeover, status: 'resumed' },
+    } as ServerEvent)
+    expect(state.browserTakeover).toBeNull()
+  })
+
+  test('normalizes and replays <session_references> cleanly into ChatItem.sessionReferences', () => {
+    const wrapped =
+      '对比上次方案\n\n<session_references>\nReferenced sessions:\n[{"sessionId":"sess-prev"}]\n</session_references>'
+    const history = normalizeHistory([
+      entry('u-xml', 'user', wrapped),
+      {
+        ...entry('u-meta', 'user', '继续上次修改'),
+        sessionReferences: [{ sessionId: 'sess-meta', title: '权限梳理' }],
+      },
+    ])
+    expect(history[0]).toMatchObject({
+      type: 'user',
+      text: '对比上次方案',
+      sessionReferences: [{ sessionId: 'sess-prev' }],
+    })
+    expect(history[1]).toMatchObject({
+      type: 'user',
+      text: '继续上次修改',
+      sessionReferences: [{ sessionId: 'sess-meta', title: '权限梳理' }],
+    })
+
+    const pending = appendPendingUserMessage(createChatState('session'), '对比上次方案', undefined, [
+      { sessionId: 'sess-prev', title: '旧方案' },
+    ])
+    const replayed = chatReducer(pending, {
+      type: 'user_message_replay',
+      content: wrapped,
+      sessionReferences: [{ sessionId: 'sess-prev' }],
+    })
+    expect(replayed.items).toHaveLength(1)
+    expect(replayed.items[0]).toMatchObject({
+      text: '对比上次方案',
+      delivery: 'confirmed',
+      sessionReferences: [{ sessionId: 'sess-prev', title: '旧方案' }],
+    })
+  })
+
+  test('antigravity_account_switched sets localized systemNotice without polluting items', () => {
+    const switched = chatReducer(createChatState('session'), {
+      type: 'system_notification',
+      subtype: 'antigravity_account_switched',
+      message: 'Switched Antigravity account from a@example.com to b@example.com',
+      data: { previousAccount: 'a@example.com', currentAccount: 'b@example.com' },
+    })
+    expect(switched.items).toEqual([])
+    expect(switched.systemNotice?.text).toBe(
+      '已切换 Antigravity 账号（a@example.com → b@example.com），当前会话已重连。'
+    )
+
+    const reconnected = chatReducer(switched, {
+      type: 'system_notification',
+      subtype: 'antigravity_account_switched',
+      data: { currentAccount: 'b@example.com' },
+    })
+    expect(reconnected.items).toEqual([])
+    expect(reconnected.systemNotice?.text).toBe(
+      '已切换 Antigravity 账号至 b@example.com，当前会话已重连。'
+    )
+    expect(reconnected.systemNotice?.id).not.toBe(switched.systemNotice?.id)
+  })
+
+  test('session_state_changed updates cliRunState without inserting system bubbles', () => {
+    const running = chatReducer(createChatState('session'), {
+      type: 'system_notification',
+      subtype: 'session_state_changed',
+      message: 'running',
+      data: { type: 'system', subtype: 'session_state_changed', state: 'running' },
+    })
+    expect(running.items).toEqual([])
+    expect(running.cliRunState).toBe('running')
+
+    const idle = chatReducer(running, {
+      type: 'system_notification',
+      subtype: 'session_state_changed',
+      message: 'idle',
+      data: { type: 'system', subtype: 'session_state_changed', state: 'idle' },
+    })
+    expect(idle.items).toEqual([])
+    expect(idle.cliRunState).toBe('idle')
   })
 })

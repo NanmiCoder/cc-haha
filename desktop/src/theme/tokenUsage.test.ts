@@ -33,6 +33,8 @@ const RUNTIME_INJECTED = new Set([
   '--line-start',
   // The zoom of a Word document, set on its wrapper inside the sandboxed frame (docxFrame.ts).
   '--docx-zoom',
+  // Active app zoom factor, set on documentElement by appZoom.ts in both native and CSS zoom modes.
+  '--app-zoom',
 ])
 
 function collectSourceFiles(dir: string, out: string[] = []): string[] {

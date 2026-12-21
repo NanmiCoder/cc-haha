@@ -20,6 +20,7 @@ import {
 import { TOOL_RESULTS_SUBDIR } from './toolResultStorage.js'
 import { cleanupStaleAgentWorktrees } from './worktree.js'
 import { readSessionArchives, withSessionArchiveLock } from './sessionArchiveStore.js'
+import { readPinnedSessionIds } from './pinnedSessionsStore.js'
 
 /** Subagent transcripts live under `<projectsDir>/<project>/<sessionId>/subagents`. */
 const SUBAGENTS_SUBDIR = 'subagents'
@@ -152,6 +153,22 @@ export async function cleanupOldMessageFiles(): Promise<CleanupResult> {
   return result
 }
 
+function readRetentionProtectedSessionIds(configDir: string): ReadonlySet<string> {
+  // Saved archives and pinned conversations are explicit retention choices.
+  // If either metadata file is unreadable/corrupt, stop this sweep rather than
+  // silently deleting protected history.
+  const archivedIds = readSessionArchives(configDir).ids
+  const pinnedIds = readPinnedSessionIds(configDir, { strict: true }).ids
+  if (pinnedIds.size === 0) return archivedIds
+  if (archivedIds.size === 0) return pinnedIds
+  return new Set([...archivedIds, ...pinnedIds])
+}
+
+function isSessionRetentionProtected(configDir: string, sessionId: string): boolean {
+  return readSessionArchives(configDir).ids.has(sessionId)
+    || readPinnedSessionIds(configDir, { strict: true }).ids.has(sessionId)
+}
+
 async function unlinkIfOld(
   filePath: string,
   cutoffDate: Date,
@@ -162,7 +179,7 @@ async function unlinkIfOld(
   const stats = await fsImpl.stat(filePath)
   if (stats.mtime < cutoffDate) {
     const remove = async () => {
-      if (archiveSessionId && readSessionArchives(getClaudeConfigHomeDir()).ids.has(archiveSessionId)) return false
+      if (archiveSessionId && isSessionRetentionProtected(getClaudeConfigHomeDir(), archiveSessionId)) return false
       if (!dryRun) await fsImpl.unlink(filePath)
       return true
     }
@@ -199,9 +216,7 @@ export async function cleanupOldSessionFiles(
   const result: CleanupResult = { messages: 0, errors: 0 }
   const projectsDir = getProjectsDir()
   const fsImpl = getFsImplementation()
-  // A saved archive is an explicit retention choice. If its metadata cannot be
-  // read, stop this sweep rather than silently deleting protected history.
-  const archivedIds = readSessionArchives(getClaudeConfigHomeDir()).ids
+  const protectedIds = readRetentionProtectedSessionIds(getClaudeConfigHomeDir())
   const removeEmptyDir = async (dirPath: string): Promise<void> => {
     if (!dryRun) {
       await tryRmdir(dirPath, fsImpl)
@@ -295,7 +310,7 @@ export async function cleanupOldSessionFiles(
         if (!entry.name.endsWith('.jsonl') && !entry.name.endsWith('.cast')) {
           continue
         }
-        if (archivedIds.has(entry.name.replace(/\.(jsonl|cast)$/, ''))) continue
+        if (protectedIds.has(entry.name.replace(/\.(jsonl|cast)$/, ''))) continue
         try {
           if (
             await unlinkIfOld(
@@ -312,7 +327,7 @@ export async function cleanupOldSessionFiles(
           result.errors++
         }
       } else if (entry.isDirectory()) {
-        if (archivedIds.has(entry.name)) continue
+        if (protectedIds.has(entry.name)) continue
         // Session directory — subagent transcripts and tool results live
         // beneath it; both follow the same mtime rule so the reported count
         // matches what disappears. Other session subdirectories (workflows,
@@ -380,7 +395,7 @@ export async function cleanupOldFileHistoryBackups(): Promise<CleanupResult> {
   const cutoffDate = getGeneralCleanupCutoffDate()
   const result: CleanupResult = { messages: 0, errors: 0 }
   const fsImpl = getFsImplementation()
-  const archivedIds = readSessionArchives(getClaudeConfigHomeDir()).ids
+  const protectedIds = readRetentionProtectedSessionIds(getClaudeConfigHomeDir())
 
   try {
     const configDir = getClaudeConfigHomeDir()
@@ -394,7 +409,7 @@ export async function cleanupOldFileHistoryBackups(): Promise<CleanupResult> {
     }
 
     const fileHistorySessionsDirs = dirents
-      .filter(dirent => dirent.isDirectory() && !archivedIds.has(dirent.name))
+      .filter(dirent => dirent.isDirectory() && !protectedIds.has(dirent.name))
       .map(dirent => join(fileHistoryStorageDir, dirent.name))
 
     await Promise.all(
@@ -403,7 +418,7 @@ export async function cleanupOldFileHistoryBackups(): Promise<CleanupResult> {
           const stats = await fsImpl.stat(fileHistorySessionDir)
           if (stats.mtime < cutoffDate) {
             await withSessionArchiveLock(configDir, async () => {
-              if (readSessionArchives(configDir).ids.has(basename(fileHistorySessionDir))) return
+              if (isSessionRetentionProtected(configDir, basename(fileHistorySessionDir))) return
               await fsImpl.rm(fileHistorySessionDir, {
                 recursive: true,
                 force: true,
@@ -429,7 +444,7 @@ export async function cleanupOldSessionEnvDirs(): Promise<CleanupResult> {
   const cutoffDate = getGeneralCleanupCutoffDate()
   const result: CleanupResult = { messages: 0, errors: 0 }
   const fsImpl = getFsImplementation()
-  const archivedIds = readSessionArchives(getClaudeConfigHomeDir()).ids
+  const protectedIds = readRetentionProtectedSessionIds(getClaudeConfigHomeDir())
 
   try {
     const configDir = getClaudeConfigHomeDir()
@@ -443,7 +458,7 @@ export async function cleanupOldSessionEnvDirs(): Promise<CleanupResult> {
     }
 
     const sessionEnvDirs = dirents
-      .filter(dirent => dirent.isDirectory() && !archivedIds.has(dirent.name))
+      .filter(dirent => dirent.isDirectory() && !protectedIds.has(dirent.name))
       .map(dirent => join(sessionEnvBaseDir, dirent.name))
 
     for (const sessionEnvDir of sessionEnvDirs) {
@@ -451,7 +466,7 @@ export async function cleanupOldSessionEnvDirs(): Promise<CleanupResult> {
         const stats = await fsImpl.stat(sessionEnvDir)
         if (stats.mtime < cutoffDate) {
           await withSessionArchiveLock(configDir, async () => {
-            if (readSessionArchives(configDir).ids.has(basename(sessionEnvDir))) return
+            if (isSessionRetentionProtected(configDir, basename(sessionEnvDir))) return
             await fsImpl.rm(sessionEnvDir, { recursive: true, force: true })
             result.messages++
           })

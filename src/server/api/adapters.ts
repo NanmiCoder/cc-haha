@@ -6,6 +6,7 @@
  */
 
 import { adapterService, type AdapterFileConfig, type PairedUser } from '../services/adapterService.js'
+import { restartManagedAdapters } from '../services/serverAdapterSupervisor.js'
 import { wechatRuntimeService, type WechatRuntimeReport } from '../services/wechatRuntimeService.js'
 import * as crypto from 'node:crypto'
 import * as fs from 'node:fs/promises'
@@ -396,7 +397,7 @@ type RegistrationBeginPayload = {
 }
 
 /** Pre-filled on Feishu's confirmation page; the user can still edit both. */
-const FEISHU_REGISTRATION_APP_NAME = 'Claude Code Haha'
+const FEISHU_REGISTRATION_APP_NAME = 'cc-haha'
 const FEISHU_REGISTRATION_APP_DESC = '把飞书私聊接到本机的 Claude Code 会话。'
 
 const DINGTALK_REGISTRATION_BASE_URL =
@@ -509,6 +510,22 @@ export async function handleAdaptersApi(
 ): Promise<Response> {
   try {
     const tail = _segments.slice(2)
+    if (tail[0] === 'runtime' && tail[1] === 'restart' && req.method === 'POST') {
+      const body = await req.json().catch(() => ({}))
+      if (!isRecord(body)) {
+        throw ApiError.badRequest('Request body must be an object')
+      }
+      const target = body.target === undefined
+        ? undefined
+        : body.target === 'wechat'
+          ? 'wechat'
+          : (() => { throw ApiError.badRequest('Invalid adapter restart target') })()
+      if (target === 'wechat') {
+        wechatRuntimeService.invalidate()
+      }
+      const managed = await restartManagedAdapters(target)
+      return Response.json({ ok: true, managed })
+    }
     if (tail[0] === 'wechat') {
       return await handleWechatAdaptersApi(req, tail.slice(1))
     }

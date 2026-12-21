@@ -27,6 +27,7 @@ type Setup = {
   search?: string
   width?: number
   coarse?: boolean
+  fine?: boolean
   touchPoints?: number
   stored?: Record<string, string>
   session?: Record<string, string>
@@ -42,6 +43,8 @@ function run(setup: Setup = {}) {
   const session = new Map(Object.entries(setup.session ?? {}))
   const replaced: string[] = []
   const width = setup.width ?? 390
+  const coarse = setup.coarse ?? width < 768
+  const fine = setup.fine ?? !coarse
   const fakeWindow = {
     desktopHost: setup.desktopHost ? {} : undefined,
     location: {
@@ -54,7 +57,11 @@ function run(setup: Setup = {}) {
     matchMedia: (query: string) => ({
       matches: query.includes('max-width')
         ? width <= Number(/max-width: (\d+)px/.exec(query)![1])
-        : query.includes('pointer: coarse') && (setup.coarse ?? width < 768),
+        : query.includes('pointer: coarse')
+          ? coarse
+          : query.includes('pointer: fine')
+            ? fine
+            : false,
     }),
     localStorage: { getItem: (key: string) => local.get(key) ?? null },
     sessionStorage: {
@@ -84,7 +91,12 @@ describe('index.html phone fast path', () => {
   })
 
   it('keeps a touch-screen laptop, whose primary pointer is a mouse or trackpad, on the desktop app', () => {
-    expect(run({ width: 1920, coarse: false, touchPoints: 10 }).replaced).toEqual([])
+    expect(run({ width: 1920, coarse: false, fine: true, touchPoints: 10 }).replaced).toEqual([])
+  })
+
+  it('redirects a wide legacy touch browser when neither coarse nor fine pointer matches', () => {
+    expect(run({ width: 1024, coarse: false, fine: false, touchPoints: 5 }).replaced).toEqual([MOBILE_H5_PATH])
+    expect(run({ width: 1440, coarse: false, fine: false, touchPoints: 0 }).replaced).toEqual([])
   })
 
   it('leaves everything that needs the full entry to the app', () => {

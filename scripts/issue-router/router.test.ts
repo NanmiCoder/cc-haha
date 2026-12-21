@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fixture, now, timestamp, createdSince, discovery, cli, session, head, base, mergeSha, provenance } from './test-helpers'
+import { listCommandDescriptors } from './commands'
 import { execute } from './router'
 import { resolveLayout } from './git'
 
@@ -336,6 +337,34 @@ describe('version-bound merge gate', () => {
 })
 
 describe('real CLI and independent processes', () => {
+  test('--help and per-command help derive every supported command from commands.ts without touching state', () => {
+    const f = fixture()
+    fixtures.push(f)
+    const expectedCommands = listCommandDescriptors().map((item) => item.name)
+    expect(expectedCommands.length).toBeGreaterThan(20)
+
+    const globalHelp = spawnSync(process.execPath, ['--no-env-file', cli, '--help'], { env: f.env, encoding: 'utf8' })
+    expect(globalHelp.status).toBe(0)
+    for (const name of expectedCommands) {
+      expect(globalHelp.stdout).toContain(`  ${name}`)
+    }
+    expect(existsSync(f.layout().database)).toBe(false)
+
+    const claimHelp = spawnSync(process.execPath, ['--no-env-file', cli, 'claim', '--help'], { env: f.env, encoding: 'utf8' })
+    expect(claimHelp.status).toBe(0)
+    expect(claimHelp.stdout).toContain('Usage: bun run issue-router claim')
+    expect(claimHelp.stdout).toContain('Required fields: number, owner, discovery')
+    expect(claimHelp.stdout).toContain('Optional fields: lease_seconds, adopt')
+
+    const subHelp = spawnSync(process.execPath, ['--no-env-file', cli, 'help', 'status'], { env: f.env, encoding: 'utf8' })
+    expect(subHelp.status).toBe(0)
+    expect(subHelp.stdout).toContain('Required fields: (none)')
+
+    const unknownHelp = spawnSync(process.execPath, ['--no-env-file', cli, 'help', 'not-a-command'], { env: f.env, encoding: 'utf8' })
+    expect(unknownHelp.status).toBe(1)
+    expect(JSON.parse(unknownHelp.stdout)).toMatchObject({ ok: false, error: { code: 'arguments' } })
+  })
+
   test('machine JSON errors stop on missing and corrupt state, with no implicit init', () => {
     const f = fixture()
     fixtures.push(f)

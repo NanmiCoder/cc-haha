@@ -10,16 +10,31 @@ import type {
   SlackManifestInfo,
 } from '../api/adapters'
 import { getDesktopHost } from '../lib/desktopHost'
+import { isRemoteServerMode } from '../lib/serverModeState'
 
 /**
  * Desktop host trigger: let the app process kill + respawn adapter sidecar,
  * 让 ~/.claude/adapters.json 里的最新凭据被新进程读到，建立飞书 / Telegram / 微信 / 钉钉 / WhatsApp
  * 的 WebSocket 连接。
  *
- * 在非桌面环境（纯浏览器调试 / 单元测试）这会安静跳过 —— 那种场景下
- * 本来也没有 sidecar 可重启。
+ * 在远程服务端模式下，通过 Server API 重启远端托管的 IM 适配器子进程。
  */
 async function notifyDesktopRestartAdapters(): Promise<string | null> {
+  if (isRemoteServerMode()) {
+    try {
+      const res = await adaptersApi.restartRuntime()
+      if (res && res.managed === false) {
+        return 'Configuration saved on the remote server, but managed IM adapter restart is unavailable (server may have been started with --no-adapters or host bridge is offline). Restart the remote server to apply changes.'
+      }
+      return null
+    } catch (err) {
+      if (typeof console !== 'undefined') {
+        console.warn('[adapterStore] remote adapter runtime restart failed:', err)
+      }
+      return err instanceof Error ? err.message : 'Remote adapter restart failed'
+    }
+  }
+
   const host = getDesktopHost()
   if (!host.isDesktop) return null
 

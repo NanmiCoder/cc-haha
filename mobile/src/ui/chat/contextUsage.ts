@@ -27,6 +27,12 @@ export type SessionUsageStats = {
   tokensPerSecond: number | null
   /** 缓存命中率 0..1；还没发过提示就是 null。 */
   cacheHitRate: number | null
+  /** 平均首字延迟（毫秒）；未测量时为 null。 */
+  avgTtftMs: number | null
+  /** 最近一次请求的首字延迟（毫秒）；未测量时为 null。 */
+  lastTtftMs: number | null
+  /** 计入平均首字延迟的请求次数。 */
+  ttftCount: number
   /** 服务端格式化好的费用，原样显示。 */
   cost?: string
 }
@@ -65,7 +71,7 @@ export function parseContextInspection(raw: unknown): ContextSnapshot | null {
   }
 }
 
-/** 取 `/inspection?usageOnly=1` 里的会话累计：生成速度、缓存命中、费用。 */
+/** 取 `/inspection?usageOnly=1` 里的会话累计：生成速度、首字延迟、缓存命中、费用。 */
 export function parseSessionUsage(raw: unknown): SessionUsageStats | null {
   const usage = record(record(raw)?.usage)
   if (!usage) return null
@@ -73,14 +79,23 @@ export function parseSessionUsage(raw: unknown): SessionUsageStats | null {
   const output = count(usage.totalOutputTokens) ?? 0
   const cacheRead = count(usage.totalCacheReadInputTokens) ?? 0
   const cacheWrite = count(usage.totalCacheCreationInputTokens) ?? 0
-  // 什么都还没产生时，任何一项都说不出真话。
-  if (input + output + cacheRead + cacheWrite === 0) return null
+  const rawTtftCount = count(usage.totalTtftCount) ?? 0
+  const ttftCount = rawTtftCount > 0 ? Math.floor(rawTtftCount) : 0
+  const ttftTotalMs = count(usage.totalTtftDuration)
+  const rawLastTtftMs = count(usage.lastTtftDuration)
+  const avgTtftMs = ttftCount > 0 && ttftTotalMs !== undefined ? ttftTotalMs / ttftCount : null
+  const lastTtftMs = ttftCount > 0 && rawLastTtftMs !== undefined ? rawLastTtftMs : null
+  // 什么都还没产生时，任何一项都说不出真话；已有首字延迟（如运行中 ACP 首字）仍需返回。
+  if (input + output + cacheRead + cacheWrite === 0 && avgTtftMs === null) return null
   const prompt = input + cacheRead + cacheWrite
   const apiMs = count(usage.totalAPIDuration) ?? 0
   const cost = typeof usage.costDisplay === 'string' && usage.costDisplay.trim() ? usage.costDisplay.trim() : undefined
   return {
     tokensPerSecond: apiMs > 0 && output > 0 ? output / (apiMs / 1000) : null,
     cacheHitRate: prompt > 0 ? cacheRead / prompt : null,
+    avgTtftMs,
+    lastTtftMs,
+    ttftCount,
     cost,
   }
 }
@@ -262,4 +277,20 @@ export function formatCacheHit(rate: number): string {
   const one = percent.toFixed(1)
   if (one !== '100.0') return `${one.replace(/\.0$/, '')}%`
   return '99.9%'
+}
+
+/**
+ * 首字延迟格式化：1 秒内 `380ms`，1 分钟内 `1.2s`，再长 `1m5s`；
+ * 边界值自动进位（如 999.6ms → 1.0s、59.96s → 1m0s）。
+ */
+export function formatTtftMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return '--'
+  const roundedMs = Math.round(ms)
+  if (roundedMs < 1_000) return `${roundedMs}ms`
+  const tenths = Math.round(roundedMs / 100)
+  if (tenths < 600) return `${(tenths / 10).toFixed(1)}s`
+  const totalSeconds = Math.round(roundedMs / 1_000)
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  return `${minutes}m${seconds}s`
 }

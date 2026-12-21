@@ -19,6 +19,12 @@ test('batch creation bounds tasks and accepts exact provider/model identities', 
   expect(tool.inputSchema.safeParse({ sessions: Array(9).fill({ prompt: 'task' }) }).success).toBe(false)
   expect(tool.inputSchema.safeParse({ sessions: [{ prompt: 'review', runtime: { providerId: 'provider-a', modelId: 'shared-name' }, userInstruction: { quote: 'Use shared-name for review' } }] }).success).toBe(true)
   expect(tool.inputSchema.safeParse({ sessions: [{ prompt: 'review', userInstruction: { messageId: 'spoofed', quote: 'a' } }] }).success).toBe(false)
+  expect(tool.inputSchema.safeParse({ sessions: [{ prompt: 'review', workDir: '/repo-ui', worktreeMode: 'direct' }, { prompt: 'refactor', worktreeMode: 'new' }] }).success).toBe(true)
+  expect(tool.inputSchema.safeParse({ sessions: [{ prompt: 'review', worktreeMode: 'auto' }] }).success).toBe(false)
+  const single = sessionCollaborationTools.find(item => item.name === 'CreateSession')!
+  expect(single.inputSchema.safeParse({ prompt: 'review', worktreeMode: 'direct' }).success).toBe(true)
+  expect(single.inputSchema.safeParse({ prompt: 'refactor', worktreeMode: 'new' }).success).toBe(true)
+  expect(single.inputSchema.safeParse({ prompt: 'refactor', worktreeMode: 'invalid' }).success).toBe(false)
 })
 
 test('pending proposals yield the turn and explicit quotes get the actual latest human message identity', async () => {

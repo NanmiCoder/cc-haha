@@ -8,6 +8,8 @@ import { execFileSync } from 'node:child_process'
 import * as path from 'node:path'
 import * as os from 'node:os'
 import { SessionService, sessionService } from '../services/sessionService.js'
+import { sameResolvedPath } from '../api/sessions.js'
+import { DesktopUiPreferencesService } from '../services/desktopUiPreferencesService.js'
 import {
   createRepositoryBranch,
   getRepositoryContext,
@@ -4324,6 +4326,84 @@ describe('Sessions API', () => {
     )
   })
 
+  it('POST /api/sessions accepts Antigravity with additional directories, modelId, effortLevel, and isolated worktree', async () => {
+    const workDir = await fs.realpath(await fs.mkdtemp(path.join(tmpDir, 'agy-project-')))
+    const extraDir = await fs.realpath(await fs.mkdtemp(path.join(tmpDir, 'agy-extra-')))
+    const preferences = new DesktopUiPreferencesService()
+    await preferences.updateProjectDirectories({ workDir, additionalDirectories: [extraDir] })
+
+    const nonGitWorktree = await fetch(`${baseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workDir, providerId: 'antigravity-acp', useWorktree: true }),
+    })
+    expect(nonGitWorktree.status).toBe(400)
+    expect(await nonGitWorktree.json()).toMatchObject({ error: 'REPOSITORY_NOT_GIT' })
+
+    const gitRepo = await fs.realpath(await fs.mkdtemp(path.join(tmpDir, 'agy-git-project-')))
+    git(gitRepo, 'init', '-b', 'main')
+    git(gitRepo, 'config', 'user.email', 'test@example.com')
+    git(gitRepo, 'config', 'user.name', 'Test User')
+    await fs.writeFile(path.join(gitRepo, 'README.md'), 'hello\n', 'utf-8')
+    git(gitRepo, 'add', 'README.md')
+    git(gitRepo, 'commit', '-m', 'init')
+
+    const acceptedWorktree = await fetch(`${baseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workDir: gitRepo,
+        providerId: 'antigravity-acp',
+        modelId: 'gemini-3.8-flash',
+        useWorktree: true,
+      }),
+    })
+    expect(acceptedWorktree.status).toBe(201)
+    const { sessionId: worktreeSessionId } = await acceptedWorktree.json() as { sessionId: string }
+    const worktreeLaunchInfo = await sessionService.getSessionLaunchInfo(worktreeSessionId)
+    expect(worktreeLaunchInfo?.runtimeProviderId).toBe('antigravity-acp')
+    expect(worktreeLaunchInfo?.workDir).toBe(gitRepo)
+    expect(worktreeLaunchInfo?.repository).toMatchObject({
+      repoRoot: gitRepo,
+      branch: 'main',
+      worktree: true,
+    })
+
+    const rejectedNonString = await fetch(`${baseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workDir, launchProviderId: { id: 'antigravity-acp' } }),
+    })
+    expect(rejectedNonString.status).toBe(400)
+    expect(await rejectedNonString.json()).toMatchObject({ error: 'BAD_REQUEST' })
+
+    const accepted = await fetch(`${baseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workDir,
+        providerId: 'antigravity-acp',
+        modelId: 'gemini-3.8-flash',
+        effortLevel: 'low',
+        permissionMode: 'acceptEdits',
+      }),
+    })
+    expect(accepted.status).toBe(201)
+    const { sessionId } = await accepted.json() as { sessionId: string }
+    const launchInfo = await sessionService.getSessionLaunchInfo(sessionId)
+    expect(launchInfo?.runtimeProviderId).toBe('antigravity-acp')
+    expect(launchInfo?.runtimeModelId).toBe('gemini-3.8-flash')
+    expect(launchInfo?.effortLevel).toBe('low')
+    expect(launchInfo?.permissionMode).toBe('acceptEdits')
+    expect(launchInfo?.additionalDirectories).toEqual([extraDir])
+
+    // Antigravity slash-commands endpoint returns authoritative session commands without Claude fallbacks
+    updateSessionSlashCommands(sessionId, [{ name: 'swarm', description: 'Run swarm' }], { notifyClient: false })
+    const slashRes = await fetch(`${baseUrl}/api/sessions/${sessionId}/slash-commands`)
+    expect(slashRes.status).toBe(200)
+    expect(await slashRes.json()).toEqual({ commands: [{ name: 'swarm', description: 'Run swarm' }] })
+  })
+
   it('POST /api/sessions should reject an unknown permission mode', async () => {
     const res = await fetch(`${baseUrl}/api/sessions`, {
       method: 'POST',
@@ -5209,10 +5289,50 @@ describe('Sessions API', () => {
 
     const res = await fetch(`${baseUrl}/api/sessions/${sessionId}/git-info`)
     expect(res.status).toBe(200)
-    const body = (await res.json()) as { branch: string | null; worktree: { enabled: boolean; path: string | null } | null }
+    const body = (await res.json()) as {
+      branch: string | null
+      worktree: { enabled: boolean; path: string | null } | null
+      pendingLaunch?: { branch: string; worktree: boolean } | null
+    }
     expect(body.branch).toBe('feature/rail')
     expect(body.worktree?.enabled).toBe(true)
     expect(body.worktree?.path).toBeNull()
+    expect(body.pendingLaunch).toEqual({ branch: 'feature/rail', worktree: true })
+  })
+
+  it('GET /api/sessions/:id/git-info reports pendingLaunch only for unstarted sessions with a deferred repository launch', async () => {
+    const workDir = await createCleanGitRepo(tmpDir)
+
+    // Same current branch without worktree isolation: no deferred launch directive.
+    const { sessionId: currentBranchSessionId } = await sessionService.createSession(
+      workDir,
+      { branch: 'main', worktree: false },
+    )
+    const currentRes = await fetch(`${baseUrl}/api/sessions/${currentBranchSessionId}/git-info`)
+    expect(currentRes.status).toBe(200)
+    const currentBody = (await currentRes.json()) as { pendingLaunch?: { branch: string; worktree: boolean } | null }
+    expect(currentBody.pendingLaunch).toBeUndefined()
+
+    // Non-current branch without worktree isolation: reports pendingLaunch until the first turn starts.
+    const { sessionId: deferredSwitchSessionId } = await sessionService.createSession(
+      workDir,
+      { branch: 'feature/rail', worktree: false },
+    )
+    const deferredRes = await fetch(`${baseUrl}/api/sessions/${deferredSwitchSessionId}/git-info`)
+    expect(deferredRes.status).toBe(200)
+    const deferredBody = (await deferredRes.json()) as { pendingLaunch?: { branch: string; worktree: boolean } | null }
+    expect(deferredBody.pendingLaunch).toEqual({ branch: 'feature/rail', worktree: false })
+
+    const launchInfo = await sessionService.getSessionLaunchInfo(deferredSwitchSessionId)
+    await fs.appendFile(
+      launchInfo!.filePath,
+      `${JSON.stringify(makeUserEntry('First message written'))}\n`,
+      'utf-8',
+    )
+    const startedRes = await fetch(`${baseUrl}/api/sessions/${deferredSwitchSessionId}/git-info`)
+    expect(startedRes.status).toBe(200)
+    const startedBody = (await startedRes.json()) as { pendingLaunch?: { branch: string; worktree: boolean } | null }
+    expect(startedBody.pendingLaunch).toBeUndefined()
   })
 
   it('GET /api/sessions/:id/git-info should report a custom branch switched inside a materialized worktree and clear after ExitWorktree', async () => {
@@ -5539,6 +5659,81 @@ describe('Sessions API', () => {
       } else {
         process.env.CC_HAHA_GIT_INFO_TIMEOUT_MS = oldTimeout
       }
+    }
+  })
+
+  it('GET /api/sessions/:id/git-info passes GIT_OPTIONAL_LOCKS=0 and -c core.fsmonitor=false to all git commands and coalesces concurrent requests (#2198)', async () => {
+    const workDir = await createCleanGitRepo(tmpDir)
+    const resolvedWorkDir = await fs.realpath(workDir)
+    const { sessionId } = await sessionService.createSession(workDir)
+    const realSpawn = Bun.spawn
+    const recorded: Array<{ cmd: string[]; optionalLocks: string | undefined }> = []
+    let releaseWave!: () => void
+    const waveGate = new Promise<void>(resolve => { releaseWave = resolve })
+    let holdWave = true
+    const timer = setTimeout(() => releaseWave(), 60)
+
+    const spawnSpy = spyOn(Bun, 'spawn').mockImplementation(((cmd: string[], opts?: Parameters<typeof Bun.spawn>[1]) => {
+      if (Array.isArray(cmd) && cmd[0] === 'git' && opts && typeof opts === 'object' && 'cwd' in opts && opts.cwd === resolvedWorkDir) {
+        const env = (opts as { env?: Record<string, string | undefined> }).env
+        recorded.push({ cmd: [...cmd], optionalLocks: env?.GIT_OPTIONAL_LOCKS })
+        if (holdWave) {
+          const proc = realSpawn(cmd, opts as never)
+          const outputPromise = new Response(proc.stdout as ReadableStream<Uint8Array>).arrayBuffer()
+          const delayedStdout = new ReadableStream<Uint8Array>({
+            async start(controller) {
+              const bytes = new Uint8Array(await outputPromise)
+              await waveGate
+              controller.enqueue(bytes)
+              controller.close()
+            },
+          })
+          return {
+            stdout: delayedStdout,
+            exited: Promise.all([waveGate, proc.exited]).then(([, code]) => code),
+            kill: (...args: unknown[]) => (proc.kill as (...a: unknown[]) => void)(...args),
+          } as unknown as ReturnType<typeof Bun.spawn>
+        }
+      }
+      return realSpawn(cmd as never, opts as never)
+    }) as typeof Bun.spawn)
+
+    try {
+      const [res1, res2] = await Promise.all([
+        fetch(`${baseUrl}/api/sessions/${sessionId}/git-info`),
+        fetch(`${baseUrl}/api/sessions/${sessionId}/git-info`),
+      ])
+      expect(res1.status).toBe(200)
+      expect(res2.status).toBe(200)
+      const [body1, body2] = await Promise.all([
+        res1.json() as Promise<{ branch: string | null; changedFiles: number }>,
+        res2.json() as Promise<{ branch: string | null; changedFiles: number }>,
+      ])
+      expect(body1.branch).toBe('main')
+      expect(body2.branch).toBe('main')
+      expect(body1.changedFiles).toBe(0)
+      expect(body2.changedFiles).toBe(0)
+
+      expect(recorded).toHaveLength(3)
+      for (const entry of recorded) {
+        expect(entry.optionalLocks).toBe('0')
+        expect(entry.cmd.slice(0, 3)).toEqual(['git', '-c', 'core.fsmonitor=false'])
+      }
+      expect(recorded.map(entry => entry.cmd.slice(3).join(' ')).sort()).toEqual([
+        'branch --show-current',
+        'remote get-url origin',
+        'status --porcelain',
+      ])
+
+      // In-flight entry must be cleared in finally so a subsequent request refreshes from git.
+      holdWave = false
+      const res3 = await fetch(`${baseUrl}/api/sessions/${sessionId}/git-info`)
+      expect(res3.status).toBe(200)
+      expect(recorded).toHaveLength(6)
+    } finally {
+      clearTimeout(timer)
+      releaseWave()
+      spawnSpy.mockRestore()
     }
   })
 
@@ -11246,4 +11441,25 @@ describe('Sessions API', () => {
     expect((await sessionService.getSessionMessages(sessionId)).map(message => message.id)).toEqual(beforeMessages.slice(0, secondIndex).map(message => message.id))
   })
 
+})
+
+describe('sameResolvedPath', () => {
+  it('compares Windows drive and UNC paths case-insensitively across separator styles', () => {
+    expect(sameResolvedPath('D:\\work\\demo', 'd:/work/demo', 'linux')).toBe(true)
+    expect(sameResolvedPath('D:\\work\\demo\\', 'd:/work/demo', 'darwin')).toBe(true)
+    expect(sameResolvedPath('D:\\', 'd:/', 'linux')).toBe(true)
+    expect(sameResolvedPath('D:', 'd:/', 'linux')).toBe(true)
+    expect(sameResolvedPath('\\\\SERVER\\Share\\Repo\\', '//server/share/repo', 'linux')).toBe(true)
+    expect(sameResolvedPath('D:\\work\\demo\\sub', 'd:/work/demo', 'linux')).toBe(false)
+    expect(sameResolvedPath('D:\\work\\demo-wt', 'd:/work/demo', 'linux')).toBe(false)
+    expect(sameResolvedPath('foo/Bar', 'foo/bar', 'win32')).toBe(true)
+  })
+
+  it('keeps POSIX paths case-sensitive and rejects missing paths', () => {
+    expect(sameResolvedPath('/Users/A/repo', '/users/a/repo', 'darwin')).toBe(false)
+    expect(sameResolvedPath('/Users/A/repo', '/users/a/repo', 'linux')).toBe(false)
+    expect(sameResolvedPath('/Users/A/repo/', '/Users/A/repo', 'linux')).toBe(true)
+    expect(sameResolvedPath(null, 'd:/work/demo', 'linux')).toBe(false)
+    expect(sameResolvedPath('d:/work/demo', undefined, 'linux')).toBe(false)
+  })
 })

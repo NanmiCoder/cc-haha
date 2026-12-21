@@ -16,7 +16,7 @@
  * up destroying a page whenever the panel switched modes.
  */
 
-export type WorkspaceTabKind = 'file' | 'browser' | 'review' | 'terminal' | 'side-chat'
+export type WorkspaceTabKind = 'file' | 'browser' | 'remote-browser' | 'review' | 'terminal' | 'side-chat' | 'background-task'
 
 /** Where a tab is parked. Only terminals may use `bottom`. */
 export type WorkspaceDock = 'side' | 'bottom'
@@ -110,6 +110,22 @@ export type WorkspaceBrowserTab = WorkspaceTabBase & {
   loadError: string | null
 }
 
+export type WorkspaceRemoteBrowserTab = WorkspaceTabBase & {
+  kind: 'remote-browser'
+  dock: 'side'
+  /** Remote Chrome targetId, or `null` to auto-follow the active remote tab. */
+  remoteTabId: string | null
+  /** Last known remote URL, or `null` before the first status/frame arrives. */
+  url: string | null
+  title: string | null
+  /** Display label of the remote host (e.g. Mac mini hostname). */
+  hostLabel?: string | null
+  /** Live stream connection state reported by the active view (runtime-only). */
+  connected?: boolean
+  /** Latest remote control state reported by the active view (runtime-only). */
+  controlState?: 'idle' | 'active' | 'takeover'
+}
+
 export type WorkspaceReviewTab = WorkspaceTabBase & {
   kind: 'review'
   dock: 'side'
@@ -144,16 +160,32 @@ export type WorkspaceSideChatTab = WorkspaceTabBase & {
   sideChatId: string
 }
 
+export type WorkspaceBackgroundTaskTab = WorkspaceTabBase & {
+  kind: 'background-task'
+  dock: 'side'
+  taskId: string
+  title?: string
+  toolUseId?: string
+}
+
 export type WorkspaceTab =
   | WorkspaceSideChatTab
+  | WorkspaceBackgroundTaskTab
   | WorkspaceFileTab
   | WorkspaceBrowserTab
+  | WorkspaceRemoteBrowserTab
   | WorkspaceReviewTab
   | WorkspaceTerminalTab
 
 /** What `openWorkspaceTarget` accepts from every entry point in the app. */
 export type WorkspaceTarget =
   | { kind: 'side-chat'; sideChatId: string }
+  | {
+      kind: 'background-task'
+      taskId: string
+      title?: string
+      toolUseId?: string
+    }
   | {
       kind: 'file'
       path: string
@@ -162,6 +194,13 @@ export type WorkspaceTarget =
   | {
       kind: 'browser'
       url?: string
+    }
+  | {
+      kind: 'remote-browser'
+      remoteTabId?: string | null
+      url?: string | null
+      title?: string | null
+      hostLabel?: string | null
     }
   | {
       kind: 'review'
@@ -181,6 +220,12 @@ export type WorkspaceOpenOptions = {
   preview?: boolean
   /** Leave the current tab active — used by background/agent-driven opens. */
   background?: boolean
+  /**
+   * Whether opening a side-dock tab should expand a currently hidden workspace
+   * panel into split layout. Defaults to true; Browser Use passes false when
+   * running silently behind the floating live preview PiP.
+   */
+  reveal?: boolean
   /**
    * Identity of the task that asked. A request that names a task other than
    * the foreground one lands in that task's workspace and never steals focus.
@@ -231,12 +276,20 @@ export function isBrowserTab(tab: WorkspaceTab): tab is WorkspaceBrowserTab {
   return tab.kind === 'browser'
 }
 
+export function isRemoteBrowserTab(tab: WorkspaceTab): tab is WorkspaceRemoteBrowserTab {
+  return tab.kind === 'remote-browser'
+}
+
 export function isFileTab(tab: WorkspaceTab): tab is WorkspaceFileTab {
   return tab.kind === 'file'
 }
 
 export function isReviewTab(tab: WorkspaceTab): tab is WorkspaceReviewTab {
   return tab.kind === 'review'
+}
+
+export function isBackgroundTaskTab(tab: WorkspaceTab): tab is WorkspaceBackgroundTaskTab {
+  return tab.kind === 'background-task'
 }
 
 /** A blank browser tab is one placeholder another kind may replace. */

@@ -542,4 +542,110 @@ describe('InlineImageGallery', () => {
       'http://127.0.0.1:3456/api/filesystem/file?path=' + encodeURIComponent('/w/outputs/a/frame.png'),
     )
   })
+
+  describe('file:// URLs and Markdown file links to images (Antigravity / local artifacts)', () => {
+    it.each([
+      [
+        'Antigravity artifact Markdown link',
+        '- [shanghai_bund_silkscreen_autumn_v3_1795882940760.jpg](file:///Users/nanmi/.gemini/antigravity-cli/brain/c35ad68f-c76b-46d7-aa7a-1a21d1441e7f/shanghai_bund_silkscreen_autumn_v3_1795882940760.jpg)',
+        '/Users/nanmi/.gemini/antigravity-cli/brain/c35ad68f-c76b-46d7-aa7a-1a21d1441e7f/shanghai_bund_silkscreen_autumn_v3_1795882940760.jpg',
+      ],
+      [
+        'percent-encoded spaces and CJK in file:// URL',
+        '[外滩海报.jpg](file:///Users/nanmi/.gemini/antigravity-cli/brain/c35ad68f/%E4%B8%8A%E6%B5%B7%20poster.jpg)',
+        '/Users/nanmi/.gemini/antigravity-cli/brain/c35ad68f/上海 poster.jpg',
+      ],
+      [
+        'angle-bracketed file:// URL with spaces',
+        '[poster.jpg](<file:///Users/nanmi/.gemini/antigravity-cli/brain/c35ad68f/My Poster.jpg>)',
+        '/Users/nanmi/.gemini/antigravity-cli/brain/c35ad68f/My Poster.jpg',
+      ],
+      [
+        'Windows file:// drive URL',
+        '[poster.png](file:///C:/Users/me/.gemini/antigravity-cli/brain/c35ad68f/poster.png)',
+        'C:/Users/me/.gemini/antigravity-cli/brain/c35ad68f/poster.png',
+      ],
+      [
+        'percent-encoded Windows file:// drive URL',
+        '[poster.jpg](file:///C%3A/Users/me/.gemini/antigravity-cli/brain/c35ad68f/poster.jpg)',
+        'C:/Users/me/.gemini/antigravity-cli/brain/c35ad68f/poster.jpg',
+      ],
+      [
+        'file://localhost URL',
+        '[poster.webp](file://localhost/Users/me/out/poster.webp)',
+        '/Users/me/out/poster.webp',
+      ],
+      [
+        'bare file:// URL in prose',
+        'Generated image: file:///Users/me/out/poster.png',
+        '/Users/me/out/poster.png',
+      ],
+    ])('renders %s via /api/filesystem/file', (_label, text, expectedPath) => {
+      render(<InlineImageGallery text={text} sessionId="s1" workDir="/private/tmp" />)
+
+      expect(imgSrcs()).toEqual([
+        'http://127.0.0.1:3456/api/filesystem/file?path=' + encodeURIComponent(expectedPath),
+      ])
+    })
+
+    it('renders a regular Markdown link to a workspace-relative image', () => {
+      render(
+        <InlineImageGallery
+          text={'Here is the poster: [poster.jpg](outputs/poster.jpg)'}
+          sessionId="s1"
+          workDir="/w"
+        />,
+      )
+
+      expect(imgSrcs()).toEqual(['http://127.0.0.1:4321/preview-fs/s1/outputs/poster.jpg'])
+    })
+
+    it.each([
+      ['POSIX file:// Markdown image', '![chart](file:///Users/me/chart.png)'],
+      ['Windows file:// Markdown image', '![chart](file:///C:/Users/me/chart.png)'],
+      ['workspace-relative Markdown image', '![chart](outputs/chart.png)'],
+    ])('does not duplicate %s that MarkdownRenderer already renders inline', (_label, text) => {
+      render(<InlineImageGallery text={text} sessionId="s1" workDir="/w" />)
+
+      expect(screen.queryAllByRole('img')).toHaveLength(0)
+    })
+
+    it.each([
+      ['remote file:// host', '[bad](file://evil.example/share/a.png)'],
+      ['4-slash UNC file:// URL', '[bad](file:////attacker.com/share/a.png)'],
+      ['backslash UNC file:// URL', '[bad](file:///\\\\attacker.com\\share\\a.png)'],
+      ['plain UNC network path', 'See //attacker.com/share/a.png'],
+      ['cross-line angle-bracket file:// URL', '<file:///Users/me/dir/\n../a.png>'],
+      ['glob pattern in file:// URL', '[glob](file:///tmp/shots/0*.png)'],
+      ['printf pattern in file:// URL', '[frame](file:///tmp/frames/f%03d.png)'],
+    ])('ignores %s', (_label, text) => {
+      render(<InlineImageGallery text={text} sessionId="s1" workDir="/w" />)
+
+      expect(screen.queryAllByRole('img')).toHaveLength(0)
+    })
+
+    it('renders Markdown image embeds when deduplicateMarkdownImages is false', () => {
+      render(
+        <InlineImageGallery
+          text={'![poster](file:///Users/me/out/poster.jpg)'}
+          deduplicateMarkdownImages={false}
+        />,
+      )
+
+      expect(imgSrcs()).toEqual([
+        'http://127.0.0.1:3456/api/filesystem/file?path=' + encodeURIComponent('/Users/me/out/poster.jpg'),
+      ])
+    })
+
+    it('still suppresses host-managed ImageGen file:// links when dedicated card owns them', () => {
+      render(
+        <InlineImageGallery
+          text={'[result.png](file:///Users/me/.claude/cc-haha/generated-images/session/result.png)'}
+          suppressManagedGeneratedImages
+        />,
+      )
+
+      expect(screen.queryAllByRole('img')).toHaveLength(0)
+    })
+  })
 })

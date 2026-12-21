@@ -278,11 +278,20 @@ export class SettingsService {
     if (Object.hasOwn(settings, 'leanModeEnabled') && typeof settings.leanModeEnabled !== 'boolean') {
       throw ApiError.badRequest('leanModeEnabled must be a boolean')
     }
+    if (Object.hasOwn(settings, 'includeCyberRiskInstruction') && typeof settings.includeCyberRiskInstruction !== 'boolean') {
+      throw ApiError.badRequest('includeCyberRiskInstruction must be a boolean')
+    }
     if (Object.hasOwn(settings, 'autoUpdateEnabled') && typeof settings.autoUpdateEnabled !== 'boolean') {
       throw ApiError.badRequest('autoUpdateEnabled must be a boolean')
     }
     if (Object.hasOwn(settings, 'agentTeamsEnabled') && typeof settings.agentTeamsEnabled !== 'boolean') {
       throw ApiError.badRequest('agentTeamsEnabled must be a boolean')
+    }
+    if (
+      Object.hasOwn(settings, 'agentTeamsDefaultForNewSessions') &&
+      typeof settings.agentTeamsDefaultForNewSessions !== 'boolean'
+    ) {
+      throw ApiError.badRequest('agentTeamsDefaultForNewSessions must be a boolean')
     }
     if (Object.hasOwn(settings, 'maxConcurrentSubagents')) {
       const value = settings.maxConcurrentSubagents
@@ -296,6 +305,12 @@ export class SettingsService {
         throw ApiError.badRequest('maxOutputTokensEscalationMode must be auto, enabled, or disabled')
       }
     }
+    if (Object.hasOwn(settings, 'fastMode')) {
+      const value = settings.fastMode
+      if (value !== undefined && value !== null && typeof value !== 'boolean') {
+        throw ApiError.badRequest('fastMode must be a boolean or null')
+      }
+    }
     const filePath = this.getUserSettingsPath()
     await this.withWriteLock(filePath, async () => {
       const current = await this.readJsonFile(filePath)
@@ -307,6 +322,13 @@ export class SettingsService {
         (settings.language === undefined || settings.language === null)
       ) {
         delete merged.language
+      }
+
+      if (
+        Object.hasOwn(settings, 'fastMode') &&
+        (settings.fastMode === undefined || settings.fastMode === null)
+      ) {
+        delete merged.fastMode
       }
 
       const hasEffort = Object.hasOwn(settings, 'effort')

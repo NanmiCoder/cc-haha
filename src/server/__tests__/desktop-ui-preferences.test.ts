@@ -3,7 +3,7 @@ import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { handleDesktopUiApi } from '../api/desktop-ui.js'
-import { DesktopUiPreferencesService } from '../services/desktopUiPreferencesService.js'
+import { DesktopUiPreferencesService, readPinnedSessionIds } from '../services/desktopUiPreferencesService.js'
 
 let tmpDir: string
 let originalConfigDir: string | undefined
@@ -26,6 +26,21 @@ const DEFAULT_VOICE_INPUT_PREFERENCES = {
   correctionEnabled: false,
   correctionProviderId: null,
   correctionModelId: null,
+}
+
+const DEFAULT_USAGE_WIDGET_PREFERENCES = {
+  sidebarVisibility: 'auto',
+  displayMode: 'remaining',
+  showExactResetTime: false,
+  floatingEnabled: false,
+  floatingCompact: false,
+  floatingAlwaysOnTop: true,
+  menuBarEnabled: false,
+  pinnedMetricKeys: ['claude-official:five_hour', 'openai-official:five_hour'],
+}
+
+const DEFAULT_LIVE_PREVIEW_PIP_PREFERENCES = {
+  enabled: false,
 }
 
 async function setup() {
@@ -76,7 +91,7 @@ describe('DesktopUiPreferencesService', () => {
 
     expect(result.exists).toBe(false)
     expect(result.preferences).toEqual({
-      schemaVersion: 8,
+      schemaVersion: 11,
       profile: {
         displayName: 'cc-haha',
         subtitle: 'github.com/NanmiCoder/cc-haha',
@@ -85,12 +100,15 @@ describe('DesktopUiPreferencesService', () => {
       },
       pet: DEFAULT_PET_PREFERENCES,
       voiceInput: DEFAULT_VOICE_INPUT_PREFERENCES,
+      usageWidget: DEFAULT_USAGE_WIDGET_PREFERENCES,
+      livePreviewPip: DEFAULT_LIVE_PREVIEW_PIP_PREFERENCES,
       projectAdditionalDirectories: {},
       explicitProjectRoots: [],
       projectDisplayNames: {},
       sidebar: {
         projectOrder: [],
         pinnedProjects: [],
+        pinnedSessions: [],
         hiddenProjects: [],
         projectOrganization: 'recentProject',
         projectSortBy: 'updatedAt',
@@ -135,7 +153,7 @@ describe('DesktopUiPreferencesService', () => {
 
     expect(before.exists).toBe(true)
     expect(before.preferences).toEqual({
-      schemaVersion: 8,
+      schemaVersion: 11,
       futureField: { keep: true },
       profile: {
         displayName: 'cc-haha',
@@ -145,6 +163,8 @@ describe('DesktopUiPreferencesService', () => {
       },
       pet: DEFAULT_PET_PREFERENCES,
       voiceInput: DEFAULT_VOICE_INPUT_PREFERENCES,
+      usageWidget: DEFAULT_USAGE_WIDGET_PREFERENCES,
+      livePreviewPip: DEFAULT_LIVE_PREVIEW_PIP_PREFERENCES,
       projectAdditionalDirectories: {},
       explicitProjectRoots: [],
       projectDisplayNames: {
@@ -153,13 +173,14 @@ describe('DesktopUiPreferencesService', () => {
       sidebar: {
         projectOrder: ['/workspace/alpha', '/workspace/beta'],
         pinnedProjects: ['/workspace/beta'],
+        pinnedSessions: [],
         hiddenProjects: ['/workspace/gamma'],
         projectOrganization: 'recentProject',
         projectSortBy: 'updatedAt',
       },
     })
     expect(after).toEqual({
-      schemaVersion: 8,
+      schemaVersion: 11,
       futureField: { keep: true },
       profile: {
         displayName: 'cc-haha',
@@ -169,6 +190,8 @@ describe('DesktopUiPreferencesService', () => {
       },
       pet: DEFAULT_PET_PREFERENCES,
       voiceInput: DEFAULT_VOICE_INPUT_PREFERENCES,
+      usageWidget: DEFAULT_USAGE_WIDGET_PREFERENCES,
+      livePreviewPip: DEFAULT_LIVE_PREVIEW_PIP_PREFERENCES,
       projectAdditionalDirectories: {},
       explicitProjectRoots: [],
       projectDisplayNames: {
@@ -177,12 +200,100 @@ describe('DesktopUiPreferencesService', () => {
       sidebar: {
         projectOrder: ['/workspace/gamma'],
         pinnedProjects: [],
+        pinnedSessions: [],
         hiddenProjects: ['/workspace/beta'],
         projectOrganization: 'recentProject',
         projectSortBy: 'updatedAt',
       },
     })
     expect(await readDesktopUiFile()).toEqual(after)
+  })
+
+  test('normalizes old schema files from v9 without pinnedSessions while preserving unknown fields and validating pinnedSessions', async () => {
+    await fs.mkdir(path.join(tmpDir, 'cc-haha'), { recursive: true })
+    await fs.writeFile(
+      path.join(tmpDir, 'cc-haha', 'desktop-ui.json'),
+      JSON.stringify({
+        schemaVersion: 9,
+        futureRootField: { keep: 'v9-root' },
+        sidebar: {
+          projectOrder: ['/workspace/alpha'],
+          pinnedProjects: ['/workspace/alpha'],
+          hiddenProjects: ['/workspace/hidden'],
+          projectOrganization: 'project',
+          projectSortBy: 'createdAt',
+          futureSidebarField: { keep: 'v9-sidebar' },
+        },
+        usageWidget: DEFAULT_USAGE_WIDGET_PREFERENCES,
+      }),
+      'utf-8',
+    )
+
+    const service = new DesktopUiPreferencesService()
+    const read = await service.readPreferences()
+    expect(read.exists).toBe(true)
+    expect(read.preferences).toMatchObject({
+      schemaVersion: 11,
+      futureRootField: { keep: 'v9-root' },
+      sidebar: {
+        projectOrder: ['/workspace/alpha'],
+        pinnedProjects: ['/workspace/alpha'],
+        pinnedSessions: [],
+        hiddenProjects: ['/workspace/hidden'],
+        projectOrganization: 'project',
+        projectSortBy: 'createdAt',
+        futureSidebarField: { keep: 'v9-sidebar' },
+      },
+    })
+    expect([...readPinnedSessionIds(tmpDir).ids]).toEqual([])
+
+    const putReq = makeRequest('PUT', '/api/desktop-ui/preferences/sidebar', {
+      pinnedSessions: ['session-b', '', 42, 'session-a', 'session-b', null],
+    })
+    const putRes = await handleDesktopUiApi(putReq.req, putReq.url, putReq.segments)
+    expect(putRes.status).toBe(200)
+    const putBody = await putRes.json() as { ok: boolean; preferences: Record<string, unknown> }
+    expect(putBody.ok).toBe(true)
+    expect(putBody.preferences).toMatchObject({
+      schemaVersion: 11,
+      futureRootField: { keep: 'v9-root' },
+      sidebar: {
+        projectOrder: ['/workspace/alpha'],
+        pinnedProjects: ['/workspace/alpha'],
+        pinnedSessions: ['session-b', 'session-a'],
+        hiddenProjects: ['/workspace/hidden'],
+        projectOrganization: 'project',
+        projectSortBy: 'createdAt',
+        futureSidebarField: { keep: 'v9-sidebar' },
+      },
+    })
+    expect(await readDesktopUiFile()).toEqual(putBody.preferences)
+
+    const firstSnapshot = readPinnedSessionIds(tmpDir)
+    expect([...firstSnapshot.ids]).toEqual(['session-b', 'session-a'])
+
+    // Caps oversized arrays and invalidates the synchronous snapshot cache on write.
+    const oversized = Array.from({ length: 2_050 }, (_, index) => `session-${index}`)
+    const capped = await service.updateSidebarPreferences({ pinnedSessions: oversized })
+    expect(capped.sidebar.pinnedSessions).toHaveLength(2_000)
+    expect(capped.sidebar.pinnedSessions[0]).toBe('session-0')
+    expect(capped.sidebar.pinnedSessions[1_999]).toBe('session-1999')
+    const secondSnapshot = readPinnedSessionIds(tmpDir)
+    expect(secondSnapshot.revision).not.toBe(firstSnapshot.revision)
+    expect(secondSnapshot.ids.size).toBe(2_000)
+
+    // Corrupting desktop-ui.json leaves durable session-pins.json intact.
+    const rawCorrupt = '{corrupt-pinned'
+    await fs.writeFile(path.join(tmpDir, 'cc-haha', 'desktop-ui.json'), rawCorrupt, 'utf-8')
+    expect(readPinnedSessionIds(tmpDir).ids.size).toBe(2_000)
+    expect(await fs.readFile(path.join(tmpDir, 'cc-haha', 'desktop-ui.json'), 'utf-8')).toBe(rawCorrupt)
+
+    // Corrupt session-pins.json does not throw or rewrite on non-strict reads, and throws on strict reads.
+    const pinsFile = path.join(tmpDir, 'cc-haha', 'session-pins.json')
+    await fs.writeFile(pinsFile, rawCorrupt, 'utf-8')
+    expect([...readPinnedSessionIds(tmpDir).ids]).toEqual([])
+    expect(() => readPinnedSessionIds(tmpDir, { strict: true })).toThrow()
+    expect(await fs.readFile(pinsFile, 'utf-8')).toBe(rawCorrupt)
   })
 
   test('quarantines corrupt desktop-ui.json and reports defaults as missing', async () => {
@@ -328,7 +439,7 @@ describe('DesktopUiPreferencesService', () => {
     })
 
     expect(after).toMatchObject({
-      schemaVersion: 8,
+      schemaVersion: 11,
       futureField: { keep: true },
       profile: {
         displayName: 'Local Operator',
@@ -407,7 +518,7 @@ describe('DesktopUiPreferencesService', () => {
     const after = await new DesktopUiPreferencesService().updatePetPreferences({ enabled: true })
 
     expect(after).toMatchObject({
-      schemaVersion: 8,
+      schemaVersion: 11,
       futureField: { keep: true },
       pet: {
         futurePetField: { keep: 'pet-too' },
@@ -509,7 +620,7 @@ describe('DesktopUiPreferencesService', () => {
     })
 
     expect(after).toEqual({
-      schemaVersion: 8,
+      schemaVersion: 11,
       profile: {
         displayName: 'Claude Captain',
         subtitle: 'local.example/profile',
@@ -518,12 +629,15 @@ describe('DesktopUiPreferencesService', () => {
       },
       pet: DEFAULT_PET_PREFERENCES,
       voiceInput: DEFAULT_VOICE_INPUT_PREFERENCES,
+      usageWidget: DEFAULT_USAGE_WIDGET_PREFERENCES,
+      livePreviewPip: DEFAULT_LIVE_PREVIEW_PIP_PREFERENCES,
       projectAdditionalDirectories: {},
       explicitProjectRoots: [],
       projectDisplayNames: {},
       sidebar: {
         projectOrder: [],
         pinnedProjects: [],
+        pinnedSessions: [],
         hiddenProjects: [],
         projectOrganization: 'recentProject',
         projectSortBy: 'updatedAt',
@@ -605,7 +719,7 @@ describe('desktop UI preferences API', () => {
     expect(putBody).toEqual({
       ok: true,
       preferences: {
-        schemaVersion: 8,
+        schemaVersion: 11,
         profile: {
           displayName: 'cc-haha',
           subtitle: 'github.com/NanmiCoder/cc-haha',
@@ -614,12 +728,15 @@ describe('desktop UI preferences API', () => {
         },
         pet: DEFAULT_PET_PREFERENCES,
         voiceInput: DEFAULT_VOICE_INPUT_PREFERENCES,
+        usageWidget: DEFAULT_USAGE_WIDGET_PREFERENCES,
+        livePreviewPip: DEFAULT_LIVE_PREVIEW_PIP_PREFERENCES,
         projectAdditionalDirectories: {},
         explicitProjectRoots: [],
         projectDisplayNames: {},
         sidebar: {
           projectOrder: ['/workspace/beta', '/workspace/alpha'],
           pinnedProjects: ['/workspace/beta'],
+          pinnedSessions: [],
           hiddenProjects: ['/workspace/old'],
           projectOrganization: 'project',
           projectSortBy: 'createdAt',
@@ -635,7 +752,7 @@ describe('desktop UI preferences API', () => {
     expect(getBody).toEqual({
       exists: true,
       preferences: {
-        schemaVersion: 8,
+        schemaVersion: 11,
         profile: {
           displayName: 'cc-haha',
           subtitle: 'github.com/NanmiCoder/cc-haha',
@@ -644,12 +761,15 @@ describe('desktop UI preferences API', () => {
         },
         pet: DEFAULT_PET_PREFERENCES,
         voiceInput: DEFAULT_VOICE_INPUT_PREFERENCES,
+        usageWidget: DEFAULT_USAGE_WIDGET_PREFERENCES,
+        livePreviewPip: DEFAULT_LIVE_PREVIEW_PIP_PREFERENCES,
         projectAdditionalDirectories: {},
         explicitProjectRoots: [],
         projectDisplayNames: {},
         sidebar: {
           projectOrder: ['/workspace/beta', '/workspace/alpha'],
           pinnedProjects: ['/workspace/beta'],
+          pinnedSessions: [],
           hiddenProjects: ['/workspace/old'],
           projectOrganization: 'project',
           projectSortBy: 'createdAt',
@@ -736,7 +856,7 @@ describe('desktop UI preferences API', () => {
     await expect(putRes.json()).resolves.toMatchObject({
       ok: true,
       preferences: {
-        schemaVersion: 8,
+        schemaVersion: 11,
         pet: {
           enabled: true,
           selectedPetId: 'seedy',
@@ -1037,7 +1157,7 @@ describe('DesktopUiPreferencesService voiceInput section', () => {
     const read = await service.readPreferences()
     expect(read.exists).toBe(true)
     expect(read.preferences).toMatchObject({
-      schemaVersion: 8,
+      schemaVersion: 11,
       futureField: { keep: true },
       pet: { enabled: true },
       voiceInput: DEFAULT_VOICE_INPUT_PREFERENCES,
@@ -1047,7 +1167,7 @@ describe('DesktopUiPreferencesService voiceInput section', () => {
 
     expect(after.voiceInput).toEqual({ ...DEFAULT_VOICE_INPUT_PREFERENCES, language: 'zh' })
     expect(await readDesktopUiFile()).toMatchObject({
-      schemaVersion: 8,
+      schemaVersion: 11,
       futureField: { keep: true },
       pet: { enabled: true },
       sidebar: { projectOrder: ['/workspace/alpha'] },
@@ -1218,6 +1338,116 @@ describe('DesktopUiPreferencesService voiceInput section', () => {
       schemaVersion: 99,
       futureField: 1,
       voiceInput: DEFAULT_VOICE_INPUT_PREFERENCES,
+      usageWidget: DEFAULT_USAGE_WIDGET_PREFERENCES,
+      livePreviewPip: DEFAULT_LIVE_PREVIEW_PIP_PREFERENCES,
     })
+  })
+
+  test('normalizes old schema files from schema-10 without livePreviewPip and supports GET/PUT live-preview-pip API', async () => {
+    await writeDesktopUiFile({
+      schemaVersion: 10,
+      futureRootField: { keep: 'v10-root' },
+      usageWidget: DEFAULT_USAGE_WIDGET_PREFERENCES,
+    })
+    DesktopUiPreferencesService.resetLivePreviewPipCacheForTest()
+
+    const service = new DesktopUiPreferencesService()
+    const read = await service.readPreferences()
+    expect(read.preferences).toMatchObject({
+      schemaVersion: 11,
+      futureRootField: { keep: 'v10-root' },
+      livePreviewPip: DEFAULT_LIVE_PREVIEW_PIP_PREFERENCES,
+    })
+    expect(await service.isLivePreviewPipEnabled()).toBe(false)
+
+    const getReq = makeRequest('GET', '/api/desktop-ui/preferences/live-preview-pip')
+    const getRes = await handleDesktopUiApi(getReq.req, getReq.url, getReq.segments)
+    expect(getRes.status).toBe(200)
+    expect(await getRes.json()).toEqual({
+      exists: true,
+      livePreviewPip: { enabled: false },
+    })
+
+    const changes: boolean[] = []
+    const unsub = DesktopUiPreferencesService.subscribeLivePreviewPipChange((enabled) => {
+      changes.push(enabled)
+    })
+    try {
+      const putReq = makeRequest('PUT', '/api/desktop-ui/preferences/live-preview-pip', {
+        enabled: true,
+      })
+      const putRes = await handleDesktopUiApi(putReq.req, putReq.url, putReq.segments)
+      expect(putRes.status).toBe(200)
+      const putBody = await putRes.json() as {
+        ok: boolean
+        livePreviewPip: { enabled: boolean }
+      }
+      expect(putBody.ok).toBe(true)
+      expect(putBody.livePreviewPip).toEqual({ enabled: true })
+      expect(changes).toEqual([true])
+      expect(await service.isLivePreviewPipEnabled()).toBe(true)
+      expect(await readDesktopUiFile()).toMatchObject({
+        schemaVersion: 11,
+        futureRootField: { keep: 'v10-root' },
+        livePreviewPip: { enabled: true },
+      })
+    } finally {
+      unsub()
+    }
+  })
+
+  test('upgrades schema-8 desktop-ui.json without usageWidget and preserves unknown fields', async () => {
+    await writeDesktopUiFile({
+      schemaVersion: 8,
+      futureRootField: { keep: 'root' },
+      sidebar: { projectOrder: ['/workspace/alpha'] },
+    })
+
+    const service = new DesktopUiPreferencesService()
+    const read = await service.readPreferences()
+    expect(read.preferences).toMatchObject({
+      schemaVersion: 11,
+      futureRootField: { keep: 'root' },
+      usageWidget: DEFAULT_USAGE_WIDGET_PREFERENCES,
+    })
+
+    const putReq = makeRequest('PUT', '/api/desktop-ui/preferences/usage-widget', {
+      sidebarVisibility: 'always',
+      displayMode: 'used',
+      floatingEnabled: true,
+      floatingCompact: true,
+      menuBarEnabled: true,
+      pinnedMetricKeys: ['claude-official:five_hour', 'bad key!!', 'grok-official:seven_day'],
+    })
+    const putRes = await handleDesktopUiApi(putReq.req, putReq.url, putReq.segments)
+    expect(putRes.status).toBe(200)
+    const putBody = await putRes.json() as { ok: boolean; usageWidget: Record<string, unknown> }
+    expect(putBody.ok).toBe(true)
+    expect(putBody.usageWidget).toEqual({
+      ...DEFAULT_USAGE_WIDGET_PREFERENCES,
+      sidebarVisibility: 'always',
+      displayMode: 'used',
+      floatingEnabled: true,
+      floatingCompact: true,
+      menuBarEnabled: true,
+      pinnedMetricKeys: ['claude-official:five_hour', 'grok-official:seven_day'],
+    })
+    expect(await readDesktopUiFile()).toMatchObject({
+      schemaVersion: 11,
+      futureRootField: { keep: 'root' },
+      usageWidget: putBody.usageWidget,
+    })
+  })
+
+  test('serializes updateSidebarPreferences({ pinnedSessions }) with concurrent prunePinnedSessions on the pin lock', async () => {
+    const service = new DesktopUiPreferencesService()
+    const [updated, pruned] = await Promise.all([
+      service.updateSidebarPreferences({ pinnedSessions: ['session-deleted', 'session-kept'] }),
+      service.prunePinnedSessions(['session-deleted']),
+    ])
+
+    expect(updated.sidebar.pinnedSessions).toEqual(['session-deleted', 'session-kept'])
+    expect(pruned).toEqual(['session-kept'])
+    expect([...readPinnedSessionIds(tmpDir).orderedIds]).toEqual(['session-kept'])
   })
 })

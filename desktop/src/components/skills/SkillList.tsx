@@ -47,7 +47,7 @@ function estimateTokens(contentLength: number) {
  * source icons share one neutral tile — the four tinted chips they had were
  * status colors standing in for categories that have no state.
  */
-export function SkillList({ compact = false }: { compact?: boolean }) {
+export function SkillList({ compact = false, externalQuery }: { compact?: boolean; externalQuery?: string }) {
   const { skills, isLoading, error, fetchSkills, fetchSkillDetail } =
     useSkillStore()
   const sessions = useSessionStore((s) => s.sessions)
@@ -56,7 +56,9 @@ export function SkillList({ compact = false }: { compact?: boolean }) {
   const activeSession = sessions.find((session) => session.id === activeSessionId)
   const currentWorkDir = activeSession?.workDir || undefined
   const [searchQuery, setSearchQuery] = useState('')
-  const normalizedSearchQuery = searchQuery.trim().toLocaleLowerCase()
+  const usingExternalQuery = externalQuery !== undefined
+  const effectiveQuery = usingExternalQuery ? externalQuery : searchQuery
+  const normalizedSearchQuery = effectiveQuery.trim().toLocaleLowerCase()
 
   useEffect(() => {
     fetchSkills(currentWorkDir)
@@ -123,24 +125,26 @@ export function SkillList({ compact = false }: { compact?: boolean }) {
 
   return (
     <div className="flex min-w-0 flex-col gap-5">
-      <div className="flex flex-col gap-1.5">
-        <SearchField
-          label={t('settings.skills.searchLabel')}
-          placeholder={t('settings.skills.searchPlaceholder')}
-          value={searchQuery}
-          onChange={setSearchQuery}
-          onClear={() => setSearchQuery('')}
-          clearLabel={t('settings.skills.clearSearch')}
-        />
-        {normalizedSearchQuery && (
-          <p className="text-xs text-[var(--color-text-tertiary)]">
-            {t('settings.skills.searchResultCount', {
-              count: String(filteredSkills.length),
-              total: String(skills.length),
-            })}
-          </p>
-        )}
-      </div>
+      {!usingExternalQuery && (
+        <div className="flex flex-col gap-1.5">
+          <SearchField
+            label={t('settings.skills.searchLabel')}
+            placeholder={t('settings.skills.searchPlaceholder')}
+            value={searchQuery}
+            onChange={setSearchQuery}
+            onClear={() => setSearchQuery('')}
+            clearLabel={t('settings.skills.clearSearch')}
+          />
+          {normalizedSearchQuery && (
+            <p className="text-xs text-[var(--color-text-tertiary)]">
+              {t('settings.skills.searchResultCount', {
+                count: String(filteredSkills.length),
+                total: String(skills.length),
+              })}
+            </p>
+          )}
+        </div>
+      )}
 
       {!compact && (
         // Column count follows the track width, not the viewport: three fixed
@@ -169,7 +173,7 @@ export function SkillList({ compact = false }: { compact?: boolean }) {
           icon={<SearchX size={20} strokeWidth={1.75} aria-hidden="true" />}
           title={t('settings.skills.noSearchResults')}
           description={t('settings.skills.noSearchResultsHint')}
-          action={{ label: t('settings.skills.clearSearch'), onClick: () => setSearchQuery('') }}
+          action={usingExternalQuery ? undefined : { label: t('settings.skills.clearSearch'), onClick: () => setSearchQuery('') }}
         />
       )}
 
@@ -207,9 +211,9 @@ export function SkillList({ compact = false }: { compact?: boolean }) {
 
               <Card
                 radius="lg"
-                surface="lowest"
+                surface="none"
                 padding="none"
-                className="divide-y divide-[var(--color-border)] overflow-hidden"
+                className="v6c-glass-card divide-y divide-[var(--color-border)] overflow-hidden"
               >
                 {group.map((skill) => (
                   <button
@@ -229,9 +233,9 @@ export function SkillList({ compact = false }: { compact?: boolean }) {
                         <span className="break-all text-[13px] font-medium text-[var(--color-text-primary)]">
                           {skill.displayName || skill.name}
                         </span>
-                        {skill.version && <Badge mono>v{skill.version}</Badge>}
+                        {skill.version && <Badge pill={false} mono>v{skill.version}</Badge>}
                         {skill.userInvocable && (
-                          <Badge variant="outline">{t('settings.skills.slashCommand')}</Badge>
+                          <Badge variant="outline" pill={false}>{t('settings.skills.slashCommand')}</Badge>
                         )}
                         {/* Only flagged for `.agents`: `.claude` is the norm and
                             badging it would be noise on every existing skill. */}
@@ -241,6 +245,7 @@ export function SkillList({ compact = false }: { compact?: boolean }) {
                           // repository rather than being installed by the
                           // user — hence two hint strings.
                           <Badge
+                            pill={false}
                             mono
                             title={t(skill.source === 'project'
                               ? 'settings.skills.agentsDirProjectHint'
@@ -289,7 +294,7 @@ function SummaryCard({
   icon: LucideIcon
 }) {
   return (
-    <Card radius="lg" surface="lowest" padding="none" className="min-w-0 px-4 py-3">
+    <Card radius="lg" surface="none" padding="none" className="v6c-glass-card min-w-0 px-4 py-3">
       <div className="flex min-w-0 items-center gap-1.5 text-xs text-[var(--color-text-tertiary)]">
         <Icon className="flex-shrink-0" size={14} strokeWidth={1.75} aria-hidden="true" />
         <span className="truncate">{label}</span>

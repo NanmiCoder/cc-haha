@@ -9,6 +9,7 @@ import { isLeanCompatibleSkill } from '../../utils/agentProfile.js'
  * GET /api/skills/mentions     — Composer @ candidates (?cwd=&providerId=)
  */
 
+import * as os from 'os'
 import * as path from 'path'
 import * as fs from 'fs/promises'
 import { parseFrontmatter } from '../../utils/frontmatterParser.js'
@@ -20,6 +21,7 @@ import {
   type SkillRoot,
   type SkillRootFlavor,
 } from '../../skills/skillRoots.js'
+import { walkProjectDirsUpToHome } from '../../utils/markdownConfigLoader.js'
 import { clearInstalledPluginsCache } from '../../utils/plugins/installedPluginsManager.js'
 import {
   isWithinPluginRoot,
@@ -30,6 +32,10 @@ import { clearSkillCaches, getSkillDirCommands } from '../../skills/loadSkillsDi
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import type { LoadedPlugin } from '../../types/plugin.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
+import {
+  ANTIGRAVITY_PROVIDER_ID,
+  getAntigravityDiscoveredCommands,
+} from '../services/antigravityAcp.js'
 import { readMarketMeta } from '../services/market/marketService.js'
 
 // ─── Types ───────────────────────────────────────────────────────────────────
@@ -671,6 +677,144 @@ export async function listSkillSlashCommands(
     .sort((a, b) => a.name.localeCompare(b.name))
 }
 
+const ANTIGRAVITY_BUILTIN_COMMAND_NAMES = new Set([
+  'swarm',
+  'plan',
+  'boost',
+  'teamwork',
+  'goal',
+  'grill-me',
+  'compact',
+  'browser',
+  'schedule',
+  'learn',
+  'model',
+  'config',
+  'settings',
+  'clear',
+])
+
+const ANTIGRAVITY_PROJECT_SKILL_SUBDIRS = [
+  ['.agents', 'skills'],
+  ['.agent', 'skills'],
+  ['_agents', 'skills'],
+  ['_agent', 'skills'],
+] as const
+
+async function readAntigravitySkillEntry(
+  skillDir: string,
+  fallbackName: string,
+  source: 'user' | 'project',
+): Promise<SkillSlashCommand | null> {
+  let raw: string
+  let skillFile = path.join(skillDir, 'SKILL.md')
+  try {
+    raw = await fs.readFile(skillFile, 'utf-8')
+  } catch {
+    skillFile = path.join(skillDir, 'skill.md')
+    try {
+      raw = await fs.readFile(skillFile, 'utf-8')
+    } catch {
+      return null
+    }
+  }
+
+  const { frontmatter, body } = normalizeFrontmatter(raw, skillFile)
+  if (frontmatter['user-invocable'] === false || frontmatter['disable-slash-command'] === true) {
+    return null
+  }
+
+  const rawName = typeof frontmatter.name === 'string' ? frontmatter.name.trim() : ''
+  const name = rawName || fallbackName
+  if (!name) return null
+
+  const rawDescription = typeof frontmatter.description === 'string' ? frontmatter.description.trim() : ''
+  const description =
+    rawDescription ||
+    body
+      .split('\n')
+      .find((line) => line.trim().length > 0)
+      ?.trim() ||
+    ''
+
+  return {
+    name,
+    description,
+    kind: 'skill',
+    source,
+  }
+}
+
+/**
+ * Discover Antigravity skills from AGY's own project and user customization roots
+ * (plus any global/builtin skills captured during `discoverAntigravity`), without
+ * pulling in Claude-only `.claude/skills`, plugins, or compiled-in Claude commands.
+ */
+function resolveAntigravityHomeDir(): string {
+  const fromEnv =
+    process.platform === 'win32' ? process.env.USERPROFILE : process.env.HOME
+  const home = fromEnv !== undefined && fromEnv !== '' ? fromEnv : os.homedir()
+  return path.resolve(home).normalize('NFC')
+}
+
+export async function listAntigravitySkillSlashCommands(
+  cwd?: string,
+): Promise<SkillSlashCommand[]> {
+  const requestedCwd = cwd || getCwd()
+  const homeDir = resolveAntigravityHomeDir()
+
+  const roots: Array<{ path: string; source: 'project' | 'user' }> = []
+  for (const dir of walkProjectDirsUpToHome(requestedCwd)) {
+    for (const parts of ANTIGRAVITY_PROJECT_SKILL_SUBDIRS) {
+      roots.push({ path: path.join(dir, ...parts), source: 'project' })
+    }
+  }
+  roots.push(
+    { path: path.join(homeDir, '.gemini', 'antigravity-cli', 'skills'), source: 'user' },
+    { path: path.join(homeDir, '.gemini', 'config', 'skills'), source: 'user' },
+    { path: path.join(homeDir, '.agents', 'skills'), source: 'user' },
+  )
+
+  const byLowerName = new Map<string, SkillSlashCommand>()
+  for (const root of roots) {
+    let entries: import('fs').Dirent[]
+    try {
+      entries = await fs.readdir(root.path, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name))
+    for (const entry of entries) {
+      if ((!entry.isDirectory() && !entry.isSymbolicLink()) || entry.name.startsWith('.')) {
+        continue
+      }
+      const skill = await readAntigravitySkillEntry(
+        path.join(root.path, entry.name),
+        entry.name,
+        root.source,
+      )
+      if (!skill) continue
+      const key = skill.name.toLowerCase()
+      if (ANTIGRAVITY_BUILTIN_COMMAND_NAMES.has(key) || byLowerName.has(key)) continue
+      byLowerName.set(key, skill)
+    }
+  }
+
+  for (const command of getAntigravityDiscoveredCommands()) {
+    const key = command.name.toLowerCase()
+    if (ANTIGRAVITY_BUILTIN_COMMAND_NAMES.has(key) || byLowerName.has(key)) continue
+    byLowerName.set(key, {
+      name: command.name,
+      description: command.description || '',
+      ...(command.argumentHint ? { argumentHint: command.argumentHint } : {}),
+      kind: 'skill',
+      source: 'user',
+    })
+  }
+
+  return [...byLowerName.values()].sort((a, b) => a.name.localeCompare(b.name))
+}
+
 // ─── Router ──────────────────────────────────────────────────────────────────
 
 export async function handleSkillsApi(
@@ -679,11 +823,19 @@ export async function handleSkillsApi(
   segments: string[],
 ): Promise<Response> {
   try {
+    const sub = segments[2]
+
+    if (req.method === 'POST' && sub === 'upload') {
+      return await uploadSkill(req)
+    }
+
+    if (req.method === 'DELETE' && sub && segments.length === 3) {
+      return await deleteUserSkill(decodeURIComponent(sub))
+    }
+
     if (req.method !== 'GET') {
       throw new ApiError(405, `Method ${req.method} not allowed`, 'METHOD_NOT_ALLOWED')
     }
-
-    const sub = segments[2]
 
     switch (sub) {
       case undefined:
@@ -693,6 +845,9 @@ export async function handleSkillsApi(
         if (!path.isAbsolute(cwd) || cwd.includes('\0')) throw ApiError.badRequest('cwd must be an absolute directory path')
         const directory = await fs.stat(cwd).catch(() => null)
         if (!directory?.isDirectory()) throw ApiError.badRequest('cwd must be an existing directory')
+        if (url.searchParams.get('providerId') === ANTIGRAVITY_PROVIDER_ID) {
+          return Response.json({ commands: await listAntigravitySkillSlashCommands(cwd) })
+        }
         const lean = url.searchParams.get('agentProfile') === 'lean'
         return Response.json({ commands: await listSkillSlashCommands(cwd, {
           includeCompiledIn: !lean,
@@ -778,4 +933,174 @@ async function getSkillDetail(url: URL): Promise<Response> {
   return Response.json({
     detail: { meta, tree, files, skillRoot: skillDir, marketMeta },
   })
+}
+
+const MAX_UPLOAD_FILES = 200
+const MAX_UPLOAD_FILE_BYTES = 5 * 1024 * 1024 // 5 MB
+const MAX_UPLOAD_TOTAL_BYTES = 20 * 1024 * 1024 // 20 MB
+const VALID_SKILL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+
+function getClaudeSkillsRoot(): string {
+  const configDir = process.env.CLAUDE_CONFIG_DIR?.trim() || path.join(os.homedir(), '.claude')
+  return path.join(configDir, 'skills')
+}
+
+function normalizeUploadRelativePath(rawPath: string): string | null {
+  if (!rawPath || typeof rawPath !== 'string' || rawPath.includes('\0')) return null
+  const slashNormalized = rawPath.replace(/\\/g, '/').replace(/^\/+/, '')
+  if (!slashNormalized || slashNormalized.endsWith('/')) return null
+  const segments = slashNormalized.split('/')
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..' || /[\u0000-\u001f\u007f]/.test(seg)) {
+      return null
+    }
+  }
+  return segments.join('/')
+}
+
+async function uploadSkill(req: Request): Promise<Response> {
+  let body: unknown
+  try {
+    body = await req.json()
+  } catch {
+    throw ApiError.badRequest('Invalid JSON body')
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw ApiError.badRequest('JSON object body required')
+  }
+  const payload = body as Record<string, unknown>
+  const name = typeof payload.name === 'string' ? payload.name.trim() : ''
+  if (!name || !VALID_SKILL_NAME_RE.test(name) || name === '.' || name === '..') {
+    throw ApiError.badRequest('Invalid skill name. Use letters, digits, ".", "_" or "-".')
+  }
+  const conflictStrategy = payload.conflictStrategy === 'overwrite' ? 'overwrite' : 'skip'
+  const rawFiles = payload.files
+  if (!Array.isArray(rawFiles) || rawFiles.length === 0) {
+    throw ApiError.badRequest('files array must contain at least SKILL.md')
+  }
+  if (rawFiles.length > MAX_UPLOAD_FILES) {
+    throw ApiError.badRequest(`Too many files in skill (max ${MAX_UPLOAD_FILES})`)
+  }
+
+  const decodedFiles: Array<{ relPath: string; buffer: Buffer; executable: boolean }> = []
+  const seenPaths = new Set<string>()
+  let totalBytes = 0
+  let hasEntrySkillMd = false
+
+  for (const item of rawFiles) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw ApiError.badRequest('Each file entry must be an object')
+    }
+    const rec = item as Record<string, unknown>
+    const relPath = normalizeUploadRelativePath(String(rec.path ?? ''))
+    if (!relPath) {
+      throw ApiError.badRequest(`Invalid relative file path: ${String(rec.path ?? '')}`)
+    }
+    if (seenPaths.has(relPath)) {
+      throw ApiError.badRequest(`Duplicate file path: ${relPath}`)
+    }
+    seenPaths.add(relPath)
+
+    if (typeof rec.contentBase64 !== 'string') {
+      throw ApiError.badRequest(`Missing contentBase64 for ${relPath}`)
+    }
+    const buffer = Buffer.from(rec.contentBase64, 'base64')
+    if (buffer.byteLength > MAX_UPLOAD_FILE_BYTES) {
+      throw ApiError.badRequest(`File ${relPath} exceeds ${MAX_UPLOAD_FILE_BYTES} bytes limit`)
+    }
+    totalBytes += buffer.byteLength
+    if (totalBytes > MAX_UPLOAD_TOTAL_BYTES) {
+      throw ApiError.badRequest(`Skill upload exceeds ${MAX_UPLOAD_TOTAL_BYTES} bytes total limit`)
+    }
+    if (relPath === 'SKILL.md' || relPath === 'skill.md') {
+      hasEntrySkillMd = true
+    }
+    // Normalize lowercase top-level `skill.md` (common on case-insensitive macOS/Windows)
+    // to canonical uppercase `SKILL.md` so case-sensitive Linux servers always load it.
+    const normalizedRelPath = relPath === 'skill.md' ? 'SKILL.md' : relPath
+    if (decodedFiles.some((f) => f.relPath === normalizedRelPath)) {
+      continue
+    }
+    decodedFiles.push({
+      relPath: normalizedRelPath,
+      buffer,
+      executable: rec.executable === true,
+    })
+  }
+
+  if (!hasEntrySkillMd) {
+    throw ApiError.badRequest('Skill upload must include a top-level SKILL.md')
+  }
+
+  const skillsRoot = getClaudeSkillsRoot()
+  await fs.mkdir(skillsRoot, { recursive: true })
+  const resolvedRoot = path.resolve(skillsRoot)
+  const targetDir = path.resolve(skillsRoot, name)
+  if (path.dirname(targetDir) !== resolvedRoot) {
+    throw ApiError.badRequest('Invalid skill target path')
+  }
+
+  const existingStat = await fs.lstat(targetDir).catch(() => null)
+  if (existingStat && conflictStrategy === 'skip') {
+    return Response.json({
+      ok: true,
+      status: 'skipped',
+      name,
+      reason: 'already_exists',
+    })
+  }
+
+  const stagingDir = path.join(skillsRoot, `.upload-staging-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
+  try {
+    await fs.mkdir(stagingDir, { recursive: true })
+    for (const file of decodedFiles) {
+      const destPath = path.resolve(stagingDir, file.relPath)
+      if (!destPath.startsWith(`${path.resolve(stagingDir)}${path.sep}`)) {
+        throw ApiError.badRequest(`Unsafe file path: ${file.relPath}`)
+      }
+      await fs.mkdir(path.dirname(destPath), { recursive: true })
+      await fs.writeFile(destPath, file.buffer, { mode: file.executable ? 0o755 : 0o644 })
+      if (file.executable) {
+        await fs.chmod(destPath, 0o755).catch(() => undefined)
+      }
+    }
+
+    if (existingStat) {
+      await fs.rm(targetDir, { recursive: true, force: true })
+    }
+    await fs.rename(stagingDir, targetDir)
+    clearSkillCaches()
+
+    return Response.json({
+      ok: true,
+      status: existingStat ? 'overwritten' : 'uploaded',
+      name,
+      fileCount: decodedFiles.length,
+      totalBytes,
+    }, { status: existingStat ? 200 : 201 })
+  } catch (error) {
+    await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined)
+    throw error
+  }
+}
+
+async function deleteUserSkill(name: string): Promise<Response> {
+  if (!name || !VALID_SKILL_NAME_RE.test(name) || name === '.' || name === '..') {
+    throw ApiError.badRequest('Invalid skill name')
+  }
+  const skillsRoot = getClaudeSkillsRoot()
+  const resolvedRoot = path.resolve(skillsRoot)
+  const targetDir = path.resolve(skillsRoot, name)
+  if (path.dirname(targetDir) !== resolvedRoot) {
+    throw ApiError.badRequest('Invalid skill target path')
+  }
+
+  const stat = await fs.lstat(targetDir).catch(() => null)
+  if (!stat) {
+    throw ApiError.notFound(`User skill not found: ${name}`)
+  }
+
+  await fs.rm(targetDir, { recursive: true, force: true })
+  clearSkillCaches()
+  return Response.json({ ok: true, deleted: name })
 }

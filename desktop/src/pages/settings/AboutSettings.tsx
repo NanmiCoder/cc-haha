@@ -167,7 +167,9 @@ export function AboutSettings() {
     if (updateStatus === 'downloading') {
       return hasKnownProgress
         ? t('update.progress', { progress: String(progressPercent) })
-        : t('update.progressBytes', { downloaded: downloadedText })
+        : downloadedBytes > 0
+          ? t('update.progressBytes', { downloaded: downloadedText })
+          : t('update.downloading')
     }
     if (updateStatus === 'downloaded') return t('update.downloaded')
     if (updateStatus === 'installing') return t('update.installing')
@@ -188,18 +190,18 @@ export function AboutSettings() {
         <SettingsBlock className="flex items-center gap-4 py-4">
           <BrandSeal size="lg" />
           <div className="min-w-0 flex-1">
-            <div className="text-[15px] font-semibold text-[var(--color-text-primary)]">Claude Code Haha</div>
+            <div className="text-[15px] font-semibold text-[var(--color-text-primary)]">cc-haha</div>
             {version && (
-              <div className="mt-0.5 flex items-center gap-2 text-xs text-[var(--color-text-tertiary)]">
+              <div className="mt-0.5 flex items-center gap-2 text-xs tabular-nums text-[var(--color-text-tertiary)]">
                 <span>{t('settings.about.version')} {version}</span>
                 <span aria-hidden="true">·</span>
-                <button
-                  type="button"
+                <Button
+                  variant="link"
+                  size="sm"
                   onClick={() => openUrl(GITHUB_RELEASES)}
-                  className="font-medium text-[var(--color-text-accent)] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
                 >
                   {t('settings.about.changelog')}
-                </button>
+                </Button>
               </div>
             )}
           </div>
@@ -255,7 +257,7 @@ export function AboutSettings() {
                   {version || t('update.currentVersionUnknown')}
                 </span>
                 {availableVersion && (
-                  <Badge tone="info" size="sm">
+                  <Badge tone="info" size="sm" pill={false}>
                     {t('update.availableLabel')} {availableVersion}
                   </Badge>
                 )}
@@ -279,11 +281,13 @@ export function AboutSettings() {
               >
                 {updateStatus === 'downloaded'
                   ? t('update.installAndRestart')
-                  : updateStatus === 'installing'
-                    ? t('update.installing')
-                    : updateStatus === 'restarting'
-                      ? t('update.restarting')
-                      : t('update.now')}
+                  : updateStatus === 'downloading'
+                    ? t('update.downloading')
+                    : updateStatus === 'installing'
+                      ? t('update.installing')
+                      : updateStatus === 'restarting'
+                        ? t('update.restarting')
+                        : t('update.now')}
               </Button>
             )}
           </SettingsRow>

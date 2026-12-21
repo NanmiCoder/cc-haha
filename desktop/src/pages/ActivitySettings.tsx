@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
 import { ChartNoAxesColumn, CircleAlert, Share2 } from 'lucide-react'
 
-import { activityStatsApi, type ActivityStatsResponse } from '../api/activityStats'
+import { activityStatsApi, type ActivityStatsResponse, type ActivityStatsSource } from '../api/activityStats'
 import { SettingsPageHeader } from '@/components/settings/SettingsSection'
 import { Button } from '@/components/ui/Button'
 import { EmptyState } from '@/components/ui/EmptyState'
+import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { type Locale, useTranslation } from '../i18n'
 import { useSettingsStore } from '../stores/settingsStore'
 import { ModelDetails } from '../features/tokenUsage/ModelDetails'
@@ -47,12 +48,15 @@ type StatTile = { label: string; value: string; detail?: string }
 
 function StatsRow({ tiles }: { tiles: StatTile[] }) {
   return (
-    <dl className="mt-14 grid grid-cols-2 gap-x-6 gap-y-6 border-t border-[var(--color-border)] pt-5 @[560px]:grid-cols-4">
+    <dl className="mt-10 grid grid-cols-2 gap-3 @[560px]:grid-cols-4">
       {tiles.map((tile) => (
-        <div key={tile.label} className="min-w-0">
+        <div
+          key={tile.label}
+          className="v6c-glass-card min-w-0 rounded-[var(--radius-lg)] border border-[var(--color-border)] px-4 py-3.5"
+        >
           <dt className="truncate text-xs text-[var(--color-text-tertiary)]">{tile.label}</dt>
           <dd className="m-0 mt-1.5 text-[22px] font-semibold leading-tight tabular-nums text-[var(--color-text-primary)]">{tile.value}</dd>
-          {tile.detail ? <div className="mt-1 truncate font-mono text-[11px] text-[var(--color-text-tertiary)]">{tile.detail}</div> : null}
+          {tile.detail ? <div className="mt-1 truncate font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]">{tile.detail}</div> : null}
         </div>
       ))}
     </dl>
@@ -61,7 +65,7 @@ function StatsRow({ tiles }: { tiles: StatTile[] }) {
 
 function LoadingSkeleton() {
   return (
-    <div aria-hidden="true" className="mt-10 animate-pulse">
+    <div aria-hidden="true" className="animate-stepped-pulse mt-10 animate-pulse">
       <div className="flex flex-wrap items-end justify-between gap-8">
         <div className="flex min-w-0 items-center gap-4 @[560px]:gap-6">
           <div className="h-16 w-16 shrink-0 rounded-full bg-[var(--color-surface-container)] @[560px]:h-32 @[560px]:w-32" />
@@ -70,9 +74,9 @@ function LoadingSkeleton() {
             <div className="h-3 w-40 rounded-[var(--radius-xs)] bg-[var(--color-surface-container)] @[560px]:w-48" />
           </div>
         </div>
-        <div className="h-28 w-64 rounded-[var(--radius-md)] bg-[var(--color-surface-container)]" />
+        <div className="h-28 w-64 rounded-[var(--radius-lg)] bg-[var(--color-surface-container)]" />
       </div>
-      <div className="mt-14 h-[240px] rounded-[var(--radius-md)] bg-[var(--color-surface-container)]" />
+      <div className="mt-14 h-[240px] rounded-[var(--radius-lg)] bg-[var(--color-surface-container)]" />
     </div>
   )
 }
@@ -81,17 +85,31 @@ export function ActivitySettings({ browserMode = false }: { browserMode?: boolea
   const t = useTranslation()
   const locale = useSettingsStore((state) => state.locale)
   const profile = useActivityProfile(browserMode)
+  const [source, setSource] = useState<ActivityStatsSource>('all')
   const [stats, setStats] = useState<ActivityStatsResponse | null>(null)
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [shareOpen, setShareOpen] = useState(false)
+
+  const sourceItems = useMemo(
+    () => [
+      { value: 'all' as const, label: t('settings.activity.source.all') },
+      { value: 'claude' as const, label: t('settings.activity.source.claude') },
+      { value: 'antigravity' as const, label: t('settings.activity.source.antigravity') },
+    ],
+    [t],
+  )
 
   useEffect(() => {
     let cancelled = false
     setIsLoading(true)
     setError(null)
 
-    activityStatsApi.getStats('all')
+    const request = source === 'all'
+      ? activityStatsApi.getStats('all')
+      : activityStatsApi.getStats('all', source)
+
+    request
       .then((nextStats) => {
         if (!cancelled) setStats(nextStats)
       })
@@ -105,7 +123,7 @@ export function ActivitySettings({ browserMode = false }: { browserMode?: boolea
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [source])
 
   const otherLabel = t('settings.activity.otherModels')
   const models = useMemo(() => rankModels(stats, otherLabel), [stats, otherLabel])
@@ -154,15 +172,24 @@ export function ActivitySettings({ browserMode = false }: { browserMode?: boolea
         title={t('settings.activity.title')}
         description={t(profile.readOnly ? 'settings.activity.connectedSubtitle' : 'settings.activity.subtitleLoading')}
         action={
-          <Button
-            variant="secondary"
-            size="base"
-            disabled={!ready || !hasUsage}
-            onClick={() => setShareOpen(true)}
-            icon={<Share2 size={14} strokeWidth={1.75} aria-hidden="true" />}
-          >
-            {t('settings.activity.share')}
-          </Button>
+          <>
+            <SegmentedControl
+              items={sourceItems}
+              value={source}
+              onChange={setSource}
+              label={t('settings.activity.source.label')}
+              size="md"
+            />
+            <Button
+              variant="secondary"
+              size="base"
+              disabled={!ready || !hasUsage}
+              onClick={() => setShareOpen(true)}
+              icon={<Share2 size={14} strokeWidth={1.75} aria-hidden="true" />}
+            >
+              {t('settings.activity.share')}
+            </Button>
+          </>
         }
       />
 

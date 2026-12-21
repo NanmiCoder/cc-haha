@@ -108,6 +108,7 @@ describe('GeneralSettings output style', () => {
 
   it('renders project output styles and saves the selected style', async () => {
     render(<GeneralSettings />)
+    fireEvent.click(screen.getByRole('tab', { name: 'Agent' }))
 
     expect(await screen.findByText('Project Style')).toBeInTheDocument()
     expect(settingsApiMock.getOutputStyles).toHaveBeenCalledWith('/repo')
@@ -155,6 +156,7 @@ describe('GeneralSettings output style', () => {
     })
 
     render(<GeneralSettings />)
+    fireEvent.click(screen.getByRole('tab', { name: 'Agent 行为' }))
 
     expect(await screen.findByText('Claude 会高效完成编码任务，并提供简洁回复')).toBeInTheDocument()
 

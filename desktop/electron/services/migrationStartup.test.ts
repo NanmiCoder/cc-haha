@@ -38,11 +38,14 @@ function startupFixture(
     createMainWindow: vi.fn(async () => { step('window'); await options.createWindow }), installSystemAppearanceWatch: () => {},
     powerMonitor: { on: vi.fn<(event: string, listener: () => void) => void>() },
     idlePowerService: { stop: vi.fn(), start: vi.fn(), getState: vi.fn(() => ({ countdown: { id: 'fixture' } })), cancel: vi.fn() },
+    publicAccessManager: { systemSuspended: vi.fn(), systemResumed: vi.fn() },
+    p2pTerminator: { refresh: vi.fn(async () => {}) },
     screen: { on: vi.fn() }, mainWindow: null, workspaceBrowserService: null,
     getServerRuntime: () => runtime, serverRuntime: runtime as typeof runtime | null,
     getPublicAccessManager: vi.fn(() => ({ restore: async () => { step('publicAccess'); await options.restore } })),
     installApplicationMenu: vi.fn(async () => {}), shouldInstallTray: () => options.tray ?? false,
     installTray: vi.fn(async () => ({ dispose: vi.fn() })), trayController: null,
+    currentAppLocale: () => 'en',
     appRoot: () => '/fixture/desktop', showMainWindow: vi.fn(), isQuitting: false,
     scheduleNotificationSmoke: vi.fn(), Notification: {}, emitNotificationAction: () => {},
     console: { error: vi.fn() },
@@ -87,13 +90,18 @@ describe('idle power system lifecycle during startup', () => {
     const listeners = new Map(f.context.powerMonitor.on.mock.calls)
     listeners.get('suspend')?.()
     expect(f.context.idlePowerService.stop).toHaveBeenCalledTimes(1)
+    expect(f.context.publicAccessManager.systemSuspended).toHaveBeenCalledTimes(1)
     listeners.get('resume')?.()
     expect(f.context.idlePowerService.start).toHaveBeenCalledTimes(1)
+    expect(f.context.publicAccessManager.systemResumed).toHaveBeenCalledTimes(1)
+    expect(f.context.p2pTerminator.refresh).toHaveBeenCalledTimes(1)
     listeners.get('lock-screen')?.()
     expect(f.context.idlePowerService.cancel).toHaveBeenCalledWith('user-activity')
     f.context.isQuitting = true
     listeners.get('resume')?.()
     expect(f.context.idlePowerService.start).toHaveBeenCalledTimes(1)
+    expect(f.context.publicAccessManager.systemResumed).toHaveBeenCalledTimes(1)
+    expect(f.context.p2pTerminator.refresh).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -109,6 +117,7 @@ describe('public access restore during startup', () => {
       await new Promise<void>(resolve => setTimeout(resolve, 0))
       expect(f.context.installApplicationMenu).toHaveBeenCalledOnce()
       expect(f.context.installTray).toHaveBeenCalledOnce()
+      expect(f.context.installTray).toHaveBeenCalledWith(expect.objectContaining({ locale: 'en' }))
       expect(f.context.createMainWindow).toHaveBeenCalledOnce()
       expect(f.context.scheduleNotificationSmoke).toHaveBeenCalledOnce()
       const activate = f.context.app.on.mock.calls.find(([event]) => event === 'activate')

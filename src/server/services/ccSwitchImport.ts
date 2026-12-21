@@ -28,6 +28,9 @@ import * as os from 'os'
 import * as path from 'path'
 
 import {
+  AUTO_COMPACT_PERCENT_ENV_KEY,
+  AUTO_COMPACT_PERCENT_MAX,
+  AUTO_COMPACT_PERCENT_MIN,
   MODEL_CONTEXT_WINDOWS_ENV_KEY,
   MODEL_CONTEXT_WINDOW_MAX,
   MODEL_CONTEXT_WINDOW_MIN,
@@ -143,7 +146,15 @@ const LEGACY_CONFIG_FILES = ['config.json', 'config.json.migrated']
 const CC_SWITCH_SETTINGS_FILE = 'settings.json'
 const CURRENT_CLAUDE_PROVIDER_KEY = 'currentProviderClaude'
 const SUPPORTED_APP_TYPES: CcSwitchAppType[] = ['claude', 'claude-desktop']
-const SUPPORTED_API_FORMATS: ApiFormat[] = ['anthropic', 'openai_chat', 'openai_responses']
+const SUPPORTED_API_FORMATS: ApiFormat[] = [
+  'anthropic',
+  'openai_chat',
+  'openai_responses',
+  'gemini',
+  'google_vertex',
+  'bedrock_converse',
+  'azure_openai',
+]
 const DEFAULT_SORT_INDEX = 999_999
 const DEFAULT_AUTH_STRATEGY: ProviderAuthStrategy = 'auth_token'
 const AUTO_COMPACT_WINDOW_ENV_KEY = 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'
@@ -647,6 +658,17 @@ function parseContextWindow(value: unknown): number | undefined {
   return numeric
 }
 
+function parseAutoCompactPercent(value: unknown): number | undefined {
+  const numeric = typeof value === 'number'
+    ? value
+    : typeof value === 'string' && value.trim()
+      ? Number(value.trim())
+      : Number.NaN
+  if (!Number.isInteger(numeric)) return undefined
+  if (numeric < AUTO_COMPACT_PERCENT_MIN || numeric > AUTO_COMPACT_PERCENT_MAX) return undefined
+  return numeric
+}
+
 function readModelContextWindows(env: Record<string, unknown>): Record<string, number> | undefined {
   const parsed = parseJsonLike(env[MODEL_CONTEXT_WINDOWS_ENV_KEY])
   if (!isRecord(parsed)) return undefined
@@ -696,7 +718,10 @@ function readApiFormat(meta: unknown): ApiFormat | null {
   if (!isRecord(parsed)) return 'anthropic'
   const apiFormat = toOptionalString(parsed.apiFormat)
   if (!apiFormat) return 'anthropic'
-  // gemini_native and anything else we do not speak cannot be imported.
+  if (apiFormat === 'gemini_native') return 'gemini'
+  if (apiFormat === 'vertex' || apiFormat === 'vertex_ai') return 'google_vertex'
+  if (apiFormat === 'bedrock' || apiFormat === 'aws_bedrock') return 'bedrock_converse'
+  if (apiFormat === 'azure' || apiFormat === 'azure_openai_chat') return 'azure_openai'
   return SUPPORTED_API_FORMATS.includes(apiFormat as ApiFormat) ? (apiFormat as ApiFormat) : null
 }
 
@@ -820,6 +845,7 @@ function toEntry(
   }
 
   const autoCompactWindow = parseContextWindow(env[AUTO_COMPACT_WINDOW_ENV_KEY])
+  const autoCompactPercent = parseAutoCompactPercent(env[AUTO_COMPACT_PERCENT_ENV_KEY])
   const modelContextWindows = readModelContextWindows(env)
   const hasToolSearchKey = Object.prototype.hasOwnProperty.call(env, TOOL_SEARCH_ENV_KEY)
   const hasDisableBetasKey = Object.prototype.hasOwnProperty.call(env, DISABLE_EXPERIMENTAL_BETAS_ENV_KEY)
@@ -836,6 +862,7 @@ function toEntry(
     models,
     model1mSupport,
     ...(autoCompactWindow !== undefined && { autoCompactWindow }),
+    ...(autoCompactPercent !== undefined && { autoCompactPercent }),
     ...(modelContextWindows !== undefined && { modelContextWindows }),
     // Reuse the same lenient readers the provider form uses, so a given env
     // maps identically whether it arrives by cc-switch import or JSON paste.

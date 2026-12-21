@@ -1,4 +1,9 @@
-import { DesktopUiPreferencesService } from './desktopUiPreferencesService.js'
+import { DesktopUiPreferencesService, readPinnedSessionIds } from './desktopUiPreferencesService.js'
+import { ANTIGRAVITY_DEFAULT_MODEL, ANTIGRAVITY_PROVIDER_ID } from './antigravityAcp.js'
+import {
+  readAntigravityTranscriptUsageSummary,
+  repairTruncatedAntigravityJsonString,
+} from './antigravityTranscriptAdapter.js'
 import { normalizeAdditionalDirectories, validateProjectAdditionalDirectories } from './projectDirectories.js'
 import { getSideChat, isSideChatId, sideChatSummary } from './sideChatRegistry.js'
 import { splitSessionReferenceContext } from './sessionReferenceContext.js'
@@ -16,7 +21,7 @@ import { recoverBoundedSessionHistory, type SessionHistoryRecovery } from './ses
 
 import { readScheduledTaskMetadata, scheduledTaskDisplayText, type ScheduledTaskMetadata } from '../../utils/scheduledTaskMessage.js'
 import { streamSessionMetadata } from './sessionMetadataReader.js'
-import { HISTORY_SEMANTIC_RECORD_BYTES, HISTORY_PAGE_BYTES, displayPreview, readBoundedHistoryPage, streamBoundedHistory, withHistoryReadBudget, type HistoryPageInfo } from './boundedSessionHistory.js'
+import { HISTORY_SEMANTIC_RECORD_BYTES, HISTORY_PAGE_BYTES, HISTORY_PAGE_BUDGET_MAX, displayPreview, readBoundedHistoryPage, streamBoundedHistory, withHistoryReadBudget, type HistoryPageInfo } from './boundedSessionHistory.js'
 import { measureEntryWithMediaRefs, projectMessageMedia } from './toolImageMedia.js'
 import { constants, createReadStream, createWriteStream, type Stats } from 'node:fs'
 import { createHash } from 'node:crypto'
@@ -66,6 +71,7 @@ import { SYNTHETIC_MODEL } from '../../utils/messages.js'
 import { getTokenUsage, isUsableContextUsage } from '../../utils/tokens.js'
 import { ProviderService } from './providerService.js'
 import { OPENAI_OFFICIAL_PROVIDER_ID, isOpenAIOfficialProviderId } from './openaiOfficialProvider.js'
+import { GROK_OFFICIAL_PROVIDER_ID, isGrokOfficialProviderId } from './grokOfficialProvider.js'
 import { shouldHideCommandMetadataContent } from '../../utils/commandMetadata.js'
 import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
 import { getSettings_DEPRECATED } from '../../utils/settings/settings.js'
@@ -74,6 +80,7 @@ import { readSessionArchives, withSessionArchiveLock, writeSessionArchive } from
 import {
   extractGoalCreationTitle,
   extractTranscriptUserTitle,
+  resolveEntryMessageRole,
   resolveSessionEffortLevel,
 } from './localIndex/transcriptReducer.js'
 import type {
@@ -104,7 +111,9 @@ import {
   type ProjectHistoryOptions,
   type ProjectHistoryPage,
   type ProjectHistoryRow,
+  type ProjectPreviewOptions,
   type ProjectSessionPreviews,
+  type RecentHistoryOptions,
 } from './projectSessionHistory.js'
 
 // ============================================================================
@@ -145,6 +154,10 @@ export type SubagentTranscript = {
   historyComplete?: boolean
   messages: MessageEntry[]
   taskNotifications: SessionTaskNotification[]
+  /** 0-based count of prior sibling Antigravity subagent spawns with the same (typeName, role). */
+  antigravitySpawnOrdinal?: number
+  /** Seen Antigravity subagent tool_use IDs grouped by `${typeName}\0${role}` across the scanned file. */
+  antigravitySpawnsByKey?: Record<string, string[]>
 }
 
 export type SessionWorkspaceState = 'available' | 'worktree_removed' | 'missing'
@@ -223,6 +236,8 @@ export type SessionLaunchInfo = {
   runtimeModelId?: string
   effortLevel?: string
   openAIFastMode?: boolean
+  nativeSessionId?: string
+  antigravityForkSeedPending?: boolean
 }
 
 type SessionMetadataPatch = {
@@ -230,11 +245,15 @@ type SessionMetadataPatch = {
   customTitle?: string | null
   additionalDirectories?: string[]
   repository?: PreparedSessionWorkspace['repository']
+  worktreeSession?: PersistedWorktreeSession | null
+  removeOldPlaceholders?: boolean
   permissionMode?: string
   runtimeProviderId?: string | null
   runtimeModelId?: string
   effortLevel?: string
   openAIFastMode?: boolean
+  nativeSessionId?: string
+  antigravityForkSeedPending?: boolean
 }
 
 type ProviderContextWindowHint = Pick<SessionLaunchInfo, 'runtimeProviderId' | 'runtimeModelId'>
@@ -250,6 +269,8 @@ type SessionMetadataProjection = {
   summary: SessionListSummary
   launchInfo: SessionLaunchInfo
   customTitle: string | null
+  goalTitle: string | null
+  aiTitle: string | null
   transcriptMetadata: TranscriptMetadataSnapshot
 }
 
@@ -422,6 +443,8 @@ export type TranscriptUsageSnapshot = {
   totalAPIDuration: number
   totalDecodeDuration: number
   totalTtftDuration: number
+  totalTtftCount: number
+  lastTtftDuration: number | null
   totalDuration: number
   totalLinesAdded: number
   totalLinesRemoved: number
@@ -847,9 +870,22 @@ export function hasMalformedFileHistoryBefore(snapshot: FileHistorySnapshot): bo
   return (snapshot as FileHistorySnapshot & { [malformedFileHistoryBefore]?: true })[malformedFileHistoryBefore] === true
 }
 
+const ANTIGRAVITY_LIST_INVALIDATE_THROTTLE_MS = 5_000
+const MAX_ANTIGRAVITY_APPEND_TARGETS = 64
+
 export class SessionService {
   private readonly uiFileHistoryReads = new Map<string, Promise<RawEntry[]>>()
   private readonly inspectionSnapshots = new Map<string, Promise<SessionInspectionTranscriptSnapshot | null>>()
+  private readonly antigravityAppendTargets = new Map<string, {
+    nativeSessionId: string
+    filePath: string
+    workDir: string
+    dev: bigint
+    ino: bigint
+    size: bigint
+    mtimeNs: bigint
+    lastListInvalidatedAt: number
+  }>()
 
   private providerService = new ProviderService()
   // Keep launch state available when retention disables or removes transcripts.
@@ -903,6 +939,16 @@ export class SessionService {
     messages: MessageEntry[]
     taskNotifications: SessionTaskNotification[]
   }>>()
+  private readonly sessionHistoryPageRequests = new Map<string, {
+    controller: AbortController
+    waiters: number
+    settled: boolean
+    promise: Promise<{
+      messages: MessageEntry[]
+      taskNotifications: SessionTaskNotification[]
+      page: HistoryPageInfo
+    }>
+  }>()
 
   private readonly pendingTaskNotificationWrites = new Map<
     string,
@@ -946,6 +992,7 @@ export class SessionService {
   private sessionListCacheGeneration = 0
   private readonly sessionListSummaryCache = new Map<string, SessionListSummaryCacheEntry>()
   private readonly sessionListSummaryRequests = new Map<string, Promise<SessionListSummary>>()
+  private readonly sessionReferencedIdsCache = new Map<string, { size: bigint; mtimeNs: bigint; ids: string[] }>()
   private activeSessionListCacheScope: string | null = null
   private readonly projectHistory: ProjectSessionHistory
 
@@ -985,6 +1032,8 @@ export class SessionService {
       identityRevision: () => readProjectIdentity(this.getConfigDir()).revision,
       load: () => this.loadProjectHistoryRows(),
       archiveIds: () => readSessionArchives(this.getConfigDir()).ids,
+      pinnedIds: () => readPinnedSessionIds(this.getConfigDir()).ids,
+      pinnedRevision: () => readPinnedSessionIds(this.getConfigDir()).revision,
       hydrate: async (row, archived) => {
         try {
           await this.validateIndexedTranscriptPath(
@@ -1025,8 +1074,9 @@ export class SessionService {
     }
   }
 
-  private invalidateSessionListCache(): void {
+  invalidateSessionListCache(): void {
     this.sessionListCache.clear()
+    this.sessionReferencedIdsCache.clear()
     this.sessionListCacheGeneration += 1
     const sharedState = getSharedSessionMutationState(this.localIndexGateway)
     sharedState.epoch += 1
@@ -1046,6 +1096,7 @@ export class SessionService {
     if (this.activeSessionListCacheScope !== scope) {
       this.sessionListCache.clear()
       this.sessionListSummaryCache.clear()
+      this.sessionReferencedIdsCache.clear()
       this.sessionListCacheGeneration += 1
       this.activeSessionListCacheScope = scope
     }
@@ -1261,16 +1312,7 @@ export class SessionService {
 
   private metadataMatchesLaunchInfo(
     launchInfo: SessionLaunchInfo | null,
-    metadata: {
-      workDir: string
-      repository?: PreparedSessionWorkspace['repository']
-      additionalDirectories?: string[]
-      permissionMode?: string
-      runtimeProviderId?: string | null
-      runtimeModelId?: string
-      effortLevel?: string
-      openAIFastMode?: boolean
-    },
+    metadata: SessionMetadataPatch,
   ): boolean {
     if (!launchInfo) return false
     if (metadata.additionalDirectories !== undefined && JSON.stringify(launchInfo.additionalDirectories ?? []) !== JSON.stringify(metadata.additionalDirectories)) return false
@@ -1280,6 +1322,13 @@ export class SessionService {
     if (
       JSON.stringify(launchInfo.repository ?? null) !==
       JSON.stringify(metadata.repository ?? null)
+    ) {
+      return false
+    }
+    if (
+      metadata.worktreeSession !== undefined &&
+      JSON.stringify(launchInfo.worktreeSession ?? null) !==
+        JSON.stringify(metadata.worktreeSession ?? null)
     ) {
       return false
     }
@@ -1297,6 +1346,15 @@ export class SessionService {
       return false
     }
     if (metadata.runtimeModelId && launchInfo.runtimeModelId !== metadata.runtimeModelId) {
+      return false
+    }
+    if (metadata.nativeSessionId !== undefined && launchInfo.nativeSessionId !== metadata.nativeSessionId) {
+      return false
+    }
+    if (
+      typeof metadata.antigravityForkSeedPending === 'boolean' &&
+      Boolean(launchInfo.antigravityForkSeedPending) !== metadata.antigravityForkSeedPending
+    ) {
       return false
     }
     if (launchInfo.effortLevel !== resolveSessionEffortLevel(metadata, launchInfo.effortLevel)) {
@@ -1326,6 +1384,12 @@ export class SessionService {
     if (inFlight) {
       return this.cloneSessionListSummary(await inFlight)
     }
+
+    // Share the read-only fallback with the reference picker and saved tabs
+    // outside the recent page. The gateway checks scope, mode and the full
+    // stat signature on each hit, so don't copy these rows into the file cache.
+    const compatible = this.localIndexGateway.getFileListSummary?.(filePath, stat)
+    if (compatible) return compatible
 
     const request = this.scanSessionListSummary(filePath, projectDir, stat)
     this.sessionListSummaryRequests.set(requestKey, request)
@@ -1579,6 +1643,8 @@ export class SessionService {
         runtimeProviderId: undefined as string | null | undefined,
         runtimeModelId: undefined as string | undefined, effortLevel: undefined as string | undefined,
         openAIFastMode: undefined as boolean | undefined,
+        nativeSessionId: undefined as string | undefined,
+        antigravityForkSeedPending: undefined as boolean | undefined,
         customTitle: null as string | null, nonemptyCustomTitle: null as string | null,
         goalTitle: null as string | null, aiTitle: null as string | null, firstUserTitle: null as string | null,
         createdAt: null as string | null, modifiedAt: null as string | null,
@@ -1589,7 +1655,7 @@ export class SessionService {
       const transcriptMetadata: TranscriptMetadataSnapshot = {}
       const apply = (state: ReturnType<typeof makeState>, entry: RawEntry) => {
         if (!state.createdAt && entry.timestamp) state.createdAt = entry.timestamp
-        if ((entry.type === 'user' || entry.type === 'assistant') && entry.message?.role) {
+        if ((entry.type === 'user' || entry.type === 'assistant') && resolveEntryMessageRole(entry)) {
           state.count++
           if (!entry.isMeta) state.modifiedAt = this.latestTimestamp(state.modifiedAt, entry.timestamp)
         }
@@ -1606,6 +1672,18 @@ export class SessionService {
           if (typeof record.runtimeModelId === 'string') state.runtimeModelId = record.runtimeModelId
           state.effortLevel = resolveSessionEffortLevel(record, state.effortLevel)
           if (typeof record.openAIFastMode === 'boolean') state.openAIFastMode = record.openAIFastMode
+          // 兼容旧字段 antigravitySessionId 与当前 nativeSessionId，不重写旧记录。
+          const rawNativeId = typeof record.nativeSessionId === 'string'
+            ? record.nativeSessionId
+            : typeof record.antigravitySessionId === 'string'
+              ? record.antigravitySessionId
+              : undefined
+          if (rawNativeId && rawNativeId.length <= 512) {
+            state.nativeSessionId = rawNativeId
+          }
+          if (typeof record.antigravityForkSeedPending === 'boolean') {
+            state.antigravityForkSeedPending = record.antigravityForkSeedPending
+          }
         }
         state.repository = this.resolveRepositoryFromEntries([entry]) ?? state.repository
         const worktree = this.resolveWorktreeSessionFromEntries([entry])
@@ -1616,7 +1694,7 @@ export class SessionService {
         }
         state.goalTitle ??= extractGoalCreationTitle(entry)
         if (entry.type === 'ai-title' && entry.aiTitle) state.aiTitle = cleanSessionTitleSource(String(entry.aiTitle)) || state.aiTitle
-        if (!state.firstUserTitle && entry.type === 'user' && !entry.isMeta && entry.message?.role === 'user') state.firstUserTitle = extractTranscriptUserTitle(entry.message.content)
+        if (!state.firstUserTitle && entry.type === 'user' && !entry.isMeta && resolveEntryMessageRole(entry) === 'user') state.firstUserTitle = extractTranscriptUserTitle(entry.message?.content)
         // Metadata has a separate fixed bound even when a file contains only
         // a handful of maliciously large scalar values or repository fields.
         if (Buffer.byteLength(JSON.stringify(state)) > 128 * 1024) throw new ApiError(413, 'Session metadata exceeds its resource budget', 'SESSION_METADATA_TOO_LARGE')
@@ -1656,8 +1734,12 @@ export class SessionService {
           customTitle: launch.customTitle,
           transcriptMessageCount: launch.launchCount,
           ...shared(launch),
+          ...(launch.nativeSessionId ? { nativeSessionId: launch.nativeSessionId } : {}),
+          ...(launch.antigravityForkSeedPending ? { antigravityForkSeedPending: true } : {}),
         },
         customTitle: launch.nonemptyCustomTitle,
+        goalTitle: summary.goalTitle,
+        aiTitle: summary.aiTitle,
         transcriptMetadata: { ...transcriptMetadata, cwd: launch.cwd },
       }
       this.metadataProjectionCache.delete(key)
@@ -2004,7 +2086,7 @@ export class SessionService {
       if (
         !entry.isMeta &&
         (entry.type === 'user' || entry.type === 'assistant') &&
-        entry.message?.role
+        resolveEntryMessageRole(entry)
       ) {
         modifiedAt = this.latestTimestamp(modifiedAt, entry.timestamp)
       }
@@ -2137,7 +2219,7 @@ export class SessionService {
   private countTranscriptMessages(entries: RawEntry[]): number {
     return entries.filter((entry) =>
       !entry.isMeta &&
-      !!entry.message?.role &&
+      !!resolveEntryMessageRole(entry) &&
       (entry.type === 'user' || entry.type === 'assistant' || entry.type === 'system')
     ).length
   }
@@ -2145,10 +2227,10 @@ export class SessionService {
   /** A real conversation, including a collaboration delivery persisted as isMeta. */
   private hasConversationTranscript(entries: RawEntry[]): boolean {
     return entries.some((entry) => {
-      if (!entry.message?.role) return false
+      if (!resolveEntryMessageRole(entry)) return false
       if (entry.type !== 'user' && entry.type !== 'assistant' && entry.type !== 'system') return false
       if (!entry.isMeta) return true
-      return entry.type === 'user' && parseSessionCollaborationEnvelope(entry.message.content) !== null
+      return entry.type === 'user' && parseSessionCollaborationEnvelope(entry.message?.content) !== null
     })
   }
 
@@ -2201,12 +2283,13 @@ export class SessionService {
     parentToolUseId?: string,
   ): MessageEntry | null {
     const msg = entry.message
-    if (!msg || !msg.role) return null
+    const role = resolveEntryMessageRole(entry)
+    if (!msg || !role) return null
 
     // The CLI records an explicit interrupt as a synthetic user message.
     // Project it as a status so history retains the stop boundary without
     // displaying the model-facing sentinel as a user prompt.
-    if (msg.role === 'user' && this.isSyntheticUserInterruption(msg.content)) {
+    if (role === 'user' && this.isSyntheticUserInterruption(msg.content)) {
       return {
         id: entry.uuid || crypto.randomUUID(),
         type: 'system',
@@ -2217,7 +2300,6 @@ export class SessionService {
 
     // Determine our normalized type
     let type: MessageEntry['type']
-    const role = msg.role
 
     if (role === 'user') {
       // Check if the content is a tool_result array
@@ -2381,8 +2463,8 @@ export class SessionService {
    * that follows exists, without the model-facing XML.
    */
   private backgroundContinueEntryToMessage(entry: RawEntry): MessageEntry | null {
-    if (entry.type !== 'user' || entry.message?.role !== 'user') return null
-    const content = entry.message.content
+    if (entry.type !== 'user' || resolveEntryMessageRole(entry) !== 'user') return null
+    const content = entry.message?.content
     if (!this.isTaskNotificationContent(content)) return null
     const notifications = this.extractTextBlocks(content)
       .flatMap((text) => text.match(TASK_NOTIFICATION_BLOCKS_RE) ?? [])
@@ -2493,6 +2575,8 @@ export class SessionService {
         ? notification[key] as string
         : undefined
     const workflowRunId = optionalString('workflowRunId')
+    const rawResult = optionalString('result')
+    const result = rawResult ? (repairTruncatedAntigravityJsonString(rawResult) ?? rawResult) : undefined
     return {
       taskId: optionalString('taskId') ?? toolUseId,
       toolUseId,
@@ -2502,14 +2586,14 @@ export class SessionService {
       status,
       ...(workflowRunId ? { workflowRunId } : {}),
       ...(optionalString('summary') ? { summary: optionalString('summary') } : {}),
-      ...(optionalString('result') ? { result: optionalString('result') } : {}),
+      ...(result ? { result } : {}),
       ...(optionalString('outputFile') ? { outputFile: optionalString('outputFile') } : {}),
       ...(timestamp ? { timestamp } : {}),
     }
   }
 
   private shouldHideTranscriptEntry(entry: RawEntry): boolean {
-    const role = entry.message?.role
+    const role = resolveEntryMessageRole(entry)
     const content = entry.message?.content
 
     if (role === 'user') {
@@ -2529,10 +2613,10 @@ export class SessionService {
   }
 
   private isVisibleTranscriptMessageEntry(entry: RawEntry): boolean {
-    if (!entry.message?.role) return false
+    if (!resolveEntryMessageRole(entry)) return false
     // Collaboration deliveries are persisted as isMeta prompts; they carry a real
     // cross-session message the user must see, so they are the one exception.
-    if (entry.isMeta && !parseSessionCollaborationEnvelope(entry.message.content)) return false
+    if (entry.isMeta && !parseSessionCollaborationEnvelope(entry.message?.content)) return false
     if (
       entry.type !== 'user' &&
       entry.type !== 'assistant' &&
@@ -2710,7 +2794,7 @@ export class SessionService {
     const messages: MessageEntry[] = []
 
     for (const entry of entries) {
-      if (!entry.message?.role || entry.isMeta) continue
+      if (!entry.message || !resolveEntryMessageRole(entry) || entry.isMeta) continue
       if (this.shouldHideTranscriptEntry(entry)) continue
       if (entry.type !== 'user' && entry.type !== 'assistant' && entry.type !== 'system') {
         continue
@@ -2932,8 +3016,8 @@ export class SessionService {
 
     // 4. Look for first non-meta user message as title
     for (const e of entries) {
-      if (e.type === 'user' && !e.isMeta && e.message?.role === 'user') {
-        const title = extractTranscriptUserTitle(e.message.content)
+      if (e.type === 'user' && !e.isMeta && resolveEntryMessageRole(e) === 'user') {
+        const title = extractTranscriptUserTitle(e.message?.content)
         if (title) return title
       }
     }
@@ -3203,11 +3287,19 @@ export class SessionService {
     model: string,
     launchInfoOverride?: ProviderContextWindowHint | null,
     hints: { autoCompactWindow?: string } = {},
-    openAIRuntimeEnv?: Record<string, string> | null,
+    officialRuntimeEnvs?: {
+      openAI?: Record<string, string> | null
+      grok?: Record<string, string> | null
+    },
   ): Promise<number | undefined> {
     const launchInfo = launchInfoOverride ?? await this.getSessionLaunchInfo(sessionId).catch(() => null)
     const providerIds: string[] = []
     const recordedProviderId = launchInfo?.runtimeProviderId
+    if (recordedProviderId === ANTIGRAVITY_PROVIDER_ID) {
+      // Antigravity ACP runs its own CLI runtime and model catalog; never fall
+      // back to the active Claude/custom provider's context window or auto-compact cap.
+      return undefined
+    }
     let activeProviderId: string | null | undefined
 
     const getActiveProviderId = async (): Promise<string | null> => {
@@ -3243,9 +3335,11 @@ export class SessionService {
     let sessionProviderAutoCompactWindow: string | undefined
     let sawSessionProvider = false
     for (const providerId of providerIds) {
-      const env = openAIRuntimeEnv !== undefined && isOpenAIOfficialProviderId(providerId)
-        ? openAIRuntimeEnv
-        : await this.providerService.getProviderRuntimeEnv(providerId, { cachedCatalogOnly: true }).catch(() => null)
+      const env = officialRuntimeEnvs?.openAI !== undefined && isOpenAIOfficialProviderId(providerId)
+        ? officialRuntimeEnvs.openAI
+        : officialRuntimeEnvs?.grok !== undefined && isGrokOfficialProviderId(providerId)
+          ? officialRuntimeEnvs.grok
+          : await this.providerService.getProviderRuntimeEnv(providerId, { cachedCatalogOnly: true }).catch(() => null)
       hints.autoCompactWindow = env?.[AUTO_COMPACT_WINDOW_ENV_KEY]
       if (env && !sawSessionProvider) {
         sawSessionProvider = true
@@ -3397,7 +3491,10 @@ export class SessionService {
     sessionId: string,
     model: string,
     launchInfo?: ProviderContextWindowHint | null,
-    openAIRuntimeEnv?: Record<string, string> | null,
+    officialRuntimeEnvs?: {
+      openAI?: Record<string, string> | null
+      grok?: Record<string, string> | null
+    },
   ): Promise<number> {
     const hints: { autoCompactWindow?: string } = {}
     const providerContextWindow = await this.getProviderContextWindowForSession(
@@ -3405,7 +3502,7 @@ export class SessionService {
       model,
       launchInfo,
       hints,
-      openAIRuntimeEnv,
+      officialRuntimeEnvs,
     )
     if (providerContextWindow !== undefined) {
       return applyAutoCompactWindowLimit(providerContextWindow, hints.autoCompactWindow, true)
@@ -3536,32 +3633,40 @@ export class SessionService {
     const stat = await fs.stat(found.filePath, { bigint: true })
     // The transcript is immutable between polls, but its interpreted token budget
     // also depends on editable provider settings and process-level overrides.
-    const [providers, openAIRuntimeEnv] = await Promise.all([
+    const [providers, openAIRuntimeEnv, grokRuntimeEnv] = await Promise.all([
       this.providerService.listProviders().catch(() => null),
       this.providerService.getProviderRuntimeEnv(OPENAI_OFFICIAL_PROVIDER_ID, { cachedCatalogOnly: true }).catch(() => null),
+      this.providerService.getProviderRuntimeEnv(GROK_OFFICIAL_PROVIDER_ID, { cachedCatalogOnly: true }).catch(() => null),
     ])
     const contextRevision = createHash('sha256').update(JSON.stringify({
       activeId: providers?.activeId,
       openAIRuntimeEnv,
+      grokRuntimeEnv,
       providers: providers?.providers.map(provider => ({
         id: provider.id,
         models: provider.models,
         modelContextWindows: provider.modelContextWindows,
         model1mSupport: provider.model1mSupport,
         autoCompactWindow: provider.autoCompactWindow,
+        autoCompactPercent: provider.autoCompactPercent,
       })),
       env: [
         MODEL_CONTEXT_WINDOWS_ENV_KEY, 'CLAUDE_CODE_DISABLE_1M_CONTEXT',
-        'CLAUDE_CODE_MAX_CONTEXT_TOKENS', 'USER_TYPE', 'ANTHROPIC_BASE_URL',
+        'CLAUDE_CODE_MAX_CONTEXT_TOKENS', 'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE',
+        'USER_TYPE', 'ANTHROPIC_BASE_URL',
         'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX',
         'CLAUDE_CODE_USE_FOUNDRY', 'CLAUDE_CODE_USE_AZURE_OPENAI',
+        'CC_HAHA_ANTIGRAVITY_APP_DATA_DIR',
       ].map(name => process.env[name] ?? null),
     })).digest('hex')
     const key = `${found.filePath}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${contextRevision}`
     const existing = this.inspectionSnapshots.get(key)
     if (existing) return existing
     const request = (async () => {
-      const snapshot = await this.readInspectionTranscriptSnapshot(sessionId, openAIRuntimeEnv)
+      const snapshot = await this.readInspectionTranscriptSnapshot(sessionId, {
+        openAI: openAIRuntimeEnv,
+        grok: grokRuntimeEnv,
+      })
       const after = await fs.stat(found.filePath, { bigint: true })
       if (after.dev !== stat.dev || after.ino !== stat.ino || after.size !== stat.size || after.mtimeNs !== stat.mtimeNs || after.ctimeNs !== stat.ctimeNs) {
         throw ApiError.conflict('Transcript changed during inspection; retry the request')
@@ -3579,7 +3684,10 @@ export class SessionService {
 
   private async readInspectionTranscriptSnapshot(
     sessionId: string,
-    openAIRuntimeEnv: Record<string, string> | null,
+    officialRuntimeEnvs: {
+      openAI: Record<string, string> | null
+      grok: Record<string, string> | null
+    },
   ): Promise<SessionInspectionTranscriptSnapshot | null> {
     const found = await this.findSessionFile(sessionId)
     if (!found) return null
@@ -3593,6 +3701,7 @@ export class SessionService {
     let permissionMode: string | undefined
     let runtimeProviderId: string | null | undefined
     let runtimeModelId: string | undefined
+    let nativeSessionId: string | undefined
     let effortLevel: string | undefined
     let openAIFastMode: boolean | undefined
     let customTitle: string | null = null
@@ -3645,6 +3754,14 @@ export class SessionService {
         if (typeof record.runtimeModelId === 'string') {
           runtimeModelId = record.runtimeModelId
         }
+        const rawNativeId = typeof record.nativeSessionId === 'string'
+          ? record.nativeSessionId
+          : typeof record.antigravitySessionId === 'string'
+            ? record.antigravitySessionId
+            : undefined
+        if (rawNativeId && rawNativeId.trim()) {
+          nativeSessionId = rawNativeId.trim()
+        }
         effortLevel = resolveSessionEffortLevel(record, effortLevel)
         if (typeof record.openAIFastMode === 'boolean') openAIFastMode = record.openAIFastMode
       }
@@ -3673,7 +3790,7 @@ export class SessionService {
 
       if (
         !entry.isMeta &&
-        !!entry.message?.role &&
+        !!resolveEntryMessageRole(entry) &&
         (entry.type === 'user' || entry.type === 'assistant' || entry.type === 'system')
       ) {
         transcriptMessageCount += 1
@@ -3789,6 +3906,7 @@ export class SessionService {
       permissionMode,
       ...(runtimeProviderId !== undefined ? { runtimeProviderId } : {}),
       ...(runtimeModelId ? { runtimeModelId } : {}),
+      ...(nativeSessionId ? { nativeSessionId } : {}),
       ...(effortLevel ? { effortLevel } : {}),
       ...(openAIFastMode !== undefined ? { openAIFastMode } : {}),
     }
@@ -3798,11 +3916,11 @@ export class SessionService {
         sessionId,
         modelUsage.model,
         modelRuntimeHints.get(modelUsage.model),
-        openAIRuntimeEnv,
+        officialRuntimeEnvs,
       )
     }
 
-    const usage = models.size === 0
+    let usage: TranscriptUsageSnapshot | null = models.size === 0
       ? null
       : {
           source: 'transcript' as const,
@@ -3815,9 +3933,11 @@ export class SessionService {
           // them from, so callers must treat 0 as "unknown" rather than "instant".
           totalDecodeDuration: 0,
           totalTtftDuration: 0,
+          totalTtftCount: 0,
+          lastTtftDuration: null,
           totalDuration:
             firstUsageAt !== null && lastUsageAt !== null
-              ? Math.max(0, Math.round((lastUsageAt - firstUsageAt) / 1000))
+              ? Math.max(0, lastUsageAt - firstUsageAt)
               : 0,
           totalLinesAdded: 0,
           totalLinesRemoved: 0,
@@ -3828,16 +3948,106 @@ export class SessionService {
           totalWebSearchRequests,
           models: Array.from(models.values()),
         }
-    const latestContextUsage = resolveTranscriptContextUsage(contextState)
-    const contextEstimate = latestContextUsage
-      ? this.buildTranscriptContextEstimate(
-          await this.getSessionModelContextWindow(sessionId, latestContextUsage.model, launchInfo, openAIRuntimeEnv),
-          latestContextUsage,
-          contextState.estimatedTokensFromMessages,
-          contextState.estimatedTokensAfterUsage + contextState.unreportedOutputTokens,
-          contextState.transcriptHasMediaInput,
-        )
+
+    // Antigravity ACP persists assistant messages without per-step API usage in the
+    // cc-haha transcript (turning off raw character estimation prevents pre-compact
+    // bloat and 200K clamping). Read-only fallback to Antigravity's native transcript
+    // restores the latest parent-session LLM step and cumulative totals.
+    const antigravityNativeUsage = runtimeProviderId === ANTIGRAVITY_PROVIDER_ID &&
+      nativeSessionId &&
+      !contextState.latestUsage
+      ? await readAntigravityTranscriptUsageSummary(nativeSessionId).catch(() => null)
       : null
+
+    let contextEstimate: TranscriptContextEstimate | null = null
+    if (antigravityNativeUsage) {
+      const isConcreteAntigravityModel = (value: string | undefined): value is string =>
+        Boolean(value && value.trim() && value !== ANTIGRAVITY_DEFAULT_MODEL && value !== 'Antigravity')
+      const resolvedModel =
+        (isConcreteAntigravityModel(runtimeModelId) ? runtimeModelId : undefined)
+        ?? (isConcreteAntigravityModel(metadata.model) ? metadata.model : undefined)
+        ?? antigravityNativeUsage.latestStep.model
+        ?? runtimeModelId
+        ?? metadata.model
+        ?? 'Antigravity'
+      const rawMaxTokens = await this.getSessionModelContextWindow(
+        sessionId,
+        resolvedModel,
+        launchInfo,
+        officialRuntimeEnvs,
+      )
+      const trailingCheckpoint = antigravityNativeUsage.trailingCheckpoint
+      const postCompactTokens = trailingCheckpoint
+        ? (antigravityNativeUsage.firstTurnBaselineTokens ?? 0) + trailingCheckpoint.summaryTokens
+        : 0
+      contextEstimate = this.buildTranscriptContextEstimate(
+        rawMaxTokens,
+        trailingCheckpoint
+          ? {
+              model: resolvedModel,
+              inputTokens: postCompactTokens,
+              outputTokens: 0,
+              cacheReadInputTokens: 0,
+              cacheCreationInputTokens: 0,
+            }
+          : {
+              model: resolvedModel,
+              inputTokens: antigravityNativeUsage.latestStep.inputTokens,
+              outputTokens: antigravityNativeUsage.latestStep.outputTokens,
+              cacheReadInputTokens: antigravityNativeUsage.latestStep.cacheReadInputTokens,
+              cacheCreationInputTokens: antigravityNativeUsage.latestStep.cacheCreationInputTokens,
+            },
+        trailingCheckpoint ? 0 : contextState.estimatedTokensFromMessages,
+        0,
+        trailingCheckpoint ? false : contextState.transcriptHasMediaInput,
+      )
+      if (!usage) {
+        const totals = antigravityNativeUsage.totals
+        usage = {
+          source: 'transcript',
+          totalCostUSD: 0,
+          costDisplay: '$0.00',
+          hasUnknownModelCost: true,
+          totalAPIDuration: 0,
+          totalDecodeDuration: 0,
+          totalTtftDuration: 0,
+          totalTtftCount: 0,
+          lastTtftDuration: null,
+          totalDuration: totals.totalDuration,
+          totalLinesAdded: 0,
+          totalLinesRemoved: 0,
+          totalInputTokens: totals.inputTokens,
+          totalOutputTokens: totals.outputTokens,
+          totalCacheReadInputTokens: totals.cacheReadInputTokens,
+          totalCacheCreationInputTokens: totals.cacheCreationInputTokens,
+          totalWebSearchRequests: 0,
+          models: [{
+            model: resolvedModel,
+            displayName: resolvedModel,
+            inputTokens: totals.inputTokens,
+            outputTokens: totals.outputTokens,
+            cacheReadInputTokens: totals.cacheReadInputTokens,
+            cacheCreationInputTokens: totals.cacheCreationInputTokens,
+            webSearchRequests: 0,
+            costUSD: 0,
+            costDisplay: '$0.00',
+            contextWindow: rawMaxTokens,
+            maxOutputTokens: getModelMaxOutputTokens(resolvedModel).default,
+          }],
+        }
+      }
+    } else {
+      const latestContextUsage = resolveTranscriptContextUsage(contextState)
+      contextEstimate = latestContextUsage
+        ? this.buildTranscriptContextEstimate(
+            await this.getSessionModelContextWindow(sessionId, latestContextUsage.model, launchInfo, officialRuntimeEnvs),
+            latestContextUsage,
+            contextState.estimatedTokensFromMessages,
+            contextState.estimatedTokensAfterUsage + contextState.unreportedOutputTokens,
+            contextState.transcriptHasMediaInput,
+          )
+        : null
+    }
 
     return {
       launchInfo,
@@ -3856,9 +4066,14 @@ export class SessionService {
     return this.projectHistory.list(options)
   }
 
+  /** Browse sessions across all projects in reverse-chronological pages. */
+  listRecentHistory(options?: RecentHistoryOptions): Promise<ProjectHistoryPage> {
+    return this.projectHistory.listRecent(options)
+  }
+
   /** Load the newest few sessions for every logical project in one request. */
-  listProjectPreviews(perProjectLimit?: number): Promise<ProjectSessionPreviews> {
-    return this.projectHistory.listPreviews(perProjectLimit)
+  listProjectPreviews(perProjectLimit?: number, options?: ProjectPreviewOptions): Promise<ProjectSessionPreviews> {
+    return this.projectHistory.listPreviews(perProjectLimit, options)
   }
 
   private projectHistoryRevision(): string {
@@ -3953,6 +4168,200 @@ export class SessionService {
       if (!this.indexStatusRemainsUsable()) return []
       return rows.map(({ id, title, workDir, projectPath, modifiedAt }) => ({ id, title, workDir, projectPath, modifiedAt }))
     } catch { this.markIndexReadFailure(); return [] }
+  }
+
+  /**
+   * Read session IDs explicitly @-referenced by genuine human user messages in
+   * `sessionId`'s own transcript. Skips non-human, meta, sidechain, channel,
+   * collaboration-envelope, and tool_result entries so injected text cannot
+   * grant read access to unrelated sessions.
+   */
+  async getSessionReferencedIds(sessionId: string, signal?: AbortSignal): Promise<string[]> {
+    signal?.throwIfAborted()
+    if (isSideChatId(sessionId)) return []
+    this.syncSharedMutationEpoch()
+    const found = await this.findSessionFile(sessionId)
+    if (!found) return []
+    signal?.throwIfAborted()
+
+    let handle: Awaited<ReturnType<typeof fs.open>>
+    try {
+      handle = await fs.open(found.filePath, 'r')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+      throw error
+    }
+
+    try {
+      const before = await handle.stat({ bigint: true })
+      const cached = this.sessionReferencedIdsCache.get(found.filePath)
+      if (cached && cached.size === before.size && cached.mtimeNs === before.mtimeNs) {
+        this.sessionReferencedIdsCache.delete(found.filePath)
+        this.sessionReferencedIdsCache.set(found.filePath, cached)
+        return [...cached.ids]
+      }
+
+      const ids = new Set<string>()
+      const marker = Buffer.from('<session_references>')
+      const escapedMarker = Buffer.from('\\u003csession_references\\u003e')
+      const maxLineBytes = 16 * 1024 * 1024
+      const chunk = Buffer.allocUnsafe(64 * 1024)
+      let parts: Buffer[] = []
+      let lineBytes = 0
+      let oversized = false
+
+      const inspectLine = () => {
+        if (oversized || lineBytes === 0) {
+          parts = []
+          lineBytes = 0
+          oversized = false
+          return
+        }
+        const lineBuf = parts.length === 1 ? parts[0]! : Buffer.concat(parts, lineBytes)
+        parts = []
+        lineBytes = 0
+        if (!lineBuf.includes(marker) && !lineBuf.includes(escapedMarker)) return
+        let entry: unknown
+        try {
+          entry = JSON.parse(lineBuf.toString('utf8'))
+        } catch {
+          return
+        }
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return
+        const record = entry as Record<string, unknown>
+        if (record.type !== 'user') return
+        if (record.isMeta === true || record.isSidechain === true) return
+        if (record.scheduledTask !== undefined || record.toolUseResult !== undefined) return
+        const origin = record.origin
+        if (origin && typeof origin === 'object' && (origin as { kind?: unknown }).kind === 'channel') return
+        const message = record.message
+        if (!message || typeof message !== 'object' || Array.isArray(message)) return
+        const content = (message as { content?: unknown }).content
+        const collect = (text: string) => {
+          if (parseSessionCollaborationEnvelope(text)) return
+          const parsed = splitSessionReferenceContext(text)
+          if (!parsed.sessionReferences) return
+          for (const ref of parsed.sessionReferences) {
+            if (ref.sessionId && ref.sessionId !== sessionId) ids.add(ref.sessionId)
+          }
+        }
+        if (typeof content === 'string') {
+          collect(content)
+        } else if (Array.isArray(content)) {
+          if (content.some(block => block && typeof block === 'object' && (block as { type?: unknown }).type === 'tool_result')) return
+          for (const block of content) {
+            if (block && typeof block === 'object' && (block as { type?: unknown }).type === 'text' && typeof (block as { text?: unknown }).text === 'string') {
+              collect((block as { text: string }).text)
+            }
+          }
+        }
+      }
+
+      const targetSize = Number(before.size)
+      for (let offset = 0; offset < targetSize;) {
+        signal?.throwIfAborted()
+        const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, targetSize - offset), offset)
+        if (!bytesRead) break
+        offset += bytesRead
+        let start = 0
+        while (start < bytesRead) {
+          const newline = chunk.indexOf(10, start)
+          const end = newline >= 0 && newline < bytesRead ? newline : bytesRead
+          if (!oversized && end > start) {
+            const sliceLen = end - start
+            if (lineBytes + sliceLen > maxLineBytes) {
+              oversized = true
+              parts = []
+              lineBytes = 0
+            } else {
+              parts.push(Buffer.from(chunk.subarray(start, end)))
+              lineBytes += sliceLen
+            }
+          }
+          start = end + 1
+          if (newline >= 0 && newline < bytesRead) {
+            inspectLine()
+          }
+        }
+      }
+      inspectLine()
+
+      const result = [...ids]
+      const after = await handle.stat({ bigint: true })
+      if (after.size === before.size && after.mtimeNs === before.mtimeNs) {
+        this.sessionReferencedIdsCache.delete(found.filePath)
+        this.sessionReferencedIdsCache.set(found.filePath, { size: before.size, mtimeNs: before.mtimeNs, ids: result })
+        while (this.sessionReferencedIdsCache.size > 64) {
+          const oldest = this.sessionReferencedIdsCache.keys().next().value
+          if (oldest === undefined) break
+          this.sessionReferencedIdsCache.delete(oldest)
+        }
+      }
+      return result
+    } finally {
+      await handle.close()
+    }
+  }
+
+  /**
+   * Scoped metadata lookup restricted to an explicit allowlist of session IDs.
+   * Used by agent-facing ListSessions so isolated sessions never enumerate
+   * unrelated conversations or other projects.
+   */
+  async listSessionMetadataByIds(
+    sessionIds: readonly string[],
+    options: { query?: string; limit?: number; offset?: number; signal?: AbortSignal } = {},
+  ): Promise<{ sessions: Array<{ id: string; title: string; workDir: string | null; projectPath: string; modifiedAt: string }>; total: number }> {
+    options.signal?.throwIfAborted()
+    const uniqueIds = [...new Set(sessionIds.map(id => id.trim()).filter(Boolean))]
+    if (!uniqueIds.length) return { sessions: [], total: 0 }
+
+    const limit = Math.min(100, Math.max(1, options.limit ?? 30))
+    const offset = Math.max(0, options.offset ?? 0)
+    const byId = new Map<string, { id: string; title: string; workDir: string | null; projectPath: string; modifiedAt: string }>()
+
+    for (let i = 0; i < uniqueIds.length; i += 100) {
+      options.signal?.throwIfAborted()
+      const indexed = this.getSessionSuggestionMetadata(uniqueIds.slice(i, i + 100))
+      for (const row of indexed) {
+        const existing = byId.get(row.id)
+        if (!existing || (existing.title === 'Untitled Session' && row.title.trim() && row.title !== 'Untitled Session')) {
+          byId.set(row.id, row)
+        }
+      }
+    }
+
+    for (const id of uniqueIds) {
+      if (byId.has(id)) continue
+      options.signal?.throwIfAborted()
+      try {
+        const summary = await this.getSessionSummary(id)
+        if (summary) {
+          byId.set(id, {
+            id: summary.id,
+            title: summary.title,
+            workDir: summary.workDir ?? null,
+            projectPath: summary.projectPath,
+            modifiedAt: summary.modifiedAt,
+          })
+        }
+      } catch {
+        /* Skip unreadable transcripts consistently with searchSessionMetadata. */
+      }
+    }
+
+    const needle = (options.query ?? '').trim().toLowerCase()
+    const rows = [...byId.values()]
+    const rank = (row: typeof rows[number]) => {
+      if (!needle) return 0
+      const names = [row.title.toLowerCase(), row.id.toLowerCase()]
+      return names.includes(needle) ? 3 : names.some(value => value.startsWith(needle)) ? 2 : names.some(value => value.includes(needle)) ? 1 : 0
+    }
+    const matches = needle
+      ? rows.filter(row => [row.title, row.id, row.workDir ?? '', row.projectPath].some(value => value.toLowerCase().includes(needle)))
+      : rows
+    matches.sort((a, b) => rank(b) - rank(a) || Date.parse(b.modifiedAt) - Date.parse(a.modifiedAt) || a.id.localeCompare(b.id) || a.projectPath.localeCompare(b.projectPath))
+    return { sessions: matches.slice(offset, offset + limit), total: matches.length }
   }
 
   /** Metadata-only reference lookup: no per-result transcript or workspace hydration. */
@@ -4103,6 +4512,34 @@ export class SessionService {
       writeSessionArchive(scope, sessionId, archived)
       this.invalidateSessionListCache()
     })
+  }
+
+  listPinnedSessionIds(): string[] {
+    return [...readPinnedSessionIds(this.getConfigDir()).orderedIds]
+  }
+
+  async setSessionPinned(
+    sessionId: string,
+    pinned: boolean,
+    options?: { replaceSessionId?: string },
+  ): Promise<string[]> {
+    const scope = this.getConfigDir()
+    const preferencesService = new DesktopUiPreferencesService(scope)
+    const pinnedSessionIds = await preferencesService.setSessionPinned(sessionId, pinned, {
+      replaceSessionId: options?.replaceSessionId,
+      beforeWrite: async () => {
+        if (!pinned) return
+        const found = await this.findSessionFile(sessionId)
+        if (!found) {
+          throw ApiError.notFound(`Session not found: ${sessionId}`)
+        }
+        if (scope !== this.getConfigDir()) {
+          throw ApiError.conflict('Session storage changed; retry')
+        }
+      },
+    })
+    this.invalidateSessionListCache()
+    return pinnedSessionIds
   }
 
   private async listSessionsFromFiles(options?: SessionListOptions): Promise<{ sessions: SessionListItem[]; total: number }> {
@@ -4645,8 +5082,48 @@ export class SessionService {
     return { entries: visibleEntries, contextScanBytes: context.scannedBytes }
   }
 
+  private attachHistoryPageWaiter<T>(
+    key: string,
+    entry: { controller: AbortController; waiters: number; settled: boolean; promise: Promise<T> },
+    signal: AbortSignal | undefined,
+  ): Promise<T> {
+    entry.waiters += 1
+    if (!signal) {
+      return entry.promise.finally(() => {
+        entry.waiters = Math.max(0, entry.waiters - 1)
+      })
+    }
+    return new Promise<T>((resolve, reject) => {
+      let detached = false
+      const detach = () => {
+        if (detached) return false
+        detached = true
+        signal.removeEventListener('abort', onAbort)
+        entry.waiters = Math.max(0, entry.waiters - 1)
+        return true
+      }
+      const onAbort = () => {
+        if (!detach()) return
+        const reason = signal.reason ?? new DOMException('Aborted', 'AbortError')
+        if (entry.waiters === 0 && !entry.settled) {
+          if (this.sessionHistoryPageRequests.get(key) === entry) {
+            this.sessionHistoryPageRequests.delete(key)
+          }
+          entry.controller.abort(reason)
+        }
+        reject(reason)
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      entry.promise.then(
+        value => { if (detach()) resolve(value) },
+        error => { if (detach()) reject(error) },
+      )
+    })
+  }
+
   async getSessionHistoryPage(sessionId: string, options: {
     cursor?: string; limit?: number; signal?: AbortSignal; full?: boolean; projectContext?: boolean
+    largeBatch?: boolean
     /** Replace tool-result image bytes with references and page by the projected size. */
     mediaRefs?: boolean
   } = {}): Promise<{
@@ -4659,36 +5136,82 @@ export class SessionService {
       if (!side || side.closed) throw ApiError.notFound('Side chat expired')
       return { messages: [], taskNotifications: [], page: { nextCursor: null, hasMore: false, historyComplete: true, sourceVersion: 'ephemeral', scannedBytes: 0, omittedOversizedEntries: 0 } }
     }
-    const found = await this.findSessionFile(sessionId)
-    if (!found) {
-      const key = this.memorySessionKey(sessionId)
-      if (this.memoryLaunchInfo.has(key) || this.knownSessionKeys.has(key)) {
-        return { messages: [], taskNotifications: [], page: { nextCursor: null, hasMore: false, historyComplete: true, sourceVersion: 'memory', scannedBytes: 0, omittedOversizedEntries: 0 } }
-      }
-      throw ApiError.notFound(`Session not found: ${sessionId}`)
+    if (options.signal?.aborted) {
+      throw options.signal.reason ?? new DOMException('Aborted', 'AbortError')
     }
     const mediaRefs = options.mediaRefs === true && !options.full
-    const result = await readBoundedHistoryPage(found.filePath, mediaRefs ? { ...options, measure: measureEntryWithMediaRefs } : options)
-    // A referenced-session read only needs the records on this page. Building
-    // the ownership index scans the transcript from the start, which is what
-    // stalls the shared server while a model pages backward.
-    const projection = options.projectContext === false
-      ? { entries: result.entries.map(item => item.entry as RawEntry), contextScanBytes: 0 }
-      : await this.projectHistoryPageEntries(found.filePath, result, options.signal)
-    const entries = result.entries.map(item => item.entry as RawEntry)
-    const messages = this.entriesToMessages(projection.entries)
-    const response = {
-      messages: mediaRefs ? messages.map(message => projectMessageMedia(message, sessionId)) : messages,
-      taskNotifications: this.taskNotificationsFromEntries(entries),
-      page: { ...result.page, contextScanBytes: projection.contextScanBytes },
+    const sessionKey = this.memorySessionKey(sessionId)
+    const requestKey = JSON.stringify([
+      sessionKey,
+      options.cursor ?? '',
+      options.limit ?? '',
+      options.full ? '1' : '0',
+      options.projectContext === false ? '0' : '1',
+      options.largeBatch ? '1' : '0',
+      mediaRefs ? '1' : '0',
+    ])
+    const existing = this.sessionHistoryPageRequests.get(requestKey)
+    if (existing) {
+      return this.attachHistoryPageWaiter(requestKey, existing, options.signal)
     }
-    // The full-history path is already bounded by the reader's own byte budget,
-    // so only the single-record page path needs the "one oversized record"
-    // envelope check.
-    if (!options.full && Buffer.byteLength(JSON.stringify(response)) > 2 * HISTORY_SEMANTIC_RECORD_BYTES + HISTORY_PAGE_BYTES) {
-      throw new ApiError(413, 'History page exceeded its response budget', 'HISTORY_PAGE_TOO_LARGE')
+
+    const controller = new AbortController()
+    const entry = {
+      controller,
+      waiters: 0,
+      settled: false,
+      promise: undefined as unknown as Promise<{
+        messages: MessageEntry[]
+        taskNotifications: SessionTaskNotification[]
+        page: HistoryPageInfo
+      }>,
     }
-    return response
+    entry.promise = (async () => {
+      try {
+        const found = await this.findSessionFile(sessionId)
+        if (!found) {
+          if (this.memoryLaunchInfo.has(sessionKey) || this.knownSessionKeys.has(sessionKey)) {
+            return { messages: [], taskNotifications: [], page: { nextCursor: null, hasMore: false, historyComplete: true, sourceVersion: 'memory', scannedBytes: 0, omittedOversizedEntries: 0 } }
+          }
+          throw ApiError.notFound(`Session not found: ${sessionId}`)
+        }
+        const result = await readBoundedHistoryPage(found.filePath, {
+          ...options,
+          signal: controller.signal,
+          budget: options.largeBatch ? HISTORY_PAGE_BUDGET_MAX : undefined,
+          measure: mediaRefs ? measureEntryWithMediaRefs : undefined,
+        })
+        // A referenced-session read only needs the records on this page. Building
+        // the ownership index scans the transcript from the start, which is what
+        // stalls the shared server while a model pages backward.
+        const projection = options.projectContext === false
+          ? { entries: result.entries.map(item => item.entry as RawEntry), contextScanBytes: 0 }
+          : await this.projectHistoryPageEntries(found.filePath, result, controller.signal)
+        const entries = result.entries.map(item => item.entry as RawEntry)
+        const messages = this.entriesToMessages(projection.entries)
+        const response = {
+          messages: mediaRefs ? messages.map(message => projectMessageMedia(message, sessionId)) : messages,
+          taskNotifications: this.taskNotificationsFromEntries(entries),
+          page: { ...result.page, contextScanBytes: projection.contextScanBytes },
+        }
+        // The full-history path is already bounded by the reader's own byte budget,
+        // so only the single-record page path needs the "one oversized record"
+        // envelope check.
+        if (!options.full && Buffer.byteLength(JSON.stringify(response)) > 2 * HISTORY_SEMANTIC_RECORD_BYTES + HISTORY_PAGE_BYTES) {
+          throw new ApiError(413, 'History page exceeded its response budget', 'HISTORY_PAGE_TOO_LARGE')
+        }
+        return response
+      } finally {
+        entry.settled = true
+        if (this.sessionHistoryPageRequests.get(requestKey) === entry) {
+          this.sessionHistoryPageRequests.delete(requestKey)
+        }
+      }
+    })()
+    // Prevent unhandled rejections if every attached waiter aborts before the read settles.
+    entry.promise.catch(() => {})
+    this.sessionHistoryPageRequests.set(requestKey, entry)
+    return this.attachHistoryPageWaiter(requestKey, entry, options.signal)
   }
 
   async getSessionHistory(sessionId: string): Promise<{
@@ -4781,7 +5304,13 @@ export class SessionService {
 
   /** Read only the addressed Agent call and result. Ordinary transcript bodies
    * are parsed one bounded record at a time and never retained by card lookup. */
-  async getSubagentRunLookup(sessionId: string, toolRef: string, agentId?: string): Promise<SubagentTranscript> {
+  async getSubagentRunLookup(
+    sessionId: string,
+    toolRef: string,
+    agentId?: string,
+    signal?: AbortSignal,
+  ): Promise<SubagentTranscript> {
+    signal?.throwIfAborted()
     const found = await this.findSessionFile(sessionId)
     if (!found) throw ApiError.notFound(`Session not found: ${sessionId}`)
     const filePath = agentId ? this.subagentTranscriptPath(found.projectDir, sessionId, agentId) : found.filePath
@@ -4796,14 +5325,49 @@ export class SessionService {
     const key = JSON.stringify([filePath, toolRef])
     const cached = this.subagentLookupCache.get(key)
     if (cached?.version === version) return cached.transcript
-    return withHistoryReadBudget(undefined, async () => {
+    return withHistoryReadBudget(signal, async () => {
       const entries: RawEntry[] = []
       const taskNotifications = new Map<string, SessionTaskNotification>()
+      const antigravitySpawnsByKey = new Map<string, string[]>()
+      let antigravitySpawnOrdinal: number | undefined
       let bytes = 0
       let incomplete = false
       const scan = await streamBoundedHistory(filePath, raw => {
         const entry = raw as RawEntry
         const message = raw.message as { role?: string; content?: unknown } | undefined
+        if (Array.isArray(message?.content)) {
+          for (const block of message.content as any[]) {
+            if (block?.type !== 'tool_use' || typeof block.id !== 'string') continue
+            const isAgyTool = block.name === 'invoke_subagent' || block.name === 'Antigravity: Run invoke_subagent'
+            const input = block.input && typeof block.input === 'object' && !Array.isArray(block.input)
+              ? block.input as Record<string, unknown>
+              : null
+            const inputTypeName = typeof input?.TypeName === 'string' && input.TypeName.length > 0
+              ? input.TypeName
+              : typeof input?.typeName === 'string' && input.typeName.length > 0
+                ? input.typeName
+                : ''
+            const inputRole = typeof input?.Role === 'string' && input.Role.length > 0
+              ? input.Role
+              : typeof input?.role === 'string' && input.role.length > 0
+                ? input.role
+                : ''
+            const isAgyAgent = block.name === 'Agent' && (input?.antigravityToolName === 'invoke_subagent' || Boolean(inputTypeName))
+            if (!isAgyTool && !isAgyAgent) continue
+            const spawnKey = `${inputTypeName}\u0000${inputRole}`
+            let seenIds = antigravitySpawnsByKey.get(spawnKey)
+            if (!seenIds) {
+              seenIds = []
+              antigravitySpawnsByKey.set(spawnKey, seenIds)
+            }
+            if (ids.has(block.id) && antigravitySpawnOrdinal === undefined) {
+              antigravitySpawnOrdinal = seenIds.includes(block.id) ? seenIds.indexOf(block.id) : seenIds.length
+            }
+            if (!seenIds.includes(block.id)) {
+              seenIds.push(block.id)
+            }
+          }
+        }
         const content = Array.isArray(message?.content) ? message.content.filter((block: any) =>
           block?.type === 'tool_use' ? ids.has(block.id) : block?.type === 'tool_result' && ids.has(block.tool_use_id)) : []
         const notices = this.taskNotificationsFromEntries([entry]).filter(notice => ids.has(notice.toolUseId))
@@ -4824,10 +5388,19 @@ export class SessionService {
         for (const notice of notices) {
           taskNotifications.set(sessionTaskNotificationIdentity(notice), notice)
         }
-      }, undefined, { maxRecordBytes: HISTORY_SEMANTIC_RECORD_BYTES })
+      }, signal, { maxRecordBytes: HISTORY_SEMANTIC_RECORD_BYTES })
       // A skipped record may be unrelated to this Agent. Preserve the evidence
       // we did read without claiming that absence proves a missing run.
-      const transcript = { messages: this.entriesToMessages(entries), taskNotifications: [...taskNotifications.values()], historyComplete: !incomplete && scan.omittedRecords === 0 }
+      const serializedSpawns = antigravitySpawnsByKey.size > 0
+        ? Object.fromEntries(antigravitySpawnsByKey.entries())
+        : undefined
+      const transcript: SubagentTranscript = {
+        messages: this.entriesToMessages(entries),
+        taskNotifications: [...taskNotifications.values()],
+        historyComplete: !incomplete && scan.omittedRecords === 0,
+        ...(antigravitySpawnOrdinal !== undefined ? { antigravitySpawnOrdinal } : {}),
+        ...(serializedSpawns ? { antigravitySpawnsByKey: serializedSpawns } : {}),
+      }
       this.subagentLookupCache.delete(key)
       this.subagentLookupCache.set(key, { version, transcript })
       while (this.subagentLookupCache.size > 4) this.subagentLookupCache.delete(this.subagentLookupCache.keys().next().value!)
@@ -4838,9 +5411,10 @@ export class SessionService {
   async getSubagentTranscript(
     sessionId: string,
     agentId: string,
-    options: { bounded?: boolean; toolUseId?: string } = {},
+    options: { bounded?: boolean; toolUseId?: string; signal?: AbortSignal } = {},
   ): Promise<SubagentTranscript> {
-    if (options.toolUseId) return this.getSubagentRunLookup(sessionId, options.toolUseId, agentId)
+    options.signal?.throwIfAborted()
+    if (options.toolUseId) return this.getSubagentRunLookup(sessionId, options.toolUseId, agentId, options.signal)
     const found = await this.findSessionFile(sessionId)
     if (!found) throw ApiError.notFound(`Session not found: ${sessionId}`)
     const filePath = this.subagentTranscriptPath(found.projectDir, sessionId, agentId)
@@ -4849,7 +5423,7 @@ export class SessionService {
         // A byte-bounded small transcript can preserve the full Activity view,
         // including more than 1000 tiny records. Large files use the tail page.
         if ((await fs.stat(filePath)).size <= 1536 * 1024) {
-          return await withHistoryReadBudget(undefined, async () => {
+          return await withHistoryReadBudget(options.signal, async () => {
             const entries: RawEntry[] = []
             let retainedBytes = 0
             const scan = await streamBoundedHistory(filePath, entry => {
@@ -4857,12 +5431,12 @@ export class SessionService {
               if (retainedBytes > 2 * 1024 * 1024) throw new ApiError(413, 'Agent transcript changed beyond its viewing budget', 'SUBAGENT_RECORD_LIMIT')
               if (entries.length >= 10_000) throw new ApiError(413, 'Agent transcript exceeds its record budget', 'SUBAGENT_RECORD_LIMIT')
               entries.push(entry as RawEntry)
-            }, undefined, { maxRecordBytes: HISTORY_SEMANTIC_RECORD_BYTES })
+            }, options.signal, { maxRecordBytes: HISTORY_SEMANTIC_RECORD_BYTES })
             return { messages: this.entriesToMessages(entries), taskNotifications: this.taskNotificationsFromEntries(entries), historyComplete: scan.omittedRecords === 0 }
           })
         }
-        const result = await readBoundedHistoryPage(filePath)
-        const projection = await this.projectHistoryPageEntries(filePath, result, undefined, true)
+        const result = await readBoundedHistoryPage(filePath, { signal: options.signal })
+        const projection = await this.projectHistoryPageEntries(filePath, result, options.signal, true)
         const entries = result.entries.map(item => item.entry as RawEntry)
         return {
           messages: this.entriesToMessages(projection.entries),
@@ -4923,7 +5497,9 @@ export class SessionService {
     sessionId: string,
     toolUseId: string,
     expectedOwnerAgentId: string | null,
+    signal?: AbortSignal,
   ): Promise<string | null> {
+    signal?.throwIfAborted()
     const found = await this.findSessionFile(sessionId)
     if (!found) {
       throw ApiError.notFound(`Session not found: ${sessionId}`)
@@ -4941,6 +5517,7 @@ export class SessionService {
     let metadataComplete = true
 
     for (const metadataFile of files.filter((file) => file.endsWith('.meta.json'))) {
+      signal?.throwIfAborted()
       try {
         const metadata = await this.readSubagentMetadata(path.join(subagentsDir, metadataFile))
         if (metadata.toolUseId !== toolUseId) continue
@@ -4953,6 +5530,7 @@ export class SessionService {
         })
       } catch (error) {
         if (error instanceof ApiError) throw error
+        if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
         // A half-written sidecar must not hide the other candidates.
         metadataComplete = false
       }
@@ -4983,8 +5561,9 @@ export class SessionService {
   async getSubagentTranscriptFragmentsByAgentType(
     sessionId: string,
     agentType: string,
-    options: { bounded?: boolean; toolUseId?: string } = {},
+    options: { bounded?: boolean; toolUseId?: string; signal?: AbortSignal } = {},
   ): Promise<SubagentTranscriptFragment[]> {
+    options.signal?.throwIfAborted()
     const found = await this.findSessionFile(sessionId)
     if (!found) {
       throw ApiError.notFound(`Session not found: ${sessionId}`)
@@ -5001,6 +5580,7 @@ export class SessionService {
     const fragments: SubagentTranscriptFragment[] = []
 
     for (const metadataFile of files.filter((file) => file.endsWith('.meta.json'))) {
+      options.signal?.throwIfAborted()
       try {
         const metadata = await this.readSubagentMetadata(path.join(subagentsDir, metadataFile))
         if (metadata.agentType !== agentType) continue
@@ -5019,6 +5599,7 @@ export class SessionService {
         if (options.bounded && (fragments.length > 16 || Buffer.byteLength(JSON.stringify(fragments)) > 4 * 1024 * 1024)) throw new ApiError(413, 'Agent fragments exceed their viewing budget', 'SUBAGENT_FRAGMENTS_LIMIT')
       } catch (error) {
         if (error instanceof ApiError) throw error
+        if (options.signal?.aborted) throw options.signal.reason ?? new DOMException('Aborted', 'AbortError')
         // A partially persisted fragment must not hide the other resumable runs.
       }
     }
@@ -5073,8 +5654,18 @@ export class SessionService {
     repositoryOptions?: CreateSessionRepositoryOptions,
     permissionMode?: string,
     agentProfile: 'standard' | 'lean' = 'standard',
+    runtimeOptions?: {
+      launchProviderId?: string
+      providerId?: string
+      modelId?: string
+      effortLevel?: string
+    },
   ): Promise<{ sessionId: string; workDir: string; agentProfile: 'standard' | 'lean' }> {
     if (agentProfile === 'lean' && permissionMode === 'plan') throw new Error('Plan mode is unavailable in lean sessions. Choose another permission mode.')
+    const effectiveProviderId = runtimeOptions?.providerId ?? runtimeOptions?.launchProviderId
+    if (effectiveProviderId === ANTIGRAVITY_PROVIDER_ID && agentProfile === 'lean') {
+      throw new ApiError(400, 'Antigravity is unavailable in lean sessions.', 'ANTIGRAVITY_UNSUPPORTED')
+    }
     // Default to user home directory when no workDir specified
     const persist = this.shouldPersistSession()
     const resolvedWorkDir = workDir || os.homedir()
@@ -5122,6 +5713,16 @@ export class SessionService {
       isSnapshotUpdate: false,
     }
 
+    const initialRuntimeMeta = runtimeOptions?.providerId === ANTIGRAVITY_PROVIDER_ID
+      ? {
+          runtimeProviderId: ANTIGRAVITY_PROVIDER_ID,
+          ...(runtimeOptions.modelId ? { runtimeModelId: runtimeOptions.modelId } : {}),
+          ...(runtimeOptions.effortLevel && VALID_SESSION_EFFORT_LEVELS.has(runtimeOptions.effortLevel)
+            ? { effortLevel: runtimeOptions.effortLevel }
+            : {}),
+        }
+      : {}
+
     // Store actual workDir for later retrieval
     const metaEntry = {
       type: 'session-meta',
@@ -5133,6 +5734,7 @@ export class SessionService {
       ...(permissionMode && VALID_SESSION_PERMISSION_MODES.has(permissionMode)
         ? { permissionMode }
         : {}),
+      ...initialRuntimeMeta,
       timestamp: now,
     }
 
@@ -5143,6 +5745,7 @@ export class SessionService {
       agentProfile,
       ...(permissionMode && VALID_SESSION_PERMISSION_MODES.has(permissionMode)
         ? { permissionMode } : {}),
+      ...initialRuntimeMeta,
     })
     if (persist && this.shouldPersistSession()) {
       await fs.writeFile(filePath, JSON.stringify(initialEntry) + '\n' + JSON.stringify(metaEntry) + '\n', 'utf-8')
@@ -5154,21 +5757,36 @@ export class SessionService {
   }
 
   /**
-   * Delete a session's JSONL file.
+   * Delete a session's JSONL file(s).
    */
-  async deleteSession(sessionId: string): Promise<void> {
-    const found = await this.findSessionFile(sessionId)
-    if (!found && !this.memoryLaunchInfo.has(this.memorySessionKey(sessionId)) &&
-      !this.knownSessionKeys.has(this.memorySessionKey(sessionId))) {
-      throw ApiError.notFound(`Session not found: ${sessionId}`)
-    }
+  async deleteSession(sessionId: string, options?: { prunePins?: boolean }): Promise<void> {
+    await this.withSessionMetadataMutation(sessionId, async () => {
+      const matches = await this.findSessionFiles(sessionId)
+      const memKey = this.memorySessionKey(sessionId)
+      if (matches.length === 0 && !this.memoryLaunchInfo.has(memKey) &&
+        !this.knownSessionKeys.has(memKey)) {
+        throw ApiError.notFound(`Session not found: ${sessionId}`)
+      }
 
-    if (found) await fs.unlink(found.filePath)
-    this.knownSessionKeys.delete(this.memorySessionKey(sessionId))
-    this.memoryLaunchInfo.delete(this.memorySessionKey(sessionId))
-    this.privateTitles.delete(this.memorySessionKey(sessionId))
-    if (found) this.sessionListSummaryCache.delete(found.filePath)
-    this.invalidateSessionListCache()
+      for (const match of matches) {
+        try {
+          await fs.unlink(match.filePath)
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
+        }
+        this.sessionListSummaryCache.delete(match.filePath)
+      }
+      this.knownSessionKeys.delete(memKey)
+      this.memoryLaunchInfo.delete(memKey)
+      this.privateTitles.delete(memKey)
+      this.antigravityAppendTargets.delete(memKey)
+      this.invalidateSessionListCache()
+    })
+    if (options?.prunePins !== false) {
+      await new DesktopUiPreferencesService(this.getConfigDir())
+        .prunePinnedSessions([sessionId])
+        .catch(() => undefined)
+    }
   }
 
   async deleteSessions(sessionIds: string[]): Promise<DeleteSessionsResult> {
@@ -5177,7 +5795,7 @@ export class SessionService {
 
     const results = await Promise.all(sessionIds.map(async (sessionId) => {
       try {
-        await this.deleteSession(sessionId)
+        await this.deleteSession(sessionId, { prunePins: false })
         return { type: 'success' as const, sessionId }
       } catch (error) {
         return {
@@ -5199,6 +5817,12 @@ export class SessionService {
           code: result.code,
         })
       }
+    }
+
+    if (successes.length > 0) {
+      await new DesktopUiPreferencesService(this.getConfigDir())
+        .prunePinnedSessions(successes)
+        .catch(() => undefined)
     }
 
     return { successes, failures }
@@ -5265,6 +5889,33 @@ export class SessionService {
     if (!found) return null
 
     return (await this.getMetadataProjection(found.filePath, found.projectDir)).customTitle
+  }
+
+  async getSessionTitleMetadata(sessionId: string): Promise<{
+    customTitle: string | null
+    goalTitle: string | null
+    aiTitle: string | null
+  }> {
+    if (isSideChatId(sessionId)) {
+      return {
+        customTitle: getSideChat(sessionId)?.launchInfo.customTitle ?? null,
+        goalTitle: null,
+        aiTitle: null,
+      }
+    }
+    const memory = this.memoryLaunchInfo.get(this.memorySessionKey(sessionId))
+    if (memory?.customTitle) {
+      return { customTitle: memory.customTitle, goalTitle: null, aiTitle: null }
+    }
+    const found = await this.findSessionFile(sessionId)
+    if (!found) return { customTitle: null, goalTitle: null, aiTitle: null }
+
+    const projection = await this.getMetadataProjection(found.filePath, found.projectDir)
+    return {
+      customTitle: projection.customTitle,
+      goalTitle: projection.goalTitle,
+      aiTitle: projection.aiTitle,
+    }
   }
 
   /**
@@ -5361,10 +6012,20 @@ export class SessionService {
   }
 
   async deleteSessionFile(sessionId: string): Promise<void> {
-    const found = await this.findSessionFile(sessionId)
-    if (!found) return
-    await fs.unlink(found.filePath)
-    this.invalidateSessionListCache()
+    await this.withSessionMetadataMutation(sessionId, async () => {
+      const matches = await this.findSessionFiles(sessionId)
+      if (matches.length === 0) return
+      for (const match of matches) {
+        try {
+          await fs.unlink(match.filePath)
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
+        }
+        this.sessionListSummaryCache.delete(match.filePath)
+      }
+      this.antigravityAppendTargets.delete(this.memorySessionKey(sessionId))
+      this.invalidateSessionListCache()
+    })
   }
 
   async clearSessionTranscript(
@@ -5374,6 +6035,7 @@ export class SessionService {
     preservedCustomTitle?: string | null,
   ): Promise<void> {
     if (isSideChatId(sessionId)) throw ApiError.conflict('Open a new side chat to clear temporary history')
+    this.antigravityAppendTargets.delete(this.memorySessionKey(sessionId))
     const persist = this.shouldPersistSession()
     const nextEpoch = (this.taskNotificationMutationEpochs.get(sessionId) ?? 0) + 1
     this.taskNotificationMutationEpochs.set(sessionId, nextEpoch)
@@ -5393,8 +6055,13 @@ export class SessionService {
           projectDir, workDir, transcriptMessageCount: 0, customTitle: null,
         } : null)
         if (info) {
+          const {
+            nativeSessionId: _detachedNativeSessionId,
+            antigravityForkSeedPending: _detachedForkSeedPending,
+            ...restInfo
+          } = info
           this.memoryLaunchInfo.set(this.memorySessionKey(sessionId), {
-            ...info,
+            ...restInfo,
             transcriptMessageCount: 0,
             customTitle: preservedCustomTitle?.trim() || null,
             ...(preservedPermissionMode && VALID_SESSION_PERMISSION_MODES.has(preservedPermissionMode)
@@ -5426,13 +6093,16 @@ export class SessionService {
         extra: {} as Record<string, unknown>,
         permissionMode: undefined as string | undefined,
         runtime: {} as { runtimeProviderId?: string | null, runtimeModelId?: string, effortLevel?: string, openAIFastMode?: boolean } }
+      let detachesAntigravity = false
       await streamBoundedHistory(found.filePath, entry => {
         const record = entry as RawEntry
         if (record.type === 'session-meta') {
           // Unknown extension fields merge as patches. The runtime selection does
           // not: a complete selection without effortLevel means auto, so it is
           // reduced exactly like the launch metadata projection instead.
-          const { runtimeProviderId, runtimeModelId, effortLevel: _effortLevel, openAIFastMode, ...extension } = entry
+          // /clear 清空界面历史，也必须与原 Antigravity 对话及待接力状态解绑。
+          const { runtimeProviderId, runtimeModelId, effortLevel: _effortLevel, openAIFastMode, nativeSessionId, antigravitySessionId, antigravityForkSeedPending: _antigravityForkSeedPending, ...extension } = entry
+          detachesAntigravity ||= typeof nativeSessionId === 'string' || typeof antigravitySessionId === 'string' || _antigravityForkSeedPending === true
           Object.assign(preserved.extra, extension)
           if (runtimeProviderId === null || typeof runtimeProviderId === 'string') preserved.runtime.runtimeProviderId = runtimeProviderId
           if (typeof runtimeModelId === 'string') preserved.runtime.runtimeModelId = runtimeModelId
@@ -5497,13 +6167,22 @@ export class SessionService {
 
       if (!this.shouldPersistSession()) return
       this.memoryLaunchInfo.delete(this.memorySessionKey(sessionId))
-      await fs.writeFile(
-        found.filePath,
-        [initialEntry, metaEntry, ...(customTitleEntry ? [customTitleEntry] : [])]
-          .map(entry => JSON.stringify(entry))
-          .join('\n') + '\n',
-        'utf-8',
-      )
+      const replacement = [initialEntry, metaEntry, ...(customTitleEntry ? [customTitleEntry] : [])]
+        .map(entry => JSON.stringify(entry))
+        .join('\n') + '\n'
+      if (detachesAntigravity) {
+        // 替换文件而不是原地截断，确保已缓存的历史游标不会读到旧 ACP 回合。
+        const tempFilePath = `${found.filePath}.clear-${crypto.randomUUID()}.tmp`
+        try {
+          await fs.writeFile(tempFilePath, replacement, { flag: 'wx', mode: 0o600 })
+          if (!this.shouldPersistSession()) return
+          await fs.rename(tempFilePath, found.filePath)
+        } finally {
+          await fs.rm(tempFilePath, { force: true })
+        }
+      } else {
+        await fs.writeFile(found.filePath, replacement, 'utf-8')
+      }
       if (customTitleEntry) {
         this.syncIndexedSessionTitle(sessionId, customTitleEntry.customTitle)
       }
@@ -5526,11 +6205,102 @@ export class SessionService {
     }
   }
 
+  async appendAntigravityMessages(
+    sessionId: string,
+    nativeSessionId: string,
+    messages: Record<string, unknown>[],
+    isCurrent: () => boolean,
+  ): Promise<void> {
+    await this.withSessionMetadataMutation(sessionId, async () => {
+      if (!this.shouldPersistSession() || !isCurrent()) {
+        throw new Error('Antigravity session is no longer active')
+      }
+      const key = this.memorySessionKey(sessionId)
+      const cached = this.antigravityAppendTargets.get(key)
+      let filePath: string | undefined
+      let workDir: string | undefined
+
+      if (cached && cached.nativeSessionId === nativeSessionId) {
+        try {
+          const preStat = await fs.stat(cached.filePath, { bigint: true })
+          if (
+            preStat.dev === cached.dev
+            && preStat.ino === cached.ino
+            && preStat.size === cached.size
+            && preStat.mtimeNs === cached.mtimeNs
+          ) {
+            filePath = cached.filePath
+            workDir = cached.workDir
+          }
+        } catch {
+          // File moved or removed; fall through to authoritative launch-info resolution.
+        }
+      }
+
+      if (!filePath || !workDir) {
+        const launchInfo = await this.getSessionLaunchInfo(sessionId)
+        if (!this.shouldPersistSession() || !isCurrent() || launchInfo?.nativeSessionId !== nativeSessionId) {
+          this.antigravityAppendTargets.delete(key)
+          throw new Error('Antigravity session is no longer active')
+        }
+        filePath = launchInfo.filePath
+        workDir = launchInfo.workDir
+      }
+
+      let postStat: Awaited<ReturnType<typeof fs.stat>>
+      const handle = await fs.open(filePath, constants.O_WRONLY | constants.O_APPEND)
+      try {
+        if (!this.shouldPersistSession() || !isCurrent()) throw new Error('Antigravity session is no longer active')
+        const fallbackTimestamp = new Date().toISOString()
+        await handle.writeFile(messages.map(message => JSON.stringify({
+          timestamp: fallbackTimestamp, ...message, sessionId, cwd: workDir,
+        }) + '\n').join(''), 'utf-8')
+        postStat = await handle.stat({ bigint: true })
+      } finally {
+        await handle.close()
+      }
+
+      const now = this.now()
+      const hasStructuralEntry = messages.some(message => (
+        message.type === 'user'
+        || message.type === 'file-history-snapshot'
+        || (message.type === 'system' && message.subtype === 'compact_boundary')
+      ))
+      const shouldInvalidateList =
+        !cached
+        || cached.filePath !== filePath
+        || hasStructuralEntry
+        || now - cached.lastListInvalidatedAt >= ANTIGRAVITY_LIST_INVALIDATE_THROTTLE_MS
+      const lastListInvalidatedAt = shouldInvalidateList ? now : cached.lastListInvalidatedAt
+      if (shouldInvalidateList) {
+        this.invalidateSessionListCache()
+      }
+
+      this.antigravityAppendTargets.delete(key)
+      this.antigravityAppendTargets.set(key, {
+        nativeSessionId,
+        filePath,
+        workDir,
+        dev: postStat.dev as bigint,
+        ino: postStat.ino as bigint,
+        size: postStat.size as bigint,
+        mtimeNs: postStat.mtimeNs as bigint,
+        lastListInvalidatedAt,
+      })
+      while (this.antigravityAppendTargets.size > MAX_ANTIGRAVITY_APPEND_TARGETS) {
+        this.antigravityAppendTargets.delete(this.antigravityAppendTargets.keys().next().value!)
+      }
+    })
+  }
+
   async appendSessionMetadata(
     sessionId: string,
     metadata: SessionMetadataPatch,
   ): Promise<void> {
-    return this.withSessionMetadataMutation(sessionId, () => this.appendSessionMetadataUnlocked(sessionId, metadata))
+    return this.withSessionMetadataMutation(sessionId, () => {
+      this.antigravityAppendTargets.delete(this.memorySessionKey(sessionId))
+      return this.appendSessionMetadataUnlocked(sessionId, metadata)
+    })
   }
 
   private async appendSessionMetadataUnlocked(
@@ -5567,6 +6337,7 @@ export class SessionService {
         workDir: normalizedWorkDir, projectDir,
         filePath: path.join(this.getProjectsDir(), projectDir, `${sessionId}.jsonl`),
         ...(metadata.repository ? { repository: metadata.repository } : {}),
+        ...(metadata.worktreeSession !== undefined ? { worktreeSession: metadata.worktreeSession } : {}),
         ...(metadata.customTitle ? { customTitle: metadata.customTitle } : {}),
         ...(metadata.permissionMode && VALID_SESSION_PERMISSION_MODES.has(metadata.permissionMode)
           ? { permissionMode: metadata.permissionMode } : {}),
@@ -5574,6 +6345,9 @@ export class SessionService {
         ...(metadata.runtimeModelId ? { runtimeModelId: metadata.runtimeModelId } : {}),
         effortLevel: resolveSessionEffortLevel(metadata, previousInfo.effortLevel),
         openAIFastMode: typeof metadata.openAIFastMode === 'boolean' ? metadata.openAIFastMode : previousInfo.openAIFastMode,
+        ...(typeof metadata.antigravityForkSeedPending === 'boolean'
+          ? { antigravityForkSeedPending: metadata.antigravityForkSeedPending }
+          : {}),
       })
     }
     if (!persist || !this.shouldPersistSession()) {
@@ -5668,7 +6442,8 @@ export class SessionService {
 
     await fs.mkdir(path.dirname(targetFilePath), { recursive: true })
 
-    await this.appendJsonlEntry(targetFilePath, {
+    const now = new Date().toISOString()
+    const entriesToAppend: Record<string, unknown>[] = [{
       type: 'session-meta',
       isMeta: true,
       workDir: normalizedWorkDir,
@@ -5682,20 +6457,46 @@ export class SessionService {
         ? { runtimeProviderId: metadata.runtimeProviderId }
         : {}),
       ...(metadata.runtimeModelId ? { runtimeModelId: metadata.runtimeModelId } : {}),
+      ...(metadata.nativeSessionId ? { nativeSessionId: metadata.nativeSessionId } : {}),
+      ...(typeof metadata.antigravityForkSeedPending === 'boolean'
+        ? { antigravityForkSeedPending: metadata.antigravityForkSeedPending }
+        : {}),
       ...(metadata.effortLevel && VALID_SESSION_EFFORT_LEVELS.has(metadata.effortLevel)
         ? { effortLevel: metadata.effortLevel }
         : {}),
       ...(typeof metadata.openAIFastMode === 'boolean' ? { openAIFastMode: metadata.openAIFastMode } : {}),
-      timestamp: new Date().toISOString(),
-    })
+      timestamp: now,
+    }]
 
-    if (customTitle && this.canPersistTitle(sessionId, customTitle)) {
-      await this.appendJsonlEntry(targetFilePath, {
+    if (metadata.worktreeSession !== undefined) {
+      entriesToAppend.push({
+        type: 'worktree-state',
+        sessionId,
+        worktreeSession: metadata.worktreeSession,
+        timestamp: now,
+      })
+    }
+
+    const persistCustomTitle = Boolean(customTitle && this.canPersistTitle(sessionId, customTitle))
+    if (persistCustomTitle && customTitle) {
+      entriesToAppend.push({
         type: 'custom-title',
         customTitle,
-        timestamp: new Date().toISOString(),
+        timestamp: now,
       })
+    }
+
+    await fs.appendFile(
+      targetFilePath,
+      entriesToAppend.map(entry => JSON.stringify(entry) + '\n').join(''),
+      'utf-8',
+    )
+
+    if (persistCustomTitle && customTitle) {
       this.syncIndexedSessionTitle(sessionId, customTitle)
+    }
+    if (metadata.removeOldPlaceholders) {
+      await this.deletePlaceholderSessionFilesUnlocked(sessionId, normalizedWorkDir).catch(() => {})
     }
     this.invalidateSessionListCache()
   }
@@ -5800,7 +6601,7 @@ export class SessionService {
       if (typeof entry.uuid !== 'string') return true
       if (removedIds.has(entry.uuid)) return false
       if (
-        entry.message?.role &&
+        resolveEntryMessageRole(entry) &&
         (entry.type === 'user' || entry.type === 'assistant' || entry.type === 'system')
       ) {
         return remainingMessageIds.has(entry.uuid)
@@ -5982,10 +6783,12 @@ export class SessionService {
         modelContextWindows: provider.modelContextWindows,
         model1mSupport: provider.model1mSupport,
         autoCompactWindow: provider.autoCompactWindow,
+        autoCompactPercent: provider.autoCompactPercent,
       })),
       env: [
         MODEL_CONTEXT_WINDOWS_ENV_KEY, 'CLAUDE_CODE_DISABLE_1M_CONTEXT',
-        'CLAUDE_CODE_MAX_CONTEXT_TOKENS', 'USER_TYPE', 'ANTHROPIC_BASE_URL',
+        'CLAUDE_CODE_MAX_CONTEXT_TOKENS', 'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE',
+        'USER_TYPE', 'ANTHROPIC_BASE_URL',
         'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX',
         'CLAUDE_CODE_USE_FOUNDRY', 'CLAUDE_CODE_USE_AZURE_OPENAI',
       ].map(name => process.env[name] ?? null),
@@ -6126,8 +6929,8 @@ export class SessionService {
     for (const entry of entries) {
       const notification = entry.type === PERSISTED_TASK_NOTIFICATION_ENTRY_TYPE
         ? this.parsePersistedTaskNotification(entry.taskNotification, entry.timestamp)
-        : entry.message?.role === 'user'
-          ? this.parseTaskNotificationContent(entry.message.content, entry.timestamp)
+        : resolveEntryMessageRole(entry) === 'user'
+          ? this.parseTaskNotificationContent(entry.message?.content, entry.timestamp)
           : this.parseQueuedTaskNotification(entry)
       if (notification) {
         notifications.set(sessionTaskNotificationIdentity(notification), notification)
@@ -6164,7 +6967,7 @@ export class SessionService {
       }
 
       // Only process transcript entries (user / assistant / system with messages)
-      if (!entry.message?.role) continue
+      if (!resolveEntryMessageRole(entry)) continue
 
       // Checked before the isMeta skip: the batch of settled agents is isMeta.
       const backgroundContinue = this.backgroundContinueEntryToMessage(entry)
@@ -6176,7 +6979,7 @@ export class SessionService {
       // Skip meta entries (CLI internal bookkeeping). Collaboration deliveries
       // are the exception: the isMeta prompt carries a real cross-session
       // message that must render as an ordinary user-position bubble.
-      if (entry.isMeta && !parseSessionCollaborationEnvelope(entry.message.content)) continue
+      if (entry.isMeta && !parseSessionCollaborationEnvelope(entry.message?.content)) continue
 
       // Anything else hidden here is system plumbing. What the assistant does in
       // response to a projected notification is ordinary conversation, so it is

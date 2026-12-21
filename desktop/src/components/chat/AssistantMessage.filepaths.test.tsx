@@ -89,6 +89,7 @@ vi.mock('../../stores/settingsStore', () => ({
 import { AssistantMessage } from './AssistantMessage'
 import { resetDiskListingCacheForTests } from '../../hooks/useDiskConfirmedTargets'
 import { resetWorkspaceFileStatsForTests } from '../../lib/workspaceFileStats'
+import { registerSideChatSession, unregisterSideChatSession } from '@/lib/sideChatSessions'
 
 afterEach(() => {
   openPath.mockClear()
@@ -140,7 +141,7 @@ describe('AssistantMessage file references', () => {
     await waitFor(() => expect(openPreviewFn).toHaveBeenCalledWith('s1', path, {}))
   })
 
-  it('opens the workspace-prefixed shell video from the prose and failed player at the actual file', async () => {
+  it('opens the workspace-prefixed shell video from both the card and prose in the workspace preview', async () => {
     const name = '结尾重录_预览1080p_带口播.mp4'
     statWorkspaceFiles.mockImplementation(async (_id: string, paths: string[]) => ({
       files: paths.map((path) => ({
@@ -151,14 +152,11 @@ describe('AssistantMessage file references', () => {
     const { container } = render(<AssistantMessage sessionId="s1" content={content}
       turnChangedFiles={[]} turnOutputEvidence={shellTurn} />)
     expect(container.querySelector('video')).toBeNull()
-    const expectedSrc = 'http://127.0.0.1:4321/preview-fs/s1/' + encodeURIComponent(name)
-    await waitFor(() => expect(Array.from(container.querySelectorAll('video'), (v) => v.src)).toEqual([expectedSrc]))
-    fireEvent.error(container.querySelector('video')!)
     fireEvent.click(await screen.findByRole('button', { name: 'assistantOutputs.openAria' }))
-    await waitFor(() => expect(openPath).toHaveBeenCalledWith('/work/' + name))
-    openPath.mockClear()
+    await waitFor(() => expect(openPreviewFn).toHaveBeenCalledWith('s1', name, {}))
+    openPreviewFn.mockClear()
     fireEvent.click(await screen.findByRole('link', { name: 'work/' + name }))
-    await waitFor(() => expect(openPath).toHaveBeenCalledWith('/work/' + name))
+    await waitFor(() => expect(openPreviewFn).toHaveBeenCalledWith('s1', name, {}))
   })
 
   it('keeps a confirmed shell output at the workspace root when the turn edited a script elsewhere', async () => {
@@ -183,8 +181,9 @@ describe('AssistantMessage file references', () => {
       sessionId="s1" content="文件在 `work/nested.mp4`" turnChangedFiles={['/work/nested.mp4']}
       turnOutputEvidence={shellTurn}
     />)
-    await waitFor(() => expect(container.querySelector('video')?.src)
-      .toBe('http://127.0.0.1:4321/local-file/work/work/nested.mp4'))
+    expect(container.querySelector('video')).toBeNull()
+    fireEvent.click(await screen.findByRole('button', { name: 'assistantOutputs.openAria' }))
+    await waitFor(() => expect(openPreviewFn).toHaveBeenCalledWith('s1', '/work/work/nested.mp4', {}))
   })
 
   // Native QA: the renderer had decoded the Markdown destination into data-file-path,
@@ -265,14 +264,14 @@ describe('AssistantMessage file references', () => {
       '- `README.md` — 说明',
     ].join('\n\n')
     const { container } = render(<AssistantMessage sessionId="s1" content={content} turnChangedFiles={turnChangedFiles} turnOutputEvidence={shellTurn} />)
-    expect(container.querySelectorAll('video')).toHaveLength(1)
-    expect(container.querySelector('video')).toHaveAttribute('src', 'http://127.0.0.1:4321/local-file/other/promo/out/movie.mp4')
+    expect(container.querySelector('video')).toBeNull()
+    expect(await screen.findByText('movie.mp4')).toBeInTheDocument()
     // Nothing in the checkpoint wrote it, so the card waits for the disk.
     fireEvent.click((await screen.findByText('track.wav')).closest('button')!)
-    await waitFor(() => expect(openPath).toHaveBeenCalledWith('/other/promo/public/audio/track.wav'))
-    openPath.mockClear()
+    await waitFor(() => expect(openPreviewFn).toHaveBeenCalledWith('s1', '/other/promo/public/audio/track.wav', {}))
+    openPreviewFn.mockClear()
     fireEvent.click(await screen.findByRole('link', { name: 'public/audio/track.wav' }))
-    await waitFor(() => expect(openPath).toHaveBeenCalledWith('/other/promo/public/audio/track.wav'))
+    await waitFor(() => expect(openPreviewFn).toHaveBeenCalledWith('s1', '/other/promo/public/audio/track.wav', {}))
   })
 
   it('names and opens the card by the file that exists when the prose could not bound it (#1423)', async () => {
@@ -305,10 +304,10 @@ describe('AssistantMessage file references', () => {
   it('keeps prose and card destinations equal when the project root is stated later', async () => {
     render(<AssistantMessage sessionId="s1" content={'`track.wav`\n\n项目根目录是 `/other/promo/`'} turnOutputEvidence={shellTurn} />)
     fireEvent.click(await screen.findByRole('link', { name: 'track.wav' }))
-    await waitFor(() => expect(openPath).toHaveBeenLastCalledWith('/other/promo/track.wav'))
-    openPath.mockClear()
+    await waitFor(() => expect(openPreviewFn).toHaveBeenLastCalledWith('s1', '/other/promo/track.wav', {}))
+    openPreviewFn.mockClear()
     fireEvent.click((await screen.findByText('track.wav', { selector: 'span' })).closest('button')!)
-    await waitFor(() => expect(openPath).toHaveBeenLastCalledWith('/other/promo/track.wav'))
+    await waitFor(() => expect(openPreviewFn).toHaveBeenLastCalledWith('s1', '/other/promo/track.wav', {}))
   })
 
   describe('a reply that only quotes file names', () => {
@@ -476,5 +475,31 @@ describe('AssistantMessage file references', () => {
     screen.getByText('普通文字，没有路径').dispatchEvent(event)
     expect(event.defaultPrevented).toBe(false)
     expect(screen.queryByRole('menu')).toBeNull()
+  })
+
+  it('opens markdown file links and context-menu actions from a side chat in its parent workspace', async () => {
+    const sideChatId = 'side-md-preview'
+    registerSideChatSession(sideChatId, 's1', '/work')
+    try {
+      render(
+        <AssistantMessage
+          sessionId={sideChatId}
+          content={'已把 [Step5-三平台发布文案.md](Step5-三平台发布文案.md) 精简为干净过审版'}
+          isStreaming={false}
+        />,
+      )
+      const link = screen.getByRole('link', { name: 'Step5-三平台发布文案.md' })
+      fireEvent.click(link)
+
+      await waitFor(() => expect(openPreviewFn).toHaveBeenCalledWith('s1', 'Step5-三平台发布文案.md', {}))
+      expect(statWorkspaceFiles).toHaveBeenCalledWith('s1', ['Step5-三平台发布文案.md'])
+
+      fireEvent.contextMenu(link)
+      await waitFor(() => expect(screen.getByRole('menu')).toBeInTheDocument())
+      fireEvent.click(screen.getByRole('menuitem', { name: 'openWith.copyPath' }))
+      expect(copyTextToClipboard).toHaveBeenCalledWith('/work/Step5-三平台发布文案.md')
+    } finally {
+      unregisterSideChatSession(sideChatId)
+    }
   })
 })

@@ -12,7 +12,7 @@ import { DEEPSEEK_ACCOUNT_MODEL_CATALOG } from '../../services/deepseekAuth/mode
 import { getPresetDefaultEnv, getPresetReasoningProviderKind } from './providerRuntimeEnv.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import type { SavedProvider } from '../types/provider.js'
-import { getCachedMagpieModels, isMagpieProvider, type MagpieModel } from './magpieGateway.js'
+import { getCachedMagpieModels, isMagpieProvider, magpieRuntimeModelId, type MagpieModel } from './magpieGateway.js'
 
 const providers = new ProviderService()
 const slots = ['main', 'fable', 'opus', 'sonnet', 'haiku'] as const
@@ -73,10 +73,27 @@ export function buildSessionModelCatalog(saved: SavedProvider[], accounts: { cla
       candidate.aliases = [...(candidate.aliases ?? []), slot, ...(slot === 'main' ? ['default'] : [])]
     }
     // Every model Magpie serves can run a session, not only the mapped slots.
-    if (isMagpieProvider(provider)) for (const model of magpieModels) {
-      const profile = resolveModelReasoningProfile(model.runtimeId, provider.apiFormat,
-        getModelReasoningCapabilityOverride(model.runtimeId, provider.models, getPresetDefaultEnv(provider.presetId)), getPresetReasoningProviderKind(provider.presetId))
-      add(provider.id, provider.name, model.runtimeId, model.displayName, false, profile?.supportedReasoningEfforts ?? [], profile?.defaultReasoningEffort)
+    if (isMagpieProvider(provider)) {
+      for (const model of magpieModels) {
+        const profile = resolveModelReasoningProfile(model.runtimeId, provider.apiFormat,
+          getModelReasoningCapabilityOverride(model.runtimeId, provider.models, getPresetDefaultEnv(provider.presetId)), getPresetReasoningProviderKind(provider.presetId))
+        add(provider.id, provider.name, model.runtimeId, model.displayName, false, profile?.supportedReasoningEfforts ?? [], profile?.defaultReasoningEffort)
+      }
+      // On cold start before the first /v1/models fetch, fall back to the
+      // per-model limits already persisted on the Magpie provider so sessions
+      // targeting non-slot Magpie models are not rejected as unavailable.
+      for (const [rawId, contextWindow] of Object.entries(provider.modelContextWindows ?? {})) {
+        const runtimeId = magpieRuntimeModelId(rawId, contextWindow)
+        const profile = resolveModelReasoningProfile(runtimeId, provider.apiFormat,
+          getModelReasoningCapabilityOverride(runtimeId, provider.models, getPresetDefaultEnv(provider.presetId)), getPresetReasoningProviderKind(provider.presetId))
+        add(provider.id, provider.name, runtimeId, rawId, false, profile?.supportedReasoningEfforts ?? [], profile?.defaultReasoningEffort)
+      }
+      for (const rawId of Object.keys(provider.modelMaxOutputTokens ?? {})) {
+        const runtimeId = magpieRuntimeModelId(rawId, provider.modelContextWindows?.[rawId])
+        const profile = resolveModelReasoningProfile(runtimeId, provider.apiFormat,
+          getModelReasoningCapabilityOverride(runtimeId, provider.models, getPresetDefaultEnv(provider.presetId)), getPresetReasoningProviderKind(provider.presetId))
+        add(provider.id, provider.name, runtimeId, rawId, false, profile?.supportedReasoningEfforts ?? [], profile?.defaultReasoningEffort)
+      }
     }
   }
   const identitiesByName = new Map<string, Set<string>>()

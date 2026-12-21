@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { teamPlanRecordSchema, type TeamPlanRecord } from '../../../src/shared/teamPlan'
+import { canRecoverTeamPlan, TEAM_PLAN_OWNER_LOST, teamPlanRecordSchema, type TeamPlanRecord } from '../../../src/shared/teamPlan'
 import { teamRuntimeControlRecordSchema, type TeamRuntimeControlView } from '../../../src/shared/teamRuntimeControl'
 import { executeAgentFlowAgainstProvider, type LiveContext } from '../agent-flow/live'
 import type { SessionSocket } from '../agent-flow/execute'
@@ -17,12 +17,19 @@ const COMPLETED_MODEL = 'mock-runtime-completed-a'
 const HISTORY = 'TEAM_RUNTIME_READER_ORIGINAL_HISTORY'
 const REPORT = 'TEAM_RUNTIME_READER_FRESH_REPORT'
 const OLD_MAIL = 'TEAM_RUNTIME_OLD_MAIL_MUST_WAIT'
-const CHILD = { reader: 'TEAM_RUNTIME_CHILD_READER', finished: 'TEAM_RUNTIME_CHILD_FINISHED' } as const
+const WARM_RESUMED_TOOL = 'runtime-warm-resumed-tool'
+const RESUMED_TOOL = 'runtime-resumed-tool'
+const RESUMED_SHELL = process.platform === 'win32' ? 'PowerShell' : 'Bash'
+const RESUMED_SHELL_MARKER = 'TEAM_RUNTIME_RESUMED_SHELL_OK'
+const RESUMED_SHELL_COMMAND = RESUMED_SHELL === 'PowerShell'
+  ? `Set-Content -LiteralPath 'team-runtime-resumed.txt' -Value '${RESUMED_SHELL_MARKER}'; Get-Content -LiteralPath 'team-runtime-resumed.txt'`
+  : `sleep 1 && printf '%s\\n' '${RESUMED_SHELL_MARKER}'`
+const CHILD = { reader: 'TEAM_RUNTIME_CHILD_READER', finished: 'TEAM_RUNTIME_CHILD_FINISHED', blocked: 'TEAM_RUNTIME_CHILD_BLOCKED' } as const
 type MemberName = keyof typeof CHILD
 type ToolBlock = { type?: string; id?: string; name?: string; input?: Record<string, unknown>; tool_use_id?: string; is_error?: boolean; content?: unknown }
 type Mail = { id?: string; from: string; text: string; timestamp: string; read: boolean }
 type Roster = { name: string; leadSessionId: string; createdAt: number; members: Array<{
-  name: string; sessionId?: string; model?: string; providerId?: string; terminated?: boolean; isActive?: boolean
+  agentId: string; name: string; sessionId?: string; model?: string; providerId?: string; terminated?: boolean; isActive?: boolean
 }> }
 type ProcessIdentity = { pid: number; ppid: number; started: string; command: string }
 type ProviderRequest = {
@@ -125,6 +132,7 @@ export async function runTeamRuntimeControlsScenario(rootDir: string, artifactDi
   mkdirSync(artifactDir, { recursive: true })
   const startedAt = Date.now()
   let finishReader = false
+  let warmResume = false
   let scriptError: string | undefined
   let baseUrl = '', configDir = '', workRoot = '', teamName = ''
   let providerA = '', providerB = ''
@@ -140,7 +148,15 @@ export async function runTeamRuntimeControlsScenario(rootDir: string, artifactDi
         if (textContent(request.messages?.at(-1)?.content).includes(REPORT)) return textReply('TEAM_RUNTIME_LEAD_CONSUMED_FRESH_REPORT')
         return decideReply(request)
       }
+      if (name === 'blocked') return textReply('TEAM_RUNTIME_BLOCKED_ORIGINAL_HISTORY')
       if (name === 'reader' && !finishReader) return textReply(HISTORY)
+      if (name === 'finished' && !warmResume) return textReply('TEAM_RUNTIME_FINISHED_ORIGINAL_HISTORY')
+      const toolId = name === 'reader' ? RESUMED_TOOL : WARM_RESUMED_TOOL
+      if (!toolFinished(request, toolId)) return toolReply(request, toolId, RESUMED_SHELL, {
+        command: RESUMED_SHELL_COMMAND, description: 'Check resumed team tool approval',
+      })
+      const result = blocks(request).find(block => block.type === 'tool_result' && block.tool_use_id === toolId)
+      assert.ok(textContent(result?.content).includes(RESUMED_SHELL_MARKER), 'Resumed worker shell did not return the expected output')
       const taskId = assignedTaskId(request)
       if (!toolFinished(request, `runtime-${name}-complete`)) return toolReply(request, `runtime-${name}-complete`, 'TaskUpdate', { taskId, status: 'completed' })
       if (!toolFinished(request, `runtime-${name}-report`)) return toolReply(request, `runtime-${name}-report`, 'SendMessage', {
@@ -185,7 +201,7 @@ export async function runTeamRuntimeControlsScenario(rootDir: string, artifactDi
         CLAUDE_CONFIG_DIR: join(artifactDir, 'unused-source-config') },
       envOverrides: { CC_HAHA_SKIP_DOTENV: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_AUTOUPDATER: '1',
         CC_HAHA_AGENT_TEAMS_ENABLED: '1', CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: '1' },
-      scenarios: [{ id: 'mock-team-runtime-controls', title: 'Stop, edit and explicitly resume the same team across an application server restart (#1878)' }],
+      scenarios: [{ id: 'mock-team-runtime-controls', title: 'Stop, edit, recover and explicitly resume the same team across a server restart' }],
       async resolveTarget(server) {
         baseUrl = server.baseUrl
         configDir = server.configDir
@@ -211,8 +227,12 @@ export async function runTeamRuntimeControlsScenario(rootDir: string, artifactDi
         const taskDir = join(ctx.configDir, 'tasks', teamName)
         const readRoster = () => JSON.parse(readFileSync(join(teamDir, 'config.json'), 'utf8')) as Roster
         const readControlRecord = () => teamRuntimeControlRecordSchema.parse(JSON.parse(readFileSync(join(teamDir, 'runtime-control.json'), 'utf8')))
+        const rosterIdentity = () => {
+          const { name, leadSessionId, createdAt, members } = readRoster()
+          return { name, leadSessionId, createdAt, members: members.map(({ agentId, name, sessionId }) => ({ agentId, name, sessionId })) }
+        }
         const taskFiles = () => Object.fromEntries(readdirSync(taskDir).filter(file => /^\d+\.json$/.test(file)).sort().map(file => [file, readFileSync(join(taskDir, file), 'utf8')]))
-        const tasks = () => Object.values(taskFiles()).map(raw => JSON.parse(raw) as { id: string; owner: string; status: string; metadata?: unknown })
+        const tasks = () => Object.values(taskFiles()).map(raw => JSON.parse(raw) as { id: string; subject: string; owner?: string; status: string; blockedBy: string[] })
         const mailboxFiles = () => Object.fromEntries(readdirSync(join(teamDir, 'inboxes')).filter(file => /\.jsonl?$/.test(file)).sort().map(file => [file, readFileSync(join(teamDir, 'inboxes', file), 'utf8')]))
         const workerRequests = (name: MemberName) => requests.filter(record => record.path.endsWith('/v1/messages') && workerName(record.body as MockRequest) === name)
         const log = () => readFileSync(join(ctx.artifactDir, 'server.log'), 'utf8')
@@ -260,12 +280,12 @@ export async function runTeamRuntimeControlsScenario(rootDir: string, artifactDi
           await poll(async () => (await readPlan()).state === 'running', 'approved real plan running')
           return readPlan()
         }
-        const submit = async (name: MemberName, revision: number) => {
+        const submit = async (names: MemberName[], revision: number) => {
           await runTool('TeamPlan', { team_name: teamName, operation: 'submit', expected_revision: revision, plan: {
-            members: [{ id: name, name, agentType: 'general-purpose', prompt: `${CHILD[name]}: Keep your original shared task identity and report to the lead.`, runtime: { providerId: providerA, modelId: OLD_MODEL } }],
-            tasks: [{ id: `task-${name}`, subject: `Original ${name} task`, ownerId: name, dependencies: [] }],
+            members: names.map(name => ({ id: name, name, agentType: 'general-purpose', prompt: `${CHILD[name]}: Keep your original shared task identity and report to the lead.`, runtime: { providerId: providerA, modelId: OLD_MODEL } })),
+            tasks: names.map(name => ({ id: `task-${name}`, subject: `Original ${name} task`, ownerId: name, dependencies: [] })),
           } })
-          await poll(async () => (await readPlan()).state === 'review_pending', `${name} human review`)
+          await poll(async () => (await readPlan()).state === 'review_pending', `${names.join(', ')} human review`)
           return readPlan()
         }
         let incarnationId = ''
@@ -297,7 +317,22 @@ export async function runTeamRuntimeControlsScenario(rootDir: string, artifactDi
           snapshots.push({ label: requestId, at: Date.now(), state: { control, durable } })
           return control
         }
+        const approveWorkerShell = async (name: MemberName, toolUseId: string, cursor: number, phase: 'warm' | 'cold') => {
+          const permission = await socket.waitFor(message => message.type === 'permission_request' &&
+            message.toolUseId === toolUseId && message.toolName === RESUMED_SHELL && message.displayName === name,
+          TIMEOUT_MS, `${phase} resumed worker ${RESUMED_SHELL} permission on the already connected leader`, cursor)
+          const decisionCursor = socket.messages.length
+          socket.send({ type: 'permission_response', requestId: permission.requestId, allowed: true })
+          await socket.waitFor(message => message.type === 'permission_resolved' && message.requestId === permission.requestId && message.allowed === true,
+            TIMEOUT_MS, `${phase} resumed worker permission resolution on the leader`, decisionCursor)
+          evidence[`${phase}ResumedWorkerPermission`] = { toolName: permission.toolName, displayName: permission.displayName, allowed: true }
+        }
         const quiet = async (since: number, label: string) => { await Bun.sleep(1_200); assert.equal(requests.length, since, `${label} sent an upstream request`) }
+        const disconnectForShutdown = async () => {
+          socket.close()
+          // Windows terminates the server without running its signal handler.
+          if (process.platform === 'win32') await poll(() => exits(sessionId) === starts(sessionId), 'disconnected leader CLI exited before server shutdown')
+        }
         const seedOldMail = (recipient: string, from: string) => {
           const path = join(teamDir, 'inboxes', `${recipient}.json`)
           const messages: Mail[] = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : []
@@ -307,35 +342,48 @@ export async function runTeamRuntimeControlsScenario(rootDir: string, artifactDi
           writeFileSync(path, JSON.stringify(messages))
         }
         try {
+          if (process.platform === 'win32') await action('PUT', '/api/h5-access', { disconnectGraceSeconds: 5 })
           await runTool('TeamCreate', { team_name: teamName, description: 'Disposable runtime control regression' })
-          const initial = await approve(await submit('reader', (await readPlan()).revision))
+          const initial = await approve(await submit(['finished'], (await readPlan()).revision))
           incarnationId = initial.incarnationId
-          await waitIdle(['reader'])
-          const readerId = readRoster().members.find(member => member.name === 'reader')!.sessionId!
-          assert.ok(workerRequests('reader').every(record => record.endpoint === 'a' && record.model === OLD_MODEL))
+          await waitIdle(['finished'])
+          const finishedId = readRoster().members.find(member => member.name === 'finished')!.sessionId!
           // Keep the normal desktop Stop path even where the additional owned
           // lead-exit probe cannot be performed safely (notably Windows).
-          await stop(['reader'], 'lead-present Main Stop')
-          const beforeFirstResume = workerRequests('reader').length
+          await stop(['finished'], 'lead-present Main Stop')
+          const warmPermissionCursor = socket.messages.length
+          warmResume = true
           await resume('human-baseline-resume')
-          await poll(() => workerRequests('reader').length > beforeFirstResume, 'first explicit resume reached original provider')
-          await waitIdle(['reader'])
+          await approveWorkerShell('finished', WARM_RESUMED_TOOL, warmPermissionCursor, 'warm')
+          await poll(() => tasks().some(task => task.owner === 'finished' && task.status === 'completed'), 'warm resumed member completed its original task')
+          await waitIdle(['finished'])
+          warmResume = false
 
-          const stagedResults = await runTool('Agent', { team_name: teamName, name: 'finished', subagent_type: 'general-purpose', description: 'Propose an additional member', prompt: `${CHILD.finished}: Complete the one original shared task and report.` })
+          const stagedResults = await runTool('Agent', { team_name: teamName, name: 'reader', subagent_type: 'general-purpose', description: 'Propose an additional member', prompt: `${CHILD.reader}: Continue the original shared task after a restart.` })
           const stagedResult = stagedResults.find(result => textContent(result.content).includes('plan_id:'))
           assert.ok(stagedResult, 'The real Agent must return its staged plan identity')
           const staged = stagedPlanIdentity(stagedResult)
-          const addition = await submit('finished', staged.revision)
+          const addition = await submit(['reader', 'blocked'], staged.revision)
           assert.equal(addition.planId, staged.planId)
           assert.equal(addition.parentPlanId, initial.planId)
           await approve(addition)
-          await waitIdle(['reader', 'finished'])
-          await poll(() => tasks().some(task => task.owner === 'finished' && task.status === 'completed'), 'real TaskUpdate completed the added member task')
-          await Bun.sleep(500)
-          const finishedId = readRoster().members.find(member => member.name === 'finished')!.sessionId!
-          const originalIds = { reader: readerId, finished: finishedId }
+          await waitIdle(['reader', 'blocked'])
+          const readerId = readRoster().members.find(member => member.name === 'reader')!.sessionId!
+          const blockedId = readRoster().members.find(member => member.name === 'blocked')!.sessionId!
+          const originalIds = { reader: readerId, finished: finishedId, blocked: blockedId }
+          assert.ok(workerRequests('reader').every(record => record.endpoint === 'a' && record.model === OLD_MODEL))
+
+          // Keep the blocked member waiting even after reader finishes, with an
+          // independent prerequisite in the real shared task list.
+          const prerequisiteSubject = 'Unfinished external prerequisite'
+          await runTool('TaskCreate', { subject: prerequisiteSubject, description: 'Leave unresolved for the recovery scenario.' })
+          const prerequisite = tasks().find(task => task.subject === prerequisiteSubject)!
+          const blockedTask = tasks().find(task => task.owner === 'blocked')!
+          await runTool('TaskUpdate', { taskId: blockedTask.id, addBlockedBy: [prerequisite.id] })
+          assert.deepEqual(tasks().find(task => task.id === blockedTask.id)?.blockedBy, [prerequisite.id])
           const running = await readControl()
           assert.equal(running.members.find(member => member.name === 'finished')?.status, 'completed')
+          assert.equal(running.members.find(member => member.name === 'blocked')?.status, 'waiting')
           await action('PATCH', `/api/teams/${teamName}/members/reader@${teamName}/runtime`, { ...identity(), expectedRevision: running.revision, sessionId: readerId, providerId: providerB, modelId: NEW_MODEL }, 409)
 
           if (process.platform === 'win32') evidence.leadlessStop = { status: 'not run', reason: 'No POSIX source-wrapper/start-time verification on Windows; the normal Main Stop assertions still run' }
@@ -350,7 +398,7 @@ export async function runTeamRuntimeControlsScenario(rootDir: string, artifactDi
             evidence.leadlessStop = { status: 'passed', lead: processEvidence(lead), members: Object.fromEntries(Object.entries(members).map(([name, member]) => [name, processEvidence(member)])) }
           }
           const beforeTasks = taskFiles()
-          await stop(['reader', 'finished'], 'Main Stop across current and archived approved plans')
+          await stop(['reader', 'finished', 'blocked'], 'Main Stop across current and archived approved plans')
           assert.deepEqual(taskFiles(), beforeTasks, 'Stop changed original tasks')
           seedOldMail('reader', 'finished')
           seedOldMail('team-lead', 'reader')
@@ -369,17 +417,18 @@ export async function runTeamRuntimeControlsScenario(rootDir: string, artifactDi
           await save('reader', providerB, NEW_MODEL, 'high')
           await save('finished', providerA, COMPLETED_MODEL, 'medium')
           await action('PATCH', `/api/teams/${teamName}/members/reader@${teamName}/runtime`, { ...identity(), sessionId: readerId, expectedRevision: paused.revision, providerId: providerA, modelId: OLD_MODEL }, 409)
+          const planPath = join(teamDir, 'plan.json')
           const archivePath = join(teamDir, `plan-${initial.planId}.json`)
           const archived = teamPlanRecordSchema.parse(JSON.parse(readFileSync(archivePath, 'utf8')))
           const current = await readPlan()
-          for (const [plan, name, providerId, modelId, effort] of [[archived, 'reader', providerB, NEW_MODEL, 'high'], [current, 'finished', providerA, COMPLETED_MODEL, 'medium']] as const) {
+          for (const [plan, name, providerId, modelId, effort] of [[current, 'reader', providerB, NEW_MODEL, 'high'], [archived, 'finished', providerA, COMPLETED_MODEL, 'medium']] as const) {
             assert.equal(plan.state, 'running')
             for (const members of [plan.members, plan.approvedSnapshot!.members]) {
               const runtime = members.find(member => member.name === name)!.runtime
               assert.deepEqual({ providerId: runtime.providerId, modelId: runtime.modelId, effortLevel: runtime.effortLevel }, { providerId, modelId, effortLevel: effort })
             }
           }
-          const savedFiles = { current: readFileSync(join(teamDir, 'plan.json'), 'utf8'), archive: readFileSync(archivePath, 'utf8') }
+          const savedArchive = readFileSync(archivePath, 'utf8')
           for (let read = 0; read < 2; read++) {
             await action('GET', `/api/teams/${teamName}`)
             await action('GET', `/api/sessions/${readerId}/messages`)
@@ -395,10 +444,41 @@ export async function runTeamRuntimeControlsScenario(rootDir: string, artifactDi
 
           assert.ok(ctx.restartServer, 'A real server restart hook is required; clearing supervisor memory is insufficient')
           const oldServerPid = ctx.serverProcessId
+          await disconnectForShutdown()
           const oldOwner = readControlRecord()
-          socket.close()
+          const originalRoster = rosterIdentity()
+          const workerIds = Object.values(originalIds)
+          const allIds = [sessionId, ...workerIds]
+          const countStarts = (ids: string[]) => Object.fromEntries(ids.map(id => [id, starts(id)]))
+          const pausedStarts = countStarts(allIds)
+          const assertPreserved = () => {
+            assert.deepEqual(rosterIdentity(), originalRoster)
+            assert.deepEqual(taskFiles(), beforeTasks)
+            assert.deepEqual(mailboxFiles(), beforeMail)
+            assert.equal(readFileSync(archivePath, 'utf8'), savedArchive)
+          }
+          // A clean restart would normally adopt a running plan automatically.
+          // Persist the owner-loss state as a fixture without touching its approved plan, roster, tasks or transcripts.
+          const interrupted = teamPlanRecordSchema.parse({ ...current, state: 'interrupted', revision: current.revision + 1,
+            updatedAt: Date.now(), launch: { ...current.launch, status: 'failed', error: TEAM_PLAN_OWNER_LOST } })
+          assert.ok(canRecoverTeamPlan(interrupted))
+          writeFileSync(planPath, JSON.stringify(interrupted))
           await ctx.restartServer()
           assert.notEqual(ctx.serverProcessId, oldServerPid, 'The application server must be a different OS process')
+          socket = await connect()
+          await action('GET', `/api/teams/${teamName}`)
+          await action('GET', `/api/sessions/${readerId}/messages`)
+          assert.deepEqual(await readPlan(), interrupted, 'Reading after restart must leave the plan interrupted')
+          await quiet(pausedRequests, 'Restarted application before Recover')
+          assert.deepEqual(countStarts(allIds), pausedStarts)
+          assertPreserved()
+
+          const response = await action<{ plan: unknown }>('POST', `/api/teams/${teamName}/plan/recover`, {
+            sessionId, planId: interrupted.planId, incarnationId, expectedRevision: interrupted.revision, requestId: 'human-recover-after-server-restart',
+          })
+          const recoveredPlan = teamPlanRecordSchema.parse(response.plan)
+          assert.deepEqual(recoveredPlan, { ...current, revision: interrupted.revision + 1, updatedAt: recoveredPlan.updatedAt })
+          assert.deepEqual(await readPlan(), recoveredPlan)
           const recovered = await readControl()
           const newOwner = readControlRecord()
           assert.notEqual(newOwner.ownerId, oldOwner.ownerId, 'The restarted server must own a new runtime nonce')
@@ -406,28 +486,32 @@ export async function runTeamRuntimeControlsScenario(rootDir: string, artifactDi
           assert.ok(recovered.epoch > oldOwner.epoch)
           assert.equal(recovered.incarnationId, incarnationId)
           assert.equal(recovered.resumeEligibleCount, 1)
-          socket = await connect()
-          await action('GET', `/api/teams/${teamName}`)
-          await action('GET', `/api/sessions/${readerId}/messages`)
-          await quiet(pausedRequests, 'Actual restarted application with old mail/reconnect/GET')
-          assert.deepEqual(taskFiles(), beforeTasks)
-          assert.deepEqual(mailboxFiles(), beforeMail)
-          assert.equal(readFileSync(join(teamDir, 'plan.json'), 'utf8'), savedFiles.current)
-          assert.equal(readFileSync(archivePath, 'utf8'), savedFiles.archive)
-          for (const name of Object.keys(originalIds) as MemberName[]) assert.equal(readRoster().members.find(member => member.name === name)?.sessionId, originalIds[name])
-          evidence.restart = { oldServerPid, newServerPid: ctx.serverProcessId, oldOwner, newOwner, recovered, zeroProviderRequests: requests.length === pausedRequests }
+          assert.deepEqual(Object.fromEntries(recovered.members.map(member => [member.name, [member.sessionId, member.status]])), {
+            reader: [readerId, 'paused'], finished: [finishedId, 'completed'], blocked: [blockedId, 'waiting'],
+          })
+          await quiet(pausedRequests, 'Explicit Recover with old mail and saved turns')
+          assert.deepEqual(countStarts(allIds), pausedStarts, 'Recover started a CLI before Resume')
+          assertPreserved()
+          evidence.recovery = { oldServerPid, newServerPid: ctx.serverProcessId, oldOwner, newOwner, interrupted, recoveredPlan, control: recovered, zeroProviderRequests: true }
 
           finishReader = true
           const readerBefore = workerRequests('reader').length
           const finishedBefore = workerRequests('finished').length
-          const finishedStarts = starts(finishedId)
+          const blockedBefore = workerRequests('blocked').length
+          const permissionCursor = socket.messages.length
           const resumed = await resume('human-resume-after-server-restart')
+          await approveWorkerShell('reader', RESUMED_TOOL, permissionCursor, 'cold')
           await poll(() => workerRequests('reader').length > readerBefore, 'same worker made a real request through the new provider')
           const next = workerRequests('reader')[readerBefore]!
           assert.equal(next.endpoint, 'b')
           assert.equal(next.apiKey, 'mock-runtime-key-b')
           assert.equal(next.model, NEW_MODEL)
-          assert.ok(JSON.stringify((next.body as MockRequest).messages).includes(HISTORY), 'Provider switch lost the original worker assistant history')
+          assert.equal(starts(readerId), pausedStarts[readerId]! + 1, 'Resume must start the original reader session once')
+          const messages = (next.body as MockRequest).messages!
+          assert.ok(messages.some(message => message.role === 'assistant' && textContent(message.content).includes(HISTORY)), 'Provider switch lost the original worker assistant history')
+          const readerTask = tasks().find(task => task.owner === 'reader')!
+          const resumePrompt = textContent(messages.at(-1)?.content)
+          assert.ok(resumePrompt.includes('The user explicitly resumed this team') && resumePrompt.includes(`#${readerTask.id} ${readerTask.subject}`), 'The first new request must continue the original ready task')
           const admitted = teamRuntimeControlRecordSchema.parse(next.control)
           assert.equal(admitted.epoch, resumed.epoch)
           assert.equal(admitted.resume?.requestId, 'human-resume-after-server-restart')
@@ -440,30 +524,33 @@ export async function runTeamRuntimeControlsScenario(rootDir: string, artifactDi
             (record.body as MockRequest).tools?.some(tool => tool.name === 'TeamPlan') &&
             JSON.stringify((record.body as MockRequest).messages).includes(REPORT)), 'the re-owned real leader consumed the fresh worker report')
           await waitIdle(['reader', 'finished'])
-          assert.equal(workerRequests('finished').length, finishedBefore, 'A completed/no-work member was rerun')
-          assert.equal(starts(finishedId), finishedStarts, 'A completed/no-work member CLI was unnecessarily restarted')
           assert.deepEqual(tasks().map(task => task.id), Object.values(beforeTasks).map(raw => (JSON.parse(raw) as { id: string }).id))
-          for (const name of Object.keys(originalIds) as MemberName[]) assert.equal(readRoster().members.find(member => member.name === name)?.sessionId, originalIds[name])
+          assert.deepEqual(rosterIdentity(), originalRoster)
           const replayBefore = workerRequests('reader').length
           await action('POST', `/api/teams/${teamName}/runtime-control/resume`, { ...identity(), expectedRevision: recovered.revision, requestId: 'human-resume-after-server-restart' })
           await Bun.sleep(1_200)
           assert.equal(workerRequests('reader').length, replayBefore, 'Replaying the same resume request reran paid work')
-          assert.equal(workerRequests('finished').length, finishedBefore)
+          assert.equal(workerRequests('finished').length, finishedBefore, 'A completed member was rerun')
+          assert.equal(workerRequests('blocked').length, blockedBefore, 'A dependency-blocked member was rerun')
+          assert.equal(starts(finishedId), pausedStarts[finishedId])
+          assert.equal(starts(blockedId), pausedStarts[blockedId])
           assert.equal(readControlRecord().epoch, resumed.epoch)
-          evidence.resumed = { originalIds, readerBefore, finishedBefore, firstNewRequest: next, control: await readControl(), tasks: tasks(), reportConsumed: true }
+          evidence.resumed = { originalIds, readerBefore, finishedBefore, blockedBefore, firstNewRequest: next, control: await readControl(), tasks: tasks(), reportConsumed: true }
           snapshots.push({ label: 'resumed-with-history-and-report', at: Date.now(), state: { roster: readRoster(), control: await readControl(), current: await readPlan(), archived: JSON.parse(readFileSync(archivePath, 'utf8')), tasks: taskFiles(), mail: mailboxFiles() } })
 
-          await stop(['reader'], 'Main Stop after all shared tasks completed')
+          await stop(['reader'], 'Main Stop with no ready tasks remaining')
           assert.equal((await readControl()).resumeEligibleCount, 0)
-          const workerStarts = { reader: starts(readerId), finished: starts(finishedId) }
-          const workerCalls = { reader: workerRequests('reader').length, finished: workerRequests('finished').length }
+          const workerStarts = countStarts(workerIds)
+          const countWorkerCalls = () => Object.fromEntries((Object.keys(originalIds) as MemberName[]).map(name => [name, workerRequests(name).length]))
+          const workerCalls = countWorkerCalls()
           const emptyResume = await resume('human-zero-eligible-resume')
           await Bun.sleep(1_200)
           assert.deepEqual(readControlRecord().resume?.eligibleSessionIds, [])
           assert.deepEqual(readControlRecord().resume?.startedSessionIds, [])
-          assert.deepEqual({ reader: starts(readerId), finished: starts(finishedId) }, workerStarts)
-          assert.deepEqual({ reader: workerRequests('reader').length, finished: workerRequests('finished').length }, workerCalls)
+          assert.deepEqual(countStarts(workerIds), workerStarts)
+          assert.deepEqual(countWorkerCalls(), workerCalls)
           evidence.zeroEligibleResume = { control: emptyResume, workerStarts, workerCalls, membersNotRerun: true }
+          await disconnectForShutdown()
         } finally {
           for (const socket of sockets) socket.close()
         }

@@ -74,9 +74,11 @@ export function OfficialProviderModelSettings({ providerId }: OfficialProviderMo
   const accountKey = useOfficialAccountKey(providerId)
   const [models, setModels] = useState<ModelMapping | null>(null)
   const [availableModelIds, setAvailableModelIds] = useState<string[]>([])
-  // Only ChatGPT Official runs on a window the user can set; the other
-  // accounts take theirs from their own catalogs.
-  const supportsContextWindows = providerId === OPENAI_OFFICIAL_PROVIDER_ID
+  // ChatGPT Official and Grok Official let the user override per-model context
+  // windows; the other accounts take theirs from their own catalogs.
+  const supportsContextWindows =
+    providerId === OPENAI_OFFICIAL_PROVIDER_ID ||
+    providerId === GROK_OFFICIAL_PROVIDER_ID
   const [windowInfo, setWindowInfo] = useState<Record<string, OfficialModelWindowInfo>>({})
   const [contextInputs, setContextInputs] = useState<Record<string, string>>({})
   const [savedModelIds, setSavedModelIds] = useState<string[]>([])
@@ -118,6 +120,9 @@ export function OfficialProviderModelSettings({ providerId }: OfficialProviderMo
         setError(t('settings.providers.officialModelsLoadError'))
       }
       if (catalogResult.status === 'fulfilled') {
+        if (catalogResult.value.models.length > 0 && !catalogResult.value.fallback) {
+          useProviderStore.getState().setOfficialCatalog(providerId, catalogResult.value.models)
+        }
         setAvailableModelIds(catalogResult.value.models.map((model) => model.id))
         setWindowInfo(toOfficialWindowInfo(catalogResult.value.models))
       }
@@ -155,6 +160,7 @@ export function OfficialProviderModelSettings({ providerId }: OfficialProviderMo
       // catalog must never replace the current chat's available models.
       await useSettingsStore.getState().fetchAll()
       if (generation !== requestGeneration.current) return
+      useProviderStore.getState().setOfficialCatalog(providerId, result.models)
       setAvailableModelIds(result.models.map((model) => model.id))
       setWindowInfo(toOfficialWindowInfo(result.models))
       setRefreshedCount(result.models.length)

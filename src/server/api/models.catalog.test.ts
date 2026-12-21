@@ -244,4 +244,179 @@ describe('official model catalog API refresh', () => {
     expect(JSON.parse((await launch)[MODEL_CONTEXT_WINDOWS_ENV_KEY]!)[model]).toBe(285_000)
     expect(catalogAccounts).toEqual(['fake-account', 'new-account'])
   })
+
+  test.each(['old reply', 'old rejection', 'logout'] as const)(
+    'explicit refresh follows a changed ChatGPT login after %s',
+    async outcome => {
+      const oldRequestStarted = Promise.withResolvers<void>()
+      const oldReply = Promise.withResolvers<Response>()
+      const model = 'gpt-6.2-sol'
+      const reply = (window: number) => Response.json({ models: [
+        { slug: model, visibility: 'list', context_window: window },
+      ] })
+      const catalogAccounts: Array<string | null> = []
+      fetchSpy.mockImplementation((async (input, init) => {
+        if ((OPENAI_CODEX_RELEASE_SOURCES as readonly string[]).includes(String(input))) {
+          return Response.json({ version: OPENAI_CODEX_CLIENT_VERSION })
+        }
+        const account = new Headers(init?.headers).get('ChatGPT-Account-Id')
+        catalogAccounts.push(account)
+        if (account === 'fake-account') {
+          oldRequestStarted.resolve()
+          return oldReply.promise
+        }
+        expect(account).toBe('new-account')
+        return reply(300_000)
+      }) as typeof fetch)
+
+      const path = '/api/models/catalog?provider=openai-official'
+      const refresh = handleModelsApi(...request(`${path}&refresh=true`))
+      await oldRequestStarted.promise
+      if (outcome === 'logout') {
+        await hahaOpenAIOAuthService.deleteTokens()
+      } else {
+        await hahaOpenAIOAuthService.saveTokens({ accessToken: 'fake-new-token', refreshToken: null, expiresAt: null,
+          accountId: 'new-account', email: null })
+      }
+      oldReply.resolve(outcome === 'old rejection' ? new Response(null, { status: 401 }) : reply(500_000))
+
+      const response = await refresh
+      if (outcome === 'logout') {
+        expect(response.status).toBe(502)
+        expect(await response.json()).toMatchObject({ error: 'MODEL_CATALOG_REFRESH_FAILED' })
+        expect(catalogAccounts).toEqual(['fake-account'])
+      } else {
+        expect(response.status).toBe(200)
+        const { models } = await response.json()
+        expect(models).toEqual([expect.objectContaining({ id: model, context: '285000' })])
+        expect(await (await handleModelsApi(...request(path))).json()).toEqual({ models })
+        expect(catalogAccounts).toEqual(['fake-account', 'new-account'])
+      }
+    },
+  )
+
+  test('grok-official lists default and max context windows, applies account windows and overrides, and enforces catalog caps', async () => {
+    const model = 'grok-4.8-preview'
+    let catalogRequests = 0
+    fetchSpy.mockImplementation((async (input) => {
+      expect(String(input)).toBe(fixtures[1]!.url)
+      catalogRequests++
+      return Response.json({ models: [
+        { id: 'grok-4.7', name: 'Grok 4.7', context_window: 500_000, max_context_window: 1_000_000 },
+        { id: model, name: 'Grok 4.8 Preview', context_window: 750_000 },
+      ] })
+    }) as typeof fetch)
+
+    const providers = new ProviderService()
+    const path = '/api/models/catalog?provider=grok-official'
+    const { models } = await (await handleModelsApi(...request(`${path}&refresh=true`))).json() as {
+      models: Array<{ id: string; context: string; maxContext?: string }>
+    }
+    expect(models.find((entry) => entry.id === 'grok-4.7')).toMatchObject({ context: '500000', maxContext: '1000000' })
+    expect(models.find((entry) => entry.id === model)).toMatchObject({ context: '750000' })
+    expect(models.find((entry) => entry.id === model)?.maxContext).toBeUndefined()
+
+    const mapping = { ...(await providers.getOfficialProviderModels('grok-official')), main: model }
+    const save = (modelContextWindows: Record<string, number>) => handleProvidersApi(...request(
+      '/api/providers/grok-official/models', 'PUT', { models: mapping, modelContextWindows },
+    ))
+    expect((await save({ 'grok-4.7': 1_000_001 })).status).toBe(400)
+    expect((await save({ 'grok-4.7': 1_000_000 })).status).toBe(200)
+    await providers.activateProvider('grok-official')
+
+    const sessionWindows = async () => {
+      const env = await providers.getProviderRuntimeEnv('grok-official')
+      expect(env.ANTHROPIC_MODEL).toBe(model)
+      return JSON.parse(env[MODEL_CONTEXT_WINDOWS_ENV_KEY]!) as Record<string, number>
+    }
+    expect(await sessionWindows()).toMatchObject({
+      'grok-4.7': 1_000_000,
+      [model]: 750_000,
+      'grok-4.6': 500_000,
+    })
+    expect(catalogRequests).toBe(1)
+
+    expect((await save({ [model]: 256_000 })).status).toBe(200)
+    expect((await sessionWindows())[model]).toBe(256_000)
+    expect((await save({})).status).toBe(200)
+
+    clearGrokModelCatalogCache()
+    expect((await sessionWindows())[model]).toBe(750_000)
+    expect(catalogRequests).toBe(2)
+
+    await hahaGrokOAuthService.deleteTokens()
+    expect((await sessionWindows())[model]).toBeUndefined()
+    expect(catalogRequests).toBe(2)
+  })
+
+  test('cold-start /api/models/catalog waits for the in-flight initial fetch started by /api/models instead of returning bundled fallback', async () => {
+    const providers = new ProviderService()
+    await providers.activateProvider('openai-official')
+
+    const upstreamReply = Promise.withResolvers<Response>()
+    let catalogRequests = 0
+    fetchSpy.mockImplementation((async (input) => {
+      if ((OPENAI_CODEX_RELEASE_SOURCES as readonly string[]).includes(String(input))) {
+        return Response.json({ version: OPENAI_CODEX_CLIENT_VERSION })
+      }
+      expect(String(input)).toStartWith(fixtures[0]!.url)
+      catalogRequests += 1
+      return upstreamReply.promise
+    }) as typeof fetch)
+
+    // Startup `/api/models` stays non-blocking and returns bundled fallback immediately.
+    const coldList = await (await handleModelsApi(...request('/api/models'))).json() as {
+      models: Array<{ id: string }>
+    }
+    expect(coldList.models.map((model) => model.id)).not.toContain('gpt-6.2-sol')
+
+    // Picker/Settings `/api/models/catalog` joins the in-flight fetch and returns live models.
+    const catalogPromise = handleModelsApi(...request('/api/models/catalog?provider=openai-official'))
+    upstreamReply.resolve(Response.json({
+      models: [
+        { slug: 'gpt-6.2-sol', display_name: 'GPT-6.2-Sol', visibility: 'list', context_window: 500_000, max_context_window: 872_000 },
+      ],
+    }))
+    const catalogBody = await (await catalogPromise).json() as {
+      models: Array<{ id: string }>
+      fallback?: boolean
+    }
+    expect(catalogBody.models.map((model) => model.id)).toEqual(['gpt-6.2-sol'])
+    expect(catalogBody.fallback).toBeUndefined()
+    expect(catalogRequests).toBe(1)
+  })
+
+  test('cold-start /api/models/catalog waits for initial fetch on claude-official and grok-official too', async () => {
+    for (const fixture of fixtures.filter((item) => item.provider !== 'openai-official')) {
+      let calls = 0
+      fetchSpy.mockImplementation((async (input) => {
+        const url = new URL(String(input))
+        expect(url.origin + url.pathname).toBe(fixture.url)
+        calls += 1
+        return Response.json(fixture.body(`${fixture.model}-cold`))
+      }) as typeof fetch)
+
+      const response = await handleModelsApi(...request(`/api/models/catalog?provider=${fixture.provider}`))
+      expect(response.status).toBe(200)
+      const body = await response.json() as { models: Array<{ id: string }>; fallback?: boolean }
+      expect(body.models.map((model) => model.id)).toEqual([`${fixture.model}-cold`])
+      expect(body.fallback).toBeUndefined()
+      expect(calls).toBe(1)
+    }
+  })
+
+  test('marks /api/models/catalog responses with fallback=true when initial upstream discovery fails', async () => {
+    fetchSpy.mockImplementation((async (input) => {
+      if ((OPENAI_CODEX_RELEASE_SOURCES as readonly string[]).includes(String(input))) {
+        return Response.json({ version: OPENAI_CODEX_CLIENT_VERSION })
+      }
+      return new Response(null, { status: 503 })
+    }) as typeof fetch)
+
+    const response = await handleModelsApi(...request('/api/models/catalog?provider=openai-official'))
+    expect(response.status).toBe(200)
+    const body = await response.json() as { models: Array<{ id: string }>; fallback?: boolean }
+    expect(body.models.length).toBeGreaterThan(0)
+    expect(body.fallback).toBe(true)
+  })
 })

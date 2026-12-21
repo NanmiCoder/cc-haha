@@ -1,11 +1,11 @@
 import { parseUserMessageSegments } from '../../../src/shared/userMessageCapabilities'
 import { describe, expect, test } from 'bun:test'
 import type { ApiClient } from './client'
-import { candidateTypeLabel, composerTrigger, filterComposerCandidates, insertComposerCandidate, loadComposerCandidates, mergeComposerReferences, serializeComposer, type ComposerReference } from './composerReferences'
+import { candidateTypeLabel, composerTrigger, filterComposerCandidates, insertComposerCandidate, loadComposerCandidates, mergeComposerReferences, serializeComposer, sessionReferencesFromComposer, type ComposerReference, type SkillOrPluginReference } from './composerReferences'
 import { buildComposerMessage } from './chatComposer'
 import { clearPendingTask, peekPendingTask, pendingTaskDraft, putPendingTask } from './pendingTask'
 
-const skill: ComposerReference = { kind: 'skill', id: 'project:review', name: 'review', displayName: '代码审查', description: '检查代码', modelText: 'Use the Skill tool with skill: "review" for this request.' }
+const skill: SkillOrPluginReference = { kind: 'skill', id: 'project:review', name: 'review', displayName: '代码审查', description: '检查代码', modelText: 'Use the Skill tool with skill: "review" for this request.' }
 
 describe('native composer references', () => {
   test('triggers at the caret without treating email addresses, paths or ranges as commands', () => {
@@ -52,7 +52,8 @@ describe('native composer references', () => {
     expect(url.searchParams.get('cwd')).toBe('/tmp/hello world')
     expect(url.searchParams.get('providerId')).toBe('claude-official')
     expect(url.searchParams.get('agentProfile')).toBe('lean')
-    expect(result.find((value) => value.name === 'review')?.reference?.modelText).toBe(skill.modelText)
+    const reviewRef = result.find((value) => value.name === 'review')?.reference
+    expect(reviewRef?.kind !== 'session' ? reviewRef?.modelText : undefined).toBe(skill.modelText)
     expect(result.some((value) => value.name === 'model')).toBe(true)
     expect(result.some((value) => value.name === 'permissions')).toBe(true)
     expect(result.some((value) => value.name === 'draft-command')).toBe(true)
@@ -85,6 +86,71 @@ describe('native composer references', () => {
     expect(names).toContain('compact')
     expect(names).toContain('office-algorithmic-art:make2')
     for (const gone of ['office-mcp-builder', 'old-skill', 'office-algorithmic-art:make']) expect(names).not.toContain(gone)
+  })
+  test('Antigravity draft loads AGY skills via providerId without Claude mentions and merges native Antigravity slash commands', async () => {
+    const calls: string[] = []
+    const client = {
+      get: async (path: string) => {
+        calls.push(path)
+        if (path.startsWith('/api/skills/commands')) {
+          return { commands: [{ name: 'skill-vetter', description: 'Vet skills', kind: 'skill', source: 'user' }] }
+        }
+        return { skills: [skill], plugins: [], commands: [{ name: 'btw', description: 'Claude only' }] }
+      },
+    } as unknown as ApiClient
+    const result = await loadComposerCandidates(
+      client,
+      { workDir: '/repo', runtime: { providerId: 'antigravity-acp', modelId: 'gemini-4-neon' }, lean: false },
+      new AbortController().signal
+    )
+    expect(calls).toEqual(['/api/skills/commands?cwd=%2Frepo&providerId=antigravity-acp'])
+    expect(result.every((value) => !value.reference)).toBe(true)
+    const names = result.map((value) => value.name)
+    expect(names).toContain('swarm')
+    expect(names).toContain('compact')
+    expect(names).toContain('skill-vetter')
+    expect(names).toContain('model')
+    expect(names).toContain('permissions')
+    expect(result.find((value) => value.name === 'skill-vetter')?.kind).toBe('skill')
+    expect(names).not.toContain('review')
+    expect(names).not.toContain('btw')
+  })
+  test('Antigravity session loads only session slash-commands without Claude mentions and merges draft commands on cold start', async () => {
+    const calls: string[] = []
+    const client = {
+      get: async (path: string) => {
+        calls.push(path)
+        if (path === '/api/sessions/ag-1/slash-commands') return { commands: [{ name: 'swarm', description: 'Run swarm' }, { name: 'compact', description: 'Compact' }] }
+        if (path === '/api/sessions/ag-empty/slash-commands') return { commands: [] }
+        if (path === '/api/sessions/ag-cold/slash-commands') return { commands: [{ name: 'skill-vetter', description: 'Vet skills', kind: 'skill' }] }
+        return { skills: [skill], plugins: [] }
+      },
+    } as unknown as ApiClient
+    const live = await loadComposerCandidates(
+      client,
+      { sessionId: 'ag-1', runtime: { providerId: 'antigravity-acp', modelId: 'gemini-4-neon' }, lean: false },
+      new AbortController().signal
+    )
+    expect(calls).toEqual(['/api/sessions/ag-1/slash-commands'])
+    expect(live.map((value) => value.name)).toEqual(['swarm', 'compact', 'model', 'permissions'])
+    expect(live.every((value) => !value.reference)).toBe(true)
+
+    const fallback = await loadComposerCandidates(
+      client,
+      { sessionId: 'ag-empty', runtime: { providerId: 'antigravity-acp', modelId: 'gemini-4-neon' }, lean: false },
+      new AbortController().signal
+    )
+    expect(fallback.map((value) => value.name)).toContain('swarm')
+    expect(fallback.map((value) => value.name)).not.toContain('review')
+
+    const coldStart = await loadComposerCandidates(
+      client,
+      { sessionId: 'ag-cold', runtime: { providerId: 'antigravity-acp', modelId: 'gemini-4-neon' }, lean: false },
+      new AbortController().signal
+    )
+    expect(coldStart.map((value) => value.name)).toContain('swarm')
+    expect(coldStart.map((value) => value.name)).toContain('skill-vetter')
+    expect(coldStart.every((value) => !value.reference)).toBe(true)
   })
 })
 
@@ -121,5 +187,27 @@ describe('inline candidate card', () => {
     expect(list.map(candidateTypeLabel)).toEqual(['技能', '插件', '命令', '技能'])
     expect(candidateTypeLabel({ name: 'x', description: '', kind: 'agent' })).toBe('Agent')
     expect(candidateTypeLabel({ name: 'x', description: '' })).toBe('命令')
+  })
+
+  test('supports session references without injecting prompt text and extracts structured sessionIds', () => {
+    const sessionRef: ComposerReference = {
+      kind: 'session',
+      id: 'sess-prev',
+      label: '登录重构',
+      project: 'cc-haha',
+    }
+    const candidate = {
+      name: sessionRef.label,
+      description: 'cc-haha',
+      reference: sessionRef,
+    }
+    expect(candidateTypeLabel(candidate)).toBe('会话')
+    expect(filterComposerCandidates([candidate], composerTrigger('@登录', 3))).toEqual([candidate])
+    expect(serializeComposer('对比上次实现', [skill, sessionRef])).toBe(
+      `${skill.modelText}\n\n对比上次实现`
+    )
+    expect(sessionReferencesFromComposer([skill, sessionRef, { ...sessionRef }])).toEqual([
+      { sessionId: 'sess-prev' },
+    ])
   })
 })

@@ -32,6 +32,7 @@ describe('tab settings in General', () => {
     await act(async () => {
       render(<GeneralSettings />)
     })
+    fireEvent.click(screen.getByRole('tab', { name: '语言与工作流' }))
 
     const limit = screen.getByLabelText('最多保留的会话标签')
     const restore = screen.getByRole('switch', { name: '启动时恢复上次打开的标签' })

@@ -1,8 +1,13 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  createAssistantMarkdownAudioResolver,
   createAssistantMarkdownImageResolver,
+  createWorkspaceMarkdownAudioResolver,
   createWorkspaceMarkdownImageResolver,
+  isLocalAudioName,
+  isMarkdownAudioDestination,
+  isSafeMarkdownAudioSource,
   isSafeMarkdownImageSource,
   localPathFromMarkdownImageUrl,
   normalizeMarkdownImageDestination,
@@ -51,6 +56,118 @@ describe('createWorkspaceMarkdownImageResolver', () => {
     const rootResolve = createWorkspaceMarkdownImageResolver({ ...CONTEXT, filePath: 'README.md' })
     expect(rootResolve('docs/assets/logo.png')).toBe(
       'http://127.0.0.1:3456/preview-fs/session-1/docs/assets/logo.png',
+    )
+  })
+
+  it('resolves relative images when an in-workspace markdown file is opened by absolute POSIX path', () => {
+    // Regression anchor: clicking a file:// link in chat opens WorkspaceFileTab with
+    // an absolute path (`/repo/README_ZH.md`), which used to lose its leading slash
+    // and double the workspace root under `/preview-fs/<session>/repo/...` (404).
+    const absResolve = createWorkspaceMarkdownImageResolver({
+      ...CONTEXT,
+      filePath: '/repo/README_ZH.md',
+      workDir: '/repo',
+    })
+    expect(absResolve('./assets/readme/hero.png')).toBe(
+      'http://127.0.0.1:3456/preview-fs/session-1/assets/readme/hero.png',
+    )
+    expect(absResolve('../sibling/banner.png')).toBe(
+      'http://127.0.0.1:3456/local-file/sibling/banner.png',
+    )
+
+    const nestedResolve = createWorkspaceMarkdownImageResolver({
+      ...CONTEXT,
+      filePath: '/repo/docs/guide.md',
+      workDir: '/repo',
+    })
+    expect(nestedResolve('../assets/readme/hero.png')).toBe(
+      'http://127.0.0.1:3456/preview-fs/session-1/assets/readme/hero.png',
+    )
+  })
+
+  it('resolves relative images when an in-workspace markdown file is opened by absolute Windows drive path', () => {
+    const winResolve = createWorkspaceMarkdownImageResolver({
+      ...CONTEXT,
+      filePath: 'D:\\Projects\\app\\docs\\README_ZH.md',
+      workDir: 'd:\\projects\\app',
+    })
+    expect(winResolve('../assets/readme/hero.png')).toBe(
+      'http://127.0.0.1:3456/preview-fs/session-1/assets/readme/hero.png',
+    )
+    expect(winResolve('../../other/banner.png')).toBe(
+      'http://127.0.0.1:3456/local-file/D%3A/Projects/other/banner.png',
+    )
+  })
+
+  it('routes relative images of outside-workspace or unknown-workdir rooted markdown files through /local-file', () => {
+    const outsidePosix = createWorkspaceMarkdownImageResolver({
+      ...CONTEXT,
+      filePath: '/Users/me/notes/README.md',
+      workDir: '/repo',
+    })
+    expect(outsidePosix('./assets/shot.png')).toBe(
+      'http://127.0.0.1:3456/local-file/Users/me/notes/assets/shot.png',
+    )
+
+    const unknownWorkDir = createWorkspaceMarkdownImageResolver({
+      ...CONTEXT,
+      filePath: '/Users/me/dsh-agent-teams/README_ZH.md',
+      workDir: null,
+    })
+    expect(unknownWorkDir('./assets/readme/hero.png')).toBe(
+      'http://127.0.0.1:3456/local-file/Users/me/dsh-agent-teams/assets/readme/hero.png',
+    )
+
+    const homeDoc = createWorkspaceMarkdownImageResolver({
+      ...CONTEXT,
+      filePath: '~/notes/README.md',
+      workDir: '/repo',
+    })
+    const homeSameDir = homeDoc('./img/shot.png')
+    expect(homeSameDir).toBe(
+      `http://127.0.0.1:3456/api/filesystem/file?path=${encodeURIComponent('~/notes/img/shot.png')}`,
+    )
+
+    // Regression anchor: `~/../...` and `~/../../...` must survive WHATWG URL
+    // normalization intact (query param, not PATH under `/local-file/`).
+    const homeOneUp = homeDoc('../../tmp/shot.png')!
+    expect(homeOneUp).toBe(
+      `http://127.0.0.1:3456/api/filesystem/file?path=${encodeURIComponent('~/../tmp/shot.png')}`,
+    )
+    expect(new URL(homeOneUp).pathname).toBe('/api/filesystem/file')
+    expect(new URL(homeOneUp).searchParams.get('path')).toBe('~/../tmp/shot.png')
+
+    const homeTwoUp = homeDoc('../../../tmp/shot.png')!
+    expect(homeTwoUp).toBe(
+      `http://127.0.0.1:3456/api/filesystem/file?path=${encodeURIComponent('~/../../tmp/shot.png')}`,
+    )
+    expect(new URL(homeTwoUp).pathname).toBe('/api/filesystem/file')
+    expect(new URL(homeTwoUp).searchParams.get('path')).toBe('~/../../tmp/shot.png')
+
+    expect(homeDoc('../../../etc/passwd')).toBeNull()
+  })
+
+  it('routes absolute in-workdir and home-relative image sources cleanly', () => {
+    expect(resolve('/repo/assets/logo.png')).toBe(
+      'http://127.0.0.1:3456/preview-fs/session-1/assets/logo.png',
+    )
+    expect(resolve('~/Pictures/pic.png')).toBe(
+      `http://127.0.0.1:3456/api/filesystem/file?path=${encodeURIComponent('~/Pictures/pic.png')}`,
+    )
+    const homeDirectClimb = resolve('~/../../tmp/shot.png')!
+    expect(new URL(homeDirectClimb).pathname).toBe('/api/filesystem/file')
+    expect(new URL(homeDirectClimb).searchParams.get('path')).toBe('~/../../tmp/shot.png')
+    expect(resolve('~/../../etc/passwd')).toBeNull()
+    const winResolve = createWorkspaceMarkdownImageResolver({
+      ...CONTEXT,
+      filePath: 'README.md',
+      workDir: 'N:\\project',
+    })
+    expect(winResolve('N:\\project\\assets\\hero.png')).toBe(
+      'http://127.0.0.1:3456/preview-fs/session-1/assets/hero.png',
+    )
+    expect(winResolve('C:\\Users\\me\\pic.png')).toBe(
+      'http://127.0.0.1:3456/local-file/C%3A/Users/me/pic.png',
     )
   })
 
@@ -414,5 +531,96 @@ describe('localPathFromMarkdownImageUrl', () => {
       const expected = source.startsWith('sub/') ? '/repo/sub/dir/x.png' : source
       expect(localPathFromMarkdownImageUrl(url, context)).toBe(expected)
     }
+  })
+})
+
+describe('markdown audio helpers and resolvers', () => {
+  it('recognizes supported audio filenames and data URIs without hijacking blob: images', () => {
+    for (const ext of ['wav', 'mp3', 'm4a', 'ogg', 'flac', 'aac', 'opus', 'WAV', 'Mp3']) {
+      expect(isLocalAudioName(`/Users/me/sfx.${ext}`)).toBe(true)
+      expect(isMarkdownAudioDestination(`N:/project/outputs/sfx/clip.${ext}?v=1#t=2`)).toBe(true)
+    }
+    expect(isLocalAudioName('/Users/me/pic.png')).toBe(false)
+    expect(isLocalAudioName('/Users/me/.wav')).toBe(false)
+    expect(isMarkdownAudioDestination('data:audio/mpeg;base64,SUQz')).toBe(true)
+    expect(isMarkdownAudioDestination('data:audio/evil;base64,AAAA')).toBe(false)
+    expect(isMarkdownAudioDestination('blob:https://desktop.invalid/1234')).toBe(false)
+    expect(isSafeMarkdownAudioSource('blob:https://desktop.invalid/1234')).toBe(true)
+    expect(isSafeMarkdownAudioSource('data:audio/wav;base64,UklGRg==')).toBe(true)
+    expect(isSafeMarkdownAudioSource('data:image/png;base64,AAAA')).toBe(false)
+  })
+
+  it('routes assistant audio inside workdir via /preview-fs and outside via /api/filesystem/file', () => {
+    const BASE = 'http://127.0.0.1:3456'
+    const resolve = createAssistantMarkdownAudioResolver({
+      baseUrl: BASE,
+      sessionId: 'session-1',
+      workDir: 'N:\\project',
+    })
+    const filesystem = (p: string) => `${BASE}/api/filesystem/file?path=${encodeURIComponent(p)}`
+
+    expect(resolve('outputs/sfx/plane-crash.wav')).toBe(`${BASE}/preview-fs/session-1/outputs/sfx/plane-crash.wav`)
+    expect(resolve('/N:/project/outputs/sfx/plane-crash.wav')).toBe(`${BASE}/preview-fs/session-1/N%3A/project/outputs/sfx/plane-crash.wav`)
+    expect(resolve('/N:/other/sfx/take.flac')).toBe(filesystem('N:/other/sfx/take.flac'))
+    expect(resolve('~/Music/demo.mp3')).toBe(filesystem('~/Music/demo.mp3'))
+    expect(resolve('data:audio/mpeg;base64,SUQz')).toBe('data:audio/mpeg;base64,SUQz')
+    expect(resolve('blob:https://desktop.invalid/audio')).toBe('blob:https://desktop.invalid/audio')
+
+    // Rejects remote, loopback, non-audio, escapes, and malformed percent escapes.
+    expect(resolve('https://attacker.example/a.mp3')).toBeNull()
+    expect(resolve('http://127.0.0.1:8606/preview/a.wav')).toBeNull()
+    expect(resolve('notes/readme.txt')).toBeNull()
+    expect(resolve('../outside.wav')).toBeNull()
+    expect(resolve('outputs/%zz.wav')).toBeNull()
+  })
+
+  it('resolves workspace markdown audio through /preview-fs and /api/filesystem/file and blocks remote https URLs', () => {
+    const BASE = 'http://127.0.0.1:3456'
+    const filesystem = (p: string) => `${BASE}/api/filesystem/file?path=${encodeURIComponent(p)}`
+    const resolve = createWorkspaceMarkdownAudioResolver(CONTEXT)
+
+    expect(resolve('audio/demo.wav')).toBe(`${BASE}/preview-fs/session-1/docs/audio/demo.wav`)
+    expect(resolve('/repo/audio/in-workdir.mp3')).toBe(`${BASE}/preview-fs/session-1//repo/audio/in-workdir.mp3`)
+    expect(resolve('/Users/me/demo.mp3')).toBe(filesystem('/Users/me/demo.mp3'))
+    expect(resolve('~/Music/demo.flac')).toBe(filesystem('~/Music/demo.flac'))
+    expect(resolve('../../outside.wav')).toBe(filesystem('/outside.wav'))
+    expect(resolve('data:audio/ogg;base64,T2dn')).toBe('data:audio/ogg;base64,T2dn')
+    expect(resolve('http://127.0.0.1:8606/preview-fs/s1/clip.wav')).toBe('http://127.0.0.1:8606/preview-fs/s1/clip.wav')
+
+    // Remote https:// is blocked by media-src CSP and must not reach <audio>.
+    expect(resolve('https://example.com/demo.mp3')).toBeNull()
+    expect(resolve('data:image/png;base64,AAAA')).toBeNull()
+    expect(resolve('docs/notes.txt')).toBeNull()
+    expect(resolve('../../secret.txt')).toBeNull()
+
+    // Windows non-$HOME workDir absolute path stays on /preview-fs so it needs no registered root.
+    const winResolve = createWorkspaceMarkdownAudioResolver({
+      baseUrl: BASE,
+      sessionId: 'session-1',
+      filePath: 'README.md',
+      workDir: 'N:\\project',
+    })
+    expect(winResolve('/N:/project/outputs/sfx/plane-crash.wav')).toBe(
+      `${BASE}/preview-fs/session-1/N%3A/project/outputs/sfx/plane-crash.wav`,
+    )
+    expect(winResolve('N:/other/sfx/take.wav')).toBe(filesystem('N:/other/sfx/take.wav'))
+
+    // Absolute filePath (e.g. opened from a file:// link in chat) resolves relative audio without doubling workDir.
+    const absPosixAudio = createWorkspaceMarkdownAudioResolver({
+      baseUrl: BASE,
+      sessionId: 'session-1',
+      filePath: '/repo/docs/guide.md',
+      workDir: '/repo',
+    })
+    expect(absPosixAudio('../audio/demo.wav')).toBe(`${BASE}/preview-fs/session-1/audio/demo.wav`)
+    expect(absPosixAudio('../../outside.wav')).toBe(filesystem('/outside.wav'))
+
+    const outsideAudio = createWorkspaceMarkdownAudioResolver({
+      baseUrl: BASE,
+      sessionId: 'session-1',
+      filePath: '/Users/me/notes/guide.md',
+      workDir: '/repo',
+    })
+    expect(outsideAudio('./clip.mp3')).toBe(filesystem('/Users/me/notes/clip.mp3'))
   })
 })

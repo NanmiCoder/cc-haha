@@ -15,12 +15,23 @@ import {
 } from 'lucide-react'
 import type { TranslationKey } from '../../i18n'
 import type { UIMessage } from '../../types/chat'
+import { isExitPlanModeTool, isPlanRevisionResult } from './PlanModePreview'
+import { thinkingPreview } from './thinkingPreview'
+import { formatDetailedToolTarget, toolVerb } from './toolCallPresentation'
 
 type ToolCall = Extract<UIMessage, { type: 'tool_use' }>
 type ToolResult = Extract<UIMessage, { type: 'tool_result' }>
 type ThinkingMessage = Extract<UIMessage, { type: 'thinking' }>
 
 type Translate = (key: TranslationKey, params?: Record<string, string | number>) => string
+
+/**
+ * Distinguishes intermediate/self-recovered tool failures from terminal/blocking
+ * ones. An agent routinely hits non-zero exit codes, missing files, or stale
+ * edit matches while exploring and immediately retries or answers — showing loud
+ * red chrome for those floods the transcript with false alarms.
+ */
+export type ToolErrorSeverity = 'none' | 'recovered' | 'blocking'
 
 /**
  * One entry in a turn's activity run. Thinking and tool calls share a single
@@ -106,6 +117,12 @@ const TOOL_SEGMENT_ICONS: Record<string, LucideIcon> = {
   Agent: Bot,
   WebSearch: Globe,
   WebFetch: Globe,
+  BrowserTabs: Globe,
+  BrowserNavigate: Globe,
+  BrowserSnapshot: Globe,
+  BrowserAct: Globe,
+  BrowserInspect: Globe,
+  BrowserTakeover: Globe,
   TodoWrite: ListTodo,
   TaskCreate: ListTodo,
   TaskUpdate: ListTodo,
@@ -203,7 +220,10 @@ export function toolCallHasError(
   childToolCallsByParent: Map<string, ToolCall[]>,
 ): boolean {
   const result = resultMap.get(toolCall.toolUseId)
-  if (result?.isError) return true
+  // Keep planning is returned as a refusal so the model stays in plan mode.
+  if (result?.isError && !(isExitPlanModeTool(toolCall.toolName) && isPlanRevisionResult(result.content))) {
+    return true
+  }
 
   return (childToolCallsByParent.get(toolCall.toolUseId) ?? []).some((childToolCall) =>
     toolCallHasError(childToolCall, resultMap, childToolCallsByParent),
@@ -218,7 +238,7 @@ export function groupHasErrors(
   return toolCalls.some((toolCall) => toolCallHasError(toolCall, resultMap, childToolCallsByParent))
 }
 
-/** How many root steps in the run failed — drives the `2 failed` header chip. */
+/** How many root steps in the run failed — drives legacy callers/tests. */
 export function countFailedToolCalls(
   toolCalls: ToolCall[],
   resultMap: Map<string, ToolResult>,
@@ -227,6 +247,516 @@ export function countFailedToolCalls(
   return toolCalls.filter((toolCall) =>
     toolCallHasError(toolCall, resultMap, childToolCallsByParent),
   ).length
+}
+
+function isRealToolResultError(toolName: string, result: ToolResult | undefined): boolean {
+  if (!result?.isError) return false
+  return !(isExitPlanModeTool(toolName) && isPlanRevisionResult(result.content))
+}
+
+/**
+ * Classify every failed tool call in the transcript as `'recovered'` (followed
+ * by further tool calls, thinking, or an assistant answer in the same turn, or
+ * occurring in an active still-running turn) vs `'blocking'` (the terminal
+ * unrecovered failure of a settled turn).
+ */
+export function classifyTurnToolErrors(
+  messages: UIMessage[],
+  resultMap: Map<string, ToolResult>,
+  options: { turnActive?: boolean } = {},
+): Map<string, ToolErrorSeverity> {
+  const severities = new Map<string, ToolErrorSeverity>()
+  const turns: UIMessage[][] = []
+  let currentTurn: UIMessage[] = []
+
+  for (const message of messages) {
+    if (message.type === 'user_text' && !message.pending && !message.optimisticQueued) {
+      if (currentTurn.length > 0) turns.push(currentTurn)
+      currentTurn = []
+      continue
+    }
+    currentTurn.push(message)
+  }
+  if (currentTurn.length > 0) turns.push(currentTurn)
+
+  const lastTurnIndex = turns.length - 1
+  turns.forEach((turnMessages, turnIndex) => {
+    const isActiveTurn = options.turnActive === true && turnIndex === lastTurnIndex
+
+    // Track the latest index in this turn where forward progress occurred
+    // (another tool call, thinking, or a non-empty assistant answer).
+    let lastProgressIndex = -1
+    const resultIndexByToolUseId = new Map<string, number>()
+
+    turnMessages.forEach((message, index) => {
+      if (message.type === 'tool_result') {
+        resultIndexByToolUseId.set(message.toolUseId, index)
+      } else if (
+        message.type === 'tool_use' ||
+        message.type === 'thinking' ||
+        (message.type === 'assistant_text' && message.content.trim().length > 0)
+      ) {
+        lastProgressIndex = index
+      }
+    })
+
+    turnMessages.forEach((message, index) => {
+      if (message.type !== 'tool_use') return
+      const result = resultMap.get(message.toolUseId)
+      if (!isRealToolResultError(message.toolName, result)) return
+
+      const settledAtIndex = Math.max(index, resultIndexByToolUseId.get(message.toolUseId) ?? index)
+      const hasRecoveryAfter = lastProgressIndex > settledAtIndex
+      severities.set(
+        message.toolUseId,
+        isActiveTurn || hasRecoveryAfter ? 'recovered' : 'blocking',
+      )
+    })
+  })
+
+  return severities
+}
+
+/**
+ * Resolve a single tool call's effective error severity (including its child
+ * calls). When no turn-level severity map is supplied (e.g. a standalone
+ * `ActivityGroup` in unit tests), intermediate failures followed by a later
+ * step or occurring while live still classify as `'recovered'`.
+ */
+export function resolveToolErrorSeverity(
+  toolCall: ToolCall,
+  resultMap: Map<string, ToolResult>,
+  childToolCallsByParent: Map<string, ToolCall[]>,
+  errorSeverityByToolUseId?: ReadonlyMap<string, ToolErrorSeverity>,
+  options: { hasLaterStep?: boolean; isLive?: boolean } = {},
+): ToolErrorSeverity {
+  if (!toolCallHasError(toolCall, resultMap, childToolCallsByParent)) return 'none'
+
+  if (errorSeverityByToolUseId) {
+    const direct = errorSeverityByToolUseId.get(toolCall.toolUseId)
+    if (direct === 'blocking') return 'blocking'
+
+    const children = childToolCallsByParent.get(toolCall.toolUseId) ?? []
+    for (const child of children) {
+      if (
+        resolveToolErrorSeverity(child, resultMap, childToolCallsByParent, errorSeverityByToolUseId, options) === 'blocking'
+      ) {
+        return 'blocking'
+      }
+    }
+    if (direct === 'recovered') return 'recovered'
+    if (children.some((child) => toolCallHasError(child, resultMap, childToolCallsByParent))) {
+      return 'recovered'
+    }
+  }
+
+  if (options.isLive || options.hasLaterStep) return 'recovered'
+  return 'blocking'
+}
+
+/** Count ONLY unrecovered/blocking failed steps in a run. */
+export function countBlockingFailedToolCalls(
+  steps: ActivityStep[],
+  resultMap: Map<string, ToolResult>,
+  childToolCallsByParent: Map<string, ToolCall[]>,
+  errorSeverityByToolUseId?: ReadonlyMap<string, ToolErrorSeverity>,
+  isLive = false,
+): number {
+  let count = 0
+  steps.forEach((step, index) => {
+    if (step.kind !== 'tool') return
+    const hasLaterStep = index < steps.length - 1
+    const severity = resolveToolErrorSeverity(
+      step.toolCall,
+      resultMap,
+      childToolCallsByParent,
+      errorSeverityByToolUseId,
+      { hasLaterStep, isLive },
+    )
+    if (severity === 'blocking') count += 1
+  })
+  return count
+}
+
+function compactToolTarget(toolCall: ToolCall): string {
+  const input = toolCall.input && typeof toolCall.input === 'object' && !Array.isArray(toolCall.input)
+    ? (toolCall.input as Record<string, unknown>)
+    : {}
+  const str = (value: unknown) => (typeof value === 'string' ? value.trim() : '')
+  const filePath = str(input.file_path) || (toolCall.toolName === 'NotebookEdit' ? str(input.notebook_path) : '')
+  if (filePath) return filePath.split(/[/\\]/).pop() || filePath
+
+  switch (toolCall.toolName) {
+    case 'Bash':
+    case 'PowerShell':
+      return str(input.description) || str(input.command)
+    case 'Grep':
+    case 'Glob':
+      return str(input.pattern)
+    case 'WebSearch':
+    case 'ToolSearch':
+      return str(input.query)
+    case 'WebFetch':
+      return str(input.url)
+    case 'Agent':
+      return str(input.description)
+    case 'Skill':
+      return str(input.skill)
+    case 'TaskCreate':
+      return str(input.subject)
+    case 'TaskUpdate':
+    case 'TaskGet':
+      return str(input.subject) || (str(input.taskId) ? `#${str(input.taskId)}` : '')
+    default:
+      return ''
+  }
+}
+
+/**
+ * Concise single-line label for a single-step work row (`Read MessageList.tsx`,
+ * `Create ui-smoke-output.txt`, `Run bun test`). When `detailed` is true,
+ * includes richer targets such as parent paths, Read line ranges, Bash commands
+ * alongside descriptions, search scopes, and active TodoWrite progress.
+ */
+export function describeToolStep(
+  toolCall: ToolCall,
+  t: Translate,
+  options: { detailed?: boolean } = {},
+): { action: string; detail: string; detailMono?: boolean } {
+  const input = toolCall.input && typeof toolCall.input === 'object' && !Array.isArray(toolCall.input)
+    ? (toolCall.input as Record<string, unknown>)
+    : {}
+  const shellDescription =
+    (toolCall.toolName === 'Bash' || toolCall.toolName === 'PowerShell') &&
+    typeof input.description === 'string' &&
+    input.description.trim()
+      ? input.description.trim()
+      : ''
+
+  if (options.detailed) {
+    const target = formatDetailedToolTarget(toolCall.toolName, input)
+    if (shellDescription) {
+      return { action: shellDescription, detail: target.text, detailMono: target.mono }
+    }
+    return {
+      action: toolVerb(toolCall.toolName, t),
+      detail: target.text,
+      detailMono: target.mono,
+    }
+  }
+
+  if (shellDescription) {
+    return { action: shellDescription, detail: '' }
+  }
+  return {
+    action: toolVerb(toolCall.toolName, t),
+    detail: compactToolTarget(toolCall),
+  }
+}
+
+/**
+ * Concise active label for a live activity strip:
+ * smoothly reflects what the model is doing right now without opening 30 rows
+ * in compact mode, or surfaces live thinking tails and fuller tool targets in
+ * detailed mode.
+ */
+export function describeLiveActivityStep(
+  steps: ActivityStep[],
+  resultMap: Map<string, ToolResult>,
+  activeThinkingId: string | null | undefined,
+  t: Translate,
+  options: { detailed?: boolean } = {},
+): { action: string; detail: string; detailMono?: boolean } {
+  if (activeThinkingId) {
+    const activeThinkingStep = steps.find(
+      (step) => step.kind === 'thinking' && step.message.id === activeThinkingId,
+    )
+    if (activeThinkingStep && activeThinkingStep.kind === 'thinking') {
+      return {
+        action: t('thinking.label'),
+        detail: options.detailed
+          ? thinkingPreview(activeThinkingStep.message.content, { streaming: true })
+          : '',
+        detailMono: false,
+      }
+    }
+  }
+
+  // Prefer the newest unresolved tool call.
+  for (let index = steps.length - 1; index >= 0; index -= 1) {
+    const step = steps[index]
+    if (step?.kind === 'tool' && !resultMap.has(step.toolCall.toolUseId) && step.toolCall.status !== 'stopped') {
+      return describeToolStep(step.toolCall, t, options)
+    }
+  }
+
+  // Otherwise reflect the tail step while waiting between tools.
+  const lastStep = steps[steps.length - 1]
+  if (lastStep?.kind === 'thinking') {
+    return {
+      action: t('thinking.label'),
+      detail: options.detailed
+        ? thinkingPreview(lastStep.message.content, { streaming: true })
+        : '',
+      detailMono: false,
+    }
+  }
+  if (lastStep?.kind === 'tool') {
+    return describeToolStep(lastStep.toolCall, t, options)
+  }
+  return { action: t('serverVerb.Working'), detail: '' }
+}
+
+export type LiveActivityFeedRow = {
+  stepKey: string
+  kind: 'thinking' | 'tool' | 'waiting'
+  action: string
+  detail: string
+  detailMono: boolean
+  icon: LucideIcon
+  durationMs?: number
+  isStreamingThinking?: boolean
+}
+
+export type LiveActivityFeedSnapshot = {
+  prev: LiveActivityFeedRow | null
+  curr: LiveActivityFeedRow
+  isWaitingGap: boolean
+}
+
+function rawToolDurationMs(
+  toolCall: Pick<ToolCall, 'timestamp'>,
+  result?: Pick<ToolResult, 'timestamp' | 'durationMs'>,
+): number | undefined {
+  if (!result) return undefined
+  if (
+    typeof result.durationMs === 'number' &&
+    Number.isFinite(result.durationMs) &&
+    result.durationMs >= 0
+  ) {
+    return result.durationMs
+  }
+  const elapsed = result.timestamp - toolCall.timestamp
+  return Number.isFinite(elapsed) && elapsed >= 0 ? elapsed : undefined
+}
+
+function findLatestUnresolvedChild(
+  toolCall: ToolCall,
+  resultMap: Map<string, ToolResult>,
+  childToolCallsByParent: Map<string, ToolCall[]>,
+): ToolCall | null {
+  const children = childToolCallsByParent.get(toolCall.toolUseId)
+  if (!children || children.length === 0) return null
+  for (let index = children.length - 1; index >= 0; index -= 1) {
+    const child = children[index]
+    if (!child) continue
+    const nested = findLatestUnresolvedChild(child, resultMap, childToolCallsByParent)
+    if (nested) return nested
+    if (!resultMap.has(child.toolUseId) && child.status !== 'stopped') {
+      return child
+    }
+  }
+  return null
+}
+
+function findLatestResolvedChild(
+  toolCall: ToolCall,
+  resultMap: Map<string, ToolResult>,
+  childToolCallsByParent: Map<string, ToolCall[]>,
+  excludeId?: string,
+): ToolCall | null {
+  const children = childToolCallsByParent.get(toolCall.toolUseId)
+  if (!children || children.length === 0) return null
+  for (let index = children.length - 1; index >= 0; index -= 1) {
+    const child = children[index]
+    if (!child || child.id === excludeId) continue
+    const nested = findLatestResolvedChild(child, resultMap, childToolCallsByParent, excludeId)
+    if (nested) return nested
+    if (resultMap.has(child.toolUseId)) return child
+  }
+  return null
+}
+
+function describeFinishedToolForFeed(
+  toolCall: ToolCall,
+  resultMap: Map<string, ToolResult>,
+  t: Translate,
+  options: { detailed?: boolean } = {},
+): LiveActivityFeedRow | null {
+  const result = resultMap.get(toolCall.toolUseId)
+  if (!result && toolCall.status !== 'stopped') return null
+  const described = describeToolStep(toolCall, t, options)
+  return {
+    stepKey: toolCall.id,
+    kind: 'tool',
+    action: described.action,
+    detail: described.detail,
+    detailMono: described.detailMono !== false,
+    icon: activitySegmentIcon(toolCall.toolName),
+    durationMs: rawToolDurationMs(toolCall, result),
+  }
+}
+
+function describeFinishedStepForFeed(
+  step: ActivityStep,
+  resultMap: Map<string, ToolResult>,
+  t: Translate,
+  options: { detailed?: boolean } = {},
+): LiveActivityFeedRow | null {
+  if (step.kind === 'tool') {
+    return describeFinishedToolForFeed(step.toolCall, resultMap, t, options)
+  }
+  const preview = thinkingPreview(step.message.content, { streaming: false })
+  return {
+    stepKey: step.message.id,
+    kind: 'thinking',
+    action: t('thinking.labelDone'),
+    detail: preview,
+    detailMono: false,
+    icon: Brain,
+  }
+}
+
+function findPreviousCompletedRow(
+  steps: ActivityStep[],
+  skipIndex: number,
+  resultMap: Map<string, ToolResult>,
+  t: Translate,
+  options: { detailed?: boolean } = {},
+): LiveActivityFeedRow | null {
+  for (let index = steps.length - 1; index >= 0; index -= 1) {
+    if (index === skipIndex) continue
+    const step = steps[index]
+    if (!step) continue
+    const row = describeFinishedStepForFeed(step, resultMap, t, options)
+    if (row) return row
+  }
+  return null
+}
+
+/**
+ * Builds the V1-A two-row live cascade snapshot (`prev` just-finished step +
+ * `curr` active step) shown beneath a collapsed running `ActivityGroup`.
+ *
+ * Always surfaces live streaming thinking tails even in compact mode so users
+ * see real backend progress instead of a static "Thinking" label, and keeps
+ * momentum across brief inter-step waiting gaps while `isLive` remains true.
+ */
+export function buildLiveActivityFeedRows(
+  steps: ActivityStep[],
+  resultMap: Map<string, ToolResult>,
+  childToolCallsByParent: Map<string, ToolCall[]>,
+  activeThinkingId: string | null | undefined,
+  t: Translate,
+  options: { detailed?: boolean } = {},
+): LiveActivityFeedSnapshot {
+  if (activeThinkingId) {
+    const activeIndex = steps.findIndex(
+      (step) => step.kind === 'thinking' && step.message.id === activeThinkingId,
+    )
+    if (activeIndex >= 0) {
+      const activeStep = steps[activeIndex]
+      if (activeStep?.kind === 'thinking') {
+        const curr: LiveActivityFeedRow = {
+          stepKey: activeStep.message.id,
+          kind: 'thinking',
+          action: t('thinking.label'),
+          detail: thinkingPreview(activeStep.message.content, { streaming: true }),
+          detailMono: false,
+          icon: Brain,
+          isStreamingThinking: true,
+        }
+        return {
+          prev: findPreviousCompletedRow(steps, activeIndex, resultMap, t, options),
+          curr,
+          isWaitingGap: false,
+        }
+      }
+    }
+  }
+
+  // Prefer the newest unresolved tool call (or its newest running child call).
+  for (let index = steps.length - 1; index >= 0; index -= 1) {
+    const step = steps[index]
+    if (step?.kind === 'tool' && !resultMap.has(step.toolCall.toolUseId) && step.toolCall.status !== 'stopped') {
+      const activeChild = findLatestUnresolvedChild(step.toolCall, resultMap, childToolCallsByParent)
+      const activeTool = activeChild ?? step.toolCall
+      const described = describeToolStep(activeTool, t, options)
+      const curr: LiveActivityFeedRow = {
+        stepKey: activeTool.id,
+        kind: 'tool',
+        action: described.action,
+        detail: described.detail,
+        detailMono: described.detailMono !== false,
+        icon: activitySegmentIcon(activeTool.toolName),
+        isStreamingThinking: false,
+      }
+      const prevChild = activeChild
+        ? findLatestResolvedChild(step.toolCall, resultMap, childToolCallsByParent, activeChild.id)
+        : null
+      const prev = prevChild
+        ? describeFinishedToolForFeed(prevChild, resultMap, t, options)
+        : findPreviousCompletedRow(steps, index, resultMap, t, options)
+      return { prev, curr, isWaitingGap: false }
+    }
+  }
+
+  // Inter-step waiting gap while the turn is still live (`isLive === true`).
+  const prev = findPreviousCompletedRow(steps, -1, resultMap, t, options)
+  return {
+    prev,
+    curr: {
+      stepKey: `waiting:${steps.length}`,
+      kind: 'waiting',
+      action: t('toolGroup.waitingNextStep'),
+      detail: '',
+      detailMono: false,
+      icon: Brain,
+      isStreamingThinking: false,
+    },
+    isWaitingGap: true,
+  }
+}
+
+export function countActivityStepProgress(
+  steps: ActivityStep[],
+  resultMap: Map<string, ToolResult>,
+  childToolCallsByParent: Map<string, ToolCall[]>,
+  activeThinkingId?: string | null,
+): { completed: number; total: number } {
+  let completed = 0
+  for (const step of steps) {
+    if (step.kind === 'thinking') {
+      if (step.message.id !== activeThinkingId) completed += 1
+    } else if (isToolCallResolved(step.toolCall, resultMap, childToolCallsByParent)) {
+      completed += 1
+    }
+  }
+  return { completed, total: steps.length }
+}
+
+/**
+ * Surface the basename when a settled run wrote or edited a single file so
+ * filenames remain scannable (and smoke/replay assertions find written paths)
+ * even while the activity group is collapsed.
+ */
+export function singleMutatedFileBasename(steps: ActivityStep[]): string | null {
+  const paths = new Set<string>()
+  for (const step of steps) {
+    if (step.kind !== 'tool') continue
+    if (step.toolCall.toolName !== 'Write' && step.toolCall.toolName !== 'Edit' && step.toolCall.toolName !== 'MultiEdit') {
+      continue
+    }
+    const input = step.toolCall.input
+    if (!input || typeof input !== 'object' || Array.isArray(input)) continue
+    const filePath = (input as Record<string, unknown>).file_path
+    if (typeof filePath === 'string' && filePath.trim()) {
+      const basename = filePath.trim().split(/[/\\]/).pop()
+      if (basename) paths.add(basename)
+    }
+  }
+  if (paths.size === 1) return [...paths][0] ?? null
+  return null
 }
 
 export function isToolCallResolved(
