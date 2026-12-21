@@ -939,6 +939,16 @@ export class SessionService {
     messages: MessageEntry[]
     taskNotifications: SessionTaskNotification[]
   }>>()
+  private readonly sessionHistoryPageRequests = new Map<string, {
+    controller: AbortController
+    waiters: number
+    settled: boolean
+    promise: Promise<{
+      messages: MessageEntry[]
+      taskNotifications: SessionTaskNotification[]
+      page: HistoryPageInfo
+    }>
+  }>()
 
   private readonly pendingTaskNotificationWrites = new Map<
     string,
@@ -5072,6 +5082,45 @@ export class SessionService {
     return { entries: visibleEntries, contextScanBytes: context.scannedBytes }
   }
 
+  private attachHistoryPageWaiter<T>(
+    key: string,
+    entry: { controller: AbortController; waiters: number; settled: boolean; promise: Promise<T> },
+    signal: AbortSignal | undefined,
+  ): Promise<T> {
+    entry.waiters += 1
+    if (!signal) {
+      return entry.promise.finally(() => {
+        entry.waiters = Math.max(0, entry.waiters - 1)
+      })
+    }
+    return new Promise<T>((resolve, reject) => {
+      let detached = false
+      const detach = () => {
+        if (detached) return false
+        detached = true
+        signal.removeEventListener('abort', onAbort)
+        entry.waiters = Math.max(0, entry.waiters - 1)
+        return true
+      }
+      const onAbort = () => {
+        if (!detach()) return
+        const reason = signal.reason ?? new DOMException('Aborted', 'AbortError')
+        if (entry.waiters === 0 && !entry.settled) {
+          if (this.sessionHistoryPageRequests.get(key) === entry) {
+            this.sessionHistoryPageRequests.delete(key)
+          }
+          entry.controller.abort(reason)
+        }
+        reject(reason)
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      entry.promise.then(
+        value => { if (detach()) resolve(value) },
+        error => { if (detach()) reject(error) },
+      )
+    })
+  }
+
   async getSessionHistoryPage(sessionId: string, options: {
     cursor?: string; limit?: number; signal?: AbortSignal; full?: boolean; projectContext?: boolean
     largeBatch?: boolean
@@ -5087,40 +5136,82 @@ export class SessionService {
       if (!side || side.closed) throw ApiError.notFound('Side chat expired')
       return { messages: [], taskNotifications: [], page: { nextCursor: null, hasMore: false, historyComplete: true, sourceVersion: 'ephemeral', scannedBytes: 0, omittedOversizedEntries: 0 } }
     }
-    const found = await this.findSessionFile(sessionId)
-    if (!found) {
-      const key = this.memorySessionKey(sessionId)
-      if (this.memoryLaunchInfo.has(key) || this.knownSessionKeys.has(key)) {
-        return { messages: [], taskNotifications: [], page: { nextCursor: null, hasMore: false, historyComplete: true, sourceVersion: 'memory', scannedBytes: 0, omittedOversizedEntries: 0 } }
-      }
-      throw ApiError.notFound(`Session not found: ${sessionId}`)
+    if (options.signal?.aborted) {
+      throw options.signal.reason ?? new DOMException('Aborted', 'AbortError')
     }
     const mediaRefs = options.mediaRefs === true && !options.full
-    const result = await readBoundedHistoryPage(found.filePath, {
-      ...options,
-      budget: options.largeBatch ? HISTORY_PAGE_BUDGET_MAX : undefined,
-      measure: mediaRefs ? measureEntryWithMediaRefs : undefined,
-    })
-    // A referenced-session read only needs the records on this page. Building
-    // the ownership index scans the transcript from the start, which is what
-    // stalls the shared server while a model pages backward.
-    const projection = options.projectContext === false
-      ? { entries: result.entries.map(item => item.entry as RawEntry), contextScanBytes: 0 }
-      : await this.projectHistoryPageEntries(found.filePath, result, options.signal)
-    const entries = result.entries.map(item => item.entry as RawEntry)
-    const messages = this.entriesToMessages(projection.entries)
-    const response = {
-      messages: mediaRefs ? messages.map(message => projectMessageMedia(message, sessionId)) : messages,
-      taskNotifications: this.taskNotificationsFromEntries(entries),
-      page: { ...result.page, contextScanBytes: projection.contextScanBytes },
+    const sessionKey = this.memorySessionKey(sessionId)
+    const requestKey = JSON.stringify([
+      sessionKey,
+      options.cursor ?? '',
+      options.limit ?? '',
+      options.full ? '1' : '0',
+      options.projectContext === false ? '0' : '1',
+      options.largeBatch ? '1' : '0',
+      mediaRefs ? '1' : '0',
+    ])
+    const existing = this.sessionHistoryPageRequests.get(requestKey)
+    if (existing) {
+      return this.attachHistoryPageWaiter(requestKey, existing, options.signal)
     }
-    // The full-history path is already bounded by the reader's own byte budget,
-    // so only the single-record page path needs the "one oversized record"
-    // envelope check.
-    if (!options.full && Buffer.byteLength(JSON.stringify(response)) > 2 * HISTORY_SEMANTIC_RECORD_BYTES + HISTORY_PAGE_BYTES) {
-      throw new ApiError(413, 'History page exceeded its response budget', 'HISTORY_PAGE_TOO_LARGE')
+
+    const controller = new AbortController()
+    const entry = {
+      controller,
+      waiters: 0,
+      settled: false,
+      promise: undefined as unknown as Promise<{
+        messages: MessageEntry[]
+        taskNotifications: SessionTaskNotification[]
+        page: HistoryPageInfo
+      }>,
     }
-    return response
+    entry.promise = (async () => {
+      try {
+        const found = await this.findSessionFile(sessionId)
+        if (!found) {
+          if (this.memoryLaunchInfo.has(sessionKey) || this.knownSessionKeys.has(sessionKey)) {
+            return { messages: [], taskNotifications: [], page: { nextCursor: null, hasMore: false, historyComplete: true, sourceVersion: 'memory', scannedBytes: 0, omittedOversizedEntries: 0 } }
+          }
+          throw ApiError.notFound(`Session not found: ${sessionId}`)
+        }
+        const result = await readBoundedHistoryPage(found.filePath, {
+          ...options,
+          signal: controller.signal,
+          budget: options.largeBatch ? HISTORY_PAGE_BUDGET_MAX : undefined,
+          measure: mediaRefs ? measureEntryWithMediaRefs : undefined,
+        })
+        // A referenced-session read only needs the records on this page. Building
+        // the ownership index scans the transcript from the start, which is what
+        // stalls the shared server while a model pages backward.
+        const projection = options.projectContext === false
+          ? { entries: result.entries.map(item => item.entry as RawEntry), contextScanBytes: 0 }
+          : await this.projectHistoryPageEntries(found.filePath, result, controller.signal)
+        const entries = result.entries.map(item => item.entry as RawEntry)
+        const messages = this.entriesToMessages(projection.entries)
+        const response = {
+          messages: mediaRefs ? messages.map(message => projectMessageMedia(message, sessionId)) : messages,
+          taskNotifications: this.taskNotificationsFromEntries(entries),
+          page: { ...result.page, contextScanBytes: projection.contextScanBytes },
+        }
+        // The full-history path is already bounded by the reader's own byte budget,
+        // so only the single-record page path needs the "one oversized record"
+        // envelope check.
+        if (!options.full && Buffer.byteLength(JSON.stringify(response)) > 2 * HISTORY_SEMANTIC_RECORD_BYTES + HISTORY_PAGE_BYTES) {
+          throw new ApiError(413, 'History page exceeded its response budget', 'HISTORY_PAGE_TOO_LARGE')
+        }
+        return response
+      } finally {
+        entry.settled = true
+        if (this.sessionHistoryPageRequests.get(requestKey) === entry) {
+          this.sessionHistoryPageRequests.delete(requestKey)
+        }
+      }
+    })()
+    // Prevent unhandled rejections if every attached waiter aborts before the read settles.
+    entry.promise.catch(() => {})
+    this.sessionHistoryPageRequests.set(requestKey, entry)
+    return this.attachHistoryPageWaiter(requestKey, entry, options.signal)
   }
 
   async getSessionHistory(sessionId: string): Promise<{
