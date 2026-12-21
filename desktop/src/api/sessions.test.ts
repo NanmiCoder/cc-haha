@@ -460,6 +460,33 @@ describe('sessionsApi', () => {
       indexed: 4,
     })
   })
+
+  it('requests global recent session history with optional limit, cursor, and archived params', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ sessions: [], nextCursor: 'cur-1' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ sessions: [], nextCursor: null }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }))
+
+    const first = await sessionsApi.listRecentHistory()
+    expect(first.nextCursor).toBe('cur-1')
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('http://127.0.0.1:3456/api/sessions/recent-history')
+
+    const second = await sessionsApi.listRecentHistory({
+      limit: 50,
+      beforeModifiedAt: '2026-12-01T00:00:00.000Z',
+      beforeId: 'sess-99',
+      archived: false,
+    })
+    expect(second.nextCursor).toBeNull()
+    expect(fetchMock.mock.calls[1]?.[0]).toBe(
+      'http://127.0.0.1:3456/api/sessions/recent-history?limit=50&beforeModifiedAt=2026-12-01T00%3A00%3A00.000Z&beforeId=sess-99&archived=false',
+    )
+  })
 })
 
 describe('full session history assembly', () => {
@@ -494,8 +521,8 @@ describe('full session history assembly', () => {
     expect(result.page).toMatchObject({ nextCursor: null, hasMore: false, historyComplete: true, scannedBytes: 30 })
     expect(fetchMock.mock.calls.map(call => call[0])).toEqual([
       'http://127.0.0.1:3456/api/sessions/fixture/messages?mode=full',
-      'http://127.0.0.1:3456/api/sessions/fixture/messages?cursor=middle',
-      'http://127.0.0.1:3456/api/sessions/fixture/messages?cursor=oldest',
+      'http://127.0.0.1:3456/api/sessions/fixture/messages?cursor=middle&batch=large',
+      'http://127.0.0.1:3456/api/sessions/fixture/messages?cursor=oldest&batch=large',
     ])
   })
 
@@ -673,6 +700,51 @@ describe('full session history assembly', () => {
     expect(fetchMock).toHaveBeenCalledWith(
       expect.stringContaining('/api/sessions/session-1917/chat/stop'),
       expect.objectContaining({ method: 'POST' }),
+    )
+  })
+
+  it('posts and cancels stateless draft prompt optimization requests', async () => {
+    const controller = new AbortController()
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(response({ requestId: 'req-draft-1', optimizedPrompt: 'Refined draft prompt' }))
+      .mockResolvedValueOnce(response({ requestId: 'req-draft-1', cancelled: true }))
+
+    await expect(
+      sessionsApi.optimizeDraftPrompt(
+        {
+          requestId: 'req-draft-1',
+          prompt: 'draft prompt',
+          workDir: '/workspace/repo',
+          providerId: 'provider-1',
+          modelId: 'claude-sonnet-4-5',
+        },
+        controller.signal,
+      ),
+    ).resolves.toEqual({ requestId: 'req-draft-1', optimizedPrompt: 'Refined draft prompt' })
+
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      expect.stringContaining('/api/prompt-optimize'),
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          requestId: 'req-draft-1',
+          prompt: 'draft prompt',
+          workDir: '/workspace/repo',
+          providerId: 'provider-1',
+          modelId: 'claude-sonnet-4-5',
+        }),
+      }),
+    )
+
+    await expect(sessionsApi.cancelOptimizeDraftPrompt('req-draft-1')).resolves.toEqual({
+      requestId: 'req-draft-1',
+      cancelled: true,
+    })
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      expect.stringContaining('/api/prompt-optimize/req-draft-1'),
+      expect.objectContaining({ method: 'DELETE' }),
     )
   })
 })

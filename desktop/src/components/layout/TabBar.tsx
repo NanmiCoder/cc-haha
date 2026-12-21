@@ -29,6 +29,7 @@ import { useTranslation } from '../../i18n'
 import { getDesktopHost } from '../../lib/desktopHost'
 import { hasRunningBackgroundTasks } from '../../lib/backgroundTasks'
 import { useHorizontalTabScroll } from '../../hooks/useHorizontalTabScroll'
+import { useLiveSessionActivity } from '../../hooks/useLiveSessionActivity'
 import { useTeamRunningSessionIds } from '../../hooks/useTeamRunningSessionIds'
 import { collectAttentionIds, nextAttentionSessionId } from '../../lib/sessionAttention'
 import { getSessionWorkspaceLabel } from './sidebarTaskGroups'
@@ -37,10 +38,15 @@ import { SessionAttentionMark } from './SessionAttentionMark'
 import { TabAttentionJump } from './TabAttentionJump'
 import { WindowControls, showWindowControls } from './WindowControls'
 import { OpenProjectMenu } from './OpenProjectMenu'
-import { AppWindow, Bot, CalendarClock, ChevronLeft, ChevronRight, Link, Network, PanelRight, Settings, SquareTerminal, Store, X, type LucideIcon } from 'lucide-react'
+import { detectPlatform } from '../../lib/workspace/shortcuts'
+import { AppWindow, Bot, CalendarClock, ChevronLeft, ChevronRight, Network, PanelRight, Puzzle, Settings, SquareTerminal, X, type LucideIcon } from 'lucide-react'
 import { WorkspaceLayoutControls } from './WorkspaceLayoutControls'
 import { ActionDialog } from '@/components/ui/ActionDialog'
-import { getMainSessionActivityModel, hasVisibleSessionActivity } from '../activity/sessionActivityModel'
+import {
+  getMainSessionActivityModel,
+  hasRunningSessionActivity,
+  hasVisibleSessionActivity,
+} from '../activity/sessionActivityModel'
 import { EMPTY_DELEGATED_SESSION_ROWS, useSessionDelegationStore } from '../../stores/sessionDelegationStore'
 import { SessionActivityButton } from '../activity/SessionActivityButton'
 import { useActivityPanelStore } from '../../stores/activityPanelStore'
@@ -94,8 +100,8 @@ function clippedSide(
 const TAB_TYPE_ICON: Partial<Record<TabType, LucideIcon>> = {
   settings: Settings,
   scheduled: CalendarClock,
-  market: Store,
-  connectors: Link,
+  market: Puzzle,
+  connectors: Puzzle,
   terminal: SquareTerminal,
   workbench: PanelRight,
   subagent: Bot,
@@ -163,9 +169,16 @@ export function TabBar() {
   const activeChatSessionIds = useChatStore(useShallow((s) =>
     sessionTabIds.filter((sessionId) => {
       const sessionState = s.sessions[sessionId]
-      return !!sessionState &&
-        (sessionState.chatState !== 'idle' || hasRunningBackgroundTasks(sessionState.backgroundAgentTasks))
+      return !!sessionState && (
+        sessionState.chatState !== 'idle' ||
+        sessionState.isPreparingTurn === true ||
+        sessionState.cliRunState === 'running' ||
+        hasRunningBackgroundTasks(sessionState.backgroundAgentTasks)
+      )
     })
+  ))
+  const connectedChatSessionIds = useChatStore(useShallow((s) =>
+    sessionTabIds.filter((sessionId) => s.sessions[sessionId]?.connectionState === 'connected'),
   ))
   // A lead whose own turn is idle while its teammates still work (#1524).
   const teamRunningSessionIds = useTeamRunningSessionIds(sessionTabIds)
@@ -173,7 +186,17 @@ export function TabBar() {
   // outstanding requests rather than from `chatState` (see
   // `sessionNeedsAttention`), and `useShallow` for the same reason as above: a
   // fresh array from every store update would loop the subscription.
-  const attentionList = useChatStore(useShallow((s) => collectAttentionIds(s.sessions, sessionTabIds)))
+  const localAttentionList = useChatStore(useShallow((s) => collectAttentionIds(s.sessions, sessionTabIds)))
+  const liveActivity = useLiveSessionActivity()
+  const connectedChatSessionIdSet = useMemo(() => new Set(connectedChatSessionIds), [connectedChatSessionIds])
+  const attentionList = useMemo(() => {
+    const ids = new Set(localAttentionList)
+    for (const sessionId of sessionTabIds) {
+      if (connectedChatSessionIdSet.has(sessionId)) continue
+      if (liveActivity.get(sessionId) === 'waiting') ids.add(sessionId)
+    }
+    return sessionTabIds.filter((sessionId) => ids.has(sessionId))
+  }, [connectedChatSessionIdSet, liveActivity, localAttentionList, sessionTabIds])
   const attentionSet = useMemo(() => new Set(attentionList), [attentionList])
   // The waiting tabs other than the one on screen: the places a jump can take
   // you, and so the number on the button that offers it.
@@ -186,6 +209,12 @@ export function TabBar() {
   const isDraftHome = !activeTabId && !!newSessionDraft
   const requestDraftWorkspace = useUIStore((state) => state.requestDraftWorkspace)
   const activeView = useUIStore((state) => state.activeView)
+  const sidebarPosition = useUIStore((state) => state.sidebarPosition)
+  const sidebarOpen = useUIStore((state) => state.sidebarOpen)
+  const isRightSidebar = sidebarPosition === 'right'
+  const isMacDesktop = getDesktopHost().isDesktop && detectPlatform() === 'mac'
+  const reserveMacTrafficLights = isMacDesktop && isRightSidebar
+  const reserveWindowsCollapsedSpacer = showWindowControls && isRightSidebar && !sidebarOpen
   const activeSession = useSessionStore((state) =>
     activeTabId ? state.sessions.find((session) => session.id === activeTabId) : undefined,
   )
@@ -243,10 +272,10 @@ export function TabBar() {
     activitySessionId ? state.sessions[activitySessionId]?.agentTaskNotifications : undefined)
   const activityDelegatedSessions = useSessionDelegationStore((state) =>
     activitySessionId ? state.bySession[activitySessionId]?.rows ?? EMPTY_DELEGATED_SESSION_ROWS : EMPTY_DELEGATED_SESSION_ROWS)
-  const hasVisibleActivity = useMemo(() => {
-    if (!activitySessionId) return false
+  const activityModel = useMemo(() => {
+    if (!activitySessionId) return null
     const includeCliTasks = cliTasksSessionId === activitySessionId
-    return hasVisibleSessionActivity(getMainSessionActivityModel({
+    return getMainSessionActivityModel({
       sessionId: activitySessionId,
       messages: activityMessages,
       tasks: includeCliTasks ? cliTasks : [],
@@ -258,7 +287,7 @@ export function TabBar() {
       agentNotifications: Object.values(activityNotificationRecord ?? {}),
       workflowRuns,
       delegatedSessions: activityDelegatedSessions,
-    }))
+    })
   }, [
     activeTeamStartedAt,
     activityBackgroundTaskRecord,
@@ -274,6 +303,8 @@ export function TabBar() {
     dismissedBackgroundTaskKeys,
     workflowRuns,
   ])
+  const hasVisibleActivity = activityModel ? hasVisibleSessionActivity(activityModel) : false
+  const hasRunningActivity = activityModel ? hasRunningSessionActivity(activityModel) : false
   const showActivityButton = activeTabId &&
     hasVisibleActivity &&
     !isWorkbenchOpen
@@ -318,8 +349,12 @@ export function TabBar() {
     for (const sessionId of teamRunningSessionIds) {
       ids.add(sessionId)
     }
+    for (const sessionId of sessionTabIds) {
+      if (connectedChatSessionIdSet.has(sessionId)) continue
+      if (liveActivity.get(sessionId) === 'running') ids.add(sessionId)
+    }
     return ids
-  }, [activeChatSessionIds, teamRunningSessionIds, tabs])
+  }, [activeChatSessionIds, connectedChatSessionIdSet, liveActivity, sessionTabIds, teamRunningSessionIds, tabs])
 
   const updateScrollState = useCallback(() => {
     const el = scrollRef.current
@@ -670,6 +705,15 @@ export function TabBar() {
       */
       className="flex min-h-[52px] items-stretch border-b border-[var(--color-border)] bg-transparent select-none"
     >
+      {reserveMacTrafficLights && (
+        <div
+          data-testid="tab-bar-macos-traffic-light-spacer"
+          data-desktop-drag-region
+          aria-hidden="true"
+          className="min-h-[52px] flex-shrink-0"
+          style={{ width: 'calc(88px / var(--app-zoom, 1))' }}
+        />
+      )}
 
       <div data-testid="workspace-session-header" className="contents">
       {canScrollLeft && (
@@ -771,8 +815,14 @@ export function TabBar() {
           <WorkspaceLayoutControls
             layout={workspaceLayout}
             bottomOpen={isTerminalPanelOpen}
+            workspaceSide={isRightSidebar ? 'left' : 'right'}
             leadingSlot={showActivityButton ? (
-              <SessionActivityButton sessionId={activeTabId} size="sm" borderedWhenActive />
+              <SessionActivityButton
+                sessionId={activeTabId}
+                size="sm"
+                borderedWhenActive
+                hasRunningActivity={hasRunningActivity}
+              />
             ) : null}
             onToggleFullscreen={() => useWorkspaceStore.getState().toggleFullscreen(activeTabId)}
             onToggleBottom={() => useWorkspaceStore.getState().toggleBottomPanel(
@@ -785,6 +835,7 @@ export function TabBar() {
           <WorkspaceLayoutControls
             layout="hidden"
             bottomOpen={false}
+            workspaceSide={isRightSidebar ? 'left' : 'right'}
             onToggleFullscreen={() => requestDraftWorkspace('toggle-fullscreen', activeTabId, activeView)}
             onToggleBottom={() => requestDraftWorkspace('toggle-bottom', activeTabId, activeView)}
             onToggleWorkspace={() => requestDraftWorkspace('toggle-side', activeTabId, activeView)}
@@ -806,12 +857,20 @@ export function TabBar() {
           data-testid="tab-bar-drag-gutter"
           data-desktop-drag-region
           aria-hidden="true"
-          className={`min-h-[52px] flex-shrink-0 ${showWindowControls ? 'w-3' : 'w-4'}`}
+          className={`min-h-[52px] flex-shrink-0 ${showWindowControls && (!isRightSidebar || !sidebarOpen) ? 'w-3' : 'w-4'}`}
         />
       )}
 
       {rightScrollControl}
-      <WindowControls />
+      {!isRightSidebar && <WindowControls />}
+      {reserveWindowsCollapsedSpacer && (
+        <div
+          data-testid="tab-bar-window-controls-spacer"
+          data-desktop-drag-region
+          aria-hidden="true"
+          className="min-h-[52px] w-[66px] flex-shrink-0"
+        />
+      )}
       </div>
 
       {contextMenu && createPortal(

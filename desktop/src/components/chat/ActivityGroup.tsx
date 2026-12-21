@@ -1,8 +1,10 @@
-import { memo, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { getDisclosure, setDisclosure } from '../../lib/disclosureMemory'
 import { toolResultImagesFor, type ToolResultImageExtraction } from '@/lib/toolResultContent'
 import { ChevronRight, CirclePause, CircleX } from 'lucide-react'
 import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
+import { useActivityDisplayModeStore } from '@/stores/activityDisplayModeStore'
+import { ActivityLiveFeed } from './ActivityLiveFeed'
 import { ToolCallBlock, formatDuration } from './ToolCallBlock'
 import { ThinkingBlock } from './ThinkingBlock'
 import { ToolResultImages } from './ToolResultImages'
@@ -10,6 +12,8 @@ import {
   activityDurationMs,
   activityStepToolCalls,
   buildActivitySegments,
+  buildLiveActivityFeedRows,
+  countActivityStepProgress,
   countBlockingFailedToolCalls,
   describeLiveActivityStep,
   describeToolStep,
@@ -18,6 +22,7 @@ import {
   resolveToolErrorSeverity,
   singleMutatedFileBasename,
   toolCallDurationMs,
+  type ActivitySegment,
   type ActivityStep,
   type ToolErrorSeverity,
 } from './activityGroupModel'
@@ -28,6 +33,7 @@ type ToolCall = Extract<UIMessage, { type: 'tool_use' }>
 type ToolResult = Extract<UIMessage, { type: 'tool_result' }>
 
 type Props = {
+  sessionId?: string | null
   steps: ActivityStep[]
   resultMap: Map<string, ToolResult>
   childToolCallsByParent: Map<string, ToolCall[]>
@@ -85,18 +91,82 @@ export function ToolTimeline({ children, className = '' }: { children: ReactNode
 }
 
 /**
+ * Counted summary clauses (`思考 14 次、读取 12 个文件、运行 25 条命令`) with a
+ * subtle per-segment highlight pulse whenever a clause increments while live.
+ */
+function LiveActivitySummary({
+  segments,
+  separator,
+  suffix,
+}: {
+  segments: ActivitySegment[]
+  separator: string
+  suffix?: string | null
+}) {
+  const prevLabelsRef = useRef<Map<string, string> | null>(null)
+  const [tickByKey, setTickByKey] = useState<Record<string, 'a' | 'b'>>({})
+
+  useEffect(() => {
+    const prev = prevLabelsRef.current
+    const nextMap = new Map(segments.map((segment) => [segment.key, segment.label]))
+    prevLabelsRef.current = nextMap
+    if (!prev) return
+
+    const changed: string[] = []
+    for (const segment of segments) {
+      if (prev.get(segment.key) !== segment.label) changed.push(segment.key)
+    }
+    if (changed.length === 0) return
+
+    setTickByKey((current) => {
+      const updated = { ...current }
+      for (const key of changed) {
+        updated[key] = current[key] === 'a' ? 'b' : 'a'
+      }
+      return updated
+    })
+  }, [segments])
+
+  return (
+    <span
+      data-activity-summary=""
+      className="min-w-0 truncate text-[var(--color-text-primary)] transition-colors"
+    >
+      {segments.map((segment, index) => (
+        <Fragment key={segment.key}>
+          {index > 0 ? <span className="text-[var(--color-text-tertiary)]">{separator}</span> : null}
+          <span
+            data-activity-segment={segment.key}
+            data-tick={tickByKey[segment.key]}
+            className="activity-summary-segment inline-block rounded-[var(--radius-xs)]"
+          >
+            {segment.label}
+          </span>
+        </Fragment>
+      ))}
+      {suffix ? (
+        <span className="text-[var(--color-text-tertiary)]">{` · ${suffix}`}</span>
+      ) : null}
+    </span>
+  )
+}
+
+/**
  * One contiguous run of thinking + tool calls (Codex calm work row).
  *
- * Defaults collapsed even while live so active work stays a single quiet
- * borderless shimmer line (`Reading foo.ts`, `Running bun test`, `Thinking`)
- * with zero live-to-collapsed layout cliff. Clicking toggles the full step
- * timeline on demand, and clicking pins the reader's choice across rerenders.
+ * Defaults collapsed even while live so active work stays compact: the header
+ * preserves the counted summary (`Thought 14 times, Read 12 files...`) while
+ * the V1-A `ActivityLiveFeed` beneath shows a borderless 2-row cascade
+ * (just-finished step + live active step) anchored to a 1.5px pulsing rail.
+ * Clicking either toggles the full step timeline on demand and pins the
+ * reader's choice across rerenders.
  *
  * Intermediate tool errors that the agent self-recovers from never trigger red
  * rings or `"N failed"` badges; only terminal blocking errors surface a subtle
  * failure indicator.
  */
 export const ActivityGroup = memo(function ActivityGroup({
+  sessionId,
   steps,
   resultMap,
   childToolCallsByParent,
@@ -110,8 +180,9 @@ export const ActivityGroup = memo(function ActivityGroup({
   presentation = 'inline',
 }: Props) {
   const t = useTranslation()
+  const isDetailed = useActivityDisplayModeStore((state) => state.mode === 'detailed')
   const [sheetOpen, setSheetOpen] = useState(false)
-  /** null = default collapsed (Codex calm rhythm); set = the reader decided. */
+  /** null = follow the active display mode (compact: collapsed, detailed: expanded); set = the reader decided. */
   const [pinnedCollapsedLocal, setPinnedCollapsedLocal] = useState<boolean | null>(null)
   const pinnedCollapsed = disclosureKey
     ? (getDisclosure(disclosureKey) ?? pinnedCollapsedLocal)
@@ -148,18 +219,19 @@ export const ActivityGroup = memo(function ActivityGroup({
     showsProgress || isLive,
   )
   const awaitingCount = toolCalls.filter((toolCall) => !resultMap.has(toolCall.toolUseId) && isAwaiting(toolCall, awaitingToolUseIds)).length
-  // Always default collapsed (even while live) to avoid the live-to-collapsed
-  // layout cliff and keep the transcript calm. Readers can click to expand
-  // live or settled runs at any time.
-  const collapsed = revealsHere ? false : (pinnedCollapsed ?? true)
+  // Compact mode defaults collapsed even while live to avoid a layout cliff;
+  // Detailed mode defaults expanded so the full step timeline stays visible.
+  // Readers can click to pin either state on any group.
+  const collapsed = revealsHere ? false : (pinnedCollapsed ?? !isDetailed)
 
+  const isLiveTiming = showsProgress || isLive
   const [liveNow, setLiveNow] = useState(() => Date.now())
   useEffect(() => {
-    if (!showsProgress) return undefined
+    if (!isLiveTiming) return undefined
     setLiveNow(Date.now())
     const timer = window.setInterval(() => setLiveNow(Date.now()), 1000)
     return () => window.clearInterval(timer)
-  }, [showsProgress])
+  }, [isLiveTiming])
 
   const firstStepTimestamp = useMemo(() => {
     let min = Number.POSITIVE_INFINITY
@@ -177,34 +249,46 @@ export const ActivityGroup = memo(function ActivityGroup({
     revealToolUseId,
     awaitingToolUseIds,
     live: showsProgress,
+    detailed: isDetailed,
   }
 
   const segments = buildActivitySegments(steps, t)
   const elapsed = activityDurationMs(steps, resultMap)
-  const liveElapsedMs = showsProgress && firstStepTimestamp !== undefined
+  const liveElapsedMs = isLiveTiming && firstStepTimestamp !== undefined
     ? Math.max(0, liveNow - firstStepTimestamp)
     : undefined
-  const durationLabel = !isRunning && typeof elapsed === 'number'
+  const durationLabel = !isRunning && !isLive && typeof elapsed === 'number'
     ? formatDuration(elapsed)
     : liveElapsedMs !== undefined && liveElapsedMs >= 1000
       ? formatDuration(liveElapsedMs)
-      : ''
+      : !isRunning && typeof elapsed === 'number'
+        ? formatDuration(elapsed)
+        : ''
 
   const soleToolCall = steps.length === 1 && steps[0]?.kind === 'tool' ? steps[0].toolCall : null
-  const soleStepLabel = soleToolCall ? describeToolStep(soleToolCall, t) : null
+  const soleStepLabel = soleToolCall ? describeToolStep(soleToolCall, t, { detailed: isDetailed }) : null
   const soleToolStopped = Boolean(
     soleToolCall && soleToolCall.status === 'stopped' && !resultMap.has(soleToolCall.toolUseId),
   )
   const baseSummaryText = formatActivitySummary(segments, t)
   const mutatedFile = singleMutatedFileBasename(steps)
+  const mutatedSuffix = mutatedFile && !baseSummaryText.includes(mutatedFile) ? mutatedFile : null
   const summaryText = soleStepLabel
     ? [soleStepLabel.action, soleStepLabel.detail].filter(Boolean).join(' ')
-    : mutatedFile && !baseSummaryText.includes(mutatedFile)
-      ? `${baseSummaryText} · ${mutatedFile}`
+    : mutatedSuffix
+      ? `${baseSummaryText} · ${mutatedSuffix}`
       : baseSummaryText
 
-  const liveStep = showsProgress
-    ? describeLiveActivityStep(steps, resultMap, activeThinkingId, t)
+  const showSheetLiveFeed = presentation === 'sheet' && isLive && !soleToolCall
+  const showInlineLiveFeed = presentation === 'inline' && isLive && collapsed && !soleToolCall
+  const liveFeedSnapshot = showSheetLiveFeed || showInlineLiveFeed
+    ? buildLiveActivityFeedRows(steps, resultMap, childToolCallsByParent, activeThinkingId, t, { detailed: isDetailed })
+    : null
+  const liveStep = showsProgress && !liveFeedSnapshot
+    ? describeLiveActivityStep(steps, resultMap, activeThinkingId, t, { detailed: isDetailed })
+    : null
+  const stepProgress = isDetailed && showsProgress && steps.length > 1
+    ? countActivityStepProgress(steps, resultMap, childToolCallsByParent, activeThinkingId)
     : null
 
   const renderTimeline = () => (
@@ -220,7 +304,7 @@ export const ActivityGroup = memo(function ActivityGroup({
           key={step.toolCall.id}
           toolCall={step.toolCall}
           hasLaterStep={index < steps.length - 1}
-          defaultExpanded={Boolean(soleToolCall)}
+          defaultExpanded={Boolean(soleToolCall) && !isDetailed}
           {...rowBaseProps}
         />
       ))}
@@ -244,7 +328,13 @@ export const ActivityGroup = memo(function ActivityGroup({
           onClick={() => setSheetOpen(true)}
           className="codex-work-row group/activity inline-flex min-h-11 max-w-full items-center gap-1.5 rounded-[var(--radius-sm)] py-0.5 text-left text-[13px] text-[var(--color-text-tertiary)] transition-colors hover:text-[var(--color-text-primary)] focus:outline-none focus-visible:shadow-[var(--shadow-focus-ring)]"
         >
-          {showsProgress && liveStep ? (
+          {showSheetLiveFeed ? (
+            <LiveActivitySummary
+              segments={segments}
+              separator={t('toolGroup.separator')}
+              suffix={mutatedSuffix}
+            />
+          ) : showsProgress && liveStep ? (
             <span
               data-activity-summary=""
               data-activity-live-label="true"
@@ -252,7 +342,11 @@ export const ActivityGroup = memo(function ActivityGroup({
             >
               <span className="codex-shimmer-text shrink-0 font-medium">{liveStep.action}</span>
               {liveStep.detail ? (
-                <span className="min-w-0 truncate font-mono text-[12px] text-[var(--color-text-tertiary)]">
+                <span
+                  className={`min-w-0 truncate text-[12px] text-[var(--color-text-tertiary)] ${
+                    liveStep.detailMono === false ? '' : 'font-mono'
+                  }`}
+                >
                   {liveStep.detail}
                 </span>
               ) : null}
@@ -266,7 +360,9 @@ export const ActivityGroup = memo(function ActivityGroup({
                 {soleStepLabel.action}
               </span>
               {soleStepLabel.detail ? (
-                <span className="min-w-0 truncate font-mono text-[12px]">{soleStepLabel.detail}</span>
+                <span className={`min-w-0 truncate text-[12px] ${soleStepLabel.detailMono === false ? '' : 'font-mono'}`}>
+                  {soleStepLabel.detail}
+                </span>
               ) : null}
             </span>
           ) : (
@@ -292,6 +388,14 @@ export const ActivityGroup = memo(function ActivityGroup({
               {t('tool.stopped')}
             </span>
           ) : null}
+          {stepProgress ? (
+            <span
+              data-activity-step-progress=""
+              className="shrink-0 whitespace-nowrap font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]"
+            >
+              {t('toolGroup.stepProgress', { completed: stepProgress.completed, total: stepProgress.total })}
+            </span>
+          ) : null}
           {awaitingCount > 0 ? (
             <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[12px] font-medium text-[var(--color-on-warning-container)]">
               <CirclePause size={12} strokeWidth={1.75} aria-hidden="true" />
@@ -309,6 +413,15 @@ export const ActivityGroup = memo(function ActivityGroup({
             className="shrink-0 opacity-60 transition-opacity duration-150 motion-reduce:transition-none group-hover/activity:opacity-100"
           />
         </button>
+        {showSheetLiveFeed && liveFeedSnapshot ? (
+          <ActivityLiveFeed
+            snapshot={liveFeedSnapshot}
+            stepCount={steps.length}
+            sessionId={sessionId}
+            singleRow
+            onExpand={() => setSheetOpen(true)}
+          />
+        ) : null}
         <CollapsedRunImages toolCalls={toolCalls} resultMap={resultMap} />
         <MobileBottomSheet
           open={sheetOpen}
@@ -321,6 +434,33 @@ export const ActivityGroup = memo(function ActivityGroup({
         >
           {renderTimeline()}
         </MobileBottomSheet>
+      </div>
+    )
+  }
+
+  // In Detailed mode, a single-step run renders its row directly on the rail
+  // instead of repeating the same step twice (once as header, once as a 1-row
+  // timeline). The row itself remains clickable to open its full details.
+  if (isDetailed && soleToolCall) {
+    return (
+      <div>
+        <div
+          data-testid="activity-group"
+          data-single-step="true"
+          data-expanded="true"
+          data-running={isRunning ? 'true' : 'false'}
+          className={awaitingCount > 0 ? 'rounded-[var(--radius-md)] v6c-ring-waiting px-2 py-0.5' : undefined}
+        >
+          <ToolTimeline>
+            <ActivityToolRow
+              key={soleToolCall.id}
+              toolCall={soleToolCall}
+              hasLaterStep={false}
+              defaultExpanded={false}
+              {...rowBaseProps}
+            />
+          </ToolTimeline>
+        </div>
       </div>
     )
   }
@@ -350,7 +490,13 @@ export const ActivityGroup = memo(function ActivityGroup({
           title={summaryText}
           className="codex-work-row group/activity inline-flex min-h-6 max-w-full items-center gap-1.5 rounded-[var(--radius-sm)] py-0.5 text-left text-[13px] text-[var(--color-text-tertiary)] transition-colors hover:text-[var(--color-text-primary)] focus:outline-none focus-visible:shadow-[var(--shadow-focus-ring)]"
         >
-          {showsProgress && liveStep ? (
+          {showInlineLiveFeed ? (
+            <LiveActivitySummary
+              segments={segments}
+              separator={t('toolGroup.separator')}
+              suffix={mutatedSuffix}
+            />
+          ) : showsProgress && liveStep ? (
             <span
               data-activity-summary=""
               data-activity-live-label="true"
@@ -358,7 +504,11 @@ export const ActivityGroup = memo(function ActivityGroup({
             >
               <span className="codex-shimmer-text shrink-0 font-medium">{liveStep.action}</span>
               {liveStep.detail ? (
-                <span className="min-w-0 truncate font-mono text-[12px] text-[var(--color-text-tertiary)]">
+                <span
+                  className={`min-w-0 truncate text-[12px] text-[var(--color-text-tertiary)] ${
+                    liveStep.detailMono === false ? '' : 'font-mono'
+                  }`}
+                >
                   {liveStep.detail}
                 </span>
               ) : null}
@@ -370,7 +520,9 @@ export const ActivityGroup = memo(function ActivityGroup({
             >
               <span className="shrink-0">{soleStepLabel.action}</span>
               {soleStepLabel.detail ? (
-                <span className="min-w-0 truncate font-mono text-[12px]">{soleStepLabel.detail}</span>
+                <span className={`min-w-0 truncate text-[12px] ${soleStepLabel.detailMono === false ? '' : 'font-mono'}`}>
+                  {soleStepLabel.detail}
+                </span>
               ) : null}
             </span>
           ) : (
@@ -392,6 +544,14 @@ export const ActivityGroup = memo(function ActivityGroup({
               {t('tool.stopped')}
             </span>
           ) : null}
+          {stepProgress ? (
+            <span
+              data-activity-step-progress=""
+              className="shrink-0 whitespace-nowrap font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]"
+            >
+              {t('toolGroup.stepProgress', { completed: stepProgress.completed, total: stepProgress.total })}
+            </span>
+          ) : null}
           {awaitingCount > 0 ? (
             <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[12px] font-medium text-[var(--color-on-warning-container)]">
               <CirclePause size={12} strokeWidth={1.75} aria-hidden="true" />
@@ -409,6 +569,15 @@ export const ActivityGroup = memo(function ActivityGroup({
             className={`shrink-0 opacity-60 transition-transform duration-150 motion-reduce:transition-none group-hover/activity:opacity-100 ${collapsed ? '' : 'rotate-90'}`}
           />
         </button>
+
+        {showInlineLiveFeed && liveFeedSnapshot ? (
+          <ActivityLiveFeed
+            snapshot={liveFeedSnapshot}
+            stepCount={steps.length}
+            sessionId={sessionId}
+            onExpand={() => setPinnedCollapsed(false)}
+          />
+        ) : null}
 
         {/* Folding hides the rows, and with them any picture a tool returned.
             Open, each row shows its own, so these exist only while folded. */}
@@ -432,7 +601,7 @@ const TimelineThinking = memo(function TimelineThinking({ content, isActive }: {
         aria-hidden="true"
         className="absolute left-[8px] top-[9px] h-2 w-2 rounded-full border border-[var(--color-border)] bg-[var(--color-surface)]"
       />
-      <ThinkingBlock content={content} isActive={isActive} />
+      <ThinkingBlock content={content} isActive={isActive} showLiveFeed={false} />
     </div>
   )
 })
@@ -507,6 +676,8 @@ type ActivityToolRowProps = {
   awaitingToolUseIds?: ReadonlySet<string>
   /** The run is still being written to, so a resultless call is executing. */
   live?: boolean
+  /** Detailed display mode surfaces fuller tool target/command summaries. */
+  detailed?: boolean
 }
 
 const NO_CHILD_TOOL_CALLS: ToolCall[] = []
@@ -551,6 +722,7 @@ const ActivityToolRow = memo(function ActivityToolRow({
   revealToolUseId,
   awaitingToolUseIds,
   live = false,
+  detailed = false,
 }: ActivityToolRowProps) {
   const result = resultMap.get(toolCall.toolUseId)
   const childToolCalls = childToolCallsByParent.get(toolCall.toolUseId) ?? NO_CHILD_TOOL_CALLS
@@ -581,6 +753,7 @@ const ActivityToolRow = memo(function ActivityToolRow({
         navigationHighlighted={revealToolUseId !== undefined && toolCall.toolUseId === revealToolUseId}
         awaitingApproval={!result && isAwaiting(toolCall, awaitingToolUseIds)}
         running={live && !result && toolCall.status !== 'stopped'}
+        detailed={detailed}
       />
       {childToolCalls.length > 0 && (
         <ToolTimeline className="ml-7">
@@ -594,6 +767,7 @@ const ActivityToolRow = memo(function ActivityToolRow({
               hasLaterStep={hasLaterStep || index < childToolCalls.length - 1}
               awaitingToolUseIds={awaitingToolUseIds}
               live={live}
+              detailed={detailed}
             />
           ))}
         </ToolTimeline>
@@ -603,6 +777,7 @@ const ActivityToolRow = memo(function ActivityToolRow({
 }, (prev, next) => (
   prev.toolCall === next.toolCall &&
   prev.live === next.live &&
+  prev.detailed === next.detailed &&
   prev.hasLaterStep === next.hasLaterStep &&
   prev.defaultExpanded === next.defaultExpanded &&
   prev.revealToolUseId === next.revealToolUseId &&

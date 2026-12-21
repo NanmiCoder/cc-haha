@@ -30,6 +30,7 @@ import { SessionStore } from '../common/session-store.js'
 import { syncImPermissionState } from '../common/permission-sync.js'
 import { SessionSelectionController } from '../common/session-selection.js'
 import { createAdapterClient } from '../common/adapter-client.js'
+import { formatEmptyProjectListReply, formatOutOfScopePathReply, formatProjectListScopeFooter } from '../common/project-scope.js'
 import { restoreStoredSessionBinding, SESSION_RECONNECT_NOTICE, type SessionRestoreResult } from '../common/session-recovery.js'
 import { isAllowedUser, tryPair } from '../common/pairing.js'
 import { AttachmentStore } from '../common/attachment/attachment-store.js'
@@ -248,12 +249,9 @@ async function createSessionForChat(chatId: string, workDir: string): Promise<bo
 async function showProjectPicker(chatId: string): Promise<void> {
   sessionSelectionController.clear(chatId)
   try {
-    const projects = await httpClient.listRecentProjects()
+    const { projects, outOfScopeCount } = await httpClient.listRecentProjectsWithScope()
     if (projects.length === 0) {
-      await sendWhatsAppText(
-        chatId,
-        `没有找到最近的项目。发送 /new 会使用默认工作目录：${defaultWorkDir}\n也可以发送 /new /path/to/project 指定项目。`,
-      )
+      await sendWhatsAppText(chatId, formatEmptyProjectListReply(defaultWorkDir, outOfScopeCount))
       return
     }
 
@@ -263,7 +261,7 @@ async function showProjectPicker(chatId: string): Promise<void> {
     pendingProjectSelection.set(chatId, true)
     await sendWhatsAppText(
       chatId,
-      `选择项目（回复编号）：\n\n${lines.join('\n\n')}\n\n下次可直接 /new <编号、名称或绝对路径> 快速新建会话`,
+      `选择项目（回复编号）：\n\n${lines.join('\n\n')}\n\n下次可直接 /new <编号、名称或绝对路径> 快速新建会话${formatProjectListScopeFooter(outOfScopeCount) ?? ''}`,
     )
   } catch (err) {
     await sendWhatsAppText(chatId, `无法获取项目列表: ${err instanceof Error ? err.message : String(err)}`)
@@ -405,7 +403,7 @@ async function startNewSession(chatId: string, query?: string): Promise<void> {
 
   if (query) {
     try {
-      const { project, ambiguous } = await httpClient.matchProject(query)
+      const { project, ambiguous, outOfScope } = await httpClient.matchProject(query)
       if (project) {
         const ok = await createSessionForChat(chatId, project.realPath)
         if (ok) {
@@ -416,6 +414,10 @@ async function startNewSession(chatId: string, query?: string): Promise<void> {
       if (ambiguous) {
         const list = ambiguous.map((p, i) => `${i + 1}. ${p.projectName} - ${p.realPath}`).join('\n')
         await sendWhatsAppText(chatId, `匹配到多个项目，请更精确：\n\n${list}`)
+        return
+      }
+      if (outOfScope) {
+        await sendWhatsAppText(chatId, formatOutOfScopePathReply(outOfScope))
         return
       }
       await sendWhatsAppText(chatId, `未找到匹配 "${query}" 的项目。发送 /projects 查看完整列表。`)

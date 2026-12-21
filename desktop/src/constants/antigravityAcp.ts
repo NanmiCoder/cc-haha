@@ -50,6 +50,33 @@ export function isAntigravityProviderId(providerId: string | null | undefined): 
   return providerId === ANTIGRAVITY_ACP_PROVIDER_ID
 }
 
+const ANTIGRAVITY_ORCHESTRATOR_MODEL_RE = /(?:^|[-_/])orchestrator(?:[-_/]|$)/i
+const ANTIGRAVITY_ORCHESTRATOR_NAME_RE = /^orchestrator\s*\(([^)]+)\)$/i
+
+export function isAntigravityOrchestratorModelId(modelId: string | null | undefined): boolean {
+  if (!modelId) return false
+  return ANTIGRAVITY_ORCHESTRATOR_MODEL_RE.test(modelId.trim())
+}
+
+export function parseAntigravityOrchestratorVariantLabel(model: { id: string; name?: string }): string {
+  const trimmedName = model.name?.trim()
+  if (trimmedName) {
+    const parenMatch = ANTIGRAVITY_ORCHESTRATOR_NAME_RE.exec(trimmedName)
+    if (parenMatch?.[1]?.trim()) return parenMatch[1].trim()
+  }
+  const normalizedId = model.id.trim().toLowerCase()
+  if (normalizedId === 'gemini-pro-orchestrator') return 'Carbon'
+  const suffixMatch = /(?:^|[-_/])orchestrator[-_/](.+)$/i.exec(model.id.trim())
+  if (suffixMatch?.[1]) {
+    return suffixMatch[1]
+      .split(/[-_/]+/)
+      .filter(Boolean)
+      .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+      .join(' ')
+  }
+  return trimmedName || model.id.trim()
+}
+
 export function compareAntigravitySemver(a: string, b: string): -1 | 0 | 1 {
   const pa = a.trim().split('.').map((part) => Number.parseInt(part, 10))
   const pb = b.trim().split('.').map((part) => Number.parseInt(part, 10))

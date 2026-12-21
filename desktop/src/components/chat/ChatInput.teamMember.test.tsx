@@ -353,9 +353,10 @@ describe('ChatInput in a team member conversation', () => {
     const tabId = await renderMemberComposer()
 
     fireEvent.click(screen.getByRole('button', { name: 'glm-5.3, Zhipu' }))
-    const choices = await screen.findAllByRole('button', { name: /glm-5\.1/ })
+    const choices = await screen.findAllByRole('option', { name: /glm-5\.1/ })
     fireEvent.click(choices[0]!)
 
+    await waitFor(() => expect(getComposerElement()).toHaveFocus())
     await waitFor(() => expect(mocks.updateMemberRuntime).toHaveBeenCalledTimes(1))
     // The member had no effort of its own, so the composer-wide "low" stays off it.
     expect(mocks.updateMemberRuntime).toHaveBeenCalledWith(TEAM, AGENT_ID, {
@@ -372,6 +373,31 @@ describe('ChatInput in a team member conversation', () => {
     await waitFor(() => expect(mocks.getWorkbench).toHaveBeenCalledWith(TEAM))
   })
 
+  it('supports real ModelSelector keyboard select and Escape focus restoration in the composer (#2106)', async () => {
+    await renderMemberComposer()
+
+    const trigger = screen.getByRole('button', { name: 'glm-5.3, Zhipu' })
+    trigger.focus()
+    fireEvent.click(trigger)
+    const search = await screen.findByRole('combobox', { name: 'Search models' })
+    expect(search).toHaveFocus()
+
+    fireEvent.keyDown(search, { key: 'Escape' })
+    expect(screen.queryByTestId('model-selector-dropdown')).not.toBeInTheDocument()
+    expect(trigger).toHaveFocus()
+
+    fireEvent.click(trigger)
+    const reopenedSearch = await screen.findByRole('combobox', { name: 'Search models' })
+    fireEvent.change(reopenedSearch, { target: { value: 'glm-5.1' } })
+    fireEvent.keyDown(reopenedSearch, { key: 'ArrowDown' })
+    fireEvent.keyDown(reopenedSearch, { key: 'Enter' })
+
+    await waitFor(() => expect(getComposerElement()).toHaveFocus())
+    await waitFor(() => expect(mocks.updateMemberRuntime).toHaveBeenCalledWith(TEAM, AGENT_ID, expect.objectContaining({
+      providerId: 'zhipu', modelId: 'glm-5.1',
+    })))
+  })
+
   it('keeps the old model and says why when the switch is refused', async () => {
     mocks.updateMemberRuntime.mockRejectedValueOnce(new ApiError(409, {
       error: 'MEMBER_RUNTIME_BUSY',
@@ -380,7 +406,7 @@ describe('ChatInput in a team member conversation', () => {
     const tabId = await renderMemberComposer()
 
     fireEvent.click(screen.getByRole('button', { name: 'glm-5.3, Zhipu' }))
-    fireEvent.click((await screen.findAllByRole('button', { name: /glm-5\.1/ }))[0]!)
+    fireEvent.click((await screen.findAllByRole('option', { name: /glm-5\.1/ }))[0]!)
 
     await waitFor(() => expect(useUIStore.getState().toasts.at(-1)?.message)
       .toBe("Couldn't switch the teammate's model: The member is in the middle of a turn"))

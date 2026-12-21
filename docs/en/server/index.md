@@ -11,6 +11,8 @@ You can run cc-haha 24/7 on an always-on Mac mini, a LAN machine, or a Linux clo
 
 If you only want to check progress and approve tasks from your phone while your computer stays on, see [Phone app, H5, and IM handoff](../desktop/remote.md) — that covers **phone → this computer**. This section covers **your laptop's Desktop app → another computer or cloud server**.
 
+![CC-Haha Server Mode overview diagram: your laptop acts as a lightweight remote controller connected over an encrypted channel to another Mac or a Linux cloud server (Chinese diagram)](../../images/server/01-server-mode-overview.png)
+
 ## 30-second decision tree
 
 Pick your path based on the hardware you have and whether you own a domain:
@@ -54,11 +56,17 @@ flowchart TD
 
 ## How remote mode works
 
-Desktop communicates directly with the remote server over HTTP REST APIs (providers, filesystem, Skills, MCP, settings) and WebSockets (streaming chat, tool output, and Remote Browser Live View):
+Desktop communicates directly with the remote server over HTTP REST APIs (providers, filesystem, Skills, MCP, settings) and WebSockets (streaming chat, tool output, and Remote Browser Live View). The sequence below shows the end-to-end flow from initial pairing to daily chat, Live View takeover, and headless OAuth:
+
+![CC-Haha Server Mode communication sequence diagram: 10-second pairing, REST and 30-second ws-ticket WebSocket flow, Browser Live View, and OAuth loopback relay (Chinese diagram)](../../images/server/02-server-mode-sequence.png)
 
 1. **All code and state stay on the server**: transcripts, repositories, model configs, installed Skills, and MCP servers live on the remote host, and every tool executes there.
 2. **Your laptop is a lightweight control window**: Desktop renders the UI, streams responses, uploads dragged or pasted attachments inline, and can sync your local setup to a fresh server in one click.
 3. **Per-device revocable tokens**: a 5-minute single-use pairing string (`cchaha://connect?...#pair=...`) exchanges for a per-device Server Admin Token (`cch_srv_...`), stored encrypted in your OS keychain and revocable per device anytime.
+
+For the 4-layer technical breakdown across the Electron client, encrypted ingress boundary, `Bun.serve` server core, and remote runtime (also covered in [Local Server and API](../internals/server.md)):
+
+![CC-Haha Server Mode 4-layer technical architecture diagram: Electron client, encrypted transport boundary, Bun.serve core, and remote runtime (Chinese diagram)](../../images/server/03-server-mode-architecture.png)
 
 ## Follow in order
 

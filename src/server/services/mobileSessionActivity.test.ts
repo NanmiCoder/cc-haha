@@ -1,5 +1,7 @@
-import { describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, mock, spyOn, test } from 'bun:test'
 import { loadMobileSessionActivity, projectMobileSessionActivity } from './mobileSessionActivity.js'
+import { getBrowserUseService, resetBrowserUseServiceForTests } from './browserUseService.js'
+import { getSessionChatActivityState, listLiveSessionActivity, listMobileSessionActivity } from '../ws/handler.js'
 import type { TaskRun } from './cronScheduler.js'
 
 const now = Date.parse('2026-10-24T12:00:00Z')
@@ -41,6 +43,83 @@ describe('team plans waiting for review', () => {
       now: () => now,
     })
     expect(rows).toEqual([{ id: 'lead', activityState: 'waiting', decision: 'team_plan', preview: '团队组好了，等你确认' }])
+  })
+})
+
+describe('pending browser takeover mobile activity', () => {
+  afterEach(() => {
+    mock.restore()
+    resetBrowserUseServiceForTests()
+  })
+
+  test('a pending browser takeover overrides stale completion and stays prioritized over team plan reviews', () => {
+    const rows = projectMobileSessionActivity(
+      [
+        {
+          id: 'browser-sess',
+          activityState: 'waiting',
+          decision: 'browser_takeover',
+          preview: 'Complete 2FA in browser',
+          browserTakeover: { takeoverId: 'tk-1', reason: 'two_factor' },
+        },
+      ],
+      [{ id: 'browser-sess', state: 'completed', completedAt }],
+      [],
+      since,
+      [{ sessionId: 'browser-sess', addition: false }],
+    )
+    expect(rows).toEqual([
+      {
+        id: 'browser-sess',
+        activityState: 'waiting',
+        decision: 'browser_takeover',
+        preview: 'Complete 2FA in browser',
+        browserTakeover: { takeoverId: 'tk-1', reason: 'two_factor' },
+      },
+    ])
+  })
+
+  test('surfaces pending BrowserUseService takeovers in chat, live, and mobile activity snapshots until cleared', () => {
+    const service = getBrowserUseService()
+    const pending = {
+      takeoverId: 'tk-login-1',
+      tabId: 'tab-1',
+      target: 'chrome' as const,
+      sessionId: 'sess-browser-wait',
+      reason: 'login' as const,
+      message: 'Please sign in to GitHub and click Resume.',
+      url: 'https://github.com/login?secret=must-not-leak',
+      createdAt: now,
+      status: 'pending' as const,
+    }
+    const listSpy = spyOn(service, 'listPendingTakeovers').mockReturnValue([pending])
+    const hasSpy = spyOn(service, 'hasPendingTakeover').mockImplementation(
+      (sessionId) => sessionId === pending.sessionId,
+    )
+
+    expect(getSessionChatActivityState(pending.sessionId)).toBe('waiting')
+    expect(listLiveSessionActivity()).toContainEqual({
+      id: pending.sessionId,
+      activityState: 'waiting',
+    })
+    const mobileRow = listMobileSessionActivity().find((row) => row.id === pending.sessionId)
+    expect(mobileRow).toEqual({
+      id: pending.sessionId,
+      activityState: 'waiting',
+      decision: 'browser_takeover',
+      preview: 'Please sign in to GitHub and click Resume.',
+      browserTakeover: {
+        takeoverId: 'tk-login-1',
+        reason: 'login',
+      },
+    })
+    expect(JSON.stringify(mobileRow)).not.toContain('must-not-leak')
+
+    // Clearing the pending takeover returns the session to idle.
+    listSpy.mockReturnValue([])
+    hasSpy.mockReturnValue(false)
+    expect(getSessionChatActivityState(pending.sessionId)).toBe('idle')
+    expect(listMobileSessionActivity().some((row) => row.id === pending.sessionId)).toBe(false)
   })
 })
 

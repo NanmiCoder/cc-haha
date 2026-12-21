@@ -2,6 +2,12 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 
+export type RecentProjectScope = {
+  projects: RecentProject[]
+  /** 服务器返回了、但被适配器项目边界过滤掉的数量。 */
+  outOfScopeCount: number
+}
+
 export type RecentProject = {
   projectPath: string
   realPath: string
@@ -216,6 +222,15 @@ export class AdapterHttpClient {
   }
 
   async listRecentProjects(): Promise<RecentProject[]> {
+    return (await this.listRecentProjectsWithScope()).projects
+  }
+
+  /**
+   * `/projects` 的诊断版：除了边界内的项目，还报告服务器返回了、但被
+   * 边界丢弃的数量。全被丢弃时调用方不能再谎报「没有最近的项目」——
+   * 那会让用户以为会话历史丢了（实际是 IM 项目边界把它们挡住了）。
+   */
+  async listRecentProjectsWithScope(): Promise<RecentProjectScope> {
     const { controller, timer } = this.createTimeoutController()
     try {
       const res = await this.request('/api/sessions/recent-projects', {
@@ -225,9 +240,10 @@ export class AdapterHttpClient {
         throw new Error(`Failed to list projects: ${res.statusText}`)
       }
       const data = (await res.json()) as { projects: RecentProject[] }
-      return data.projects.filter((project) =>
+      const projects = data.projects.filter((project) =>
         this.resolveAllowedProjectPath(project.realPath || project.projectPath),
       )
+      return { projects, outOfScopeCount: data.projects.length - projects.length }
     } finally {
       clearTimeout(timer)
     }
@@ -236,12 +252,17 @@ export class AdapterHttpClient {
   /**
    * Match a project by index (1-based) or fuzzy name from recent projects.
    * Returns { project, ambiguous[] } — ambiguous is set when multiple projects match.
+   *
+   * `outOfScope` carries an absolute path the query named that exists on disk
+   * but sits outside the adapter's allowed project roots. Callers must say so
+   * instead of falling through to "not found": the path is real, the boundary
+   * is the reason, and only the user's own config can change that.
    */
-  async matchProject(query: string): Promise<{ project?: RecentProject; ambiguous?: RecentProject[] }> {
+  async matchProject(query: string): Promise<{ project?: RecentProject; ambiguous?: RecentProject[]; outOfScope?: string }> {
     const resolvedDirectPath = resolveExistingProjectPath(query)
     if (resolvedDirectPath) {
       const directPath = this.resolveAllowedProjectPath(resolvedDirectPath)
-      if (!directPath) return {}
+      if (!directPath) return { outOfScope: resolvedDirectPath }
 
       return {
         project: {

@@ -1,7 +1,8 @@
 import { SessionScheduleMark } from '@/components/tasks/SessionScheduleMark'
-import { useCallback, useId, useState, type FormEvent, type ReactNode } from 'react'
-import { ChevronRight, PencilLine, Trash2 } from 'lucide-react'
+import { useCallback, useId, useMemo, useState, type FormEvent, type ReactNode } from 'react'
+import { ChevronRight, GitBranch, GitFork, PencilLine, Pin, PinOff, Trash2 } from 'lucide-react'
 import { useTranslation, type TranslationKey } from '../../i18n'
+import type { SessionGitPrStatus } from '@/api/sessions'
 import { Button } from '@/components/ui/Button'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { Input } from '@/components/ui/Input'
@@ -9,6 +10,12 @@ import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
 import { Spinner } from '@/components/ui/Spinner'
 import { useLongPress } from '../../hooks/useLongPress'
 import { formatRelativeTime } from '../../lib/formatRelativeTime'
+import {
+  formatGitPrPillPresentation,
+  GIT_PR_PILL_TONE_CLASSES,
+  GIT_PR_SECONDARY_TEXT_CLASSES,
+  selectSessionGitPrStatusesForFlatList,
+} from '@/lib/gitPrStatusPresentation'
 import { releaseWorkspaceSession } from '../../lib/workspace/releaseSession'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useChatStore } from '../../stores/chatStore'
@@ -16,10 +23,13 @@ import { useTabStore } from '../../stores/tabStore'
 import { useUIStore } from '../../stores/uiStore'
 import type { SessionListItem } from '../../types/session'
 import { SessionAttentionMark } from '../layout/SessionAttentionMark'
+import { GitPrStatusIcon } from '../layout/SidebarGitPrPopover'
+import { getSessionWorktreeName, isWorktreeSession } from '../layout/sidebarTaskGroups'
 import type { MobileSessionGroup, MobileSessionGroupId } from './mobileSessionGroups'
 
 const GROUP_LABEL_KEYS: Record<MobileSessionGroupId, TranslationKey> = {
   attention: 'mobile.group.attention',
+  pinned: 'sidebar.taskGroup.pinned',
   running: 'sidebar.taskGroup.running',
   today: 'sidebar.taskGroup.today',
   yesterday: 'sidebar.taskGroup.yesterday',
@@ -28,16 +38,26 @@ const GROUP_LABEL_KEYS: Record<MobileSessionGroupId, TranslationKey> = {
   earlier: 'sidebar.taskGroup.earlier',
 }
 
+const EMPTY_PINNED_IDS: ReadonlySet<string> = new Set()
+
 type Props = {
   groups: MobileSessionGroup[]
   runningIds: ReadonlySet<string>
   attentionIds: ReadonlySet<string>
+  pinnedIds?: ReadonlySet<string>
+  gitPrStatuses?: Record<string, SessionGitPrStatus>
   /** Surface ground the list sits on so sticky group headers blend cleanly. */
   surface?: 'home' | 'pane'
   /** Highlighted row, for the tablet pane where the open session sits beside the list. */
   selectedSessionId?: string | null
   workspaceLabelFor: (session: SessionListItem) => string
   onOpen: (session: SessionListItem) => void
+  onTogglePin?: (sessionId: string) => void
+  onSessionDeleted?: (sessionId: string) => void
+  hasMore?: boolean
+  isLoadingMore?: boolean
+  loadMoreError?: string | null
+  onLoadMore?: () => void
 }
 
 /**
@@ -49,10 +69,18 @@ export function MobileSessionList({
   groups,
   runningIds,
   attentionIds,
+  pinnedIds = EMPTY_PINNED_IDS,
+  gitPrStatuses,
   surface = 'home',
   selectedSessionId = null,
   workspaceLabelFor,
   onOpen,
+  onTogglePin,
+  onSessionDeleted,
+  hasMore = false,
+  isLoadingMore = false,
+  loadMoreError = null,
+  onLoadMore,
 }: Props) {
   const t = useTranslation()
   const [actionSession, setActionSession] = useState<SessionListItem | null>(null)
@@ -65,6 +93,12 @@ export function MobileSessionList({
 
   const closeActions = useCallback(() => setActionSession(null), [])
   const rowHintId = useId()
+  const effectiveGitPrStatuses = useMemo(() => {
+    const flatSessions = groups.flatMap((group) => group.sessions)
+    return selectSessionGitPrStatusesForFlatList(flatSessions, gitPrStatuses, {
+      runningSessionIds: runningIds,
+    })
+  }, [gitPrStatuses, groups, runningIds])
 
   const startRename = () => {
     if (!actionSession) return
@@ -97,6 +131,7 @@ export function MobileSessionList({
       addToast({ type: 'error', message: t('mobile.session.deleteFailed') })
       return
     }
+    onSessionDeleted?.(sessionId)
     useChatStore.getState().disconnectSession(sessionId)
     releaseWorkspaceSession(sessionId)
     useTabStore.getState().closeTab(sessionId)
@@ -130,8 +165,10 @@ export function MobileSessionList({
                     session={session}
                     running={runningIds.has(session.id)}
                     waiting={attentionIds.has(session.id)}
+                    pinned={group.id === 'pinned' || pinnedIds.has(session.id)}
                     selected={session.id === selectedSessionId}
                     workspaceLabel={workspaceLabelFor(session)}
+                    gitPrStatus={effectiveGitPrStatuses[session.id] ?? null}
                     hintId={rowHintId}
                     onOpen={onOpen}
                     onLongPress={setActionSession}
@@ -141,6 +178,43 @@ export function MobileSessionList({
             </ul>
           </section>
         ))}
+        {isLoadingMore && (
+          <div
+            role="status"
+            data-testid="mobile-session-list-loading"
+            className="flex items-center justify-center gap-1.5 py-3 text-[12px] text-[var(--color-text-tertiary)]"
+          >
+            <Spinner size={12} />
+            <span>{t('common.loading')}</span>
+          </div>
+        )}
+        {!isLoadingMore && loadMoreError && (
+          <div
+            role="alert"
+            data-testid="mobile-session-list-error"
+            className="mx-3 mt-1 flex items-center justify-between gap-2 rounded-[var(--radius-control)] px-3 py-2 text-[12px] text-[var(--color-text-secondary)]"
+          >
+            <span>{t('sidebar.projectHistoryFailed')}</span>
+            {onLoadMore ? (
+              <Button size="sm" variant="ghost" onClick={onLoadMore}>
+                {t('common.retry')}
+              </Button>
+            ) : null}
+          </div>
+        )}
+        {!isLoadingMore && !loadMoreError && hasMore && onLoadMore && (
+          <div className="mx-3 mt-1 flex justify-center">
+            <Button
+              type="button"
+              variant="ghost"
+              size="md"
+              data-testid="mobile-session-list-load-more"
+              onClick={onLoadMore}
+            >
+              {t('sidebar.archiveLoadMore')}
+            </Button>
+          </div>
+        )}
       </div>
 
       <MobileBottomSheet
@@ -152,6 +226,20 @@ export function MobileSessionList({
         testId="mobile-session-actions"
       >
         <div className="flex flex-col p-2" role="menu">
+          {onTogglePin && actionSession ? (
+            <SheetAction
+              icon={pinnedIds.has(actionSession.id)
+                ? <PinOff size={18} strokeWidth={1.75} aria-hidden="true" />
+                : <Pin size={18} strokeWidth={1.75} aria-hidden="true" />}
+              onClick={() => {
+                const targetId = actionSession.id
+                setActionSession(null)
+                onTogglePin(targetId)
+              }}
+            >
+              {t(pinnedIds.has(actionSession.id) ? 'sidebar.unpinSession' : 'sidebar.pinSession')}
+            </SheetAction>
+          ) : null}
           <SheetAction icon={<PencilLine size={18} strokeWidth={1.75} aria-hidden="true" />} onClick={startRename}>
             {t('common.rename')}
           </SheetAction>
@@ -212,8 +300,10 @@ function MobileSessionRow({
   session,
   running,
   waiting,
+  pinned = false,
   selected,
   workspaceLabel,
+  gitPrStatus = null,
   hintId,
   onOpen,
   onLongPress,
@@ -221,8 +311,10 @@ function MobileSessionRow({
   session: SessionListItem
   running: boolean
   waiting: boolean
+  pinned?: boolean
   selected: boolean
   workspaceLabel: string
+  gitPrStatus?: SessionGitPrStatus | null
   hintId: string
   onOpen: (session: SessionListItem) => void
   onLongPress: (session: SessionListItem) => void
@@ -231,6 +323,11 @@ function MobileSessionRow({
   const longPress = useLongPress({ onLongPress: () => onLongPress(session) })
   const relativeTime = formatRelativeTime(session.modifiedAt, t)
   const title = session.title || t('session.untitled')
+  const isWorktree = isWorktreeSession(session)
+  const worktreeName = isWorktree ? getSessionWorktreeName(session) : null
+  const gitPrPresentation = gitPrStatus
+    ? formatGitPrPillPresentation(gitPrStatus, t, { isWorktree })
+    : null
 
   return (
     <button
@@ -240,9 +337,9 @@ function MobileSessionRow({
       aria-describedby={hintId}
       onClick={() => onOpen(session)}
       {...longPress}
-      className={`v6c-pressable flex min-h-[56px] w-full select-none items-center gap-3 rounded-[var(--radius-control)] py-2 pl-3.5 pr-2.5 text-left transition-[background-color,box-shadow] duration-150 ease-out [-webkit-touch-callout:none] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)] ${
+      className={`v6c-pressable flex min-h-[56px] w-full select-none items-center gap-3 rounded-[var(--radius-control)] px-3 py-2 text-left transition-[background-color,box-shadow] duration-150 ease-out [-webkit-touch-callout:none] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)] ${
         selected
-          ? 'v6c-raised v6c-active-bar'
+          ? 'v6c-raised'
           : 'hover:bg-[var(--color-surface-hover)] active:bg-[var(--color-surface-hover)]'
       }`}
     >
@@ -262,7 +359,60 @@ function MobileSessionRow({
         <span className="truncate text-[12px] leading-4 text-[var(--color-text-tertiary)]">
           {[workspaceLabel, relativeTime].filter(Boolean).join(' · ')}
         </span>
+        {(isWorktree || (gitPrPresentation && gitPrStatus)) ? (
+          <span className="mt-0.5 inline-flex min-w-0 max-w-full items-center gap-1.5">
+            {isWorktree ? (
+              <span
+                data-testid="mobile-worktree-badge"
+                className="inline-flex shrink-0 items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--color-border)] bg-[var(--color-surface-container-high)] px-1.5 py-0.5 text-[11px] font-medium leading-none text-[var(--color-text-secondary)]"
+              >
+                <GitFork size={11} strokeWidth={1.75} className="shrink-0" aria-hidden="true" />
+                <span>{t('sidebar.worktree')}</span>
+              </span>
+            ) : null}
+            {gitPrPresentation && gitPrStatus ? (
+              <span
+                data-testid="mobile-git-pr-pill"
+                data-git-pr-state={gitPrStatus.state}
+                className="inline-flex min-w-0 max-w-full items-center gap-1.5"
+              >
+                <span
+                  className={`inline-flex min-w-0 max-w-full items-center gap-1 rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[11px] leading-none ${GIT_PR_PILL_TONE_CLASSES[gitPrPresentation.tone]}`}
+                >
+                  <GitPrStatusIcon kind={gitPrPresentation.icon} size={11} />
+                  <span
+                    className={`truncate ${gitPrPresentation.monoPillText ? 'font-mono font-normal' : ''} ${gitPrPresentation.strikeThrough ? 'line-through' : ''}`}
+                  >
+                    {gitPrPresentation.pillText}
+                  </span>
+                </span>
+                {gitPrPresentation.secondaryText ? (
+                  <span
+                    data-testid="mobile-git-pr-secondary"
+                    className={`shrink-0 whitespace-nowrap text-[11px] leading-none tabular-nums ${GIT_PR_SECONDARY_TEXT_CLASSES[gitPrPresentation.secondaryTone]}`}
+                  >
+                    {gitPrPresentation.secondaryText}
+                  </span>
+                ) : null}
+              </span>
+            ) : isWorktree && worktreeName ? (
+              <span className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--color-border)] bg-[var(--color-surface-container)] px-1.5 py-0.5 font-mono text-[11px] font-normal leading-none text-[var(--color-text-secondary)]">
+                <GitBranch size={11} strokeWidth={1.75} className="shrink-0" aria-hidden="true" />
+                <span className="truncate">{worktreeName}</span>
+              </span>
+            ) : null}
+          </span>
+        ) : null}
       </span>
+      {pinned ? (
+        <span
+          data-testid="mobile-pinned-badge"
+          title={t('sidebar.pinnedSessions')}
+          className="inline-flex shrink-0 items-center text-[var(--color-text-tertiary)]"
+        >
+          <Pin size={13} strokeWidth={1.75} aria-hidden="true" />
+        </span>
+      ) : null}
       <SessionScheduleMark sessionId={session.id} />
       <ChevronRight size={16} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
     </button>

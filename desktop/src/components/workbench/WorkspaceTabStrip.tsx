@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { MessageCircle, FolderClosed, Globe, Ellipsis, Plus, SquareTerminal, SquareSplitVertical, X } from 'lucide-react'
+import { MessageCircle, FolderClosed, Globe, Monitor, Ellipsis, Plus, SquareTerminal, SquareSplitVertical, X } from 'lucide-react'
 import { IconButton } from '@/components/ui/IconButton'
 import { StatusDot } from '@/components/ui/Badge'
 import { tabChipClass, tabChipLabelClass } from '@/components/ui/tabChip'
@@ -21,11 +21,13 @@ const KIND_ICON = {
   'background-task': SquareTerminal,
   file: FolderClosed,
   browser: Globe,
+  'remote-browser': Monitor,
   review: SquareSplitVertical,
   terminal: SquareTerminal,
 } as const
 
 export type WorkspaceTabStripProps = {
+  sessionId?: string
   dock: WorkspaceDock
   placement?: 'window' | 'dock'
   tabs: WorkspaceTab[]
@@ -45,6 +47,7 @@ export type WorkspaceTabStripProps = {
 }
 
 export function WorkspaceTabStrip({
+  sessionId,
   dock,
   placement = 'dock',
   tabs,
@@ -63,6 +66,11 @@ export function WorkspaceTabStrip({
 }: WorkspaceTabStripProps) {
   const t = useTranslation()
   const browserAgentStates = useBrowserUseStore((state) => state.tabStates)
+  const sessionTakeover = useBrowserUseStore((state) =>
+    sessionId ? state.takeoverBySession[sessionId] ?? null : null,
+  )
+  const hasRemoteChromeTakeover =
+    sessionTakeover?.status === 'pending' && sessionTakeover.target === 'chrome'
   const [, refreshTerminalState] = useState(0)
   useEffect(() => {
     const unsubscribers = tabs.filter((tab) => tab.kind === 'terminal').map((tab) =>
@@ -253,6 +261,7 @@ export function WorkspaceTabStrip({
               review: t('workspace.reviewTabTitle'),
               sideChat: t('sideChat.title'),
               backgroundTask: t('workspace.backgroundTask.header'),
+              remoteBrowser: t('workspace.remoteBrowserTabTitle'),
               files: t('workspace.files.openTitle'),
               terminal: (ordinal) => t('workspace.terminalTabTitle', { n: ordinal }),
             })
@@ -345,6 +354,35 @@ export function WorkspaceTabStrip({
                         ? t('browserUse.takeoverCard.title')
                         : t('browserUse.overlay.controlling')}
                     />
+                  ) : null}
+                  {tab.kind === 'remote-browser' ? (
+                    hasRemoteChromeTakeover || tab.controlState === 'takeover' ? (
+                      <StatusDot
+                        tone="warning"
+                        size="sm"
+                        pulse
+                        label={t('browserUse.takeoverCard.title')}
+                      />
+                    ) : tab.controlState === 'active' ? (
+                      <StatusDot
+                        tone="info"
+                        size="sm"
+                        pulse
+                        label={t('browserUse.overlay.controlling')}
+                      />
+                    ) : tab.connected === true ? (
+                      <StatusDot
+                        tone="success"
+                        size="sm"
+                        label={t('browserUse.liveView.connected')}
+                      />
+                    ) : tab.connected === false ? (
+                      <StatusDot
+                        tone="danger"
+                        size="sm"
+                        label={t('status.disconnected')}
+                      />
+                    ) : null
                   ) : null}
                   {/*
                     A preview tab is quieter and nothing else: it never takes the

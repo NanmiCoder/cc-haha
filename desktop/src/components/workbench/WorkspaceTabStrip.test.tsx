@@ -4,6 +4,7 @@ import '@testing-library/jest-dom'
 import { WorkspaceTabStrip } from './WorkspaceTabStrip'
 import type { WorkspaceTab } from '../../lib/workspace/types'
 import { resolveAppRegion } from '../../test/appRegion'
+import { useBrowserUseStore } from '@/stores/browserUseStore'
 
 const FILE_TAB: WorkspaceTab = {
   id: 'tab-file',
@@ -619,5 +620,68 @@ describe('terminal tab chrome', () => {
     expect(screen.getByRole('menuitem', { name: t('settings.terminal.restart') })).toBeDisabled()
     unmount()
     destroyTerminalRuntime('rt-1')
+  })
+})
+
+describe('remote-browser tab status dot', () => {
+  const makeRemoteTab = (overrides: Partial<Extract<WorkspaceTab, { kind: 'remote-browser' }>> = {}): Extract<WorkspaceTab, { kind: 'remote-browser' }> => ({
+    id: 'tab-remote',
+    kind: 'remote-browser',
+    dock: 'side',
+    preview: false,
+    createdAt: 0,
+    remoteTabId: 'chrome-1',
+    url: 'https://example.com',
+    title: 'Example',
+    hostLabel: 'Mac-mini',
+    ...overrides,
+  })
+
+  it('scopes takeover status strictly to sessionId and reflects live connected/disconnected state honestly', () => {
+    useBrowserUseStore.getState().reset()
+    try {
+      // Pending takeover in sess-a must NOT bleed onto sess-b's remote-browser tab,
+      // and an unconnected tab (connected: undefined) must NOT render a fake green connected dot.
+      useBrowserUseStore.setState({
+        takeoverBySession: {
+          'sess-a': {
+            takeoverId: 'tk-a',
+            tabId: 'chrome-1',
+            target: 'chrome',
+            sessionId: 'sess-a',
+            reason: 'login',
+            message: 'Sign in',
+            status: 'pending',
+            createdAt: Date.now(),
+          },
+        },
+      })
+
+      const { props, rerender } = renderStrip({
+        sessionId: 'sess-b',
+        tabs: [makeRemoteTab()],
+        activeTabId: 'tab-remote',
+      })
+      const tabEl = screen.getByTestId('workspace-tab-tab-remote')
+      expect(within(tabEl).queryByRole('status')).not.toBeInTheDocument()
+
+      // Disconnected renders danger dot
+      rerender(<WorkspaceTabStrip {...props} tabs={[makeRemoteTab({ connected: false })]} />)
+      expect(within(screen.getByTestId('workspace-tab-tab-remote')).getByRole('status')).toHaveClass('bg-[var(--color-error)]')
+
+      // Connected renders success dot
+      rerender(<WorkspaceTabStrip {...props} tabs={[makeRemoteTab({ connected: true })]} />)
+      expect(within(screen.getByTestId('workspace-tab-tab-remote')).getByRole('status')).toHaveClass('bg-[var(--color-success)]')
+
+      // Active agent control renders info dot
+      rerender(<WorkspaceTabStrip {...props} tabs={[makeRemoteTab({ connected: true, controlState: 'active' })]} />)
+      expect(within(screen.getByTestId('workspace-tab-tab-remote')).getByRole('status')).toHaveClass('bg-[var(--color-info)]')
+
+      // Switching strip to sess-a (which actually owns the pending takeover) renders warning dot
+      rerender(<WorkspaceTabStrip {...props} sessionId="sess-a" tabs={[makeRemoteTab({ connected: true })]} />)
+      expect(within(screen.getByTestId('workspace-tab-tab-remote')).getByRole('status')).toHaveClass('bg-[var(--color-warning)]')
+    } finally {
+      useBrowserUseStore.getState().reset()
+    }
   })
 })

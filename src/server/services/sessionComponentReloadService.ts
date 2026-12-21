@@ -4,13 +4,22 @@ import { updateSessionSlashCommands } from '../ws/handler.js'
 
 export type SessionComponentReloadSummary = {
   applied: boolean
-  reason?: 'not_running' | 'failed'
+  reason?: 'not_running' | 'unsupported_runtime' | 'failed'
   commands: number
   agents: number
   plugins: number
   mcpServers: number
   errors: number
   error?: string
+}
+
+function isAntigravityUnsupportedError(error: unknown): boolean {
+  return (
+    Boolean(error) &&
+    typeof error === 'object' &&
+    'code' in error &&
+    (error as { code?: unknown }).code === 'ANTIGRAVITY_UNSUPPORTED'
+  )
 }
 
 /**
@@ -26,6 +35,9 @@ export async function reloadSessionComponents(
   if (!conversationService.hasSession(sessionId)) {
     return emptySummary('not_running')
   }
+  if (conversationService.isAntigravitySession?.(sessionId)) {
+    return emptySummary('unsupported_runtime')
+  }
 
   // A lean CLI has no MCP runtime, so it cannot be required to have loaded a
   // connector's server. Its plugin and skill are still required: lean runs skills.
@@ -33,6 +45,10 @@ export async function reloadSessionComponents(
     (await sessionService.getSessionLaunchInfo(sessionId).catch(() => null))?.agentProfile !== 'lean'
     ? requiredMcpServer
     : undefined
+
+  if (conversationService.isAntigravitySession?.(sessionId)) {
+    return emptySummary('unsupported_runtime')
+  }
 
   try {
     const response = await conversationService.requestControl(
@@ -76,6 +92,9 @@ export async function reloadSessionComponents(
       errors: typeof response.error_count === 'number' ? response.error_count : 0,
     }
   } catch (error) {
+    if (isAntigravityUnsupportedError(error)) {
+      return emptySummary('unsupported_runtime')
+    }
     return {
       ...emptySummary('failed'),
       error: error instanceof Error ? error.message : String(error),
@@ -94,7 +113,7 @@ function hasServerTools(servers: unknown, name: string): boolean {
 }
 
 function emptySummary(
-  reason: 'not_running' | 'failed',
+  reason: 'not_running' | 'unsupported_runtime' | 'failed',
 ): SessionComponentReloadSummary {
   return {
     applied: false,

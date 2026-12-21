@@ -1,5 +1,5 @@
 import { Search, X } from 'lucide-react'
-import { forwardRef, useId, type InputHTMLAttributes, type KeyboardEvent, type ReactNode } from 'react'
+import { forwardRef, useCallback, useId, useRef, type InputHTMLAttributes, type KeyboardEvent, type ReactNode } from 'react'
 
 import { cx } from '@/lib/cx'
 import { FIELD_SIZE_CLASSES, type FieldSize } from './Input'
@@ -83,10 +83,17 @@ export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(functi
 }: SearchFieldProps, ref) {
   const generatedId = useId()
   const inputId = id ?? generatedId
+  const inputRef = useRef<HTMLInputElement | null>(null)
+  const assignInputRef = useCallback((node: HTMLInputElement | null) => {
+    inputRef.current = node
+    if (typeof ref === 'function') ref(node)
+    else if (ref) ref.current = node
+  }, [ref])
   const showClear = clearable && Boolean(value)
   const showTrailing = !showClear && Boolean(trailing)
 
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
     if (onNavigate && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
       event.preventDefault()
       onNavigate(event.key === 'ArrowDown' ? 'down' : 'up')
@@ -112,7 +119,7 @@ export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(functi
           {icon ?? <Search size={ICON_PX[size]} strokeWidth={1.75} />}
         </span>
         <input
-          ref={ref}
+          ref={assignInputRef}
           id={inputId}
           type="search"
           value={value}
@@ -151,6 +158,7 @@ export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(functi
             onClick={() => {
               onChange('')
               onClear?.()
+              inputRef.current?.focus()
             }}
             aria-label={clearLabel}
             className="absolute right-1.5 top-1/2 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-full text-[var(--color-text-tertiary)] transition-[background-color,color,transform] duration-150 hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] motion-reduce:active:scale-100"

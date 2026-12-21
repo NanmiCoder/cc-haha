@@ -145,6 +145,9 @@ describe('Remote Browser Use config & ChromeConnectionManager', () => {
     expect(spawnedArgs[0]).toContain('--headless=new')
     expect(spawnedArgs[0]).toContain('--disable-dev-shm-usage')
     expect(spawnedArgs[0]).toContain('--no-sandbox')
+    expect(spawnedArgs[0]).toContain('--window-size=1280,800')
+    expect(spawnedArgs[0]).toContain('--disable-backgrounding-occluded-windows')
+    expect(spawnedArgs[0]).toContain('--disable-features=CalculateNativeWinOcclusion')
   })
 
   it('adds --no-sandbox for root Linux hosts and uses a non-hidden profile dir for Snap Chromium', async () => {

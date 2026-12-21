@@ -2,6 +2,11 @@ import { cleanup, fireEvent, render, screen, within } from '@testing-library/rea
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { useSettingsStore } from '@/stores/settingsStore'
+import {
+  ACTIVITY_DISPLAY_MODE_STORAGE_KEY,
+  DEFAULT_ACTIVITY_DISPLAY_MODE,
+  useActivityDisplayModeStore,
+} from '@/stores/activityDisplayModeStore'
 import { useChatAppearanceStore } from '@/stores/chatAppearanceStore'
 import { CHAT_APPEARANCE_STORAGE_KEY, DEFAULT_CHAT_APPEARANCE } from '@/lib/chatAppearance'
 import {
@@ -17,6 +22,7 @@ describe('Chat appearance settings', () => {
     useSettingsStore.setState({ locale: 'en' })
     useChatAppearanceStore.setState({ appearance: { ...DEFAULT_CHAT_APPEARANCE } })
     useSelectionMenuPlacementStore.setState({ placement: DEFAULT_SELECTION_MENU_PLACEMENT })
+    useActivityDisplayModeStore.setState({ mode: DEFAULT_ACTIVITY_DISPLAY_MODE })
   })
 
   afterEach(() => {
@@ -24,6 +30,7 @@ describe('Chat appearance settings', () => {
     localStorage.clear()
     useChatAppearanceStore.setState(useChatAppearanceStore.getInitialState(), true)
     useSelectionMenuPlacementStore.setState(useSelectionMenuPlacementStore.getInitialState(), true)
+    useActivityDisplayModeStore.setState(useActivityDisplayModeStore.getInitialState(), true)
     useSettingsStore.setState(useSettingsStore.getInitialState(), true)
     for (const property of ['--chat-font-family', '--chat-font-size', '--chat-content-max-width']) {
       document.documentElement.style.removeProperty(property)
@@ -74,6 +81,31 @@ describe('Chat appearance settings', () => {
 
     expect(useSelectionMenuPlacementStore.getState().placement).toBe('above')
     expect(localStorage.getItem(SELECTION_MENU_PLACEMENT_STORAGE_KEY)).toBe('above')
+  })
+
+  it('defaults activity display mode to compact and saves switching to detailed independently', () => {
+    render(<ChatAppearanceSettings />)
+    const displayMode = () => screen.getByRole('radiogroup', { name: 'Execution steps & thinking' })
+
+    expect(within(displayMode()).getByRole('radio', { name: 'Compact' })).toHaveAttribute('aria-checked', 'true')
+
+    fireEvent.click(within(displayMode()).getByRole('radio', { name: 'Detailed' }))
+
+    expect(useActivityDisplayModeStore.getState().mode).toBe('detailed')
+    expect(localStorage.getItem(ACTIVITY_DISPLAY_MODE_STORAGE_KEY)).toBe('detailed')
+    expect(useChatAppearanceStore.getState().appearance).toEqual(DEFAULT_CHAT_APPEARANCE)
+    expect(localStorage.getItem(CHAT_APPEARANCE_STORAGE_KEY)).toBeNull()
+  })
+
+  it('leaves the activity display mode alone when chat appearance is reset', () => {
+    localStorage.setItem(ACTIVITY_DISPLAY_MODE_STORAGE_KEY, 'detailed')
+    useActivityDisplayModeStore.setState({ mode: 'detailed' })
+    render(<ChatAppearanceSettings />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reset chat appearance' }))
+
+    expect(useActivityDisplayModeStore.getState().mode).toBe('detailed')
+    expect(localStorage.getItem(ACTIVITY_DISPLAY_MODE_STORAGE_KEY)).toBe('detailed')
   })
 
   it('restores all controls, saved values and preview together', () => {

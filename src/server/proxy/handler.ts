@@ -646,6 +646,7 @@ const HOP_BY_HOP_HEADERS = new Set([
 const INTERNAL_CLIENT_HEADERS = new Set([
   OUTPUT_BUDGET_SOURCE_HEADER,
   'x-claude-code-session-id',
+  'x-cc-haha-trace-session-id',
   'x-cc-haha-trace-agent-id',
   'x-cc-haha-trace-query-source',
   'x-claude-remote-container-id',
@@ -2245,7 +2246,9 @@ function buildProxyTraceContext(
   config: { id: string; name: string; apiFormat: string },
   anthropicRequest: AnthropicRequest,
 ): ProxyTraceContext | null {
-  const sessionId = req.headers.get('x-claude-code-session-id')?.trim()
+  const sessionId =
+    req.headers.get('x-cc-haha-trace-session-id')?.trim() ||
+    req.headers.get('x-claude-code-session-id')?.trim()
   if (!sessionId) return null
   const agentId = req.headers.get('x-cc-haha-trace-agent-id')?.trim().slice(0, 128) || undefined
   const querySource = req.headers.get('x-cc-haha-trace-query-source')?.trim().slice(0, 128) || undefined

@@ -145,7 +145,11 @@ export type TaskOutput =
   | { kind: 'agent'; output: SubagentOutput }
   | { kind: 'notice'; text: string }
 export const isAgent = (task: BackgroundTask) =>
-  task.taskType === 'local_agent' || task.taskType === 'remote_agent'
+  Boolean(
+    task.taskType &&
+      !task.taskType.includes('teammate') &&
+      task.taskType.includes('agent')
+  )
 export const isWorkflow = (task: BackgroundTask) =>
   task.taskType === 'local_workflow'
 /** 子 Agent 的只读 transcript；支持按 toolUseId 或 `agent:<agentId>`（工作流子代理）读取。 */

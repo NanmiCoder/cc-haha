@@ -1,49 +1,229 @@
-import { memo, useMemo, useRef, useState, type ComponentRef } from 'react'
+import { memo, useContext, useMemo, useRef, useState, type ComponentRef } from 'react'
 import { Image, Keyboard, Platform, Pressable, ScrollView, View, type TextStyle } from 'react-native'
 import { Text } from './Text'
-import type { ChatItem } from '../core/types'
+import type { ChatItem, ToolImage } from '../core/types'
 import type { BrowserPreferredTarget } from '../core/browserUse'
 import { stripComposerRequestEnvelopes } from '../core/chatComposer'
 import { userMessageDisplay, type UserMessageCapability } from '../core/userMessageDisplay'
 import { Callout, CodeBlock, Icon, InlineCode, useColors } from './kit'
+import { radius } from './palette'
 import {
+  classifyMarkdownLink,
+  collectEmbeddedImagePaths,
+  extractLocalImageRefs,
   fitColumnWidths,
   MARKDOWN_EXPAND_LIMIT,
   MARKDOWN_LIMIT,
   naturalColumnWidths,
   parseInline,
   parseMarkdown,
+  parseMarkdownStreaming,
+  sessionMediaImageUrl,
   windowMarkdown,
+  type CalloutTone,
   type MarkdownBlock,
   type MarkdownLimit,
 } from './chat/markdown'
 import { ImagePreview } from './chat/ImagePreview'
 import { attachmentImageSelection, attachmentImageUri, type ImagePreviewSelection } from './chat/attachmentPreview'
+import { ChatMediaContext } from './chat/toolImageContext'
+import { MarkdownInlineImage, ToolImagePreview, ToolImageStrip } from './chat/ToolImages'
+import type { NamedToolImage } from './chat/steps'
 import { Glyph } from './compose/glyphs'
 
 function Inline({
   text,
   selectable,
   style,
+  streaming = false,
+  cacheVersion,
 }: {
   text: string
   selectable: boolean
   style: TextStyle
+  streaming?: boolean
+  cacheVersion?: string
 }) {
-  return (
+  const colors = useColors()
+  const media = useContext(ChatMediaContext)
+  const [imagePreview, setImagePreview] = useState<NamedToolImage | null>(null)
+  const previewImages = useMemo<NamedToolImage[]>(
+    () => (imagePreview ? [imagePreview] : []),
+    [imagePreview]
+  )
+  const segments = useMemo(() => parseInline(text), [text])
+  const inlineImages = useMemo(
+    () => segments.filter((segment): segment is { type: 'image'; alt: string; src: string } => segment.type === 'image'),
+    [segments]
+  )
+  const textNode = (
     <Text selectable={selectable} style={style}>
-      {parseInline(text).map((segment, index) =>
-        segment.type === 'code' ? (
-          <InlineCode key={index}>{segment.text}</InlineCode>
-        ) : segment.type === 'bold' ? (
-          <Text key={index} style={{ fontWeight: '600' }}>
-            {segment.text}
-          </Text>
-        ) : (
-          segment.text
-        )
-      )}
+      {segments.map((segment, index) => {
+        switch (segment.type) {
+          case 'code':
+            return <InlineCode key={index}>{segment.text}</InlineCode>
+          case 'bold':
+            return (
+              <Text key={index} style={{ fontWeight: '600' }}>
+                {segment.text}
+              </Text>
+            )
+          case 'italic':
+            return (
+              <Text key={index} style={{ fontStyle: 'italic' }}>
+                {segment.text}
+              </Text>
+            )
+          case 'strike':
+            return (
+              <Text key={index} style={{ textDecorationLine: 'line-through', color: colors.ink3 }}>
+                {segment.text}
+              </Text>
+            )
+          case 'link': {
+            const target = classifyMarkdownLink(segment.href)
+            const weight = segment.bold ? { fontWeight: '600' as const } : undefined
+            if (target.kind === 'web') {
+              return (
+                <Text
+                  key={index}
+                  accessibilityRole="link"
+                  onPress={() => media.onOpenUrl?.(target.url)}
+                  style={{ color: colors.brand, textDecorationLine: 'underline', ...weight }}
+                >
+                  {segment.text}
+                </Text>
+              )
+            }
+            if (target.kind === 'local-image') {
+              const url = sessionMediaImageUrl(media.sessionId, target.path)
+              if (url && !streaming) {
+                const image: ToolImage = { mimeType: 'image/png', url, ...(cacheVersion ? { version: cacheVersion } : {}) }
+                return (
+                  <Text
+                    key={index}
+                    accessibilityRole="button"
+                    onPress={() => {
+                      Keyboard.dismiss()
+                      setImagePreview({ image, name: segment.text || target.name })
+                    }}
+                    style={{ color: colors.brand, ...weight }}
+                  >
+                    {segment.text || target.name}
+                  </Text>
+                )
+              }
+              return <InlineCode key={index}>{segment.text || target.name}</InlineCode>
+            }
+            if (target.kind === 'local-file') {
+              const canOpen = Boolean(media.onOpenFile)
+              return canOpen ? (
+                <Text
+                  key={index}
+                  accessibilityRole="button"
+                  onPress={() => media.onOpenFile?.(target.path)}
+                  style={{ color: colors.brand, ...weight }}
+                >
+                  {segment.text || target.name}
+                </Text>
+              ) : (
+                <InlineCode key={index}>{segment.text || target.name}</InlineCode>
+              )
+            }
+            return segment.text
+          }
+          case 'image':
+            // 下方 <MarkdownInlineImage> 会渲染图片本身与图注，文字行不重复输出 [alt]。
+            return ''
+          default:
+            return segment.text
+        }
+      })}
     </Text>
+  )
+  const hasVisibleText = segments.some((segment) => segment.type !== 'image' && segment.text.trim().length > 0)
+  return (
+    <>
+      {inlineImages.length ? (
+        <View style={{ gap: 8 }}>
+          {hasVisibleText ? textNode : null}
+          {inlineImages.map((img, index) => (
+            <MarkdownInlineImage
+              key={`${img.src}:${index}`}
+              src={img.src}
+              alt={img.alt}
+              version={cacheVersion}
+              streaming={streaming}
+            />
+          ))}
+        </View>
+      ) : (
+        textNode
+      )}
+      {previewImages.length ? (
+        <ToolImagePreview images={previewImages} initialIndex={0} onClose={() => setImagePreview(null)} />
+      ) : null}
+    </>
+  )
+}
+
+const CALLOUT_LABELS: Record<CalloutTone, string> = {
+  note: '说明',
+  tip: '提示',
+  important: '重要',
+  warning: '注意',
+  caution: '警告',
+}
+
+function MarkdownCallout({
+  tone,
+  text,
+  selectable,
+  body,
+  streaming,
+  cacheVersion,
+}: {
+  tone: CalloutTone
+  text: string
+  selectable: boolean
+  body: TextStyle
+  streaming: boolean
+  cacheVersion?: string
+}) {
+  const colors = useColors()
+  const accent =
+    tone === 'caution'
+      ? colors.err
+      : tone === 'warning'
+        ? colors.attn
+        : tone === 'tip'
+          ? colors.ok
+          : colors.brand
+  return (
+    <View
+      style={{
+        borderLeftWidth: 3,
+        borderLeftColor: accent,
+        backgroundColor: colors.fill,
+        borderRadius: radius.md,
+        paddingHorizontal: 12,
+        paddingVertical: 10,
+        gap: 4,
+      }}
+    >
+      <Text style={{ fontSize: 12.5, lineHeight: 17, fontWeight: '600', color: accent }}>
+        {CALLOUT_LABELS[tone]}
+      </Text>
+      {text ? (
+        <Inline
+          text={text}
+          selectable={selectable}
+          style={{ ...body, color: colors.ink }}
+          streaming={streaming}
+          cacheVersion={cacheVersion}
+        />
+      ) : null}
+    </View>
   )
 }
 
@@ -56,10 +236,14 @@ function MarkdownTable({
   header,
   rows,
   selectable,
+  streaming = false,
+  cacheVersion,
 }: {
   header: string[]
   rows: string[][]
   selectable: boolean
+  streaming?: boolean
+  cacheVersion?: string
 }) {
   const colors = useColors()
   const [available, setAvailable] = useState(0)
@@ -85,6 +269,8 @@ function MarkdownTable({
       <Inline
         text={text}
         selectable={selectable}
+        streaming={streaming}
+        cacheVersion={cacheVersion}
         style={{ fontSize: 14, lineHeight: 20, color: colors.ink, ...(head ? { fontWeight: '600' } : {}) }}
       />
     </View>
@@ -128,36 +314,60 @@ export function Markdown({
   selectable = true,
   limit = MARKDOWN_LIMIT,
   expandable = true,
+  streaming = false,
+  compact = false,
+  cacheVersion,
 }: {
   text: string
   selectable?: boolean
   limit?: MarkdownLimit
   expandable?: boolean
+  streaming?: boolean
+  compact?: boolean
+  cacheVersion?: string
 }) {
   const colors = useColors()
   const [extra, setExtra] = useState(0)
-  const blocks = useMemo(() => parseMarkdown(text), [text])
+  const blocks = useMemo(
+    () => (streaming ? parseMarkdownStreaming(text).blocks : parseMarkdown(text)),
+    [text, streaming]
+  )
   const ceiling = Math.max(limit.head, MARKDOWN_EXPAND_LIMIT)
   const head = Math.min(limit.head + extra, ceiling)
   const shown = useMemo(
     () => windowMarkdown(blocks, { head, tail: limit.tail }),
     [blocks, head, limit.tail]
   )
-  const body: TextStyle = { fontSize: 16, lineHeight: 25, color: colors.ink }
+  const body: TextStyle = compact
+    ? { fontSize: 14, lineHeight: 21, color: colors.ink2 }
+    : { fontSize: 16, lineHeight: 25, color: colors.ink }
   const render = (block: MarkdownBlock, key: string) => {
     switch (block.type) {
       case 'code':
         return <CodeBlock key={key}>{block.text || ' '}</CodeBlock>
+      case 'image':
+        return (
+          <MarkdownInlineImage
+            key={key}
+            src={block.src}
+            alt={block.alt}
+            href={block.href}
+            version={cacheVersion}
+            streaming={streaming}
+          />
+        )
       case 'heading':
         return (
           <Inline
             key={key}
             text={block.text}
             selectable={selectable}
+            streaming={streaming}
+            cacheVersion={cacheVersion}
             style={{
               ...body,
               fontWeight: '600',
-              ...(block.level <= 2 ? { fontSize: 18, lineHeight: 26 } : {}),
+              ...(!compact && block.level <= 2 ? { fontSize: 18, lineHeight: 26 } : {}),
             }}
           />
         )
@@ -165,14 +375,35 @@ export function Markdown({
         return (
           <View key={key} style={{ gap: 4, paddingLeft: 4 }}>
             {block.items.map((item, itemIndex) => (
-              <View key={itemIndex} style={{ flexDirection: 'row', gap: 10 }}>
+              <View
+                key={itemIndex}
+                style={{ flexDirection: 'row', gap: 10, paddingLeft: (item.indent ?? 0) * 16 }}
+              >
                 <Text style={[body, { color: colors.ink3 }]}>{item.marker}</Text>
                 <View style={{ flex: 1, minWidth: 0 }}>
-                  <Inline text={item.text} selectable={selectable} style={body} />
+                  <Inline
+                    text={item.text}
+                    selectable={selectable}
+                    style={body}
+                    streaming={streaming}
+                    cacheVersion={cacheVersion}
+                  />
                 </View>
               </View>
             ))}
           </View>
+        )
+      case 'callout':
+        return (
+          <MarkdownCallout
+            key={key}
+            tone={block.tone}
+            text={block.text}
+            selectable={selectable}
+            body={body}
+            streaming={streaming}
+            cacheVersion={cacheVersion}
+          />
         )
       case 'quote':
         return (
@@ -180,22 +411,46 @@ export function Markdown({
             key={key}
             style={{ borderLeftWidth: 3, borderLeftColor: colors.hair, paddingLeft: 12 }}
           >
-            <Inline text={block.text} selectable={selectable} style={{ ...body, color: colors.ink2 }} />
+            <Inline
+              text={block.text}
+              selectable={selectable}
+              style={{ ...body, color: colors.ink2 }}
+              streaming={streaming}
+              cacheVersion={cacheVersion}
+            />
           </View>
         )
       case 'table':
-        return <MarkdownTable key={key} header={block.header} rows={block.rows} selectable={selectable} />
+        return (
+          <MarkdownTable
+            key={key}
+            header={block.header}
+            rows={block.rows}
+            selectable={selectable}
+            streaming={streaming}
+            cacheVersion={cacheVersion}
+          />
+        )
       case 'rule':
         return <View key={key} style={{ height: 1, backgroundColor: colors.hair }} />
       default:
-        return <Inline key={key} text={block.text} selectable={selectable} style={body} />
+        return (
+          <Inline
+            key={key}
+            text={block.text}
+            selectable={selectable}
+            style={body}
+            streaming={streaming}
+            cacheVersion={cacheVersion}
+          />
+        )
     }
   }
   const omitted = `${shown.tail.length ? '中间' : '后面'}还有 ${shown.hidden} 段`
   // 结尾窗口始终以最后一块收尾；按块在原文里的位置给 key，流式追加时窗口平移只换两头，不让整段重挂。
   const tailStart = blocks.length - shown.tail.length
   return (
-    <View style={{ gap: 10 }}>
+    <View style={{ gap: compact ? 8 : 10 }}>
       {shown.head.map((block, index) => render(block, `h${index}`))}
       {!shown.hidden ? null : expandable && head < ceiling ? (
         <Pressable
@@ -214,6 +469,33 @@ export function Markdown({
       {shown.tail.map((block, index) => render(block, `t${tailStart + index}`))}
     </View>
   )
+}
+
+/**
+ * 正文里通过 `[name](file:///...png)` 或纯路径提及、但未用 `![alt](...)` 原位嵌入的本地图片，
+ * 在回复末尾补一条去重后的缩略图条（对齐桌面 InlineImageGallery）。
+ */
+function MessageMediaImages({
+  text,
+  streaming,
+  cacheVersion,
+}: {
+  text: string
+  streaming: boolean
+  cacheVersion?: string
+}) {
+  const { sessionId } = useContext(ChatMediaContext)
+  const images = useMemo<NamedToolImage[]>(() => {
+    if (streaming || !sessionId || !text) return []
+    const embedded = collectEmbeddedImagePaths(parseMarkdown(text))
+    return extractLocalImageRefs(text, sessionId, embedded).map((ref) => ({
+      image: { mimeType: 'image/png', url: ref.url, ...(cacheVersion ? { version: cacheVersion } : {}) },
+      name: ref.name,
+      optional: true,
+    }))
+  }, [cacheVersion, sessionId, streaming, text])
+  if (!images.length) return null
+  return <ToolImageStrip images={images} />
 }
 
 export type BubbleLayout = { x: number; y: number; width: number; height: number }
@@ -278,9 +560,12 @@ function Attachments({ item }: { item: ChatItem }) {
 /** 用户气泡与助手正文；长按时把气泡位置交给消息菜单，让它在原处浮起。 */
 export const Message = memo(function Message({
   item,
+  streaming = false,
   onLongPress,
 }: {
   item: ChatItem
+  /** 仅当前正在接收 content_delta 的那条助手回复为真（`item.id === state.activeTextId`）。 */
+  streaming?: boolean
   onLongPress?(item: ChatItem, layout: BubbleLayout): void
 }) {
   const colors = useColors()
@@ -297,6 +582,9 @@ export const Message = memo(function Message({
   const text = envelopes.content
   const team = envelopes.team
   const browser = envelopes.browserTarget
+  const sessionReferences = item.sessionReferences?.length
+    ? item.sessionReferences
+    : envelopes.sessionReferences
   const longPress = () => {
     const node = bubble.current
     if (!node || !onLongPress) return
@@ -314,7 +602,14 @@ export const Message = memo(function Message({
           style={{ maxWidth: 300 }}
         >
           <View ref={bubble} collapsable={false}>
-            <UserBubble item={item} text={text} team={team} browser={browser} selectable={inlineSelectable} />
+            <UserBubble
+              item={item}
+              text={text}
+              team={team}
+              browser={browser}
+              sessionReferences={sessionReferences}
+              selectable={inlineSelectable}
+            />
           </View>
         </Pressable>
         {item.pending ? (
@@ -336,7 +631,8 @@ export const Message = memo(function Message({
       delayLongPress={400}
     >
       <View ref={bubble} collapsable={false} style={{ gap: 10 }}>
-        {text ? <Markdown text={text} selectable={inlineSelectable} /> : null}
+        {text ? <Markdown text={text} selectable={inlineSelectable} streaming={streaming} cacheVersion={item.id} /> : null}
+        {text ? <MessageMediaImages text={text} streaming={streaming} cacheVersion={item.id} /> : null}
         <Attachments item={item} />
       </View>
     </Pressable>
@@ -349,16 +645,18 @@ export function UserBubble({
   text,
   team,
   browser,
+  sessionReferences,
   selectable = false,
 }: {
   item: ChatItem
   text: string
   team: boolean
   browser?: BrowserPreferredTarget
+  sessionReferences?: ChatItem['sessionReferences']
   selectable?: boolean
 }) {
   const colors = useColors()
-  const display = userMessageDisplay(text, team, browser)
+  const display = userMessageDisplay(text, team, browser, sessionReferences ?? item.sessionReferences)
   return (
     <View
       style={{
@@ -413,9 +711,11 @@ function MessageCapability({ capability }: { capability: UserMessageCapability }
               ? 'users'
               : capability.kind === 'browser'
                 ? 'globe'
-                : capability.kind === 'command'
-                  ? 'terminal'
-                  : 'layers'
+                : capability.kind === 'session'
+                  ? 'clock'
+                  : capability.kind === 'command'
+                    ? 'terminal'
+                    : 'layers'
           }
           size={13}
           color={colors.run}

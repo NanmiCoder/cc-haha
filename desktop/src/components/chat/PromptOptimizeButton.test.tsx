@@ -14,11 +14,15 @@ vi.mock('@/api/sessions', () => ({
   sessionsApi: {
     optimizePrompt: vi.fn(),
     cancelOptimizePrompt: vi.fn().mockResolvedValue({ requestId: 'req', cancelled: true }),
+    optimizeDraftPrompt: vi.fn(),
+    cancelOptimizeDraftPrompt: vi.fn().mockResolvedValue({ requestId: 'req', cancelled: true }),
   },
 }))
 
 const mockOptimizePrompt = vi.mocked(sessionsApi.optimizePrompt)
 const mockCancelOptimizePrompt = vi.mocked(sessionsApi.cancelOptimizePrompt)
+const mockOptimizeDraftPrompt = vi.mocked(sessionsApi.optimizeDraftPrompt)
+const mockCancelOptimizeDraftPrompt = vi.mocked(sessionsApi.cancelOptimizeDraftPrompt)
 
 function makeController(overrides: Partial<PromptOptimizeController> = {}): PromptOptimizeController {
   return {
@@ -35,11 +39,15 @@ function makeController(overrides: Partial<PromptOptimizeController> = {}): Prom
 
 function ComposerOptimizeHarness({
   sessionId = 'session-1',
+  draftContextKey = null,
+  draftContext,
   initialText = '',
   initialMentions = [],
   disabled = false,
 }: {
   sessionId?: string | null
+  draftContextKey?: string | null
+  draftContext?: { workDir?: string; providerId?: string | null; modelId?: string }
   initialText?: string
   initialMentions?: ComposerMention[]
   disabled?: boolean
@@ -54,6 +62,8 @@ function ComposerOptimizeHarness({
 
   const controller = usePromptOptimize({
     sessionId,
+    draftContextKey,
+    ...(draftContext ? { getDraftContext: () => draftContext } : {}),
     disabled,
     getDraft: () => ({ text: textRef.current, mentions: mentionsRef.current }),
     applyDraft: (nextText, nextMentions, options) => {
@@ -118,6 +128,9 @@ describe('PromptOptimizeButton', () => {
     mockOptimizePrompt.mockReset()
     mockCancelOptimizePrompt.mockReset()
     mockCancelOptimizePrompt.mockResolvedValue({ requestId: 'req', cancelled: true })
+    mockOptimizeDraftPrompt.mockReset()
+    mockCancelOptimizeDraftPrompt.mockReset()
+    mockCancelOptimizeDraftPrompt.mockResolvedValue({ requestId: 'req', cancelled: true })
     useUIStore.setState({ toasts: [] })
   })
 
@@ -264,5 +277,58 @@ describe('PromptOptimizeButton', () => {
     expect(isOptimizablePrompt('/compact')).toBe(false)
     expect(isOptimizablePrompt('  /cost')).toBe(false)
     expect(isOptimizablePrompt('帮我优化登录流程')).toBe(true)
+  })
+
+  it('optimizes and cancels stateless draft prompts without a sessionId', async () => {
+    mockOptimizeDraftPrompt.mockResolvedValueOnce({
+      requestId: 'draft-req-1',
+      optimizedPrompt: 'Implement stateless prompt optimization for the new-session draft composer.',
+    })
+
+    const { unmount } = render(
+      <ComposerOptimizeHarness
+        sessionId={null}
+        draftContextKey="0"
+        draftContext={{
+          workDir: '/workspace/app',
+          providerId: 'custom-provider',
+          modelId: 'claude-sonnet-4-5',
+        }}
+        initialText="optimize draft"
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Optimize prompt' }))
+
+    await waitFor(() => {
+      expect(screen.getByTestId('draft-value')).toHaveTextContent(
+        'Implement stateless prompt optimization for the new-session draft composer.',
+      )
+    })
+    expect(mockOptimizePrompt).not.toHaveBeenCalled()
+    expect(mockOptimizeDraftPrompt).toHaveBeenCalledWith(
+      {
+        requestId: expect.any(String),
+        prompt: 'optimize draft',
+        workDir: '/workspace/app',
+        providerId: 'custom-provider',
+        modelId: 'claude-sonnet-4-5',
+      },
+      expect.any(AbortSignal),
+    )
+
+    // Cancelling an in-flight draft request calls cancelOptimizeDraftPrompt.
+    let signalRef: AbortSignal | undefined
+    mockOptimizeDraftPrompt.mockImplementationOnce((_body, signal) => {
+      signalRef = signal
+      return new Promise(() => {})
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Optimize prompt' }))
+    const cancelButton = await screen.findByRole('button', { name: 'Cancel prompt optimization' })
+    fireEvent.click(cancelButton)
+
+    expect(signalRef?.aborted).toBe(true)
+    expect(mockCancelOptimizeDraftPrompt).toHaveBeenCalledWith(expect.any(String))
+    unmount()
   })
 })

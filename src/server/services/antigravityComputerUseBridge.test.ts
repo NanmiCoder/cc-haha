@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import type { ComputerUseHostAdapter } from '../../vendor/computer-use-mcp/types.js'
+import type { ComputerUsePreviewEvent } from '../ws/events.js'
+import {
+  __resetLivePreviewBridgeForTests,
+  registerInProcessComputerUsePreviewRuntime,
+} from '../../utils/computerUse/livePreviewBridge.js'
 import {
   ANTIGRAVITY_COMPUTER_USE_SERVER_NAME,
   buildAntigravityComputerUsePrompt,
@@ -534,5 +539,71 @@ describe('antigravityComputerUseBridge', () => {
     })
     expect(init.status).toBe(200)
     expect(init.sessionId).toBeTruthy()
+  })
+
+  test('does not publish or tear down live preview when a second bridge is blocked by the global lock', async () => {
+    const previewEvents: ComputerUsePreviewEvent[] = []
+    registerInProcessComputerUsePreviewRuntime({
+      isEnabled: () => true,
+      publish: (event) => {
+        previewEvents.push(event)
+      },
+    })
+
+    const callsA: Array<{ command: string; args: string[] }> = []
+    const callsB: Array<{ command: string; args: string[] }> = []
+    const lock = makeInMemoryLock()
+
+    try {
+      const bridgeA = await createAntigravityComputerUseBridge('session-preview-a', {
+        isEnabled: () => true,
+        adapter: makeFakeAgentDesktopAdapter(callsA),
+        coordinateMode: 'pixels',
+        platform: 'linux',
+        lockOps: lock.ops,
+      })
+      const bridgeB = await createAntigravityComputerUseBridge('session-preview-b', {
+        isEnabled: () => true,
+        adapter: makeFakeAgentDesktopAdapter(callsB),
+        coordinateMode: 'pixels',
+        platform: 'linux',
+        lockOps: lock.ops,
+      })
+      bridges.push(bridgeA!, bridgeB!)
+
+      const initA = await mcpPost(bridgeA!.url, bridgeA!.token, {
+        jsonrpc: '2.0', id: 1, method: 'initialize',
+        params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } },
+      })
+      const initB = await mcpPost(bridgeB!.url, bridgeB!.token, {
+        jsonrpc: '2.0', id: 1, method: 'initialize',
+        params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } },
+      })
+
+      // Session A acquires lock -> publishes active preview for Session A.
+      await mcpPost(bridgeA!.url, bridgeA!.token, {
+        jsonrpc: '2.0', id: 2, method: 'tools/call',
+        params: { name: 'desktop', arguments: { command: 'click', args: ['@s:e1'] } },
+      }, initA.sessionId!)
+      expect(previewEvents.some((e) => e.sessionId === 'session-preview-a' && e.status === 'active')).toBe(true)
+
+      // Session B is blocked by lock -> MUST NOT emit any preview event for Session B,
+      // and closing/releasing Bridge B MUST NOT end Session A's preview.
+      const resB = await mcpPost(bridgeB!.url, bridgeB!.token, {
+        jsonrpc: '2.0', id: 2, method: 'tools/call',
+        params: { name: 'desktop', arguments: { command: 'click', args: ['@s:e2'] } },
+      }, initB.sessionId!)
+      expect((resB.json.result as { isError?: boolean })?.isError).toBe(true)
+      await bridgeB!.releaseLock()
+
+      expect(previewEvents.filter((e) => e.sessionId === 'session-preview-b')).toHaveLength(0)
+      expect(previewEvents.filter((e) => e.sessionId === 'session-preview-a' && e.status === 'ended')).toHaveLength(0)
+
+      // Releasing Bridge A cleanly ends Session A's preview.
+      await bridgeA!.releaseLock()
+      expect(previewEvents.filter((e) => e.sessionId === 'session-preview-a' && e.status === 'ended')).toHaveLength(1)
+    } finally {
+      __resetLivePreviewBridgeForTests()
+    }
   })
 })

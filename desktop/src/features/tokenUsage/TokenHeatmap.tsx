@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 
 import type { ActivityStatsResponse } from '../../api/activityStats'
 import { SettingsGroup, SettingsSection } from '@/components/settings/SettingsSection'
@@ -27,6 +27,7 @@ const HEAT_LABEL_WIDTH = 38
 const HEAT_CELL_MIN = 6
 const HEAT_CELL_MAX = 22
 const TOOLTIP_WIDTH = 172
+const TOOLTIP_MAX_WIDTH = 280
 const HEAT_COLORS = [
   'var(--color-activity-heat-0)',
   'var(--color-activity-heat-1)',
@@ -74,10 +75,12 @@ function cellDetail(day: HeatmapDay, locale: Locale, t: Translate) {
 export function TokenHeatmap({ stats, locale }: { stats: ActivityStatsResponse; locale: Locale }) {
   const t = useTranslation()
   const measureRef = useRef<HTMLDivElement | null>(null)
+  const tooltipRef = useRef<HTMLDivElement | null>(null)
   const [mode, setMode] = useState<HeatmapMode>('daily')
   const [hoveredDate, setHoveredDate] = useState<string | null>(null)
   const [focusedDate, setFocusedDate] = useState<string | null>(null)
   const [{ cellSize, gap }, setLayout] = useState({ cellSize: 10, gap: HEAT_CELL_GAP_WIDE })
+  const [tooltipWidth, setTooltipWidth] = useState(0)
 
   useEffect(() => {
     const element = measureRef.current
@@ -96,6 +99,13 @@ export function TokenHeatmap({ stats, locale }: { stats: ActivityStatsResponse; 
     return () => window.removeEventListener('resize', update)
   }, [])
 
+  useLayoutEffect(() => {
+    const element = tooltipRef.current
+    if (!element) return
+    const width = element.offsetWidth
+    setTooltipWidth((current) => (current === width ? current : width))
+  })
+
   const days = useMemo(() => buildHeatmapDays(stats, mode), [mode, stats])
   const monthLabels = useMemo(() => buildMonthLabels(days, locale), [days, locale])
   const activeDate = hoveredDate ?? focusedDate
@@ -104,14 +114,23 @@ export function TokenHeatmap({ stats, locale }: { stats: ActivityStatsResponse; 
   const gridWidth = WEEK_COUNT * cellSize + (WEEK_COUNT - 1) * gap
   const gridHeight = 7 * cellSize + 6 * gap
   const totalWidth = HEAT_LABEL_WIDTH + gridWidth
-  const tooltipStyle = tooltipIndex >= 0
-    ? {
-        left: Math.max(
+  const tooltipMaxWidth = Math.min(TOOLTIP_MAX_WIDTH, totalWidth)
+  const effectiveTooltipWidth = Math.min(
+    Math.max(tooltipWidth, TOOLTIP_WIDTH),
+    tooltipMaxWidth,
+  )
+  const tooltipStyle: CSSProperties | undefined = tooltipIndex >= 0
+    ? (() => {
+        const preferredLeft = Math.max(
           HEAT_LABEL_WIDTH,
-          Math.min(totalWidth - TOOLTIP_WIDTH, HEAT_LABEL_WIDTH + Math.floor(tooltipIndex / 7) * (cellSize + gap) - 52),
-        ),
-        top: Math.max(28, 30 + (tooltipIndex % 7) * (cellSize + gap) - 50),
-      }
+          HEAT_LABEL_WIDTH + Math.floor(tooltipIndex / 7) * (cellSize + gap) - 52,
+        )
+        const top = Math.max(28, 30 + (tooltipIndex % 7) * (cellSize + gap) - 50)
+        if (preferredLeft + effectiveTooltipWidth > totalWidth) {
+          return { right: 0, top, maxWidth: tooltipMaxWidth }
+        }
+        return { left: preferredLeft, top, maxWidth: tooltipMaxWidth }
+      })()
     : undefined
 
   const modeOptions: Array<{ mode: HeatmapMode; label: string; help: string }> = [
@@ -207,13 +226,14 @@ export function TokenHeatmap({ stats, locale }: { stats: ActivityStatsResponse; 
 
             {tooltipDay ? (
               <div
+                ref={tooltipRef}
                 id={`activity-day-tooltip-${tooltipDay.date}`}
                 role="tooltip"
-                className="popover-motion pointer-events-none absolute z-[var(--z-tooltip)] min-w-[172px] rounded-[var(--radius-control)] border border-[var(--color-activity-tooltip-border)] bg-[var(--color-activity-tooltip-surface)] px-2.5 py-1.5 text-xs shadow-[var(--shadow-dropdown-glass)]"
+                className="popover-motion pointer-events-none absolute z-[var(--z-tooltip)] min-w-[min(172px,100%)] overflow-hidden rounded-[var(--radius-control)] border border-[var(--color-activity-tooltip-border)] bg-[var(--color-activity-tooltip-surface)] px-2.5 py-1.5 text-xs shadow-[var(--shadow-dropdown-glass)]"
                 style={tooltipStyle}
               >
-                <div className="font-medium text-[var(--color-activity-tooltip-text)]">{cellTitle(tooltipDay, locale, t)}</div>
-                <div className="mt-0.5 tabular-nums text-[var(--color-activity-tooltip-muted)]" title={tokenAmountTitle(tooltipDay.tokens, locale)}>
+                <div className="truncate font-medium text-[var(--color-activity-tooltip-text)]">{cellTitle(tooltipDay, locale, t)}</div>
+                <div className="mt-0.5 truncate tabular-nums text-[var(--color-activity-tooltip-muted)]" title={tokenAmountTitle(tooltipDay.tokens, locale)}>
                   {cellDetail(tooltipDay, locale, t)}
                 </div>
               </div>

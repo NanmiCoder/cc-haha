@@ -157,4 +157,29 @@ describe('projectSearch', () => {
       { start: 6, end: 9 },
     ])
   })
+
+  it('merges mixed-case Windows projects and sums totals while keeping POSIX case-sensitive', () => {
+    const sessions = [
+      makeSession('w1', 'D:\\AI-Game2', '2026-06-02T00:00:00.000Z'),
+      makeSession('w2', 'd:\\ai-game2', '2026-06-03T00:00:00.000Z'),
+      makeSession('p1', '/Users/A/repo', '2026-06-02T00:00:00.000Z'),
+      makeSession('p2', '/users/a/repo', '2026-06-03T00:00:00.000Z'),
+    ]
+
+    const projects = buildSearchableProjects(
+      sessions,
+      { 'D:\\AI-Game2': 3, 'd:\\ai-game2': 2 },
+      { 'D:\\AI-Game2': 1, 'd:\\ai-game2': 4 },
+      () => null,
+    )
+
+    expect(projects).toHaveLength(3)
+    const winProject = projects.find((p) => p.latestSession?.id === 'w2')
+    expect(winProject).toMatchObject({
+      key: 'd:\\ai-game2',
+      sessionCount: 5,
+      archivedCount: 5,
+    })
+    expect(projects.filter((p) => p.key.toLowerCase() === '/users/a/repo')).toHaveLength(2)
+  })
 })

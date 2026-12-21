@@ -19,6 +19,11 @@ const noPayload: Validator = value => value === undefined
 const optionalRecord: Validator = value => value === undefined || isRecord(value)
 const stringPayload: Validator = value => typeof value === 'string'
 const booleanPayload: Validator = value => typeof value === 'boolean'
+const localImagePathPayload: Validator = value =>
+  typeof value === 'string'
+  && value.length > 0
+  && value.length <= 32_768
+  && !/[\u0000-\u001f\u007f]/.test(value)
 const hasOnlyKeys = (value: Record<string, unknown>, allowedKeys: string[]) =>
   Object.keys(value).every(key => allowedKeys.includes(key))
 
@@ -449,6 +454,7 @@ export const ELECTRON_IPC_VALIDATORS = {
   [ELECTRON_IPC_CHANNELS.localSyncWaitOAuthRelay]: localSyncWaitOAuthRelay,
   [ELECTRON_IPC_CHANNELS.localSyncCancelOAuthRelay]: localSyncCancelOAuthRelay,
   [ELECTRON_IPC_CHANNELS.appGetVersion]: noPayload,
+  [ELECTRON_IPC_CHANNELS.filesReadImagePreview]: localImagePathPayload,
   [ELECTRON_IPC_CHANNELS.powerSetPreventSleepWhileRunning]: booleanPayload,
   [ELECTRON_IPC_CHANNELS.powerGetIdleActionState]: noPayload,
   [ELECTRON_IPC_CHANNELS.powerConfigureIdleAction]: isIdlePowerSettings,
@@ -480,6 +486,7 @@ export const ELECTRON_IPC_VALIDATORS = {
   [ELECTRON_IPC_CHANNELS.clipboardWriteText]: stringPayload,
   [ELECTRON_IPC_CHANNELS.shellOpen]: stringPayload,
   [ELECTRON_IPC_CHANNELS.shellOpenPath]: stringPayload,
+  [ELECTRON_IPC_CHANNELS.shellShowItemInFolder]: stringPayload,
   [ELECTRON_IPC_CHANNELS.petsList]: noPayload,
   [ELECTRON_IPC_CHANNELS.petsCreateFromImage]: petCreateFromAtlas,
   [ELECTRON_IPC_CHANNELS.petsCreateFromAtlas]: petCreateFromAtlas,

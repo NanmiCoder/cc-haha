@@ -17,6 +17,7 @@ import {
 import type { TraceBodySnapshot, TraceProviderInfo, TraceResponseCapture } from './traceCapture.js'
 
 const TRACE_SESSION_HEADER = 'x-claude-code-session-id'
+const TRACE_ROOT_SESSION_HEADER = 'x-cc-haha-trace-session-id'
 const TRACE_AGENT_ID_HEADER = 'x-cc-haha-trace-agent-id'
 const TRACE_QUERY_SOURCE_HEADER = 'x-cc-haha-trace-query-source'
 
@@ -275,6 +276,9 @@ export function createDumpPromptsFetch(
             const headers = new Headers(init?.headers)
             if (!headers.has(TRACE_SESSION_HEADER)) {
               headers.set(TRACE_SESSION_HEADER, traceSessionId)
+            }
+            if (traceSessionId && !headers.has(TRACE_ROOT_SESSION_HEADER)) {
+              headers.set(TRACE_ROOT_SESSION_HEADER, traceSessionId)
             }
             if (traceAgentId && !headers.has(TRACE_AGENT_ID_HEADER)) {
               headers.set(TRACE_AGENT_ID_HEADER, traceAgentId)

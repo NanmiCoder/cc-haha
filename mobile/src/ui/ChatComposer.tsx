@@ -225,10 +225,15 @@ function CandidateCard({
             const reference = candidate.reference
             const active =
               !!reference && references.some((value) => value.kind === reference.kind && value.id === reference.id)
-            const token = `${reference ? '@' : '/'}${reference?.displayName || candidate.name}`
+            const refLabel = reference
+              ? reference.kind === 'session'
+                ? reference.label
+                : reference.displayName || reference.name
+              : candidate.name
+            const token = `${reference ? '@' : '/'}${refLabel}`
             return (
               <Pressable
-                key={`${candidate.kind}:${candidate.name}`}
+                key={reference ? `${reference.kind}:${reference.id}` : `${candidate.kind}:${candidate.name}`}
                 accessibilityRole="button"
                 accessibilityLabel={`使用 ${token}，${candidate.description}，${candidateTypeLabel(candidate)}`}
                 accessibilityState={{ selected: active }}
@@ -434,6 +439,7 @@ export function ChatComposer({
     if (shrunkFromJs) setIosRemeasure((n) => n + 1)
   }, [draft])
   const [candidates, setCandidates] = useState<ComposerCandidate[]>([])
+  const [sessionCandidates, setSessionCandidates] = useState<ComposerCandidate[]>([])
   const [catalogError, setCatalogError] = useState('')
   const [loading, setLoading] = useState(false)
   const [picking, setPicking] = useState<MaterialKind | null>(null)
@@ -453,9 +459,13 @@ export function ChatComposer({
     onSubmit: onSend,
     focus: () => requestAnimationFrame(() => input.current?.focus()),
   })
+  const hasDraftOptimizeContext = Boolean(workDir || runtime?.modelId || runtime?.providerId)
   const promptOptimize = usePromptOptimize({
     client,
     sessionId,
+    draftContext: !sessionId
+      ? { workDir, providerId: runtime?.providerId ?? null, modelId: runtime?.modelId }
+      : undefined,
     contextKey: `${client?.host.id ?? ''}:${sessionId ?? 'new'}`,
     draft,
     blocked: disabled || !!picking || voice.live,
@@ -470,7 +480,7 @@ export function ChatComposer({
   })
   const canOptimizePrompt =
     Boolean(client) &&
-    Boolean(sessionId) &&
+    (Boolean(sessionId) || hasDraftOptimizeContext) &&
     !disabled &&
     !picking &&
     !voice.live &&
@@ -483,8 +493,16 @@ export function ChatComposer({
   const isAntigravity = isAntigravityProvider(providerId)
   const hasRuntime = !!runtime
   const trigger = composerTrigger(draft, selection.start, selection.end)
-  const showCandidates = !voice.live && !bringOpen && !disabled && !!trigger && (!isAntigravity || trigger.kind === '/')
-  const needsCatalog = bringOpen || showCandidates
+  const canQuerySessions = Boolean(
+    client && typeof client.listCollaborationSessions === 'function' && !lean
+  )
+  const showCandidates =
+    !voice.live &&
+    !bringOpen &&
+    !disabled &&
+    !!trigger &&
+    (!isAntigravity || trigger.kind === '/' || canQuerySessions)
+  const needsCatalog = bringOpen || (showCandidates && (!isAntigravity || trigger?.kind === '/'))
   useEffect(() => {
     if (!client || !needsCatalog) return
     const controller = new AbortController()
@@ -512,7 +530,56 @@ export function ChatComposer({
     return () => controller.abort()
   }, [client, sessionId, workDir, providerId, hasRuntime, lean, needsCatalog])
 
-  const hasContent = !!draft.trim() || attachments.length > 0 || references.length > 0
+  const sessionQuery = showCandidates && trigger?.kind === '@' ? trigger.query : null
+  useEffect(() => {
+    if (!canQuerySessions || sessionQuery === null) return
+    const controller = new AbortController()
+    const timer = setTimeout(() => {
+      if (controller.signal.aborted) return
+      client!
+        .listCollaborationSessions(sessionQuery.trim(), { signal: controller.signal })
+        .then((response) => {
+          if (controller.signal.aborted) return
+          const rows = Array.isArray(response?.sessions) ? response.sessions : []
+          setSessionCandidates(
+            rows
+              .filter((entry) => entry.sessionId !== sessionId)
+              .slice(0, 12)
+              .map((entry) => {
+                const label = entry.title?.trim() || `会话 ${entry.sessionId.slice(0, 8)}`
+                const project = entry.cwd
+                  .replace(/\\/g, '/')
+                  .replace(/\/+$/, '')
+                  .split('/')
+                  .filter(Boolean)
+                  .at(-1)
+                return {
+                  name: label,
+                  description: project ?? entry.sessionId.slice(0, 8),
+                  reference: {
+                    kind: 'session' as const,
+                    id: entry.sessionId,
+                    label,
+                    ...(project ? { project } : {}),
+                  },
+                }
+              })
+          )
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setSessionCandidates([])
+        })
+    }, 150)
+    return () => {
+      clearTimeout(timer)
+      controller.abort()
+    }
+  }, [canQuerySessions, client, sessionId, sessionQuery])
+
+  const hasContent =
+    !!draft.trim() ||
+    attachments.length > 0 ||
+    references.some((reference) => reference.kind !== 'session')
   const slot = sendSlot({
     hasContent,
     busy,
@@ -617,7 +684,14 @@ export function ChatComposer({
       ) : null}
       {showCandidates ? (
         <CandidateCard
-          candidates={filterComposerCandidates(candidates, trigger)}
+          candidates={
+            trigger?.kind === '@'
+              ? [
+                  ...filterComposerCandidates(candidates, trigger),
+                  ...(canQuerySessions && sessionQuery !== null ? sessionCandidates : []),
+                ]
+              : filterComposerCandidates(candidates, trigger)
+          }
           loading={loading}
           error={catalogError}
           references={references}
@@ -654,17 +728,37 @@ export function ChatComposer({
                 }}
               />
             ))}
-            {references.map((reference) => (
-              <Pill
-                key={`${reference.kind}:${reference.id}`}
-                label={isComputerUseReference(reference) ? '操作电脑' : `@${reference.displayName || reference.name}`}
-                accessibilityLabel={isComputerUseReference(reference) ? '移除 操作电脑' : `移除技能 ${reference.displayName || reference.name}`}
-                onPress={() =>
-                  onReferences(references.filter((value) => value.kind !== reference.kind || value.id !== reference.id))
-                }
-                icon={isComputerUseReference(reference) ? <Glyph name="monitor" size={14} color={colors.brandInk} strokeWidth={2} /> : undefined}
-              />
-            ))}
+            {references.map((reference) => {
+              const isSession = reference.kind === 'session'
+              const isComputer = !isSession && isComputerUseReference(reference)
+              const label = isSession
+                ? `@${reference.label}`
+                : isComputer
+                  ? '操作电脑'
+                  : `@${reference.displayName || reference.name}`
+              const accessibilityLabel = isSession
+                ? `移除引用会话 ${reference.label}`
+                : isComputer
+                  ? '移除 操作电脑'
+                  : `移除技能 ${reference.displayName || reference.name}`
+              return (
+                <Pill
+                  key={`${reference.kind}:${reference.id}`}
+                  label={label}
+                  accessibilityLabel={accessibilityLabel}
+                  onPress={() =>
+                    onReferences(references.filter((value) => value.kind !== reference.kind || value.id !== reference.id))
+                  }
+                  icon={
+                    isSession ? (
+                      <Icon name="clock" size={14} color={colors.brandInk} strokeWidth={2} />
+                    ) : isComputer ? (
+                      <Glyph name="monitor" size={14} color={colors.brandInk} strokeWidth={2} />
+                    ) : undefined
+                  }
+                />
+              )
+            })}
             {teamActive && onTeam ? (
               <Pill
                 label="团队"
@@ -735,7 +829,13 @@ export function ChatComposer({
           }}
         />
         <VoiceFeedback voice={voice} blocked={disabled} onError={onError} />
-        {!voice.live ? <PromptOptimizeFeedback optimize={promptOptimize} blocked={disabled || !!picking} /> : null}
+        {!voice.live ? (
+          <PromptOptimizeFeedback
+            optimize={promptOptimize}
+            blocked={disabled || !!picking}
+            hasContext={Boolean(sessionId)}
+          />
+        ) : null}
         {voice.live ? <VoiceRecordingBar voice={voice} canSend={voiceCanSend} /> : <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>
           <Pressable
             accessibilityRole="button"
@@ -764,7 +864,7 @@ export function ChatComposer({
               void voice.start()
             }}
           />
-          {sessionId ? (
+          {sessionId || hasDraftOptimizeContext ? (
             <PromptOptimizeButton optimize={promptOptimize} canOptimize={canOptimizePrompt} />
           ) : null}
           <Pressable
@@ -800,6 +900,7 @@ export function ChatComposer({
         visible={bringOpen}
         onClose={() => setBringOpen(false)}
         client={client}
+        currentSessionId={sessionId}
         workDir={workDir}
         lean={lean}
         antigravity={isAntigravity}

@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import { setBaseUrl } from '../api/client'
-import { attachmentImageSource, isInlineImagePath, isManagedGeneratedImagePath, localImageFileUrl } from './attachmentImages'
+import {
+  attachmentGallerySources,
+  attachmentImageSource,
+  isInlineImagePath,
+  isManagedGeneratedImagePath,
+  localImageFileUrl,
+} from './attachmentImages'
 
 describe('attachment image sources', () => {
   it('recognizes managed image results in a relocated data directory', () => {
@@ -47,5 +53,31 @@ describe('attachment image sources', () => {
     expect(attachmentImageSource({ path: '/Users/nanmi/Desktop/notes.md' })).toBeUndefined()
     expect(attachmentImageSource({ path: '/Users/nanmi/Pictures', isDirectory: true })).toBeUndefined()
     expect(attachmentImageSource({})).toBeUndefined()
+  })
+
+  it('pairs a path-only desktop thumbnail with fullSrc without overriding captured snapshots', () => {
+    expect(attachmentGallerySources({
+      path: 'E:\\Tool\\Temp\\shot.png',
+      previewUrl: 'data:image/png;base64,THUMB',
+    })).toEqual({
+      src: 'data:image/png;base64,THUMB',
+      fullSrc: localImageFileUrl('E:\\Tool\\Temp\\shot.png'),
+    })
+
+    // Captured inline snapshots keep their own bytes even if `path` is later overwritten.
+    expect(attachmentGallerySources({
+      path: '/tmp/screenshot.png',
+      data: 'data:image/png;base64,SNAPSHOT',
+    })).toEqual({
+      src: 'data:image/png;base64,SNAPSHOT',
+    })
+
+    // Server-projected tool-image URLs already serve the captured bytes.
+    expect(attachmentGallerySources({
+      path: 'E:\\Tool\\Temp\\shot.png',
+      previewUrl: '/api/sessions/s1/tool-images/tool-1/0',
+    })).toEqual({
+      src: '/api/sessions/s1/tool-images/tool-1/0',
+    })
   })
 })

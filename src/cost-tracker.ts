@@ -4,6 +4,8 @@ import {
   addToTotalCostState,
   addToTotalLinesChanged,
   getCostCounter,
+  getLastTtftDuration,
+  getLiveTtftMetrics,
   getModelUsage,
   getSdkBetas,
   getSessionId,
@@ -19,6 +21,7 @@ import {
   getTotalLinesAdded,
   getTotalLinesRemoved,
   getTotalOutputTokens,
+  getTotalTtftCount,
   getTotalTtftDuration,
   getTotalToolDuration,
   getTotalWebSearchRequests,
@@ -79,6 +82,8 @@ export type SessionUsageSnapshot = {
   // no streamed response reported a decode span (non-streaming fallback, aborted turn).
   totalDecodeDuration: number
   totalTtftDuration: number
+  totalTtftCount: number
+  lastTtftDuration: number | null
   totalDuration: number
   totalLinesAdded: number
   totalLinesRemoved: number
@@ -108,6 +113,8 @@ type StoredCostState = {
   totalAPIDurationWithoutRetries: number
   totalDecodeDuration: number
   totalTtftDuration: number
+  totalTtftCount: number
+  lastTtftDuration: number | null
   totalToolDuration: number
   totalLinesAdded: number
   totalLinesRemoved: number
@@ -145,13 +152,36 @@ export function getStoredSessionCosts(
     )
   }
 
+  const totalTtftCount =
+    typeof projectConfig.lastTtftCount === 'number' &&
+    Number.isFinite(projectConfig.lastTtftCount) &&
+    projectConfig.lastTtftCount > 0
+      ? Math.floor(projectConfig.lastTtftCount)
+      : 0
+
   return {
     totalCostUSD: projectConfig.lastCost ?? 0,
     totalAPIDuration: projectConfig.lastAPIDuration ?? 0,
     totalAPIDurationWithoutRetries:
       projectConfig.lastAPIDurationWithoutRetries ?? 0,
     totalDecodeDuration: projectConfig.lastDecodeDuration ?? 0,
-    totalTtftDuration: projectConfig.lastTtftDuration ?? 0,
+    // Legacy project configs stored cumulative TTFT without a sample count; drop the
+    // uncounted sum on restore so the next single request never divides history by 1.
+    totalTtftDuration:
+      totalTtftCount > 0 &&
+      typeof projectConfig.lastTtftDuration === 'number' &&
+      Number.isFinite(projectConfig.lastTtftDuration) &&
+      projectConfig.lastTtftDuration >= 0
+        ? projectConfig.lastTtftDuration
+        : 0,
+    totalTtftCount,
+    lastTtftDuration:
+      totalTtftCount > 0 &&
+      typeof projectConfig.lastTtftMs === 'number' &&
+      Number.isFinite(projectConfig.lastTtftMs) &&
+      projectConfig.lastTtftMs >= 0
+        ? projectConfig.lastTtftMs
+        : null,
     totalToolDuration: projectConfig.lastToolDuration ?? 0,
     totalLinesAdded: projectConfig.lastLinesAdded ?? 0,
     totalLinesRemoved: projectConfig.lastLinesRemoved ?? 0,
@@ -186,6 +216,10 @@ export function saveCurrentSessionCosts(fpsMetrics?: FpsMetrics): void {
     lastAPIDurationWithoutRetries: getTotalAPIDurationWithoutRetries(),
     lastDecodeDuration: getTotalDecodeDuration(),
     lastTtftDuration: getTotalTtftDuration(),
+    lastTtftCount: getTotalTtftCount(),
+    // Explicitly overwrite with undefined when null so a session with no TTFT samples
+    // never inherits a prior session's lastTtftMs via `...current`.
+    lastTtftMs: getLastTtftDuration() ?? undefined,
     lastToolDuration: getTotalToolDuration(),
     lastDuration: getTotalDuration(),
     lastLinesAdded: getTotalLinesAdded(),
@@ -288,6 +322,7 @@ export function getSessionUsageSnapshot(): SessionUsageSnapshot {
   // backoff sleeps do not artificially depress reported tokens/sec. Fall back
   // to totalAPIDuration when restoring legacy snapshots without that field.
   const apiDurationWithoutRetries = getTotalAPIDurationWithoutRetries()
+  const ttftMetrics = getLiveTtftMetrics()
   return {
     totalCostUSD: getTotalCostUSD(),
     costDisplay: formatCost(getTotalCostUSD()),
@@ -297,7 +332,9 @@ export function getSessionUsageSnapshot(): SessionUsageSnapshot {
         ? apiDurationWithoutRetries
         : getTotalAPIDuration(),
     totalDecodeDuration: getTotalDecodeDuration(),
-    totalTtftDuration: getTotalTtftDuration(),
+    totalTtftDuration: ttftMetrics.totalTtftDuration,
+    totalTtftCount: ttftMetrics.totalTtftCount,
+    lastTtftDuration: ttftMetrics.lastTtftDuration,
     totalDuration: getTotalDuration(),
     totalLinesAdded: getTotalLinesAdded(),
     totalLinesRemoved: getTotalLinesRemoved(),

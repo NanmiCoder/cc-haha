@@ -30,7 +30,7 @@ export type AgentTeamsCanvasProps = {
   selectedIndex: number
   snapshot: TeamWorkbenchSnapshot
   previousSnapshot?: TeamWorkbenchSnapshot
-  leadIsStreaming: boolean
+  leadIsStreaming?: boolean
   activeMessageId: string | null
   focusedTaskId?: string | null
   selectedMemberId?: string | null
@@ -299,7 +299,7 @@ function workState(
   member: TeamMember,
   snapshot: TeamWorkbenchSnapshot,
   isLead: boolean,
-  leadIsStreaming: boolean,
+  leadIsStreaming?: boolean,
 ): MemberWorkState {
   if (snapshot.deletedAt) return 'exited'
   return getMemberWorkState(member, { isLead, leadIsStreaming })

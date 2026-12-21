@@ -98,6 +98,7 @@ describe('localConfigSync', () => {
       JSON.stringify({
         language: 'zh',
         alwaysThinkingEnabled: true,
+        agentTeamsDefaultForNewSessions: true,
         network: { proxy: { mode: 'manual', url: 'http://127.0.0.1:7890' } },
         desktopTerminal: { shellPath: '/opt/homebrew/bin/zsh' },
         env: { SECRET_TOKEN: 'do-not-sync' },
@@ -141,6 +142,7 @@ describe('localConfigSync', () => {
     expect(inventory.portableSettings).toEqual({
       language: 'zh',
       alwaysThinkingEnabled: true,
+      agentTeamsDefaultForNewSessions: true,
     })
 
     // Provider payload read omits local id

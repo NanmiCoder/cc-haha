@@ -186,6 +186,8 @@ export type UserSettings = {
   leanModeEnabled?: boolean
   includeCyberRiskInstruction?: boolean
   agentTeamsEnabled?: boolean
+  /** Automatically arm Agent Teams in new sessions; absent means off (opt-in). */
+  agentTeamsDefaultForNewSessions?: boolean
   /** 同一会话的普通前台/后台 SubAgent 并发上限，缺省或 null 表示不限。 */
   maxConcurrentSubagents?: number | null
   autoDreamEnabled?: boolean

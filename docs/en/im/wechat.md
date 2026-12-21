@@ -61,7 +61,7 @@ WeChat has no configurable menu, so the chat box is the only entry point. After 
 
 For example, `/send reports/result.pdf` reads the file from the active session's project and sends it as a WeChat attachment. Files are limited to 30 MiB and images to 10 MiB. Files outside the active project, missing paths, directories, and links escaping the project are rejected.
 
-Local Markdown images in assistant replies are returned automatically. Other deliverables require explicit `file:` download links, for example `[Report](file:///C:/project/report.pdf)`. Ordinary source citations and web links are not uploaded. Automatic delivery is limited to five items and 30 MiB per reply; use `/send` for additional files.
+Local Markdown images in assistant replies are returned automatically. Other deliverables require explicit `file:` download links (such as `[Report](file:///C:/project/report.pdf)`; the `[file:local-path]` shorthand is also accepted). Ordinary source citations and web links are not uploaded. Automatic delivery is limited to five items and 30 MiB per reply; use `/send` for additional files. Natural-language requests to resend a previous deliverable without an explicit path are not yet supported; rely on explicit `file:` links or `/send`.
 
 Recognized MP4 files use video messages; other formats are sent as files. This version does not automatically transcode. Failed uploads or sends are not automatically repeated because delivery may be uncertain. Check whether WeChat received the attachment before retrying with `/send`.
 
@@ -92,6 +92,8 @@ The receive cursor and authorized pending messages are saved together. Unstarted
 Text chunks and attachment delivery states are recorded. A timeout may mean the phone already received the message, so no blind resend occurs. Use `/delivery` to inspect records, then `/retry <reply ID>` for a missing text reply without rerunning AI. Media processing and uploads cannot yet resume across restarts; use `/send` or start processing again.
 
 Successful records normally expire after 24 hours; failed or uncertain records expire after seven days. Active work is not evicted to make space. When journaling fails, the receive cursor does not advance and connection health reports a failure. Recovery does not guarantee exactly-once delivery or execution.
+
+Switching to a different bound WeChat bot account leaves pending records from the previous binding isolated: they are neither reassigned to the new account nor silently executed or deleted. Native WeChat voice bubbles, cross-restart media upload resume, and server-side durable idempotency acknowledgements are not yet supported.
 
 ## Approval and reply behavior
 

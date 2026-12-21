@@ -135,6 +135,7 @@ describe('Electron preview security boundary', () => {
     ['path attachment', 'GET', 'image', 'http://127.0.0.1:49321/api/filesystem/file?path=%2Ftmp%2Fimage.png'],
     ['workspace image', 'GET', 'image', 'http://127.0.0.1:49321/preview-fs/session/image.png'],
     ['workspace video range', 'GET', 'media', 'http://127.0.0.1:49321/preview-fs/session/video.mp4'],
+    ['local video range', 'GET', 'media', 'http://127.0.0.1:49321/local-file/Users/demo/video.mp4'],
     ['workspace audio range', 'GET', 'media', 'http://127.0.0.1:49321/preview-fs/session/plane-crash.wav'],
     ['local audio file', 'GET', 'media', 'http://127.0.0.1:49321/api/filesystem/file?path=%2Ftmp%2Fplane-crash.wav'],
   ])('allows the main renderer %s request', (_name, method, resourceType, url) => {
@@ -192,6 +193,7 @@ describe('Electron preview security boundary', () => {
   it.each([
     ['privileged API image probe', 'GET', 'image', 'http://127.0.0.1:49321/api/sessions'],
     ['allowlisted path through fetch', 'GET', 'xhr', 'http://127.0.0.1:49321/api/open-targets/icons/cursor'],
+    ['local-file through fetch', 'GET', 'xhr', 'http://127.0.0.1:49321/local-file/Users/demo/video.mp4'],
     ['allowlisted path with mutation', 'POST', 'image', 'http://127.0.0.1:49321/api/filesystem/file?path=%2Ftmp%2Fimage.png'],
   ])('rejects the main renderer %s request', (_name, method, resourceType, url) => {
     expect(isAllowlistedMainRendererMediaRequest({

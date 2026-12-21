@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import { ChevronDown, UsersRound } from 'lucide-react'
 import { ModelSelector } from '@/components/controls/ModelSelector'
 import { Badge, StatusDot, type Tone } from '@/components/ui/Badge'
@@ -19,7 +19,7 @@ import { getBundledPresetReasoningProviderKind } from '@/config/providerPresets'
 import { getProviderModelCapabilityOverride } from '@/lib/runtimeSelection'
 import type { ReasoningEffortLevel } from '@/types/settings'
 import { normalizeModelReasoningEffort } from '../../../../src/shared/modelReasoning'
-import { isValidTeamMemberName, type TeamPlanRecord, type TeamPlanRuntime, type TeamPlanMember } from '../../../../src/shared/teamPlan'
+import { canRecoverTeamPlan, isValidTeamMemberName, type TeamPlanRecord, type TeamPlanRuntime, type TeamPlanMember } from '../../../../src/shared/teamPlan'
 
 function selection(runtime: TeamPlanRuntime): RuntimeSelection {
   return {
@@ -79,6 +79,7 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
   const [activeMemberId, setActiveMemberId] = useState<string | null>(null)
   const [feedback, setFeedback] = useState('')
   const [stoppingPlanId, setStoppingPlanId] = useState<string | null>(null)
+  const recoveryErrorId = useId()
   const currentLeaderSelection = useSessionRuntimeStore(state => state.selections[sessionId])
   const plan = entry?.plan
 
@@ -141,15 +142,16 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
   }, [refresh, sessionId])
 
   const approved = plan?.state === 'launching' || plan?.state === 'running'
+  const dismissed = plan?.state === 'cancelled'
   useEffect(() => {
-    if (approved) setOpen(false)
-  }, [approved])
+    if (approved || dismissed) setOpen(false)
+  }, [approved, dismissed])
 
   // Keep polling for failed launches and subsequent reviews, but release the
   // composer once approval has handed control to the running team, or once the
-  // user cancelled a team's plan: nothing is left on it to decide. A cancelled
-  // addition to a running team keeps the card for that team's Stop.
-  if (!plan || approved || (plan.state === 'cancelled' && !plan.parentPlanId)) return null
+  // plan (including an incremental child plan) has been cancelled: running
+  // teams have dedicated pause/resume controls in the workbench.
+  if (!plan || approved || dismissed) return null
   const leaderRuntime = currentLeaderSelection ? runtimeFor(currentLeaderSelection) : plan.leaderRuntime
   const agents = Object.entries(plan.agentCatalog ?? {}).map(([agentType, definition]) => ({ agentType, ...definition }))
   const draft = entry.draft
@@ -160,7 +162,7 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
   const hasUnassignedTasks = tasks.some(task => !members.some(member => member.id === task.ownerId))
   const invalidNames = members.filter(member => !isValidTeamMemberName(member.name)).map(member => member.name)
   const presetChanged = members.some(member => plan.members.find(previous => previous.id === member.id)?.agentType !== member.agentType)
-  const canStop = Boolean(plan.parentPlanId)
+  const canStop = Boolean(plan.parentPlanId) && plan.state !== 'draft' && plan.state !== 'cancelled'
   const editable = plan.state === 'review_pending' && !entry.busy && !entry.conflict
   const runtimeName = (runtime: TeamPlanRuntime) => {
     const provider = runtime.providerId === CLAUDE_OFFICIAL_PROVIDER_ID
@@ -233,6 +235,9 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Button variant="ghost" disabled={entry.busy} onClick={() => setOpen(false)}>{t('teamPlan.close')}</Button>
+            {plan.state === 'draft' && (
+              <Button data-testid="team-plan-cancel-draft" variant="ghost" disabled={entry.busy || entry.conflict} onClick={() => void act(sessionId, 'cancel')}>{plan.parentPlanId ? t('teamPlan.discardDraft') : t('teamPlan.cancel')}</Button>
+            )}
             {plan.state === 'review_pending' && <>
               <Button variant="ghost" disabled={!editable} onClick={() => void act(sessionId, 'cancel')}>{t('teamPlan.cancel')}</Button>
               <Button data-testid="team-plan-approve" disabled={!editable || presetChanged || hasUnassignedTasks || invalidNames.length > 0} loading={entry.busy} onClick={() => void act(sessionId, 'approve')}>{t('teamPlan.approve')}</Button>
@@ -247,6 +252,7 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
               <Button disabled={entry.busy} onClick={() => void act(sessionId, 'retry')}>{t('teamPlan.retry')}</Button>
             </>}
             {plan.state === 'interrupted' && <Button data-testid="team-plan-end" variant="danger-outline" disabled={entry.busy} onClick={() => void act(sessionId, 'end')}>{t('teamPlan.end')}</Button>}
+            {canRecoverTeamPlan(plan) && <Button disabled={entry.busy} aria-describedby={entry.recoveryError ? recoveryErrorId : undefined} onClick={() => void act(sessionId, 'recover')}>{t('teamPlan.recover')}</Button>}
           </div>
         </div>
       )}>
@@ -259,8 +265,10 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
             <Badge tone={stateTone} size="sm">{stateLabel}</Badge>
           </div>
           {/* A member that crashed while starting reports its own output, line by line. */}
-          {plan.launch?.error && <p role="alert" data-testid="team-plan-launch-error" className="scrollbar-autohide mb-4 max-h-48 overflow-y-auto whitespace-pre-wrap text-sm text-[var(--color-error)]">{plan.launch.error}</p>}
-          {entry.error && <p role="alert" className="mb-4 text-sm text-[var(--color-error)]">{entry.error}</p>}
+          {plan.launch?.error && !canRecoverTeamPlan(plan) && <p role="alert" data-testid="team-plan-launch-error" className="scrollbar-autohide mb-4 max-h-48 overflow-y-auto whitespace-pre-wrap text-sm text-[var(--color-error)]">{plan.launch.error}</p>}
+          {entry.recoveryError ? (
+            <p id={recoveryErrorId} role="alert" className="mb-4 text-sm text-[var(--color-error)]">{t(entry.recoveryError === 'unavailable' ? 'teamPlan.recoverUnavailable' : 'teamPlan.recoverFailed')}</p>
+          ) : entry.error && <p role="alert" className="mb-4 text-sm text-[var(--color-error)]">{entry.error}</p>}
           {plan.state === 'review_pending' && invalidNames.length > 0 && <p role="alert" className="mb-4 text-sm text-[var(--color-error)]">{t('teamPlan.invalidMemberNames', { names: invalidNames.join(', ') })}</p>}
           {entry.conflict && <div role="alert" className="v6c-ring-waiting mb-4 space-y-2 rounded-[var(--radius-card-inner)] bg-[var(--color-warning-container)] p-3 text-[var(--color-on-warning-container)]">
             <p>{t('teamPlan.conflict')}</p>

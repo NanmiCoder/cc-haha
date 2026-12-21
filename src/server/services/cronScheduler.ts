@@ -547,6 +547,8 @@ export function buildCronCliArgs(
   const projectRoot = resolveCronProjectRoot(options)
   return [
     'bun',
+    '--feature=TRANSCRIPT_CLASSIFIER',
+    '--feature=POWERSHELL_AUTO_MODE',
     '--preload',
     path.join(projectRoot, 'preload.ts'),
     path.join(projectRoot, 'src', 'entrypoints', 'cli.tsx'),

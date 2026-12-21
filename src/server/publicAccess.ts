@@ -106,6 +106,13 @@ export function isPublicBusinessPathAllowed(url: URL, method: string): boolean {
       (parts[2] === 'open-permission-card' && method === 'POST')
   }
   if (parts[1] === 'browser-use') return remoteBrowserUseRouteAllowed(parts, method)
+  if (parts[1] === 'prompt-optimize') {
+    return (parts.length === 2 && method === 'POST') || (parts.length === 3 && method === 'DELETE')
+  }
+  if (parts[1] === 'session-collaboration') {
+    return parts.length === 2 && method === 'GET' &&
+      [...url.searchParams.keys()].every(key => key === 'query' || key === 'limit' || key === 'offset')
+  }
   if (parts[1] === 'sessions' && parts[2] === 'mobile-push') return parts.length === 3 ? method === 'GET' || method === 'PUT' || method === 'DELETE' : parts.length === 4 && (method === 'DELETE' || ((parts[3] === 'test' || parts[3] === 'pull') && method === 'POST'))
   if (parts[1] === 'mobile-update') {
     if (url.pathname === '/api/mobile-update/android/latest') {
@@ -197,10 +204,13 @@ type Dependencies = {
   resolveProxy?: (context?: RemoteAccessDiagnosticContext) => Promise<{ proxyUrl: string | null }>
   verifyGateway?: (origin: string, gatewayId: string, context?: RemoteAccessDiagnosticContext) => Promise<boolean>
   /**
-   * The public address differs from the one phones were last given (a Quick
-   * Tunnel restarted). `sign` proves the address to one paired device.
+   * The public address was verified reachable and differs from the one phones
+   * were last given (a Quick Tunnel restarted). `sign` proves the address to
+   * one paired device; `isCurrent` checks that the gateway still serves it.
    */
-  onOriginChanged?: (change: { url: string, previous: string, sign: (deviceId: string) => string | undefined }) => void
+  onOriginChanged?: (change: { url: string, previous: string, sign: (deviceId: string) => string | undefined, isCurrent: () => boolean }) => void
+  /** The gateway stopped serving remote traffic; pending address announcements for it can be dropped. */
+  onDisabled?: () => void
   networkInterfaces?: () => NodeJS.Dict<os.NetworkInterfaceInfo[]>
 }
 
@@ -210,6 +220,7 @@ export class PublicAccessServer {
   /** Answers only the address lookup, on every interface (see `lanFetch`). */
   private lan: Server<undefined> | null = null
   private publicUrl: string | null = null
+  private verifiedPublicUrl: string | null = null
   private gatewayId: string | null = null
   private stored: Stored = { version: 1, devices: [] }
   private loaded = false
@@ -328,20 +339,31 @@ export class PublicAccessServer {
       for (const ws of this.sockets) this.closeTerminal(ws, 1008, 'Remote origin changed')
       this.terminateAllStreams()
     }
+    if (this.verifiedPublicUrl !== url.origin) this.verifiedPublicUrl = null
     this.publicUrl = url.origin
+  }
+
+  /**
+   * Commit a public origin only after `/verify` proves the public hostname
+   * reaches this live gateway. Unverified origins must never overwrite
+   * `lastPublicUrl`, trigger mobile pushes, or be returned to LAN locators.
+   */
+  private confirmOriginVerified(origin: string) {
+    this.verifiedPublicUrl = origin
     this.load()
     const previous = typeof this.stored.lastPublicUrl === 'string' ? this.stored.lastPublicUrl : null
-    if (previous === url.origin) return
-    this.stored.lastPublicUrl = url.origin
+    if (previous === origin) return
+    this.stored.lastPublicUrl = origin
     this.persist()
     if (!previous) return
-    const announced = url.origin
+    const gatewayId = this.gatewayId
     try {
       this.deps.onOriginChanged?.({
-        url: announced, previous,
+        url: origin, previous,
+        isCurrent: () => this.server !== null && this.verifiedPublicUrl === origin && this.gatewayId === gatewayId,
         sign: deviceId => {
           const device = this.stored.devices.find(d => d.id === deviceId && d.expiresAt > this.now())
-          return device && deviceMac(device.tokenHash, `cc-haha-host-url\n${announced}`)
+          return device && deviceMac(device.tokenHash, `cc-haha-host-url\n${origin}`)
         },
       })
     } catch { /* announcing is best-effort; the gateway is up either way */ }
@@ -419,12 +441,14 @@ export class PublicAccessServer {
     const listener = this.server
     this.server = null
     this.publicUrl = null
+    this.verifiedPublicUrl = null
     this.gatewayId = null
     this.pairing = null
     this.pending.clear()
     this.rates.clear()
     if (this.timer) clearInterval(this.timer)
     this.timer = null
+    try { this.deps.onDisabled?.() } catch { /* cleanup is best-effort */ }
     // Disabling/rebuilding the tunnel does not revoke the stored device token.
     for (const ws of this.sockets) {
       if (options.restart) ws.close(1012, 'Remote access restarting')
@@ -482,7 +506,15 @@ export class PublicAccessServer {
       if (route === 'origin' && request.method === 'PUT') { this.setOrigin(input.publicUrl); return json(this.status()) }
       if (route === 'verify' && request.method === 'POST') {
         if (!this.server || !this.publicUrl || !this.gatewayId || !this.deps.verifyGateway) return json({ ok: false })
-        return json({ ok: await this.deps.verifyGateway(this.publicUrl, this.gatewayId, remoteAccessDiagnosticContext(request)) })
+        const origin = this.publicUrl
+        const gatewayId = this.gatewayId
+        const context = remoteAccessDiagnosticContext(request)
+        if (input.quiet === true) context.quiet = true
+        const ok = await this.deps.verifyGateway(origin, gatewayId, context)
+        if (ok && this.server !== null && this.publicUrl === origin && this.gatewayId === gatewayId) {
+          this.confirmOriginVerified(origin)
+        }
+        return json({ ok })
       }
       if (route === 'disable' && request.method === 'POST') return json(this.disable({ restart: input.reason === 'restart' }))
       if (route === 'pairing' && request.method === 'POST') {
@@ -533,7 +565,7 @@ export class PublicAccessServer {
       const id = url.searchParams.get('id') ?? ''
       const nonce = url.searchParams.get('nonce') ?? ''
       if (!/^[a-f0-9]{64}$/.test(id) || !/^[A-Za-z0-9_-]{16,128}$/.test(nonce)) return json({ error: 'Invalid request' }, 400)
-      const publicUrl = this.publicUrl
+      const publicUrl = this.verifiedPublicUrl
       const device = this.stored.devices.find(d => d.expiresAt > this.now() && hash(d.tokenHash) === id)
       if (!device || !publicUrl) return json({ error: 'Not found' }, 404)
       return json({ url: publicUrl, mac: deviceMac(device.tokenHash, `cc-haha-locate\n${nonce}\n${publicUrl}`) })

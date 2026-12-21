@@ -78,10 +78,21 @@ order: 5
 
 ## 国内云服务器部署与远程能力常见坑
 
-### 1. 拉取 GitHub / npm / Docker 镜像卡住或超时
+### 1. 拉取 GitHub / npm / Docker 镜像卡住、超时或报 `curl: (22) ... 502`
 
-- **一键脚本**：务必附带 `--cn` 参数开启国内加速；若 GitHub clone 也慢，可指定镜像仓库地址：`CC_HAHA_REPO_URL=<镜像地址> curl ... | bash -s -- --cn`。
-- **Docker 镜像**：在 `/etc/docker/daemon.json` 配置云厂商官方加速源后执行 `sudo systemctl restart docker`。
+- **报 `curl: (22) The requested URL returned error: 502`**：通常是服务器登录环境里残留了已失效的本机代理（例如 `/etc/profile.d/proxy.sh` 里设了 `http_proxy=http://127.0.0.1:8080`）。先执行 `env | grep -i proxy` 检查，如代理不可用请临时清除后重试：
+  ```bash
+  unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+  ```
+- **一键脚本**：务必附带 `--cn` 参数（会自动通过 `registry.npmmirror.com` 下载 Bun 与 npm 依赖）；如果 `raw.githubusercontent.com` 超时，可改用 jsDelivr 镜像地址拉取安装脚本：
+  ```bash
+  curl -fsSL https://fastly.jsdelivr.net/gh/NanmiCoder/cc-haha@main/deploy/server/install.sh | bash -s -- --cn
+  ```
+  若 GitHub `git clone` 也慢，可指定镜像仓库地址：`CC_HAHA_REPO_URL=<镜像地址> curl ... | bash -s -- --cn`。
+- **Docker 镜像与构建**：先在 `/etc/docker/daemon.json` 配置云厂商官方加速源并执行 `sudo systemctl restart docker`，构建时加 `CN_MIRROR=1` 自动切换阿里云 Debian APT 源与 `npmmirror`：
+  ```bash
+  CN_MIRROR=1 docker compose -f deploy/server/docker-compose.yml up -d --build
+  ```
 
 ### 2. 国内云主机远程登录 Claude / ChatGPT / Grok OAuth 失败或超时
 

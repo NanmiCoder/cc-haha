@@ -8,19 +8,27 @@ import { SearchField } from '@/components/ui/SearchField'
 import { SkeletonRows } from '@/components/ui/Skeleton'
 import type { DesktopUiPreferencesResponse } from '../../api/desktopUiPreferences'
 import { useSessionListAutoRefresh } from '../../hooks/useSessionListAutoRefresh'
+import { useSidebarGitPrStatuses } from '../../hooks/useSidebarGitPrStatuses'
 import { useChatStore } from '../../stores/chatStore'
+import { useGitPrStatusStore } from '../../stores/gitPrStatusStore'
 import {
   resolveProjectDisplayName,
   useProjectDisplayNameRevision,
 } from '../../stores/projectDisplayNameStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { SETTINGS_TAB_ID, useTabStore } from '../../stores/tabStore'
+import { useUIStore } from '../../stores/uiStore'
 import type { SessionListItem } from '../../types/session'
 import {
   normalizeSidebarProjectPreferences,
   readCachedSidebarProjectPreferences,
+  writeStoredProjectHidden,
 } from '../layout/sidebarProjectPreferenceStorage'
-import { getSessionProjectKey, getSessionWorkspaceLabel } from '../layout/sidebarTaskGroups'
+import {
+  getSessionProjectCompareKey,
+  getSessionWorkspaceLabel,
+  normalizePathKey,
+} from '../layout/sidebarTaskGroups'
 import { MobileSessionList } from './MobileSessionList'
 import { openMobileSession } from './mobileNavigation'
 import { resolveNewTaskWorkDir } from './mobileNewTask'
@@ -32,6 +40,8 @@ import {
 import { useMobileSessionStatus } from './mobileSessionStatus'
 import { useLiveSessionActivity } from './useLiveSessionActivity'
 
+const consumedMobilePreferencesRequests = new WeakSet<Promise<DesktopUiPreferencesResponse>>()
+
 type Props = {
   /**
    * `home` is the phone's first page; `pane` is the tablet's left column,
@@ -40,6 +50,7 @@ type Props = {
   variant: 'home' | 'pane'
   selectedSessionId?: string | null
   preferencesRequest?: Promise<DesktopUiPreferencesResponse> | null
+  onPreferencesConsumed?: (request: Promise<DesktopUiPreferencesResponse>) => void
   /** Starts a new task, in the folder the list suggests (empty: none). */
   onNewTask: (workDir: string) => void
 }
@@ -49,21 +60,41 @@ type Props = {
  * the New task button floating over its lower corner: what the phone opens
  * on, and what the tablet keeps on its left.
  */
-export function MobileSessionBrowser({ variant, selectedSessionId = null, preferencesRequest = null, onNewTask }: Props) {
+export function MobileSessionBrowser({
+  variant,
+  selectedSessionId = null,
+  preferencesRequest = null,
+  onPreferencesConsumed,
+  onNewTask,
+}: Props) {
   const t = useTranslation()
   const sessions = useSessionStore((state) => state.sessions)
   const isLoading = useSessionStore((state) => state.isLoading)
   const error = useSessionStore((state) => state.error)
   const indexStatus = useSessionStore((state) => state.indexStatus)
   const fetchSessions = useSessionStore((state) => state.fetchSessions)
+  const recentHistory = useSessionStore((state) => state.recentHistory)
+  const projectHistory = useSessionStore((state) => state.projectHistory)
+  const projectSessionTotals = useSessionStore((state) => state.projectSessionTotals)
+  const gitPrStatuses = useGitPrStatusStore((state) => state.statusesBySessionId)
   const tabs = useTabStore((state) => state.tabs)
   const chatSessions = useChatStore((state) => state.sessions)
   const projectDisplayNameRevision = useProjectDisplayNameRevision()
+  const refreshSessionList = useCallback(async () => {
+    await fetchSessions()
+    return (useSessionStore.getState().consecutiveRefreshFailures ?? 0) === 0
+  }, [fetchSessions])
   const refresh = useSessionListAutoRefresh(
-    fetchSessions,
+    refreshSessionList,
     indexStatus?.mode === 'on' && indexStatus.state === 'building',
   )
-  const hiddenProjectKeys = useHiddenProjectKeys(preferencesRequest)
+  const {
+    hiddenProjectKeys,
+    pinnedSessionIds,
+    togglePinnedSession,
+    prunePinnedSession,
+  } = useMobileSidebarPreferences(preferencesRequest, onPreferencesConsumed)
+  const pinnedSessionIdSet = useMemo(() => new Set(pinnedSessionIds), [pinnedSessionIds])
   const live = useLiveSessionActivity()
   const { runningIds, attentionIds } = useMobileSessionStatus(tabs, chatSessions, live)
   const [searchOpen, setSearchOpen] = useState(false)
@@ -77,25 +108,74 @@ export function MobileSessionBrowser({ variant, selectedSessionId = null, prefer
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [projectDisplayNameRevision],
   )
+  const hiddenProjectCompareKeys = useMemo(
+    () => new Set([...hiddenProjectKeys].map(normalizePathKey)),
+    [hiddenProjectKeys],
+  )
   const visibleSessions = useMemo(
-    () => sessions.filter((session) => !session.archived && !hiddenProjectKeys.has(getSessionProjectKey(session))),
-    [hiddenProjectKeys, sessions],
+    () => sessions.filter((session) => !session.archived && !hiddenProjectCompareKeys.has(getSessionProjectCompareKey(session))),
+    [hiddenProjectCompareKeys, sessions],
   )
   const projectFilters = useMemo(
     () => listMobileProjectFilters(visibleSessions, workspaceLabelFor),
     [visibleSessions, workspaceLabelFor],
   )
-  const effectiveProjectKey = projectKey && projectFilters.some((filter) => filter.key === projectKey)
-    ? projectKey
+  const projectCompareKey = projectKey ? normalizePathKey(projectKey) : null
+  const effectiveProjectKey = projectCompareKey
+    ? projectFilters.find((filter) => normalizePathKey(filter.key) === projectCompareKey)?.key ?? null
     : null
+  const effectiveProjectCompareKey = effectiveProjectKey ? normalizePathKey(effectiveProjectKey) : null
   const filteredSessions = useMemo(
     () => filterMobileSessions(visibleSessions, { projectKey: effectiveProjectKey, query }),
     [effectiveProjectKey, query, visibleSessions],
   )
   const groups = useMemo(
-    () => buildMobileSessionGroups(filteredSessions, runningIds, attentionIds, Date.now()),
-    [attentionIds, filteredSessions, runningIds],
+    () => buildMobileSessionGroups(filteredSessions, runningIds, attentionIds, Date.now(), pinnedSessionIds),
+    [attentionIds, filteredSessions, pinnedSessionIds, runningIds],
   )
+  const renderedSessionIds = useMemo(
+    () => groups.flatMap((group) => group.sessions.map((session) => session.id)),
+    [groups],
+  )
+  const sessionsById = useMemo(
+    () => new Map(sessions.map((session) => [session.id, session])),
+    [sessions],
+  )
+
+  useSidebarGitPrStatuses({
+    sessionIds: renderedSessionIds,
+    activeSessionId: selectedSessionId,
+    runningSessionIds: runningIds,
+  })
+
+  const lastMissingLiveFetchKeyRef = useRef('')
+  useEffect(() => {
+    if (live.size === 0) {
+      lastMissingLiveFetchKeyRef.current = ''
+      return
+    }
+    if (isLoading) return
+    const missingIds = [...live.keys()].filter((id) => !sessionsById.has(id)).sort()
+    if (missingIds.length === 0) {
+      lastMissingLiveFetchKeyRef.current = ''
+      return
+    }
+    const missingKey = missingIds.join(',')
+    if (lastMissingLiveFetchKeyRef.current === missingKey) return
+    lastMissingLiveFetchKeyRef.current = missingKey
+    void fetchSessions()
+  }, [fetchSessions, isLoading, live, sessionsById])
+
+  useEffect(() => {
+    if (effectiveProjectKey !== null) return
+    if (!recentHistory.initialized && !recentHistory.isLoading && !recentHistory.error) {
+      void useSessionStore.getState().loadMoreRecentSessions()
+    }
+  }, [effectiveProjectKey, recentHistory.error, recentHistory.initialized, recentHistory.isLoading])
+
+  useEffect(() => () => {
+    useSessionStore.getState().releaseRecentHistory()
+  }, [])
 
   useEffect(() => {
     if (searchOpen) searchRef.current?.focus()
@@ -112,6 +192,43 @@ export function MobileSessionBrowser({ variant, selectedSessionId = null, prefer
 
   const filtering = Boolean(query.trim()) || effectiveProjectKey !== null
   const showInitialLoading = isLoading && sessions.length === 0
+  const projectSessionTotalsByCompareKey = useMemo(() => {
+    const totals = new Map<string, number>()
+    for (const [key, count] of Object.entries(projectSessionTotals)) {
+      const compareKey = normalizePathKey(key)
+      totals.set(compareKey, (totals.get(compareKey) ?? 0) + count)
+    }
+    return totals
+  }, [projectSessionTotals])
+  const activeProjectHistory = effectiveProjectKey ? projectHistory[effectiveProjectKey] : undefined
+  const activeProjectTotal = effectiveProjectCompareKey
+    ? projectSessionTotalsByCompareKey.get(effectiveProjectCompareKey)
+    : undefined
+  const loadedProjectCount = useMemo(
+    () => (effectiveProjectCompareKey
+      ? visibleSessions.filter((session) => getSessionProjectCompareKey(session) === effectiveProjectCompareKey).length
+      : 0),
+    [effectiveProjectCompareKey, visibleSessions],
+  )
+  const hasUnloadedProjectSessions = activeProjectTotal !== undefined && activeProjectTotal > loadedProjectCount
+  const hasMore = effectiveProjectKey === null
+    ? recentHistory.initialized && recentHistory.hasMore
+    : activeProjectHistory
+      ? activeProjectHistory.hasMore
+      : hasUnloadedProjectSessions
+  const isLoadingMore = effectiveProjectKey === null
+    ? recentHistory.isLoading && !showInitialLoading
+    : Boolean(activeProjectHistory?.isLoading) && !showInitialLoading
+  const loadMoreError = effectiveProjectKey === null
+    ? recentHistory.error
+    : activeProjectHistory?.error ?? null
+  const handleLoadMore = useCallback(() => {
+    if (effectiveProjectKey === null) {
+      void useSessionStore.getState().loadMoreRecentSessions()
+      return
+    }
+    void useSessionStore.getState().loadMoreProjectSessions(effectiveProjectKey)
+  }, [effectiveProjectKey])
 
   return (
     <div
@@ -205,10 +322,18 @@ export function MobileSessionBrowser({ variant, selectedSessionId = null, prefer
             groups={groups}
             runningIds={runningIds}
             attentionIds={attentionIds}
+            pinnedIds={pinnedSessionIdSet}
+            gitPrStatuses={gitPrStatuses}
             surface={variant}
             selectedSessionId={variant === 'pane' ? selectedSessionId : null}
             workspaceLabelFor={workspaceLabelFor}
             onOpen={(session) => openMobileSession(session.id)}
+            onTogglePin={togglePinnedSession}
+            onSessionDeleted={prunePinnedSession}
+            hasMore={hasMore}
+            isLoadingMore={isLoadingMore}
+            loadMoreError={loadMoreError}
+            onLoadMore={handleLoadMore}
           />
         )}
       </div>
@@ -244,30 +369,77 @@ function FilterChip({ active, onClick, children }: { active: boolean; onClick: (
 }
 
 /**
- * Projects hidden on the desktop stay hidden here. A phone usually starts
- * with an empty cache, so the server's copy decides once it answers.
+ * Projects hidden on the desktop sync from desktop UI preferences when
+ * reachable (LAN), while pinned conversations live in `useSessionStore` and
+ * sync through `/api/sessions` so both LAN and remote paired H5 stay in sync.
  */
-function useHiddenProjectKeys(
+function useMobileSidebarPreferences(
   preferencesRequest: Promise<DesktopUiPreferencesResponse> | null,
-): ReadonlySet<string> {
-  const [hidden, setHidden] = useState<ReadonlySet<string>>(
+  onPreferencesConsumed?: (request: Promise<DesktopUiPreferencesResponse>) => void,
+) {
+  const t = useTranslation()
+  const addToast = useUIStore((state) => state.addToast)
+  const [hiddenProjectKeys, setHiddenProjectKeys] = useState<ReadonlySet<string>>(
     () => new Set(readCachedSidebarProjectPreferences().hiddenProjects),
   )
+  const pinnedSessionIds = useSessionStore((state) => state.pinnedSessionIds)
 
   useEffect(() => {
-    if (!preferencesRequest) return
+    useSessionStore.getState().hydratePinnedSessionsFromCache()
+  }, [])
+
+  useEffect(() => {
+    if (!preferencesRequest || consumedMobilePreferencesRequests.has(preferencesRequest)) return
     let cancelled = false
-    void preferencesRequest
+    const request = preferencesRequest
+    void request
       .then((response) => {
-        if (cancelled || !response.exists) return
+        if (cancelled) return
+        consumedMobilePreferencesRequests.add(request)
         const preferences = normalizeSidebarProjectPreferences(response.preferences.sidebar)
-        setHidden(new Set(preferences.hiddenProjects))
+        if (!response.exists) {
+          if (preferences.pinnedSessions.length > 0) {
+            useSessionStore.getState().hydratePinnedSessionsFromPreferences(preferences.pinnedSessions, {
+              authoritative: true,
+            })
+          }
+          return
+        }
+        const nextHidden = new Set(preferences.hiddenProjects)
+        setHiddenProjectKeys(nextHidden)
+        writeStoredProjectHidden(nextHidden)
+        useSessionStore.getState().hydratePinnedSessionsFromPreferences(preferences.pinnedSessions, {
+          authoritative: true,
+        })
       })
-      .catch(() => undefined)
+      .catch(() => {
+        // Remote paired H5 intentionally returns 403 on `/api/desktop-ui/preferences`;
+        // pinned conversations still sync via `GET /api/sessions?view=sidebar`.
+        if (!cancelled) consumedMobilePreferencesRequests.add(request)
+      })
+      .finally(() => {
+        if (!cancelled) onPreferencesConsumed?.(request)
+      })
     return () => {
       cancelled = true
     }
-  }, [preferencesRequest])
+  }, [onPreferencesConsumed, preferencesRequest])
 
-  return hidden
+  const togglePinnedSession = useCallback((sessionId: string) => {
+    const nextPinned = !useSessionStore.getState().pinnedSessionIds.includes(sessionId)
+    void useSessionStore.getState().setSessionPinned(sessionId, nextPinned).catch(() => {
+      addToast({ type: 'error', message: t('sidebar.pinSessionFailed') })
+    })
+  }, [addToast, t])
+
+  const prunePinnedSession = useCallback((sessionId: string) => {
+    useSessionStore.getState().pruneLocalPinnedSessions([sessionId])
+  }, [])
+
+  return {
+    hiddenProjectKeys,
+    pinnedSessionIds,
+    togglePinnedSession,
+    prunePinnedSession,
+  }
 }

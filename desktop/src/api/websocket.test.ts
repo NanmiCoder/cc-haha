@@ -182,17 +182,50 @@ describe('wsManager reconnect buffering', () => {
     )
   })
 
-  it('opts the desktop composer in to prompt suggestions but not touch H5', () => {
-    clientMocks.baseUrl = 'http://127.0.0.1:3456'
-    clientMocks.authToken = null
-
-    expect(new URL(buildSessionWebSocketUrl('desk')).searchParams.get('suggestions')).toBe('1')
-
-    document.documentElement.setAttribute('data-touch-h5', '')
+  it('opts the desktop composer in to prompt suggestions and live preview, but not touch or H5 browsers', () => {
+    const originalDesktopHost = window.desktopHost
     try {
-      expect(new URL(buildSessionWebSocketUrl('touch')).searchParams.has('suggestions')).toBe(false)
+      clientMocks.baseUrl = 'http://127.0.0.1:3456'
+      clientMocks.authToken = null
+      delete (window as { desktopHost?: unknown }).desktopHost
+
+      const localDesk = new URL(buildSessionWebSocketUrl('desk'))
+      expect(localDesk.searchParams.get('suggestions')).toBe('1')
+      expect(localDesk.searchParams.get('livePreview')).toBe('1')
+
+      // Touch-H5 never opts in to prompt suggestions or live preview.
+      document.documentElement.setAttribute('data-touch-h5', '')
+      try {
+        const touch = new URL(buildSessionWebSocketUrl('touch'))
+        expect(touch.searchParams.has('suggestions')).toBe(false)
+        expect(touch.searchParams.has('livePreview')).toBe(false)
+      } finally {
+        document.documentElement.removeAttribute('data-touch-h5')
+      }
+
+      // LAN desktop H5 browser (no desktopHost, non-loopback) omits livePreview.
+      clientMocks.baseUrl = 'http://192.168.1.5:3456'
+      clientMocks.authToken = 'h5-token'
+      expect(new URL(buildSessionWebSocketUrl('lan-h5')).searchParams.has('livePreview')).toBe(false)
+
+      // Loopback browser authenticated via H5 token omits livePreview.
+      clientMocks.baseUrl = 'http://127.0.0.1:3456'
+      clientMocks.authToken = 'h5-token'
+      expect(new URL(buildSessionWebSocketUrl('loopback-h5')).searchParams.has('livePreview')).toBe(false)
+
+      // Electron desktop runtime opts in to livePreview even over remote HTTPS.
+      ;(window as { desktopHost?: unknown }).desktopHost = { isDesktop: true }
+      clientMocks.baseUrl = 'https://code.example.com'
+      clientMocks.authToken = 'cch_srv_admin_token'
+      expect(
+        new URL(buildSessionWebSocketUrl('remote-desk', { ticket: 'wst_1' })).searchParams.get('livePreview'),
+      ).toBe('1')
     } finally {
-      document.documentElement.removeAttribute('data-touch-h5')
+      if (originalDesktopHost === undefined) {
+        delete (window as { desktopHost?: unknown }).desktopHost
+      } else {
+        window.desktopHost = originalDesktopHost
+      }
     }
   })
 

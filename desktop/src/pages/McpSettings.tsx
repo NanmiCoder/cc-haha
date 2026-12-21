@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowLeft, Plus, RefreshCw, Server, Settings, Trash2 } from 'lucide-react'
+import { ArrowLeft, Compass, KeyRound, Plus, RefreshCw, Server, Settings, Trash2 } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { Badge, StatusDot, type Tone } from '@/components/ui/Badge'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
@@ -10,6 +10,8 @@ import { ErrorState } from '@/components/ui/ErrorState'
 import { IconButton } from '@/components/ui/IconButton'
 import { mcpStatusTone } from '@/lib/mcpStatus'
 import { getMcpServerIdentityKey, mcpProjectPathKey } from '@/lib/mcpIdentity'
+import { getDesktopHost } from '@/lib/desktopHost'
+import { safeConnectorUrl } from '@/components/connectors/model'
 import { DirectoryPicker } from '@/components/composite/DirectoryPicker'
 import { McpProjectTargets } from './mcp/McpProjectTargets'
 import { useMcpProjectSharing } from './mcp/useMcpProjectSharing'
@@ -24,7 +26,9 @@ import {
 import { Input } from '@/components/ui/Input'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { cx } from '@/lib/cx'
+import { mcpApi } from '../api/mcp'
 import { useTranslation } from '../i18n'
+import { MARKET_TAB_ID, useTabStore } from '../stores/tabStore'
 import { useUIStore } from '../stores/uiStore'
 import { useMcpStore } from '../stores/mcpStore'
 import { useSessionStore } from '../stores/sessionStore'
@@ -450,20 +454,31 @@ function ArraySection({
   )
 }
 
+function canAuthorizeServer(server: McpServerRecord): boolean {
+  return isActiveInCurrentContext(server)
+    && server.status === 'needs-auth'
+    && (server.transport === 'http' || server.transport === 'sse')
+}
+
 function ServerRow({
   server,
   isBusy,
+  isAuthorizing,
   onOpen,
   onToggle,
+  onAuthorize,
   t,
 }: {
   server: McpServerRecord
   isBusy: boolean
+  isAuthorizing: boolean
   onOpen: () => void
   onToggle: () => void
+  onAuthorize: () => void
   t: ReturnType<typeof useTranslation>
 }) {
   const active = isActiveInCurrentContext(server)
+  const showAuthorize = canAuthorizeServer(server)
   return (
     <div className="flex items-start gap-3 px-4 py-3.5">
       <StatusDot
@@ -511,6 +526,18 @@ function ServerRow({
       </div>
 
       <div className="flex shrink-0 items-center gap-2 self-center">
+        {showAuthorize && (
+          <Button
+            size="sm"
+            variant="secondary"
+            loading={isAuthorizing}
+            disabled={isBusy}
+            icon={<KeyRound {...ICON_PROPS} />}
+            onClick={onAuthorize}
+          >
+            {t(isAuthorizing ? 'settings.mcp.authorizing' : 'settings.mcp.authorize')}
+          </Button>
+        )}
         <IconButton
           icon={<Settings {...ICON_PROPS} />}
           label={t('settings.mcp.openServer', { name: server.name })}
@@ -542,9 +569,23 @@ export function McpSettings() {
   const [isSaving, setIsSaving] = useState(false)
   const [isDeleting, setIsDeleting] = useState(false)
   const [busyServerKey, setBusyServerKey] = useState<string | null>(null)
+  const [authorizingServerKey, setAuthorizingServerKey] = useState<string | null>(null)
   const [pendingDeleteServer, setPendingDeleteServer] = useState<McpServerRecord | null>(null)
   const [isInitialLoading, setIsInitialLoading] = useState(true)
   const refreshInFlightRef = useRef(new Set<string>())
+  const authPollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (authPollTimerRef.current) {
+        clearTimeout(authPollTimerRef.current)
+        authPollTimerRef.current = null
+      }
+    }
+  }, [])
 
   const activeSession = sessions.find((session) => session.id === activeSessionId)
   const currentWorkDir = activeSession?.workDir || undefined
@@ -680,9 +721,11 @@ export function McpSettings() {
           ? t('settings.mcp.toast.syncDifferentProject')
           : sessionSync?.reason === 'lean_profile'
             ? t('settings.mcp.toast.syncLeanProfile')
-            : sessionSync?.reason === 'no_session' || !activeSessionId
-              ? t('settings.mcp.toast.syncNoSession')
-              : t('settings.mcp.toast.syncUnconfirmed')
+            : sessionSync?.reason === 'unsupported_runtime'
+              ? t('settings.mcp.toast.syncUnsupportedRuntime')
+              : sessionSync?.reason === 'no_session' || !activeSessionId
+                ? t('settings.mcp.toast.syncNoSession')
+                : t('settings.mcp.toast.syncUnconfirmed')
   }
 
   const handleToggle = async (server: McpServerRecord) => {
@@ -752,6 +795,101 @@ export function McpSettings() {
       })
     } finally {
       setBusyServerKey(null)
+    }
+  }
+
+  const openExtensionsHub = () => {
+    useUIStore.getState().setPendingMarketTarget({ section: 'connectors' })
+    useTabStore.getState().openTab(MARKET_TAB_ID, t('sidebar.extensions'), 'market')
+  }
+
+  const handleAuthorize = async (server: McpServerRecord) => {
+    const key = getMcpServerIdentityKey(server)
+    const cwd = resolveOperationCwd(server)
+    if (authPollTimerRef.current) {
+      clearTimeout(authPollTimerRef.current)
+      authPollTimerRef.current = null
+    }
+    setAuthorizingServerKey(key)
+    let openedAuthUrl = false
+
+    const maybeOpenAuthUrl = async (url?: string) => {
+      if (!url || openedAuthUrl) return
+      const safe = safeConnectorUrl(url)
+      if (!safe) return
+      openedAuthUrl = true
+      try {
+        await getDesktopHost().shell.open(safe)
+        addToast({ type: 'info', message: t('settings.mcp.toast.authOpened', { name: server.name }) })
+      } catch {
+        // Ignore shell open error so polling still tracks manual completion.
+      }
+    }
+
+    const finishSuccess = async (updatedServer?: McpServerRecord) => {
+      if (!mountedRef.current) return
+      setAuthorizingServerKey(null)
+      addToast({ type: 'success', message: t('settings.mcp.toast.authorized', { name: server.name }) })
+      if (updatedServer) {
+        setView((current) => {
+          if (current.type !== 'details' && current.type !== 'edit') return current
+          if (getMcpServerIdentityKey(current.server) !== key) return current
+          return { ...current, server: updatedServer }
+        })
+      }
+      await fetchServersForKnownProjects(currentWorkDir)
+    }
+
+    const finishError = (message: string) => {
+      if (!mountedRef.current) return
+      setAuthorizingServerKey(null)
+      addToast({ type: 'error', message: t('settings.mcp.toast.authFailed', { name: server.name, error: message }) })
+    }
+
+    const pollStatus = (attemptsLeft: number) => {
+      if (!mountedRef.current || attemptsLeft <= 0) {
+        if (mountedRef.current) setAuthorizingServerKey(null)
+        return
+      }
+      authPollTimerRef.current = setTimeout(async () => {
+        try {
+          const status = await mcpApi.getMcpAuthorizeStatus(server.name, cwd)
+          if (!mountedRef.current) return
+          await maybeOpenAuthUrl(status.authUrl)
+          if (status.status === 'authorized' || status.status === 'connected') {
+            await finishSuccess(status.server)
+            return
+          }
+          if (status.status === 'failed' || status.status === 'error') {
+            finishError(status.error || t('settings.mcp.toast.reconnectFailed'))
+            return
+          }
+          if (status.status === 'idle') {
+            setAuthorizingServerKey(null)
+            return
+          }
+          pollStatus(attemptsLeft - 1)
+        } catch (err) {
+          finishError(err instanceof Error ? err.message : String(err))
+        }
+      }, 1500)
+    }
+
+    try {
+      const started = await mcpApi.startMcpAuthorize(server.name, cwd, activeSessionId ?? undefined)
+      if (!mountedRef.current) return
+      await maybeOpenAuthUrl(started.authUrl)
+      if (started.status === 'authorized' || started.status === 'connected') {
+        await finishSuccess(started.server)
+        return
+      }
+      if (started.status === 'failed' || started.status === 'error') {
+        finishError(started.error || t('settings.mcp.toast.reconnectFailed'))
+        return
+      }
+      pollStatus(80)
+    } catch (err) {
+      finishError(err instanceof Error ? err.message : String(err))
     }
   }
 
@@ -902,16 +1040,31 @@ export function McpSettings() {
                 <StatusLine server={server} t={t} />
               </>
             )}
-            action={server.canReconnect ? (
-              <Button
-                variant="secondary"
-                size="base"
-                onClick={() => handleReconnect(server)}
-                loading={busyServerKey === getMcpServerIdentityKey(server)}
-                icon={<RefreshCw {...ICON_PROPS} />}
-              >
-                {t('settings.mcp.form.reconnect')}
-              </Button>
+            action={(canAuthorizeServer(server) || server.canReconnect) ? (
+              <>
+                {canAuthorizeServer(server) && (
+                  <Button
+                    variant="primary"
+                    size="base"
+                    onClick={() => void handleAuthorize(server)}
+                    loading={authorizingServerKey === getMcpServerIdentityKey(server)}
+                    icon={<KeyRound {...ICON_PROPS} />}
+                  >
+                    {t(authorizingServerKey === getMcpServerIdentityKey(server) ? 'settings.mcp.authorizing' : 'settings.mcp.authorize')}
+                  </Button>
+                )}
+                {server.canReconnect && (
+                  <Button
+                    variant="secondary"
+                    size="base"
+                    onClick={() => handleReconnect(server)}
+                    loading={busyServerKey === getMcpServerIdentityKey(server)}
+                    icon={<RefreshCw {...ICON_PROPS} />}
+                  >
+                    {t('settings.mcp.form.reconnect')}
+                  </Button>
+                )}
+              </>
             ) : undefined}
           />
 
@@ -974,8 +1127,19 @@ export function McpSettings() {
                 {editing && targetServer && <StatusLine server={targetServer} t={t} />}
               </>
             )}
-            action={editing && targetServer && (targetServer.canReconnect || targetServer.canRemove) ? (
+            action={editing && targetServer && (canAuthorizeServer(targetServer) || targetServer.canReconnect || targetServer.canRemove) ? (
               <>
+                {canAuthorizeServer(targetServer) && (
+                  <Button
+                    variant="primary"
+                    size="base"
+                    onClick={() => void handleAuthorize(targetServer)}
+                    loading={authorizingServerKey === getMcpServerIdentityKey(targetServer)}
+                    icon={<KeyRound {...ICON_PROPS} />}
+                  >
+                    {t(authorizingServerKey === getMcpServerIdentityKey(targetServer) ? 'settings.mcp.authorizing' : 'settings.mcp.authorize')}
+                  </Button>
+                )}
                 {targetServer.canReconnect && (
                   <Button
                     variant="secondary"
@@ -1214,6 +1378,25 @@ export function McpSettings() {
         )}
       />
 
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-4 py-3">
+        <div className="min-w-0 flex-1">
+          <p className="text-[13px] font-medium text-[var(--color-text-primary)]">
+            {t('settings.mcp.hubBannerTitle')}
+          </p>
+          <p className="mt-0.5 text-xs text-[var(--color-text-tertiary)]">
+            {t('settings.mcp.hubBannerDesc')}
+          </p>
+        </div>
+        <Button
+          size="sm"
+          variant="secondary"
+          icon={<Compass {...ICON_PROPS} />}
+          onClick={openExtensionsHub}
+        >
+          {t('settings.mcp.openExtensionsHub')}
+        </Button>
+      </div>
+
       {showListLoading ? (
         <LoadingState label={t('common.loading')} variant="dashed" size="lg" className="mt-6" />
       ) : (
@@ -1263,8 +1446,10 @@ export function McpSettings() {
                         key={getMcpServerIdentityKey(server)}
                         server={server}
                         isBusy={busyServerKey === getMcpServerIdentityKey(server)}
+                        isAuthorizing={authorizingServerKey === getMcpServerIdentityKey(server)}
                         onOpen={() => beginEdit(server)}
                         onToggle={() => void handleToggle(server)}
+                        onAuthorize={() => void handleAuthorize(server)}
                         t={t}
                       />
                     ))}
