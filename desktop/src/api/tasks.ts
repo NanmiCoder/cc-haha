@@ -33,7 +33,7 @@ function runsQuery(options: RunsOptions): string {
 
 export const tasksApi = {
   list() {
-    return api.get<TasksResponse>('/api/scheduled-tasks')
+    return api.get<TasksResponse>('/api/scheduled-tasks', { timeout: 15_000 })
   },
 
   create(input: CreateTaskInput) {
@@ -41,7 +41,11 @@ export const tasksApi = {
   },
 
   update(id: string, updates: Partial<CronTask>) {
-    return api.put<TaskResponse>(`/api/scheduled-tasks/${id}`, updates)
+    const { revision, ...fields } = updates
+    return api.put<TaskResponse>(`/api/scheduled-tasks/${id}`, {
+      ...fields,
+      ...(revision === undefined ? {} : { expectedRevision: revision }),
+    })
   },
 
   delete(id: string) {

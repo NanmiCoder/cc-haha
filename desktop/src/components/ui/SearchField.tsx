@@ -1,5 +1,5 @@
 import { Search, X } from 'lucide-react'
-import { useId, type InputHTMLAttributes, type KeyboardEvent, type ReactNode } from 'react'
+import { forwardRef, useCallback, useId, useRef, type InputHTMLAttributes, type KeyboardEvent, type ReactNode } from 'react'
 
 import { cx } from '@/lib/cx'
 import { FIELD_SIZE_CLASSES, type FieldSize } from './Input'
@@ -26,6 +26,10 @@ export type SearchFieldProps =
     onClear?: () => void
     /** Overrides the magnifier. */
     icon?: ReactNode
+    /** Optional right-aligned adornment (such as a `<Kbd>` shortcut hint) shown when the clear button is absent. */
+    trailing?: ReactNode
+    /** Monospace face with tabular numerals for symbol/path filtering. */
+    mono?: boolean
     containerClassName?: string
     /** Arrow keys move through a result list without leaving the field. */
     onNavigate?: (direction: 'up' | 'down') => void
@@ -39,9 +43,9 @@ const ICON_INSET: Record<FieldSize, string> = { sm: 'left-2', md: 'left-2.5', lg
 const TEXT_INSET: Record<FieldSize, string> = { sm: 'pl-7', md: 'pl-8', lg: 'pl-9', xl: 'pl-10' }
 /** Page-level (`xl`) search bars take the card corner; inline ones the control corner. */
 const RADIUS: Record<FieldSize, string> = {
-  sm: 'rounded-[var(--radius-md)]',
-  md: 'rounded-[var(--radius-md)]',
-  lg: 'rounded-[var(--radius-md)]',
+  sm: 'rounded-[var(--radius-control)]',
+  md: 'rounded-[var(--radius-card-inner)]',
+  lg: 'rounded-[var(--radius-card-inner)]',
   xl: 'rounded-[var(--radius-lg)]',
 }
 
@@ -55,7 +59,7 @@ const RADIUS: Record<FieldSize, string> = {
  * `role="searchbox"` comes from `type="search"`, and the clear button is a real
  * button rather than a click handler on an icon, so it is reachable by keyboard.
  */
-export function SearchField({
+export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(function SearchField({
   value,
   onChange,
   label,
@@ -65,6 +69,8 @@ export function SearchField({
   clearLabel,
   onClear,
   icon,
+  trailing,
+  mono = false,
   className,
   containerClassName,
   onNavigate,
@@ -74,11 +80,20 @@ export function SearchField({
   disabled,
   id,
   ...props
-}: SearchFieldProps) {
+}: SearchFieldProps, ref) {
   const generatedId = useId()
   const inputId = id ?? generatedId
+  const inputRef = useRef<HTMLInputElement | null>(null)
+  const assignInputRef = useCallback((node: HTMLInputElement | null) => {
+    inputRef.current = node
+    if (typeof ref === 'function') ref(node)
+    else if (ref) ref.current = node
+  }, [ref])
+  const showClear = clearable && Boolean(value)
+  const showTrailing = !showClear && Boolean(trailing)
 
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
     if (onNavigate && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
       event.preventDefault()
       onNavigate(event.key === 'ArrowDown' ? 'down' : 'up')
@@ -97,13 +112,14 @@ export function SearchField({
         <span
           aria-hidden="true"
           className={cx(
-            'pointer-events-none absolute top-1/2 -translate-y-1/2 text-[var(--color-text-tertiary)]',
+            'pointer-events-none absolute top-1/2 flex -translate-y-1/2 items-center text-[var(--color-text-tertiary)]',
             ICON_INSET[size],
           )}
         >
-          {icon ?? <Search size={ICON_PX[size]} strokeWidth={2} />}
+          {icon ?? <Search size={ICON_PX[size]} strokeWidth={1.75} />}
         </span>
         <input
+          ref={assignInputRef}
           id={inputId}
           type="search"
           value={value}
@@ -116,37 +132,46 @@ export function SearchField({
           onChange={(event) => onChange(event.target.value)}
           onKeyDown={handleKeyDown}
           className={cx(
-            'w-full border outline-none',
+            'w-full border outline-none bg-clip-padding',
             RADIUS[size],
             'bg-[var(--color-surface)] text-[var(--color-text-primary)]',
             'placeholder:text-[var(--color-text-tertiary)]',
-            'border-[var(--color-border)] transition-colors duration-150',
+            'border-[var(--color-border)] shadow-[var(--bevel-surface-rest)]',
+            'transition-[border-color,box-shadow,background-color] duration-150 ease-out',
+            'enabled:hover:border-[var(--color-outline)]',
             'focus:border-[var(--color-border-focus)] focus:shadow-[var(--shadow-focus-ring)]',
-            'disabled:cursor-not-allowed disabled:opacity-60',
+            'disabled:cursor-not-allowed disabled:opacity-60 disabled:bg-[var(--color-surface-container)] disabled:shadow-none',
             // Chrome renders its own clear affordance for type=search; ours is
             // a real button, so hide the native one rather than showing two.
             '[&::-webkit-search-cancel-button]:appearance-none',
             FIELD_SIZE_CLASSES[size],
             TEXT_INSET[size],
-            clearable && value ? 'pr-8' : '',
+            mono && 'font-mono tabular-nums',
+            showClear ? 'pr-8' : showTrailing ? 'pr-12' : '',
             className,
           )}
           {...props}
         />
-        {clearable && value && (
+        {showClear && (
           <button
             type="button"
             onClick={() => {
               onChange('')
               onClear?.()
+              inputRef.current?.focus()
             }}
             aria-label={clearLabel}
-            className="absolute right-1.5 top-1/2 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-full text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
+            className="absolute right-1.5 top-1/2 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-full text-[var(--color-text-tertiary)] transition-[background-color,color,transform] duration-150 hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] motion-reduce:active:scale-100"
           >
-            <X size={12} strokeWidth={2.5} />
+            <X size={12} strokeWidth={1.75} />
           </button>
+        )}
+        {showTrailing && (
+          <span className="pointer-events-none absolute right-2 top-1/2 flex -translate-y-1/2 items-center">
+            {trailing}
+          </span>
         )}
       </div>
     </div>
   )
-}
+})

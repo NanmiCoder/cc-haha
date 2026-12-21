@@ -22,7 +22,7 @@ const RESOLUTION_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.m
 const INDEX_BASENAMES = ['index.ts', 'index.tsx', 'index.js', 'index.jsx', 'index.mjs', 'index.cjs'] as const
 const SKIPPED_DIRECTORIES = new Set(['node_modules', '.git', 'dist', 'build', 'coverage', 'artifacts', 'electron-dist', 'build-artifacts', 'target'])
 
-export const GRAPH_SOURCE_ROOTS = ['src', 'desktop/src', 'desktop/electron', 'adapters', 'scripts'] as const
+export const GRAPH_SOURCE_ROOTS = ['src', 'desktop/src', 'desktop/electron', 'desktop/sidecars', 'adapters', 'mobile/src', 'mobile/modules', 'mobile/plugins', 'mobile/scripts', 'mobile/app.config.ts', 'scripts', 'preload.ts'] as const
 
 /**
  * Matches `import ... from 'x'`, `export ... from 'x'`, bare `import 'x'`,
@@ -80,7 +80,9 @@ export function listGraphSourceFiles(rootDir: string, roots: readonly string[] =
 
   for (const root of roots) {
     const absolute = join(rootDir, root)
-    if (existsSync(absolute)) walk(absolute)
+    if (!existsSync(absolute)) continue
+    if (statSync(absolute).isFile() && isSourceFile(root)) files.push(normalizeGraphPath(root))
+    else walk(absolute)
   }
 
   return files.sort()
@@ -111,9 +113,12 @@ export function resolveSpecifier(
   specifier: string,
   fileSet: ReadonlySet<string>,
 ): string | null {
-  const base = specifier.startsWith('@/')
-    ? join(rootDir, 'desktop', 'src', specifier.slice(2))
-    : resolve(join(rootDir, dirname(fromFile)), specifier)
+  // A Vite query (`./pdf.worker?worker`, `./chunk?url`) names the same module as the
+  // bare path: a change to that module must still select its importer's checks.
+  const bare = specifier.replace(/\?.*$/, '')
+  const base = bare.startsWith('@/')
+    ? join(rootDir, 'desktop', 'src', bare.slice(2))
+    : resolve(join(rootDir, dirname(fromFile)), bare)
 
   const candidates: string[] = [base]
   for (const extension of RESOLUTION_EXTENSIONS) {
@@ -228,6 +233,7 @@ export const WIDE_NET_FALLBACK_FILES = [
   'desktop/src/stores/chatStore.ts',
   'desktop/electron/main.ts',
   'adapters/index.ts',
+  'mobile/src/app/index.tsx',
 ]
 
 export function dependentsOf(

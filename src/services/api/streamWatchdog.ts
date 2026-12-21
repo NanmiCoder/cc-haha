@@ -149,6 +149,7 @@ export class StreamWatchdogTimeoutError extends Error {
     readonly reason: StreamWatchdogAbortReason,
     readonly timeoutMs: number,
     readonly streamSnapshot: StreamWatchdogSnapshot,
+    readonly stalledToolInputProgressed = false,
   ) {
     super(buildMessage(reason, timeoutMs, streamSnapshot))
     this.name = 'StreamWatchdogTimeoutError'
@@ -160,10 +161,15 @@ export class StreamWatchdogTimeoutError extends Error {
     this.phase = streamSnapshot.phase
   }
 
+  /**
+   * Default watchdog recovery re-sends idle stalls. Provider-specific
+   * policies may opt into tool-input recovery inside the commit boundary.
+   * A completed local tool_use does not block it — the commit buffer holds
+   * that block until the response completes, so the tool has not run.
+   */
   safeToRetryStream(): boolean {
     return (
       this.reason === 'idle' &&
-      !this.streamSnapshot.localToolUseCompleted &&
       !this.streamSnapshot.serverToolUseStarted
     )
   }
@@ -299,8 +305,9 @@ class StreamWatchdogState {
   createTimeoutError(
     reason: StreamWatchdogAbortReason,
     timeoutMs: number,
+    stalledToolInputProgressed?: boolean,
   ): StreamWatchdogTimeoutError {
-    return new StreamWatchdogTimeoutError(reason, timeoutMs, this.snapshot())
+    return new StreamWatchdogTimeoutError(reason, timeoutMs, this.snapshot(), stalledToolInputProgressed)
   }
 }
 

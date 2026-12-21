@@ -73,6 +73,15 @@ describe('specifier resolution', () => {
 
   test('returns null for unresolvable asset imports instead of inventing an edge', () => {
     expect(resolveSpecifier(root, 'desktop/src/pages/Page.tsx', '../assets/logo.png', files)).toBeNull()
+    expect(resolveSpecifier(root, 'desktop/src/pages/Page.tsx', '../assets/logo.png?url', files)).toBeNull()
+  })
+
+  test('reads a Vite query suffix as the module it names, so a worker still selects its importer', () => {
+    // `import Worker from './service?worker'` is an edge to service.ts: without it, a
+    // change to the worker's source selects nothing for the module that starts it.
+    expect(resolveSpecifier(root, 'src/entry.ts', './service?worker', files)).toBe('src/service.ts')
+    expect(resolveSpecifier(root, 'src/entry.ts', './service?worker&inline', files)).toBe('src/service.ts')
+    expect(resolveSpecifier(root, 'desktop/src/pages/Page.tsx', '@/lib/alias?url', files)).toBe('desktop/src/lib/alias.ts')
   })
 
   rmSync(root, { recursive: true, force: true })
@@ -133,10 +142,19 @@ describe('this repository', () => {
     // desktop/src/lib/runtimeSelection.ts imports root shared reasoning helpers.
     expect(dependentsOf(['src/shared/modelReasoning.ts'], graph))
       .toContain('desktop/src/lib/runtimeSelection.ts')
+    expect(dependentsOf(['src/shared/modelReasoning.ts'], graph))
+      .toContain('mobile/src/core/runtimeCatalog.ts')
+    expect(dependentsOf(['src/shared/userMessageCapabilities.ts'], graph))
+      .toContain('mobile/src/ui/Message.tsx')
     // desktop/electron/** compiles against desktop/src/** but is excluded from
     // desktop/tsconfig.json, so `check:desktop` alone cannot prove it still builds.
     expect(dependentsOf(['desktop/src/lib/browserSafePort.ts'], graph))
       .toContain('desktop/electron/services/sidecarManager.ts')
+    // The desktop CU worker enters the merged sidecar before normal routing.
+    expect(dependentsOf(['src/utils/computerUse/replWorker.ts'], graph))
+      .toContain('desktop/sidecars/claude-sidecar.ts')
+    expect(dependentsOf(['preload.ts'], graph))
+      .toContain('desktop/sidecars/claude-sidecar.ts')
   })
 
   test('resolves every repo-local module specifier so selection stays trustworthy', () => {

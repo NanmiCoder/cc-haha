@@ -1,4 +1,4 @@
-import { dirname, sep } from 'path'
+import { dirname, extname, sep } from 'path'
 import { logEvent } from 'src/services/analytics/index.js'
 import { z } from 'zod/v4'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
@@ -54,14 +54,42 @@ import {
 } from './UI.js'
 
 const inputSchema = lazySchema(() =>
-  z.strictObject({
+  z.preprocess((value, ctx) => {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return value
+    const input = { ...value } as Record<string, unknown>
+    // Normalize only known spelling variants. Keep unknown keys for the strict
+    // canonical schema to reject, and never choose between conflicting values.
+    for (const names of [['file_path', 'path'], ['content', 'file_text', 'file_content']]) {
+      const present = names.filter(name => Object.hasOwn(input, name))
+      for (const name of present) {
+        if (typeof input[name] !== 'string') {
+          ctx.addIssue({ code: 'custom', path: [name], message: `${name} must be a string` })
+        }
+      }
+      const first = present[0]
+      if (first !== undefined) {
+        if (present.some(name => input[name] !== input[first])) {
+          ctx.addIssue({ code: 'custom', path: [names[0]!], message: `Conflicting values for ${present.join(', ')}` })
+        }
+        input[names[0]!] = input[first]
+      }
+      for (const alias of names.slice(1)) delete input[alias]
+    }
+    if (Object.hasOwn(input, 'description')) {
+      if (typeof input.description !== 'string') {
+        ctx.addIssue({ code: 'custom', path: ['description'], message: 'description must be a string' })
+      }
+      delete input.description
+    }
+    return input
+  }, z.strictObject({
     file_path: z
       .string()
       .describe(
         'The absolute path to the file to write (must be absolute, not relative)',
       ),
     content: z.string().describe('The content to write to the file'),
-  }),
+  })),
 )
 type InputSchema = ReturnType<typeof inputSchema>
 
@@ -296,13 +324,21 @@ export const FileWriteTool = buildTool({
 
     const enc = meta?.encoding ?? 'utf8'
     const oldContent = meta?.content ?? null
+    // Windows PowerShell 5.1 reads new UTF-8 scripts as ANSI without a BOM.
+    // Keep the encoding of existing scripts and honor an explicit BOM.
+    const needsPowerShellBom = extname(fullFilePath).toLowerCase() === '.ps1' &&
+      (oldContent?.startsWith('\uFEFF') ||
+        (meta === null && process.platform === 'win32' && /[^\x00-\x7F]/.test(content)))
+    const storedContent = needsPowerShellBom && !content.startsWith('\uFEFF')
+      ? `\uFEFF${content}`
+      : content
 
     // Write is a full content replacement — the model sent explicit line endings
     // in `content` and meant them. Do not rewrite them. Previously we preserved
     // the old file's line endings (or sampled the repo via ripgrep for new
     // files), which silently corrupted e.g. bash scripts with \r on Linux when
     // overwriting a CRLF file or when binaries in cwd poisoned the repo sample.
-    writeTextContent(fullFilePath, content, enc, 'LF')
+    writeTextContent(fullFilePath, storedContent, enc, 'LF')
 
     // Notify LSP servers about file modification (didChange) and save (didSave)
     const lspManager = getLspServerManager()
@@ -330,7 +366,7 @@ export const FileWriteTool = buildTool({
 
     // Update read timestamp, to invalidate stale writes
     readFileState.set(fullFilePath, {
-      content,
+      content: storedContent,
       timestamp: getFileModificationTime(fullFilePath),
       offset: undefined,
       limit: undefined,

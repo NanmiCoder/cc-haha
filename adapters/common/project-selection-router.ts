@@ -1,4 +1,5 @@
 import type { AdapterHttpClient, RecentProject } from './http-client.js'
+import { formatOutOfScopePathReply } from './project-scope.js'
 
 export type ProjectSelectionRoute = {
   kind: 'new' | 'picker_reply'
@@ -9,11 +10,11 @@ export type ProjectSelectionOutcome =
   | { kind: 'created'; project?: RecentProject }
   | { kind: 'creation_failed' }
   | { kind: 'ambiguous'; projects: RecentProject[] }
-  | { kind: 'not_found'; query: string }
+  | { kind: 'not_found'; query: string; outOfScopePath?: string }
   | { kind: 'error'; message: string }
 
 type ProjectSelectionControllerDeps = {
-  httpClient: Pick<AdapterHttpClient, 'listRecentProjects' | 'matchProject'>
+  httpClient: Pick<AdapterHttpClient, 'listRecentProjectsWithScope' | 'matchProject'>
   defaultWorkDir: string
   prepareNewSession: (chatId: string) => void | Promise<void>
   createSession: (chatId: string, workDir: string) => Promise<boolean>
@@ -67,9 +68,13 @@ export class ProjectSelectionController {
   constructor(private readonly deps: ProjectSelectionControllerDeps) {}
 
   async listProjects(chatId: string): Promise<RecentProject[]> {
-    const projects = await this.deps.httpClient.listRecentProjects()
+    return (await this.listProjectsWithScope(chatId)).projects
+  }
+
+  async listProjectsWithScope(chatId: string): Promise<{ projects: RecentProject[]; outOfScopeCount: number }> {
+    const { projects, outOfScopeCount } = await this.deps.httpClient.listRecentProjectsWithScope()
     if (projects.length > 0) this.router.markPickerShown(chatId)
-    return projects
+    return { projects, outOfScopeCount }
   }
 
   clear(chatId: string): void {
@@ -89,13 +94,13 @@ export class ProjectSelectionController {
     }
 
     try {
-      const { project, ambiguous } = await this.deps.httpClient.matchProject(route.query)
+      const { project, ambiguous, outOfScope } = await this.deps.httpClient.matchProject(route.query)
       if (project) {
         const created = await this.deps.createSession(chatId, project.realPath)
         return created ? { kind: 'created', project } : { kind: 'creation_failed' }
       }
       if (ambiguous) return { kind: 'ambiguous', projects: ambiguous }
-      return { kind: 'not_found', query: route.query }
+      return { kind: 'not_found', query: route.query, outOfScopePath: outOfScope }
     } catch (err) {
       return { kind: 'error', message: err instanceof Error ? err.message : String(err) }
     }
@@ -120,7 +125,9 @@ export function formatProjectSelectionOutcome(outcome: ProjectSelectionOutcome):
     case 'ambiguous':
       return formatAmbiguousProjectSelection(outcome.projects)
     case 'not_found':
-      return `未找到匹配 "${outcome.query}" 的项目。发送 /projects 查看完整列表。`
+      return outcome.outOfScopePath
+        ? formatOutOfScopePathReply(outcome.outOfScopePath)
+        : `未找到匹配 "${outcome.query}" 的项目。发送 /projects 查看完整列表。`
     case 'error':
       return `❌ ${outcome.message}`
   }

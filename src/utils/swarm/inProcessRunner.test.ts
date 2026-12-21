@@ -226,6 +226,7 @@ describe('in-process teammate task claiming', () => {
         const toolContext = {
           agentId: 'idle-agent@task-update-owner-race',
           abortController: new AbortController(),
+          getAppState: () => ({}),
           setAppState: () => {},
         } as unknown as ToolUseContext
         const teammateUpdate = runWithTeammateContext(
@@ -276,6 +277,7 @@ describe('in-process teammate task claiming', () => {
       const toolContext = {
         agentId: 'worker@task-update-auto-owner',
         abortController: new AbortController(),
+        getAppState: () => ({}),
         setAppState: () => {},
       } as unknown as ToolUseContext
 
@@ -401,6 +403,7 @@ describe('in-process teammate task claiming', () => {
       process.env.CLAUDE_CODE_TASK_LIST_ID = taskListId
       const toolContext = {
         abortController: new AbortController(),
+        getAppState: () => ({}),
         setAppState: () => {},
       } as unknown as ToolUseContext
 
@@ -692,7 +695,7 @@ describe('in-process teammate task claiming', () => {
         status: 'in_progress',
       })
       await updateTask(taskListId, explicitAssignment, { status: 'completed' })
-      await createTask(taskListId, {
+      const followUpTaskId = await createTask(taskListId, {
         subject: 'Audit workflow',
         description: 'Audit workflow changes',
         status: 'pending',
@@ -711,8 +714,9 @@ describe('in-process teammate task claiming', () => {
 
       expect(prompt).toContain('Audit workflow')
       const claimedTasks = await listTasks(taskListId)
-      expect(claimedTasks[1]?.owner).toBe(agentName)
-      expect(claimedTasks[1]?.status).toBe('in_progress')
+      const claimedTask = claimedTasks.find(task => task.id === followUpTaskId)
+      expect(claimedTask?.owner).toBe(agentName)
+      expect(claimedTask?.status).toBe('in_progress')
 
       const unrelatedTasks = await listTasks(parentSessionId)
       expect(unrelatedTasks).toHaveLength(1)

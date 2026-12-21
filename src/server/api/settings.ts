@@ -6,11 +6,12 @@
  * GET  /api/settings/project    — 获取项目设置
  * PUT  /api/settings/user       — 更新用户设置
  * PUT  /api/settings/project    — 更新项目设置
+ * POST /api/settings/session-cleanup — 按指定保留天数清理会话记录（可 dryRun 预览）
  * GET  /api/permissions/mode    — 获取权限模式
  * PUT  /api/permissions/mode    — 设置权限模式
  */
 
-import { SettingsService } from '../services/settingsService.js'
+import { getCcHahaFallbackKeys, SettingsService } from '../services/settingsService.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
 import { ensureDesktopCliLauncherInstalled } from '../services/desktopCliLauncherService.js'
 import { conversationService } from '../services/conversationService.js'
@@ -20,8 +21,13 @@ import {
   type OutputStyleConfig,
 } from '../../constants/outputStyles.js'
 import { getCwd } from '../../utils/cwd.js'
+import { cleanupOldSessionFiles } from '../../utils/cleanup.js'
 
 const settingsService = new SettingsService()
+
+/** Upper bound for the retention input; 10 years is effectively "forever". */
+const MAX_SESSION_RETENTION_DAYS = 3650
+const MS_PER_DAY = 24 * 60 * 60 * 1000
 
 type OutputStyleSource =
   | OutputStyleConfig['source']
@@ -76,6 +82,9 @@ export async function handleSettingsApi(
       case 'output-style':
         return await handleOutputStyle(req)
 
+      case 'session-cleanup':
+        return await handleSessionCleanup(req)
+
       case 'cli-launcher':
         if (method !== 'GET') throw methodNotAllowed(method)
         return Response.json(await ensureDesktopCliLauncherInstalled())
@@ -92,13 +101,29 @@ export async function handleSettingsApi(
 
 async function handleUserSettings(req: Request): Promise<Response> {
   if (req.method === 'GET') {
-    return Response.json(await settingsService.getUserSettings())
+    const userSettings = await settingsService.getUserSettings()
+    const fallbackKeys = getCcHahaFallbackKeys(userSettings)
+    return Response.json({
+      ...userSettings,
+      ...(fallbackKeys.length > 0 ? { ccHahaFallbackKeys: fallbackKeys } : {}),
+      leanModeEnabled: await settingsService.getLeanModeEnabled(userSettings),
+      autoUpdateEnabled: await settingsService.getAutoUpdateEnabled(userSettings),
+      agentTeamsEnabled: await settingsService.getAgentTeamsEnabled(),
+      maxConcurrentSubagents: await settingsService.getMaxConcurrentSubagents(userSettings),
+    })
   }
 
   if (req.method === 'PUT') {
     const body = await parseJsonBody(req)
     await settingsService.updateUserSettings(body)
     syncThinkingSettingToActiveSessions(body)
+    syncFastModeSettingToActiveSessions(body)
+    if (Object.prototype.hasOwnProperty.call(body, 'autoQuestion')) {
+      conversationService.refreshAutoQuestionSettings()
+    }
+    if (Object.prototype.hasOwnProperty.call(body, 'nextPromptSuggestionsEnabled')) {
+      await conversationService.refreshPromptSuggestionsSetting()
+    }
     return Response.json({ ok: true })
   }
 
@@ -188,6 +213,44 @@ async function handleOutputStyle(req: Request): Promise<Response> {
   })
 }
 
+/**
+ * Run (or preview) transcript cleanup with an explicit retention window.
+ *
+ * The desktop writes `cleanupPeriodDays` through this same service, so we take
+ * `days` from the request rather than reading it back: the CLI refreshes its
+ * settings cache from a file watcher, so a read-back could still race the write.
+ */
+async function handleSessionCleanup(req: Request): Promise<Response> {
+  if (req.method !== 'POST') {
+    throw methodNotAllowed(req.method)
+  }
+
+  const body = await parseJsonBody(req)
+  const days = body.days
+  if (
+    typeof days !== 'number' ||
+    !Number.isInteger(days) ||
+    days < 0 ||
+    days > MAX_SESSION_RETENTION_DAYS
+  ) {
+    throw ApiError.badRequest(
+      `"days" must be an integer between 0 and ${MAX_SESSION_RETENTION_DAYS}`,
+    )
+  }
+
+  const dryRun = body.dryRun === true
+  const cutoffDate = new Date(Date.now() - days * MS_PER_DAY)
+  const result = await cleanupOldSessionFiles(cutoffDate, { dryRun })
+
+  return Response.json({
+    ok: true,
+    days,
+    dryRun,
+    files: result.messages,
+    errors: result.errors,
+  })
+}
+
 async function handlePermissionMode(req: Request): Promise<Response> {
   if (req.method === 'GET') {
     const mode = await settingsService.getPermissionMode()
@@ -251,4 +314,16 @@ function syncThinkingSettingToActiveSessions(settings: Record<string, unknown>):
   conversationService.setMaxThinkingTokensForActiveSessions(
     settings.alwaysThinkingEnabled ? null : 0,
   )
+}
+
+function syncFastModeSettingToActiveSessions(settings: Record<string, unknown>): void {
+  if (!Object.prototype.hasOwnProperty.call(settings, 'fastMode')) {
+    return
+  }
+  const value = settings.fastMode
+  if (typeof value !== 'boolean' && value !== null && value !== undefined) {
+    return
+  }
+
+  conversationService.setFastModeForActiveSessions(value === true)
 }

@@ -35,6 +35,8 @@ import {
   triggerFastModeCooldown,
 } from '../../utils/fastMode.js'
 import { isNonCustomOpusModel } from '../../utils/model/model.js'
+import { getRequestProviderRoute, readProviderEnv } from '../../utils/model/providerEnvScope.js'
+import { INVALID_PROVIDER_KEY_HEADER } from '../../shared/providerCredentialError.js'
 import { disableKeepAlive } from '../../utils/proxy.js'
 import { sleep } from '../../utils/sleep.js'
 import type { ThinkingConfig } from '../../utils/thinking.js'
@@ -48,15 +50,37 @@ import {
 } from '../rateLimitMocking.js'
 import {
   isContextOverflowErrorText,
+  isProviderUsageLimitError,
   REPEATED_529_ERROR_MESSAGE,
 } from './errors.js'
 import { extractConnectionErrorDetails } from './errorUtils.js'
+import { isLocalProtocolProxy } from './outputBudget.js'
+import { StreamEndedEarlyError } from './streamFallback.js'
+import { StreamWatchdogTimeoutError } from './streamWatchdog.js'
+import { isOpenAIPolicyError } from '../openaiAuth/policyError.js'
 
 const abortError = () => new APIUserAbortError()
+
+function isInvalidSavedProviderKeyError(error: unknown): boolean {
+  if (!(error instanceof APIError) || error.status !== 401 ||
+    error.headers?.get(INVALID_PROVIDER_KEY_HEADER) !== 'true' ||
+    readProviderEnv('ANTHROPIC_API_KEY') !== 'proxy-managed' ||
+    (!getRequestProviderRoute() && !isEnvTruthy(process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST))) return false
+  try {
+    const url = new URL(readProviderEnv('ANTHROPIC_BASE_URL') ?? '')
+    const pathname = url.pathname.replace(/\/+$/, '') || '/'
+    return url.protocol === 'http:' && url.hostname === '127.0.0.1' &&
+      !url.username && !url.password && !url.search && !url.hash &&
+      (pathname === '/proxy' || /^\/proxy\/providers\/[^/]+$/.test(pathname))
+  } catch {
+    return false
+  }
+}
 
 const DEFAULT_MAX_RETRIES = 10
 const FLOOR_OUTPUT_TOKENS = 3000
 const MAX_529_RETRIES = 3
+const LOCAL_SERVICE_REFUSED_MAX_RETRIES = 2
 export const BASE_DELAY_MS = 500
 
 // Foreground query sources where the user IS blocking on the result — these
@@ -78,6 +102,7 @@ const FOREGROUND_529_RETRY_SOURCES = new Set<QuerySource>([
   'hook_prompt',
   'verification_agent',
   'side_question',
+  'prompt_optimize',
   // Security classifiers — must complete for auto-mode correctness.
   // yoloClassifier.ts uses 'auto_mode' (not 'yolo_classifier' — that's
   // type-only). bash_classifier is ant-only; feature-gate so the string
@@ -122,11 +147,49 @@ function isStaleConnectionError(error: unknown): boolean {
   return details?.code === 'ECONNRESET' || details?.code === 'EPIPE'
 }
 
+const CONNECTION_REFUSED_CODES = new Set(['ECONNREFUSED', 'ConnectionRefused'])
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
+
+/**
+ * A service on this machine (Ollama, LM Studio, a Magpie gateway) that refuses
+ * the connection is not running. Our own `/proxy` stays out: it fronts a remote
+ * upstream and keeps the normal retries.
+ */
+export function isLocalServiceRefused(
+  error: unknown,
+  baseUrl = readProviderEnv('ANTHROPIC_BASE_URL'),
+): boolean {
+  if (!(error instanceof APIConnectionError)) return false
+  const code = extractConnectionErrorDetails(error)?.code
+  if (!code || !CONNECTION_REFUSED_CODES.has(code)) return false
+  if (!baseUrl || isLocalProtocolProxy(baseUrl)) return false
+  try {
+    return LOOPBACK_HOSTS.has(new URL(baseUrl).hostname)
+  } catch {
+    return false
+  }
+}
+
 export interface RetryContext {
   maxTokensOverride?: number
   model: string
   thinkingConfig: ThinkingConfig
   fastMode?: boolean
+  /** Set once the request is re-sent with its images replaced. */
+  withoutImages?: boolean
+}
+
+/**
+ * API attempts one logical operation may still make, shared by every layer
+ * that re-sends it: stream-open retries, mid-stream re-sends and a caller's own
+ * fallback request. Each layer has its own retry budget, so without a shared
+ * count a failing provider multiplies one large request across nested loops.
+ * Mirrors Claude Code's `compactionApiAttemptsLeft`.
+ */
+export type ApiAttemptBudget = { remaining: number }
+
+export function hasApiAttemptsLeft(budget: ApiAttemptBudget | undefined): boolean {
+  return budget === undefined || budget.remaining > 0
 }
 
 interface RetryOptions {
@@ -137,6 +200,8 @@ interface RetryOptions {
   fastMode?: boolean
   signal?: AbortSignal
   querySource?: QuerySource
+  /** Each attempt takes one; when none are left the last error is final. */
+  apiAttemptBudget?: ApiAttemptBudget
   /**
    * Pre-seed the consecutive 529 counter. Used when this retry loop is a
    * non-streaming fallback after a streaming 529 — the streaming 529 should
@@ -144,6 +209,12 @@ interface RetryOptions {
    * regardless of which request mode hit the overload.
    */
   initialConsecutive529Errors?: number
+  /**
+   * Whether a failure may be the provider refusing image input. If so, the
+   * request is re-sent once, immediately, with `withoutImages` set; the
+   * operation decides what that removes.
+   */
+  shouldRetryWithoutImages?: (error: unknown) => boolean
 }
 
 export class CannotRetryError extends Error {
@@ -173,12 +244,25 @@ export class FallbackTriggeredError extends Error {
 }
 
 /**
- * Raised inside the streaming path when a transient, server-side error arrives
+ * Which budget a mid-stream re-send draws from (see getMaxStreamRetries):
+ * - transport: the connection under the stream died or the body ended before
+ *   the response did (reset socket, proxy-reported truncation, clean EOF).
+ *   Nothing ruled on the request, so it gets the stream-creation budget.
+ * - watchdog: an idle stall. The attempt already burned its idle budget.
+ * - tool_input_watchdog: Codex stopped advancing an uncommitted tool's arguments.
+ * - transient: an error the upstream itself reported inside the stream
+ *   (api_error/overloaded_error). It is the verdict a 500/529 status would
+ *   have carried at stream creation, so it gets that budget too.
+ */
+export type StreamRetryKind = 'transport' | 'watchdog' | 'tool_input_watchdog' | 'transient'
+
+/**
+ * Raised inside the streaming path when a recoverable failure arrives
  * mid-stream (inside the 200 SSE body) and therefore bypasses withRetry — which
  * only wraps stream *creation*, not stream *consumption*. Caught by
- * withStreamRetry() in claude.ts, which re-establishes the stream and retries
- * the whole request. Carries the original SDK error so the retries-exhausted
- * path can surface a faithful API-error message.
+ * withStreamRetry() in streamRetry.ts, which re-establishes the stream and
+ * retries the whole request. Carries the original SDK error so the
+ * retries-exhausted path can surface a faithful API-error message.
  */
 export class RetriableStreamError extends Error {
   public readonly bufferedMessages: readonly AssistantMessage[]
@@ -186,6 +270,7 @@ export class RetriableStreamError extends Error {
   constructor(
     public readonly originalError: unknown,
     bufferedMessages: readonly AssistantMessage[] = [],
+    public readonly kind: StreamRetryKind = 'transient',
   ) {
     super(errorMessage(originalError))
     this.name = 'RetriableStreamError'
@@ -212,11 +297,17 @@ export class RetriableStreamError extends Error {
  * technique the overloaded-error check has always used (see shouldRetry).
  */
 export function isRetryableStreamError(error: unknown): boolean {
+  if (isOpenAIPolicyError(error)) return false
   if (!(error instanceof APIError)) {
     return false
   }
   const message = error.message
   if (!message) {
+    return false
+  }
+  // An overflow reported inside the stream is still an overflow: re-sending
+  // the same request cannot succeed, compaction can.
+  if (isContextOverflowErrorText(message)) {
     return false
   }
   return (
@@ -250,52 +341,146 @@ const STREAM_TRANSPORT_DISCONNECT_CODES = new Set([
  * socket connection was closed unexpectedly", which is not an APIError at all.
  * Hence the check walks the cause chain for a code instead of keying on type.
  *
- * Retrying is only safe behind a side-effect guard; see
- * shouldRetryStreamAfterTransportDisconnect.
+ * Retrying is only safe behind a replay guard; see getStreamRetryKind.
  */
 export function isRetryableStreamTransportError(error: unknown): boolean {
+  if (isOpenAIPolicyError(error)) return false
   const code = extractConnectionErrorDetails(error)?.code
   return code !== undefined && STREAM_TRANSPORT_DISCONNECT_CODES.has(code)
 }
 
 /**
- * Decide whether a mid-stream transport disconnect can be recovered by
- * re-establishing the stream.
- *
- * SSE has no resume, so recovery is a full re-send — legitimate only while the
- * failed attempt is still side-effect-free. That is exactly the boundary
- * StreamAssistantCommitBuffer tracks: completed thinking/text stay buffered and
- * are discarded with the attempt, but once a tool_use block completes or
- * server-side tool activity starts, a re-send could duplicate a tool call
- * (#766 / inc-4258), so the disconnect must surface to the user instead.
- *
- * A watchdog abort is excluded because it has its own retry path with a
- * narrower safety check, and a user abort is not a fault to recover from.
+ * Error types the local provider proxy (src/server/proxy) writes into a 200
+ * SSE body when it loses the upstream response: `stream_error` when reading or
+ * converting the upstream body failed, `stream_truncated` when the upstream
+ * closed without a terminal finish_reason. Unlike api_error or
+ * invalid_request_error they report the connection, not a provider verdict.
  */
-export function shouldRetryStreamAfterTransportDisconnect(input: {
-  error: unknown
-  hasCrossedSideEffectBoundary: boolean
-  streamIdleAborted: boolean
-  signalAborted: boolean
-}): boolean {
+const PROXY_STREAM_TRANSPORT_ERROR_TYPES: ReadonlySet<string> = new Set([
+  'stream_error',
+  'stream_truncated',
+])
+
+function streamErrorEventType(error: unknown): unknown {
+  // The SDK raises an SSE `error` event as a status-less APIError whose
+  // `error` is the parsed event: { type: 'error', error: { type, message } }.
+  if (!(error instanceof APIError) || error.status !== undefined) return undefined
+  return (error.error as { error?: { type?: unknown } } | undefined)?.error?.type
+}
+
+export function isProxyStreamTransportError(error: unknown): boolean {
+  if (isOpenAIPolicyError(error)) return false
+  const type = streamErrorEventType(error)
+  return typeof type === 'string' && PROXY_STREAM_TRANSPORT_ERROR_TYPES.has(type)
+}
+
+/**
+ * The upstream rejected the request inside the stream. Unlike a broken stream,
+ * re-sending it without streaming only gets the same answer. A context
+ * overflow is such a rejection whatever event type carries it: the local proxy
+ * relays an OpenAI `data: {"error":...}` chunk as an api_error.
+ */
+export function isStreamRequestRejection(error: unknown): boolean {
+  const type = streamErrorEventType(error)
   return (
-    !input.hasCrossedSideEffectBoundary &&
-    !input.streamIdleAborted &&
-    !input.signalAborted &&
-    isRetryableStreamTransportError(input.error)
+    type === 'invalid_request_error' ||
+    (type !== undefined && isContextOverflowErrorText(errorMessage(error)))
   )
 }
 
 /**
- * Max times withStreamRetry() re-establishes a stream after a transient
- * mid-stream error (see RetriableStreamError). Small by default — a malformed
- * tool_call or a one-off blip usually clears on the first retry; this is not a
- * capacity backoff loop. Override with CLAUDE_STREAM_TRANSIENT_RETRY_MAX;
- * values are capped at 5 so a bad environment value cannot make it unbounded.
+ * Decide whether a failed streaming attempt can be discarded and re-sent as a
+ * new stream, and which budget that draws from. null leaves the failure to the
+ * non-streaming fallback or the terminal error path.
+ *
+ * SSE has no resume, so recovery is a full re-send — legitimate only while
+ * `canReplay` holds: nothing from the attempt was committed to the consumer and
+ * no server-side tool work began. Local tool_use blocks stay in
+ * StreamAssistantCommitBuffer until the response completes, so a completed but
+ * uncommitted tool call has not run and a re-send cannot duplicate it
+ * (#766 / inc-4258).
+ *
+ * Truncations the non-streaming fallback already recovers keep going there
+ * when it is available. A response that ended mid-way never did: the fallback
+ * would silently replace output the user already saw, while a stream retry
+ * first retracts it.
+ */
+export function getStreamRetryKind(input: {
+  error: unknown
+  canReplay: boolean
+  streamIdleAborted: boolean
+  signalAborted: boolean
+  nonStreamingFallbackAvailable: boolean
+  /** Whether an upstream-reported error may re-send this attempt. */
+  transientRetryAllowed: boolean
+  /** The Codex transport may replace a stalled, uncommitted tool input once. */
+  toolInputTimeoutRetryAllowed?: boolean
+}): StreamRetryKind | null {
+  const { error } = input
+  if (!input.canReplay || input.signalAborted || isOpenAIPolicyError(error)) {
+    return null
+  }
+  if (input.streamIdleAborted) {
+    if (!(error instanceof StreamWatchdogTimeoutError)) return null
+    if (error.safeToRetryStream()) return 'watchdog'
+    if (input.toolInputTimeoutRetryAllowed && error.reason === 'tool_input_duration' &&
+      error.stalledToolInputProgressed && !error.streamSnapshot.serverToolUseStarted) {
+      return 'tool_input_watchdog'
+    }
+    return null
+  }
+  if (isRetryableStreamTransportError(error)) return 'transport'
+  if (
+    error instanceof StreamEndedEarlyError ||
+    isProxyStreamTransportError(error)
+  ) {
+    const fallbackRecovers =
+      input.nonStreamingFallbackAvailable &&
+      !(error instanceof StreamEndedEarlyError && error.reason === 'incomplete')
+    return fallbackRecovers ? null : 'transport'
+  }
+  return input.transientRetryAllowed && isRetryableStreamError(error)
+    ? 'transient'
+    : null
+}
+
+const DEFAULT_MAX_STREAM_TRANSIENT_RETRIES = 2
+
+function getStreamTransientRetryOverride(): number | undefined {
+  const raw = parseInt(process.env.CLAUDE_STREAM_TRANSIENT_RETRY_MAX || '', 10)
+  return Number.isFinite(raw) && raw >= 0 ? Math.min(raw, 5) : undefined
+}
+
+/**
+ * Max times withStreamRetry() re-establishes a stream after a watchdog stall.
+ * Small by default — a stalled attempt already burned its idle budget.
+ * Override with CLAUDE_STREAM_TRANSIENT_RETRY_MAX; values are capped at 5 so a
+ * bad environment value cannot make it unbounded.
  */
 export function getMaxStreamTransientRetries(): number {
-  const raw = parseInt(process.env.CLAUDE_STREAM_TRANSIENT_RETRY_MAX || '', 10)
-  return Number.isFinite(raw) && raw >= 0 ? Math.min(raw, 5) : 2
+  return getStreamTransientRetryOverride() ?? DEFAULT_MAX_STREAM_TRANSIENT_RETRIES
+}
+
+/**
+ * Retry budget for one kind of mid-stream failure. A transport failure never
+ * got an answer, and an upstream-reported api_error/overloaded_error is the
+ * answer a 500/529 at stream creation would have given, so both get the budget
+ * of a stream that failed to open (CLAUDE_CODE_MAX_RETRIES, default 10).
+ * Otherwise a relay that reports "overloaded" inside its 200 SSE body ends the
+ * turn within two seconds, while the same error as a status waits minutes. An
+ * explicit CLAUDE_STREAM_TRANSIENT_RETRY_MAX also caps it, so 0 still disables
+ * every mid-stream retry.
+ */
+export function getMaxStreamRetries(kind: StreamRetryKind): number {
+  if (kind === 'tool_input_watchdog') return Math.min(1, getMaxStreamTransientRetries())
+  if (kind === 'watchdog') return getMaxStreamTransientRetries()
+  const configured = getDefaultMaxRetries()
+  const apiRetries =
+    Number.isFinite(configured) && configured >= 0
+      ? configured
+      : DEFAULT_MAX_RETRIES
+  const override = getStreamTransientRetryOverride()
+  return override === undefined ? apiRetries : Math.min(override, apiRetries)
 }
 
 export async function* withRetry<T>(
@@ -320,6 +505,15 @@ export async function* withRetry<T>(
   for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
     if (options.signal?.aborted) {
       throw new APIUserAbortError()
+    }
+    if (options.apiAttemptBudget) {
+      if (options.apiAttemptBudget.remaining <= 0) {
+        throw new CannotRetryError(
+          lastError ?? new Error('No API attempts left for this request'),
+          retryContext,
+        )
+      }
+      options.apiAttemptBudget.remaining--
     }
 
     // Capture whether fast mode is active before this attempt
@@ -377,6 +571,11 @@ export async function* withRetry<T>(
 
       return await operation(client, attempt, retryContext)
     } catch (error) {
+      // Policy, exhausted plan/balance and explicitly invalid saved keys are
+      // final. Stop before auth refresh, fast-mode changes or model fallback.
+      if (isOpenAIPolicyError(error) || isProviderUsageLimitError(error) || isInvalidSavedProviderKeyError(error)) {
+        throw new CannotRetryError(error, retryContext)
+      }
       lastError = error
       logForDebugging(
         `API error (attempt ${attempt}/${maxRetries + 1}): ${error instanceof APIError ? `${error.status} ${error.message}` : errorMessage(error)}`,
@@ -438,6 +637,14 @@ export async function* withRetry<T>(
         continue
       }
 
+      if (
+        !retryContext.withoutImages &&
+        options.shouldRetryWithoutImages?.(error)
+      ) {
+        retryContext.withoutImages = true
+        continue
+      }
+
       // Non-foreground sources bail immediately on 529 — no retry amplification
       // during capacity cascades. User never sees these fail.
       if (is529Error(error) && !shouldRetry529(options.querySource)) {
@@ -492,7 +699,19 @@ export async function* withRetry<T>(
       // Only retry if the error indicates we should
       const persistent =
         isPersistentRetryEnabled() && isTransientCapacityError(error)
-      if (attempt > maxRetries && !persistent) {
+      if (
+        (attempt > maxRetries && !persistent) ||
+        !hasApiAttemptsLeft(options.apiAttemptBudget)
+      ) {
+        throw new CannotRetryError(error, retryContext)
+      }
+
+      // Backing off for minutes only hides that a local service is closed;
+      // a couple of quick tries are enough for a momentary blip.
+      if (
+        attempt > LOCAL_SERVICE_REFUSED_MAX_RETRIES &&
+        isLocalServiceRefused(error)
+      ) {
         throw new CannotRetryError(error, retryContext)
       }
 
@@ -656,8 +875,9 @@ export function getRetryDelay(
 ): number {
   if (retryAfterHeader) {
     const seconds = parseInt(retryAfterHeader, 10)
-    if (!isNaN(seconds)) {
-      return seconds * 1000
+    if (Number.isFinite(seconds)) {
+      // A zero (or negative) hint must not turn capacity retries into a hot loop.
+      return Math.max(BASE_DELAY_MS, seconds * 1000)
     }
   }
 
@@ -816,6 +1036,7 @@ function handleGcpCredentialError(error: unknown): boolean {
 }
 
 function shouldRetry(error: APIError): boolean {
+  if (isOpenAIPolicyError(error)) return false
   // Never retry mock errors - they're from /mock-limits command for testing
   if (isMockRateLimitError(error)) {
     return false
@@ -848,6 +1069,13 @@ function shouldRetry(error: APIError): boolean {
   // Check for max tokens context overflow errors that we can handle
   if (parseMaxTokensContextOverflowError(error)) {
     return true
+  }
+
+  // A context overflow replays the same oversized prompt on every attempt,
+  // whatever status a gateway wraps it in (a 401 in #1162, a 500 from relays).
+  // Fail fast so the overflow surfaces and compaction can react instead.
+  if (error.status !== 429 && isContextOverflowErrorText(error.message)) {
+    return false
   }
 
   // Note this is not a standard header.
@@ -893,12 +1121,6 @@ function shouldRetry(error: APIError): boolean {
   // Clear API key cache on 401 and allow retry.
   // OAuth token handling is done in the main retry loop via handleOAuth401Error.
   if (error.status === 401) {
-    // Some gateways wrap context-overflow rejections in a 401 (#1162).
-    // Retrying just replays the same oversized prompt — fail fast so the
-    // overflow surfaces and compaction can react instead.
-    if (isContextOverflowErrorText(error.message)) {
-      return false
-    }
     clearApiKeyHelperCache()
     return true
   }
@@ -932,8 +1154,9 @@ function getRetryAfterMs(error: APIError): number | null {
   const retryAfter = getRetryAfter(error)
   if (retryAfter) {
     const seconds = parseInt(retryAfter, 10)
-    if (!isNaN(seconds)) {
-      return seconds * 1000
+    if (Number.isFinite(seconds)) {
+      // A zero (or negative) hint must not turn capacity retries into a hot loop.
+      return Math.max(BASE_DELAY_MS, seconds * 1000)
     }
   }
   return null

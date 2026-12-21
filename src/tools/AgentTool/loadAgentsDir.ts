@@ -83,6 +83,7 @@ const AgentJsonSchema = lazySchema(() =>
       .min(1, 'Model cannot be empty')
       .transform(m => (m.toLowerCase() === 'inherit' ? 'inherit' : m))
       .optional(),
+    provider: z.string().trim().min(1).optional(),
     effort: z.union([z.enum(EFFORT_LEVELS), z.number().int()]).optional(),
     permissionMode: z.enum(PERMISSION_MODES).optional(),
     mcpServers: z.array(AgentMcpServerSpecSchema()).optional(),
@@ -92,6 +93,7 @@ const AgentJsonSchema = lazySchema(() =>
     initialPrompt: z.string().optional(),
     memory: z.enum(['user', 'project', 'local']).optional(),
     background: z.boolean().optional(),
+    omitClaudeMd: z.boolean().optional(),
     color: z.enum(AGENT_COLORS).optional(),
     isolation: (process.env.USER_TYPE === 'ant'
       ? z.enum(['worktree', 'remote'])
@@ -123,13 +125,17 @@ export type BaseAgentDefinition = {
   hooks?: HooksSettings // Session-scoped hooks registered when agent starts
   color?: AgentColorName
   model?: string
+  /** Saved cc-haha provider id that serves this Agent's model instead of the session's provider. */
+  provider?: string
   effort?: EffortValue
   permissionMode?: PermissionMode
   maxTurns?: number // Maximum number of agentic turns before stopping
   filename?: string // Original filename without .md extension (for user/project/managed agents)
   baseDir?: string
-  /** Exact source path for Markdown custom agents; absent for JSON/built-in/plugin agents. */
+  /** Exact source path for Markdown custom/plugin agents; absent for JSON and built-in agents. */
   readonly sourceFilePath?: string
+  /** Hash of exactly the source bytes that produced this parsed definition. */
+  readonly sourceContentHash?: string
   criticalSystemReminder_EXPERIMENTAL?: string // Short message re-injected at every user turn
   requiredMcpServers?: string[] // MCP server name patterns that must be configured for agent to be available
   background?: boolean // Always run as background task when spawned
@@ -328,13 +334,14 @@ export const getAgentDefinitionsWithOverrides = memoize(
 
       const failedFiles: Array<{ path: string; error: string }> = []
       const customAgents = markdownFiles
-        .map(({ filePath, baseDir, frontmatter, content, source }) => {
+        .map(({ filePath, sourceContentHash, baseDir, frontmatter, content, source }) => {
           const agent = parseAgentFromMarkdown(
             filePath,
             baseDir,
             frontmatter,
             content,
             source,
+            sourceContentHash,
           )
           if (!agent) {
             // Skip non-agent markdown files silently (e.g., reference docs
@@ -522,6 +529,7 @@ export function parseAgentFromJson(
       },
       source,
       ...(parsed.model ? { model: parsed.model } : {}),
+      ...(parsed.provider ? { provider: parsed.provider } : {}),
       ...(parsed.effort !== undefined ? { effort: parsed.effort } : {}),
       ...(parsed.permissionMode
         ? { permissionMode: parsed.permissionMode }
@@ -536,6 +544,7 @@ export function parseAgentFromJson(
         : {}),
       ...(parsed.initialPrompt ? { initialPrompt: parsed.initialPrompt } : {}),
       ...(parsed.background ? { background: parsed.background } : {}),
+      ...(parsed.omitClaudeMd !== undefined ? { omitClaudeMd: parsed.omitClaudeMd } : {}),
       ...(parsed.memory ? { memory: parsed.memory } : {}),
       ...(parsed.isolation ? { isolation: parsed.isolation } : {}),
       ...(parsed.color ? { color: parsed.color } : {}),
@@ -579,6 +588,7 @@ export function parseAgentFromMarkdown(
   frontmatter: Record<string, unknown>,
   content: string,
   source: SettingSource,
+  sourceContentHash?: string,
 ): CustomAgentDefinition | null {
   try {
     const agentType = frontmatter['name']
@@ -611,6 +621,19 @@ export function parseAgentFromMarkdown(
       }
       const trimmed = modelRaw.trim()
       model = trimmed.toLowerCase() === 'inherit' ? 'inherit' : trimmed
+    }
+
+    // An unusable provider must not drop the Agent: running it then reports
+    // the missing provider instead of the Agent silently vanishing.
+    const providerRaw = frontmatter['provider']
+    const provider =
+      typeof providerRaw === 'string' && providerRaw.trim().length > 0
+        ? providerRaw.trim()
+        : undefined
+    if (providerRaw !== undefined && provider === undefined) {
+      logForDebugging(
+        `Agent file ${filePath} has invalid provider '${providerRaw}'. Expected a saved provider id.`,
+      )
     }
 
     // Parse background flag
@@ -757,6 +780,7 @@ export function parseAgentFromMarkdown(
     const agentDef: CustomAgentDefinition = {
       baseDir,
       sourceFilePath: filePath,
+      ...(sourceContentHash ? { sourceContentHash } : {}),
       agentType: agentType,
       whenToUse: whenToUse,
       rawSystemPrompt: systemPrompt,
@@ -782,6 +806,7 @@ export function parseAgentFromMarkdown(
         ? { color }
         : {}),
       ...(model !== undefined ? { model } : {}),
+      ...(provider !== undefined ? { provider } : {}),
       ...(parsedEffort !== undefined ? { effort: parsedEffort } : {}),
       ...(isValidPermissionMode
         ? { permissionMode: permissionModeRaw as PermissionMode }

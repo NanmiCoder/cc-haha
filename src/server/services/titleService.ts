@@ -7,25 +7,21 @@
  */
 
 import { ProviderService } from './providerService.js'
-import { getPresetAuthStrategy } from './providerRuntimeEnv.js'
-import {
-  getNetworkProxyFetchOptions,
-  loadNetworkSettings,
-  type NetworkSettings,
-} from './networkSettings.js'
+import { loadNetworkSettings } from './networkSettings.js'
 import { sessionService } from './sessionService.js'
-import { hahaOpenAIOAuthService } from './hahaOpenAIOAuthService.js'
 import { isOpenAIOfficialProviderId } from './openaiOfficialProvider.js'
-import { OPENAI_CODEX_API_ENDPOINT } from '../../services/openaiAuth/client.js'
-import { resolveOpenAICodexModel } from '../../services/openaiAuth/models.js'
-import { anthropicToOpenaiResponses } from '../proxy/transform/anthropicToOpenaiResponses.js'
-import { openaiResponsesStreamToAnthropicResponse } from '../proxy/streaming/openaiResponsesStreamToAnthropicResponse.js'
+import { isDeepSeekAccountProviderId } from './deepseekAccountProvider.js'
+import { providerTextCompletion } from './providerTextCompletion.js'
 import { cleanSessionTitleSource, hasSessionTitleMarkup } from '../../utils/sessionTitleText.js'
 import { extractConversationText, SESSION_TITLE_PROMPT } from '../../utils/sessionTitle.js'
-import type { ProviderAuthStrategy } from '../types/provider.js'
 
 const TITLE_MAX_LEN = 50
-const TITLE_MAX_OUTPUT_TOKENS = 100
+// Thinking models that ignore (or silently drop) `thinking: disabled` spend the
+// whole budget on reasoning: the text block comes back empty, parsing yields
+// null, and the session keeps the first-message placeholder forever (#1340).
+// 100 was only enough for a title with no reasoning in front of it; 2048 leaves
+// headroom for the thinking burn while staying trivial for a 3-7 word title.
+const TITLE_MAX_OUTPUT_TOKENS = 2048
 const TITLE_INPUT_MAX_LEN = 2000
 
 export type TitleLanguagePreference = {
@@ -109,36 +105,6 @@ function buildTitleUserPrompt(
   ].join('\n')
 }
 
-function buildAnthropicTitleRequestHeaders(
-  apiKey: string,
-  authStrategy: ProviderAuthStrategy,
-): Record<string, string> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    'anthropic-version': '2023-06-01',
-  }
-
-  switch (authStrategy) {
-    case 'api_key':
-      headers['x-api-key'] = apiKey
-      break
-    case 'auth_token':
-    case 'auth_token_empty_api_key':
-      headers.Authorization = `Bearer ${apiKey}`
-      break
-    case 'dual_same_token':
-      headers['x-api-key'] = apiKey
-      headers.Authorization = `Bearer ${apiKey}`
-      break
-    case 'dual_dummy':
-      headers['x-api-key'] = 'dummy'
-      headers.Authorization = 'Bearer dummy'
-      break
-  }
-
-  return headers
-}
-
 /**
  * Quick placeholder title derived from user message text.
  * Returns first sentence, collapsed to single line, max 50 chars.
@@ -161,6 +127,8 @@ export async function generateTitle(
   conversationText: string,
   providerId?: string | null,
   languagePreference?: TitleLanguagePreference | null,
+  /** Conversation the title belongs to; forwarded so gateways can route the call. */
+  sessionId?: string,
 ): Promise<string | null> {
   const trimmed = cleanSessionTitleSource(conversationText)
   if (!trimmed) return null
@@ -177,148 +145,35 @@ export async function generateTitle(
     if (!resolvedProvider) {
       const { activeId, providers } = await providerService.listProviders()
       resolvedProvider = activeId
-        ? isOpenAIOfficialProviderId(activeId)
+        ? isOpenAIOfficialProviderId(activeId) || isDeepSeekAccountProviderId(activeId)
           ? await providerService.getProvider(activeId)
           : providers.find((provider) => provider.id === activeId) ?? null
         : null
     }
 
-    if (resolvedProvider && isOpenAIOfficialProviderId(resolvedProvider.id)) {
-      return await generateOpenAIOfficialTitle(
-        trimmed,
-        resolvedProvider.models.haiku || resolvedProvider.models.main,
-        languagePreference,
-        networkSettings,
-      )
-    }
+    if (!resolvedProvider) return null
 
-    if (!resolvedProvider?.baseUrl || !resolvedProvider?.apiKey) return null
-
-    const model = resolvedProvider.models.haiku || resolvedProvider.models.main
-    const url = `${resolvedProvider.baseUrl.replace(/\/+$/, '')}/v1/messages`
-    const authStrategy = resolvedProvider.authStrategy ?? getPresetAuthStrategy(resolvedProvider.presetId)
-    const requestHeaders = buildAnthropicTitleRequestHeaders(resolvedProvider.apiKey, authStrategy)
-    const requestBody = {
-      model,
-      max_tokens: TITLE_MAX_OUTPUT_TOKENS,
-      system: SESSION_TITLE_PROMPT,
-    }
-
+    const provider = resolvedProvider
+    const modelId = provider.models.haiku || provider.models.main
     return await generateTitleWithLanguageRetry(
       async (strictLanguage) => {
-        const response = await fetchAnthropicTitleResponse(
-          url,
-          requestHeaders,
-          {
-            ...requestBody,
-            messages: [{
-              role: 'user',
-              content: buildTitleUserPrompt(trimmed, languagePreference, strictLanguage),
-            }],
-          },
+        const result = await providerTextCompletion({
+          provider,
+          modelId,
+          system: SESSION_TITLE_PROMPT,
+          user: buildTitleUserPrompt(trimmed, languagePreference, strictLanguage),
+          maxTokens: TITLE_MAX_OUTPUT_TOKENS,
+          sessionId,
           networkSettings,
-        )
-        if (!response) return null
-        return parseGeneratedTitleText(response)
+        })
+        if (!result.ok || !result.text) return null
+        return parseGeneratedTitleText(result.text)
       },
       languagePreference,
     )
   } catch {
     return null
   }
-}
-
-async function generateOpenAIOfficialTitle(
-  trimmed: string,
-  model: string,
-  languagePreference?: TitleLanguagePreference | null,
-  networkSettings?: NetworkSettings,
-): Promise<string | null> {
-  const tokens = await hahaOpenAIOAuthService.ensureFreshTokens()
-  if (!tokens?.accessToken) return null
-
-  const mappedModel = resolveOpenAICodexModel(model)
-  return await generateTitleWithLanguageRetry(
-    async (strictLanguage) => {
-      const requestBody = anthropicToOpenaiResponses({
-        model: mappedModel,
-        max_tokens: TITLE_MAX_OUTPUT_TOKENS,
-        system: SESSION_TITLE_PROMPT,
-        messages: [{
-          role: 'user',
-          content: buildTitleUserPrompt(trimmed, languagePreference, strictLanguage),
-        }],
-        stream: true,
-        thinking: { type: 'disabled' },
-      })
-      requestBody.stream = true
-      requestBody.max_output_tokens = TITLE_MAX_OUTPUT_TOKENS
-
-      const headers = new Headers()
-      headers.set('Content-Type', 'application/json')
-      headers.set('Authorization', `Bearer ${tokens.accessToken}`)
-      if (tokens.accountId) {
-        headers.set('ChatGPT-Account-Id', tokens.accountId)
-      }
-
-      const response = await fetch(OPENAI_CODEX_API_ENDPOINT, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(requestBody),
-        signal: AbortSignal.timeout(15_000),
-        ...(networkSettings
-          ? getNetworkProxyFetchOptions(networkSettings, OPENAI_CODEX_API_ENDPOINT)
-          : {}),
-      })
-
-      if (!response.ok || !response.body) return null
-
-      const body = await openaiResponsesStreamToAnthropicResponse(
-        response.body,
-        mappedModel,
-      )
-      const text = body.content.find((b) => b.type === 'text')?.text
-      if (!text) return null
-
-      return parseGeneratedTitleText(text)
-    },
-    languagePreference,
-  )
-}
-
-async function fetchAnthropicTitleResponse(
-  url: string,
-  requestHeaders: Record<string, string>,
-  requestBody: Record<string, unknown>,
-  networkSettings: NetworkSettings,
-): Promise<string | null> {
-  let response = await fetch(url, {
-    method: 'POST',
-    headers: requestHeaders,
-    body: JSON.stringify({
-      ...requestBody,
-      thinking: { type: 'disabled' },
-    }),
-    signal: AbortSignal.timeout(15_000),
-    ...getNetworkProxyFetchOptions(networkSettings, url),
-  })
-
-  if (!response.ok && response.status >= 400 && response.status < 500) {
-    response = await fetch(url, {
-      method: 'POST',
-      headers: requestHeaders,
-      body: JSON.stringify(requestBody),
-      signal: AbortSignal.timeout(15_000),
-      ...getNetworkProxyFetchOptions(networkSettings, url),
-    })
-  }
-
-  if (!response.ok) return null
-
-  const body = (await response.json()) as {
-    content?: Array<{ type: string; text?: string }>
-  }
-  return body.content?.find((b) => b.type === 'text')?.text ?? null
 }
 
 async function generateTitleWithLanguageRetry(
@@ -491,10 +346,15 @@ function looksLikeStructuredTitleFragment(text: string): boolean {
  * Returns false when a user custom title exists, because custom titles are
  * intentional and must not be replaced by automatic title refreshes.
  */
-export async function saveAiTitle(sessionId: string, title: string): Promise<boolean> {
+export async function saveAiTitle(
+  sessionId: string,
+  title: string,
+  persist = sessionService.shouldPersistSession(),
+): Promise<boolean> {
   if (await sessionService.getCustomTitle(sessionId)) {
     return false
   }
-  await sessionService.appendAiTitle(sessionId, title)
+  if (persist) await sessionService.appendAiTitle(sessionId, title)
+  else await sessionService.appendAiTitle(sessionId, title, false)
   return true
 }

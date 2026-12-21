@@ -1,11 +1,12 @@
-import { forwardRef, type MutableRefObject } from 'react'
+import { forwardRef, useCallback, type MutableRefObject } from 'react'
 import {
+  BookOpen,
   Bot,
-  Box,
   Bug,
   CircleDollarSign,
   CircleGauge,
   Command as CommandIcon,
+  Cpu,
   Eraser,
   GitCommitHorizontal,
   GitPullRequest,
@@ -16,7 +17,6 @@ import {
   PanelTop,
   Settings,
   ShieldCheck,
-  Sparkles,
   Target,
   Terminal,
   Wrench,
@@ -24,8 +24,17 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 import { useTranslation } from '@/i18n'
+import { useRoomAbove } from '@/hooks/useRoomAbove'
 import type { SlashCommandGroups } from './composerUtils'
-import type { SlashCommandSource } from '@/types/slashCommand'
+import type { ComposerReferenceCandidate } from '@/types/composerReference'
+import { safeMentionIcon } from '@/lib/composerMentions'
+import { publicAssetPath } from '@/lib/publicAsset'
+import { Kbd } from '@/components/ui/Kbd'
+import { referenceFallbackIcon, skillSourceLabelKey } from './referencePresentation'
+import { COMPOSER_MENU_SECTION } from './composerMenuStyles'
+
+/** One menu row: compact icon, name, and muted description. */
+const ROW = 'flex min-h-7 w-full cursor-default items-center gap-2 rounded-[var(--radius-control)] px-2 py-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]'
 
 const SYSTEM_SLASH_COMMAND_ICONS: Record<string, LucideIcon> = {
   agent: Bot,
@@ -36,7 +45,7 @@ const SYSTEM_SLASH_COMMAND_ICONS: Record<string, LucideIcon> = {
   cost: CircleDollarSign,
   context: PanelTop,
   plugin: Package,
-  memory: Sparkles,
+  memory: BookOpen,
   doctor: Wrench,
   compact: Zap,
   clear: Eraser,
@@ -48,7 +57,7 @@ const SYSTEM_SLASH_COMMAND_ICONS: Record<string, LucideIcon> = {
   config: Settings,
   login: LogIn,
   logout: LogOut,
-  model: Bot,
+  model: Cpu,
   permissions: ShieldCheck,
   'terminal-setup': Terminal,
   vim: CommandIcon,
@@ -57,17 +66,6 @@ const SYSTEM_SLASH_COMMAND_ICONS: Record<string, LucideIcon> = {
 function getSystemSlashCommandIcon(commandName: string): LucideIcon {
   const rootCommand = commandName.trim().split(/\s+/, 1)[0] ?? ''
   return SYSTEM_SLASH_COMMAND_ICONS[rootCommand] ?? CommandIcon
-}
-
-function getSkillSourceLabelKey(source: SlashCommandSource) {
-  switch (source) {
-    case 'project':
-      return 'chat.slashSkillProject' as const
-    case 'plugin':
-      return 'chat.slashSkillPlugin' as const
-    case 'user':
-      return 'chat.slashSkillPersonal' as const
-  }
 }
 
 export function getSlashCommandOptionId(menuId: string, index: number): string {
@@ -82,6 +80,9 @@ type SlashCommandMenuProps = {
   onSelect: (commandName: string) => void
   onHighlight: (index: number) => void
   showKeyboardHints: boolean
+  isSearching?: boolean
+  references?: ComposerReferenceCandidate[]
+  allowBelow?: boolean
 }
 
 export const SlashCommandMenu = forwardRef<HTMLDivElement, SlashCommandMenuProps>(
@@ -94,10 +95,19 @@ export const SlashCommandMenu = forwardRef<HTMLDivElement, SlashCommandMenuProps
       onSelect,
       onHighlight,
       showKeyboardHints,
+      references = [],
+      isSearching = false,
+      allowBelow = false,
     },
     ref,
   ) {
     const t = useTranslation()
+    const [roomRef, room, side] = useRoomAbove<HTMLDivElement>({ allowBelow })
+    const setMenuRef = useCallback((node: HTMLDivElement | null) => {
+      roomRef(node)
+      if (typeof ref === 'function') ref(node)
+      else if (ref) ref.current = node
+    }, [ref, roomRef])
 
     const renderSystemCommand = (command: SlashCommandGroups['system'][number], index: number) => {
       const Icon = getSystemSlashCommandIcon(command.name)
@@ -108,108 +118,99 @@ export const SlashCommandMenu = forwardRef<HTMLDivElement, SlashCommandMenuProps
           role="option"
           tabIndex={-1}
           aria-selected={index === selectedIndex}
+          aria-labelledby={`${id}-label-${index}`}
+          aria-describedby={`${id}-description-${index}`}
+          title={[`/${command.name}`, command.argumentHint, command.description].filter(Boolean).join(' — ')}
           ref={(element) => { itemRefs.current[index] = element }}
           onClick={() => onSelect(command.name)}
           onMouseEnter={() => onHighlight(index)}
-          className={`flex w-full cursor-default items-center gap-3 rounded-[var(--radius-md)] px-3 py-2 text-left transition-colors ${
+          className={`${ROW} ${
             index === selectedIndex
-              ? 'bg-[var(--color-surface-hover)]'
+              ? 'v6c-row-highlight'
               : 'hover:bg-[var(--color-surface-hover)]'
           }`}
         >
           <Icon
             aria-hidden="true"
-            className="h-4 w-4 shrink-0 text-[var(--color-text-secondary)]"
-            strokeWidth={1.8}
+            className="h-3.5 w-3.5 shrink-0 text-[var(--color-text-tertiary)]"
+            strokeWidth={1.75}
           />
-          <span className="flex min-w-0 max-w-[52%] shrink-0 items-baseline gap-1.5">
-            <span className="shrink-0 text-sm font-medium text-[var(--color-text-primary)]">
-              {command.name}
+          <span className="grid min-w-0 flex-1">
+            <span id={`${id}-label-${index}`} className="truncate text-[12px] font-medium leading-[17px] text-[var(--color-text-primary)]">
+              /{command.name}
             </span>
-            {command.argumentHint ? (
-              <span className="min-w-0 truncate font-mono text-[11px] text-[var(--color-text-tertiary)]">
-                {command.argumentHint}
-              </span>
-            ) : null}
+            <span id={`${id}-description-${index}`} className="truncate text-[11px] leading-[15px] text-[var(--color-text-tertiary)]">
+              {command.description}
+            </span>
           </span>
-          <span className="min-w-0 flex-1 truncate text-right text-xs text-[var(--color-text-tertiary)]">
-            {command.description}
-          </span>
+          {isSearching && command.argumentHint ? (
+            <span className="max-w-[30%] shrink truncate font-mono text-[11px] text-[var(--color-text-tertiary)]" title={command.argumentHint}>
+              {command.argumentHint}
+            </span>
+          ) : null}
         </div>
       )
     }
 
     return (
       <div
-        ref={ref}
-        className="absolute bottom-full left-0 right-0 z-[var(--z-dropdown)] mb-2 overflow-hidden rounded-[var(--radius-xl)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] shadow-[var(--shadow-overlay)]"
+        ref={setMenuRef}
+        onMouseDown={event => event.preventDefault()}
+        style={{ maxHeight: room }}
+        className={`dropdown-glass popover-motion absolute ${side === 'bottom' ? 'top-full mt-2' : 'bottom-full mb-2'} left-0 right-0 z-[var(--z-dropdown)] flex flex-col overflow-hidden rounded-[var(--radius-xl)]`}
       >
+        {isSearching ? <div className={`${COMPOSER_MENU_SECTION} px-3 pt-2.5`}>
+          {t('chat.slashSearchResults')}
+        </div> : null}
         <div
           id={id}
           role="listbox"
           aria-label={t('chat.slashCommands')}
-          className="max-h-[420px] overflow-y-auto p-1.5"
+          className="scrollbar-autohide min-h-0 max-h-[min(360px,45vh)] overflow-y-auto p-[5px]"
         >
-          {groups.system.map(renderSystemCommand)}
+          {groups.system.length > 0 ? <div role="group" aria-label={t(isSearching ? 'chat.slashCommands' : 'chat.slashFrequent')}>
+            {!isSearching ? <div className={COMPOSER_MENU_SECTION}>{t('chat.slashFrequent')}</div> : null}
+            {groups.system.map(renderSystemCommand)}
+          </div> : null}
 
-          {groups.skills.length > 0 ? (
-            <div
-              role="group"
-              aria-label={t('sidebar.skills')}
-              className={groups.system.length > 0
-                ? 'mt-1 border-t border-[var(--color-border-separator)] pt-1'
-                : ''}
-            >
-              <div className="px-2.5 py-1.5 text-xs font-medium text-[var(--color-text-tertiary)]">
-                {t('sidebar.skills')}
-              </div>
-              {groups.skills.map((command, skillIndex) => {
-                const index = groups.system.length + skillIndex
-                return (
-                  <div
-                    id={getSlashCommandOptionId(id, index)}
-                    key={command.name}
-                    role="option"
-                    tabIndex={-1}
-                    aria-selected={index === selectedIndex}
-                    ref={(element) => { itemRefs.current[index] = element }}
-                    onClick={() => onSelect(command.name)}
-                    onMouseEnter={() => onHighlight(index)}
-                    className={`flex w-full cursor-default items-center gap-3 rounded-[var(--radius-md)] px-3 py-2 text-left transition-colors ${
-                      index === selectedIndex
-                        ? 'bg-[var(--color-surface-hover)]'
-                        : 'hover:bg-[var(--color-surface-hover)]'
-                    }`}
-                  >
-                    <Box
-                      aria-hidden="true"
-                      className="h-4 w-4 shrink-0 text-[var(--color-text-secondary)]"
-                      strokeWidth={1.8}
-                    />
-                    <span className="min-w-0 shrink-0 truncate text-sm font-medium text-[var(--color-text-primary)]">
-                      {command.name}
-                    </span>
-                    <span className="min-w-0 flex-1 truncate text-right text-xs text-[var(--color-text-tertiary)]">
-                      {command.description}
-                    </span>
-                    {command.source ? (
-                      <span className="shrink-0 text-xs text-[var(--color-text-tertiary)]">
-                        {t(getSkillSourceLabelKey(command.source))}
-                      </span>
-                    ) : null}
-                  </div>
-                )
+          {([
+            { kind: 'skill' as const, items: groups.skills, label: t('sidebar.skills'), offset: groups.system.length },
+            { kind: 'plugin' as const, items: groups.plugins ?? [], label: t('chat.referencePlugins'), offset: groups.system.length + groups.skills.length },
+          ]).map(group => group.items.length > 0 ? (
+            <div key={group.kind} role="group" aria-label={group.label}>
+              <div className={COMPOSER_MENU_SECTION}>{group.label}</div>
+              {group.items.map((command, position) => {
+                const index = group.offset + position
+                const candidate = references.find(item => item.kind === group.kind && (item.name === command.name || item.id === command.name))
+                const icon = safeMentionIcon(candidate?.icon)
+                const Icon = referenceFallbackIcon(group.kind)
+                const sourceLabel = skillSourceLabelKey(command.source)
+                return <div
+                  id={getSlashCommandOptionId(id, index)} key={command.name} role="option" tabIndex={-1}
+                  aria-selected={index === selectedIndex} aria-labelledby={`${id}-label-${index}`} aria-describedby={`${id}-description-${index}`}
+                  title={[candidate?.displayName || command.name, command.argumentHint, command.description].filter(Boolean).join(' — ')}
+                  ref={element => { itemRefs.current[index] = element }}
+                  onClick={() => onSelect(command.name)} onMouseEnter={() => onHighlight(index)}
+                  className={`${ROW} ${index === selectedIndex ? 'v6c-row-highlight' : 'hover:bg-[var(--color-surface-hover)]'}`}>
+                  {icon ? <img src={publicAssetPath(icon)} alt="" className="h-3.5 w-3.5 shrink-0 object-contain" /> : <Icon aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--color-text-tertiary)]" strokeWidth={1.75} />}
+                  <span className="grid min-w-0 flex-1">
+                    <span id={`${id}-label-${index}`} className="truncate text-[12px] font-medium leading-[17px] text-[var(--color-text-primary)]">{candidate?.displayName || command.name}</span>
+                    <span id={`${id}-description-${index}`} className="truncate text-[11px] leading-[15px] text-[var(--color-text-tertiary)]">{command.description}</span>
+                  </span>
+                  {sourceLabel ? <span className="shrink-0 text-[11px] text-[var(--color-text-tertiary)]">{t(sourceLabel)}</span> : null}
+                </div>
               })}
             </div>
-          ) : null}
+          ) : null)}
         </div>
+        {!isSearching ? <div className="px-2.5 pb-1.5 text-[11px] text-[var(--color-text-tertiary)]">{t('chat.slashSearchHint')}</div> : null}
         {showKeyboardHints ? (
-          <div className="flex items-center gap-1.5 border-t border-[var(--color-border)] px-4 py-2 text-xs text-[var(--color-text-tertiary)]">
-            <kbd className="rounded border border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-1.5 py-0.5 font-mono text-[10px]">Up/Down</kbd>
+          <div className="flex items-center gap-1.5 border-t border-[var(--color-border)] px-2.5 py-1.5 text-[11px] text-[var(--color-text-tertiary)]">
+            <Kbd size="xs">↑↓</Kbd>
             <span>{t('chat.navigate')}</span>
-            <kbd className="ml-2 rounded border border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-1.5 py-0.5 font-mono text-[10px]">Enter</kbd>
+            <Kbd size="xs" className="ml-2">Enter</Kbd>
             <span>{t('chat.select')}</span>
-            <kbd className="ml-2 rounded border border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-1.5 py-0.5 font-mono text-[10px]">Esc</kbd>
+            <Kbd size="xs" className="ml-2">Esc</Kbd>
             <span>{t('chat.dismiss')}</span>
           </div>
         ) : null}

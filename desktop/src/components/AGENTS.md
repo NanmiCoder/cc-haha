@@ -1,6 +1,6 @@
 # 桌面端组件规范
 
-编辑 `desktop/src/components/` 下任何文件前先读本文。它是可复用组件的权威索引、新组件的放置规则，以及样式 / i18n / 无障碍 / 测试的强制约定。
+本文提供可复用组件索引、放置规则及样式 / i18n / 无障碍 / 测试约定。按改动涉及的组件查阅对应小节，无需在每次编辑前重读全文。
 
 规则优先级：根 `AGENTS.md` < `desktop/AGENTS.md` < 本文件。冲突时以本文件为准。
 
@@ -38,17 +38,20 @@
 | 确认 / 删除确认 | `ConfirmDialog` | `ui/ConfirmDialog.tsx` |
 | 移动端底部弹层 | `MobileBottomSheet` | `ui/MobileBottomSheet.tsx` |
 | 悬浮提示 | `Tooltip` | `ui/Tooltip.tsx` |
+| 快捷键键帽 | `Kbd` / `KbdGroup` | `ui/Kbd.tsx` |
+| 自动隐藏滚动条与边缘渐隐容器 | `ScrollArea` | `ui/ScrollArea.tsx` |
 | 复制按钮 | `CopyButton` | `ui/CopyButton.tsx` |
 | 目录选择 | `DirectoryPicker` | `composite/DirectoryPicker.tsx` |
 | 「用 X 打开」菜单 | `OpenWithMenu` | `composite/OpenWithMenu.tsx` |
 | 品牌标记 cc-haha | `BrandSeal` | `composite/BrandSeal.tsx` |
 
-### 两个 hook
+### 三个 hook
 
 | 需求 | 用这个 |
 |---|---|
 | 点外面 / Esc 关闭浮层 | `hooks/useDismissable.ts` |
 | 浮层贴着触发器定位（含翻转、夹取） | `hooks/useAnchoredPosition.ts` |
+| 向上展开的 `bottom-full` 浮层按上方剩余空间限高 | `hooks/useRoomAbove.ts` |
 
 **不要再手写 `document.addEventListener('mousedown', ...)`。** 触屏上 `mousedown` 不可靠，这是 H5 上「点外面菜单不关」的根因类别。`useDismissable` 默认用 `pointerdown`。
 
@@ -89,11 +92,11 @@ components/<feature>/  功能目录。单调用方的组件一律放这里
 ```tsx
 // 对
 className="bg-[var(--color-surface)] text-[var(--color-text-primary)]"
-// 错：三个主题下长得一模一样
+// 错：两个主题下长得一模一样
 className="bg-[#FAF9F5] text-[#1B1C1A]"
 ```
 
-三个主题（`white` 默认 / `light` / `dark`）靠 `<html data-theme>` 切换，**不跟随操作系统**。新增 token 必须在三个主题块里都定义，`globals.test.ts` 会检查。
+两个主题（`white` 浅色默认 / `dark` 深色）靠 `<html data-theme>` 切换，跟随操作系统外观在 JS（`src/theme/systemAppearance.ts`）中解析后落到同一属性上。新增 token 必须在两个主题块里都定义，`globals.test.ts` 会检查。
 
 `tokenUsage.test.ts` 扫描全部源码，断言每个 `var(--token)` 都能解析 —— 拼错的 token 不会报错，只会静默渲染成透明背景或 `currentColor` 边框。
 
@@ -101,7 +104,7 @@ className="bg-[#FAF9F5] text-[#1B1C1A]"
 
 语义色是成对的：`--color-<tone>-container` 是底色，`--color-on-<tone>-container` 是它上面的文字色。**不要拿 `--color-warning` 直接当 `--color-warning-container` 上的前景** —— light 主题下那样只有 2.66:1，远低于 AA 的 4.5。
 
-`contrast.test.ts` 对三主题 × 六个 tone 计算实际对比度并断言 ≥4.5（dark 的 container 是半透明的，测试会先与 surface 合成再算）。
+`contrast.test.ts` 对双主题 × 六个 tone 计算实际对比度并断言 ≥4.5（dark 的 container 是半透明的，测试会先与 surface 合成再算）。
 
 ### 3.3 圆角
 
@@ -124,7 +127,7 @@ style={{ zIndex: 'var(--z-dialog)' }}
 
 ### 3.5 `dark:` 变体
 
-可以用，它绑在 `[data-theme="dark"]` 上（见 `globals.css` 顶部的 `@custom-variant dark`）。**但优先用 token** —— `dark:` 只覆盖三个主题中的一个，white 和 light 会共用同一套值。
+可以用，它绑在 `[data-theme="dark"]` 上（见 `globals.css` 顶部的 `@custom-variant dark`）。**但优先用 token** —— 语义 token 会自动在浅色（`white`）与深色（`dark`）两套纯中性色板间切换，减少分散的 `dark:` 覆盖。
 
 ### 3.6 className 覆盖不保证生效
 
@@ -138,21 +141,33 @@ style={{ zIndex: 'var(--z-dialog)' }}
 
 1. 先确认这不是"这处本就该定制"。列表项、树节点、标签页项、拖拽把手、OS 窗口按钮这些本来就不该塞进通用组件。
 2. 如果是通用需求（同样的形态在多处出现），**给组件加一个 variant/tone/size**，连同测试一起。
-3. 改不了或拿不准，**保持原样并记下来** —— 一个诚实的"跳过 + 原因"比一个视觉走样的替换有价值得多。
+3. 在当前任务范围内补齐需要的组件能力，并验证调用方、交互和主题效果。只有缺少必要的产品决定或超出授权范围时才请求确认；无法完成的部分说明具体 blocker。
 
-`IconButton` 的 `secondary` tone、`2xs`–`2xl` 六档尺寸、`bordered`、`solid`、`hoverTone="danger"`、`pressed`、`surface="sidebar"`、`surface="terminal"`（墨色终端标题栏，纸主题下 `--color-text-tertiary` 在其上不可见），`Button` 的 `base`(h-8)、`inverse` 与 `tonal-outline`（陶土描边 hover 反色）变体，`Card` 的 `shadow`/`lift`/`container` 档与 rest 透传，`Badge` 的 `wrap`/`title`/rest 透传，`SearchField` 的 `clearLabel` 与 `xl`(44px) 档 —— 全部来自这个流程。多轮独立的替换工作各自撞到同一批缺口，然后一次补齐。
+`IconButton` 的 `secondary` tone、`2xs`–`2xl` 六档尺寸、`bordered`、`solid`、`hoverTone="danger"`、`pressed`、`surface="sidebar"`、`surface="terminal"`（暗色终端标题栏，浅色主题下 `--color-text-tertiary` 在其上不可见），`Button` 的 `base`(h-8)、`inverse` 与 `tonal-outline`（品牌蓝描边 hover 反色）变体，`Card` 的 `shadow`/`lift`/`container` 档与 rest 透传，`Badge` 的 `wrap`/`title`/rest 透传，`SearchField` 的 `clearLabel` 与 `xl`(44px) 档 —— 全部来自这个流程。多轮独立的替换工作各自撞到同一批缺口，然后一次补齐。
 
 几个存在理由值得记住：
 
 > **`hoverTone="danger"`** — 删除类图标静止态就是红的，会被读成"当前处于错误状态"。静止用 `muted`，悬停才变红。
 >
-> **`surface="sidebar"`** — 侧边栏有自己的 hover token（`--color-sidebar-item-hover`），三个主题下都与 `--color-surface-hover` 不同。用 className 覆盖会变成两个 `hover:bg-[…]` 打架，谁赢取决于样式表顺序。
+> **`surface="sidebar"`** — 侧边栏有自己的 hover token（`--color-sidebar-item-hover`），两个主题下都与 `--color-surface-hover` 不同。用 className 覆盖会变成两个 `hover:bg-[…]` 打架，谁赢取决于样式表顺序。
 >
 > **`solid` vs `filled`** — `filled` 只是浅色着色，压在用户上传的图片上会糊掉。`solid` 是满强度填充 + 对比前景（走 `--color-on-error` 这类 token，**不要写 `text-white`** —— dark 主题的 `--color-error` 是浅红，白字读不出来）。
 >
 > **`2xl`(44px)** — 移动端主要触摸目标的平台下限。`ChatInput` 的输入栏按钮有测试钉死这个尺寸，缩到 40px 是回归。
 >
 > **`SearchField` 的 `clearLabel`** — 组件内部一度用 `` `Clear ${label}` `` 拼英文，导致任何已经翻译过清除按钮的调用方采用它反而是 i18n 退化。**组件库自己不许拼用户可见的英文。**
+
+### 3.8 「素 Porcelain / V6C Pure Neutral」视觉约束
+
+2026-10 的全量改版把界面收敛到一套可检查的约束，`src/theme/designSystem.test.ts` 逐条守住（违规会列出 文件:行）：
+
+- **字号只用** 11 / 12 / 13 / 14 / 15 / 18 / 22 / 26（`text-xs`、`text-sm`、`text-lg` 可用；`text-base/xl/2xl…` 与小数字号不可用）。
+- **字重最高 semibold**：Inter 只自托管到 600，`font-bold` 会让浏览器合成糊掉的粗体；`font-mono` 不配 semibold（JetBrains Mono 只有 400）。
+- **中文不用斜体、不用宽字距大写标签**；摘要列表用「、」。
+- **图标只用 lucide**（`strokeWidth={1.75}`）；`IconButton` 的 `icon` 只接受元素，不再接受 Material 字符串。
+- **圆角只用 token**：V6C 同心圆角刻度 `--radius-xs` 4 / `sm` 6 / `md` 8 / `control` 9 / `card-inner` 10 / `key` 11 / `lg` 12 / `xl` 14 / `2xl` 16 / `3xl` 16 / `full`。
+- **状态色与强调色语义固定**：运行中＝info、等你确认＝warning、完成＝success、失败＝error；单一 Codex 蓝（`--color-brand`）仅用于交互强调与选中指示，主发送按钮（CTA）保持单色高对比（浅色墨黑 / 深色纯白）。
+- 设置页统一用 `components/settings/SettingsSection.tsx` 的骨架（PageHeader → Section → Group → Row）。
 
 ---
 
@@ -163,7 +178,7 @@ style={{ zIndex: 'var(--z-dialog)' }}
 - **不加 barrel `index.ts`。** 项目零先例，且会阻碍 tree-shaking。
 - **`content-visibility` 写进 CSS class，不要写内联 style** —— 内联会绕过针对触屏 H5 的关闭覆盖。
 - 同一份 bundle 服务 Electron 壳 / 桌面浏览器 / 手机 H5。触屏专属样式收敛在 `html[data-touch-h5]` 作用域下。
-- **会被浮层锚定的组件必须 `forwardRef`。** `Tooltip` 和 `Dropdown` 都会给 trigger 挂 ref；不转发 ref 的组件会让 tooltip 定位不到、下拉关闭后焦点丢失，且**只有一条 console 警告**，不会报错。
+- **会被浮层锚定的组件必须 `forwardRef`。** `Tooltip` 和 `Dropdown` 都会给 trigger 挂 ref；`ui/overlayRefContract.test.tsx` 在全 `desktop/src/` 静态检查所有传给 `Tooltip` / `Dropdown` 的自定义触发组件，并断言无缺失 ref 警告。
 
 ---
 
@@ -227,19 +242,15 @@ it('defaults to type="button" so it cannot submit a surrounding form', () => {
 cd desktop && bun run dev
 ```
 
-打开 `http://localhost:1420/gallery.html`。它渲染全部 `ui/` 组件，右上角切三个主题。颜色是否可读、浮层是否盖对、进场动画是否真的在动 —— 这些只有渲染出来才知道。新增组件请同步加进 `src/dev/ComponentGallery.tsx`。
+打开 `http://localhost:1420/gallery.html`。它渲染全部 `ui/` 组件，右上角切浅/深主题。颜色是否可读、浮层是否盖对、进场动画是否真的在动 —— 这些只有渲染出来才知道。新增组件请同步加进 `src/dev/ComponentGallery.tsx`。
 
 > gallery 只在 dev 下可达，不进生产构建（vite 的 build input 只有 `index.html`）。
 
 ---
 
-## 八、提交前
+## 八、验证与交付
 
-```bash
-cd desktop && bun run lint && bun run test -- --run
-```
-
-然后 `bun run check:impact`，桌面改动通常会选中 `bun run check:desktop`（lint + test + build 三步）。
+迭代时运行相关组件测试；最终按根规则运行 `bun run check:impact` 选中的检查。`bun run check:desktop` 已包含 lint、完整 test 和 build，不必先重复跑一遍 lint / test。需要 PR-ready 或完整验证时使用 `bun run verify`；没有后续改动或未解决风险时，已通过的检查无需重跑。
 
 自查清单：
 
@@ -248,4 +259,4 @@ cd desktop && bun run lint && bun run test -- --run
 - [ ] 颜色、圆角、层级都来自 token
 - [ ] 有 focus ring；图标按钮有名字；输入控件有 label
 - [ ] 有对应测试，且浮层组件测过函数组件 trigger
-- [ ] 视觉改动在 gallery 里三个主题都看过
+- [ ] 视觉改动在 gallery 里浅/深主题都看过

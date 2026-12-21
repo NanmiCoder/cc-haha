@@ -27,11 +27,7 @@ type Rgb = { r: number; g: number; b: number; a: number }
  */
 const THEME_BLOCKS = {
   white: [':root,\n[data-theme="white"]', ':root', '@theme'],
-  paper: ['[data-theme="paper"]', ':root', '@theme'],
-  'warm-classic': ['[data-theme="warm-classic"]', ':root', '@theme'],
-  celadon: ['[data-theme="celadon"]', ':root', '@theme'],
-  dark: ['[data-theme="dark"]', '[data-theme="dark"],\n[data-theme="ink-blue"]', ':root', '@theme'],
-  'ink-blue': ['[data-theme="ink-blue"]', '[data-theme="dark"],\n[data-theme="ink-blue"]', ':root', '@theme'],
+  dark: ['[data-theme="dark"]', ':root', '@theme'],
 } as const
 
 /**
@@ -110,7 +106,7 @@ function flatten(fg: Rgb, bg: Rgb): Rgb {
 function luminance({ r, g, b }: Rgb): number {
   const channel = (v: number) => {
     const s = v / 255
-    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
+    return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
   }
   return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
 }
@@ -121,17 +117,80 @@ function contrast(fg: Rgb, bg: Rgb): number {
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
 }
 
-/** WCAG AA for text below 18.66px, which every badge and status label is. */
+/** WCAG AA for small text, including ordinary descriptions and metadata. */
 const AA_SMALL_TEXT = 4.5
 
 /** WCAG 1.4.11 for non-text UI boundaries (checkbox outlines and the like). */
 const AA_CONTROL_BOUNDARY = 3.0
+
+describe('default theme reading contrast', () => {
+  // These are the actual semantic grounds used by settings rows, sidebar
+  // titles, chat prose/user messages, hovered rows, and raised controls.
+  // Small explanatory text is not exempt from 4.5:1. In dark, tertiary text
+  // previously dropped to 4.20:1 on the hover/dialog ground and 3.59:1 on
+  // the highest container, despite passing the existing page/card checks.
+  const grounds = [
+    '--color-surface',
+    '--color-surface-sidebar',
+    '--color-surface-container-lowest',
+    '--color-surface-container',
+    '--color-surface-hover',
+    '--color-surface-selected',
+    '--color-surface-user-msg',
+    '--color-surface-dialog',
+    '--color-surface-container-highest',
+  ] as const
+
+  for (const theme of ['white', 'dark'] as const) {
+    const selectors = THEME_BLOCKS[theme]
+    const surface = parseColor(resolve('--color-surface', selectors))
+
+    for (const textToken of ['--color-text-primary', '--color-text-secondary', '--color-text-tertiary'] as const) {
+      it(`keeps ${theme} ${textToken} readable across reading and interaction surfaces`, () => {
+        for (const ground of grounds) {
+          const fill = flatten(parseColor(resolve(ground, selectors)), surface)
+          const text = flatten(parseColor(resolve(textToken, selectors)), fill)
+          // Aim beyond the minimum for the two main reading tiers on page,
+          // card and hover grounds; this is a readability target, not an AA
+          // requirement. Even the highest control fill must meet small-text AA.
+          const minimum = textToken !== '--color-text-tertiary' && ground !== '--color-surface-container-highest'
+            ? 7
+            : AA_SMALL_TEXT
+          expect(contrast(text, fill), `${theme}: ${textToken} on ${ground}`).toBeGreaterThanOrEqual(minimum)
+        }
+      })
+    }
+
+    it(`keeps ${theme} derived RGB text colors in sync with their opaque sources`, () => {
+      // Hovered primary buttons and the sidebar toggle use the RGB triplets.
+      // A hex-only palette edit would leave those states on the old colors.
+      for (const tier of ['t1', 't2'] as const) {
+        const source = parseColor(resolve(`--cc-${tier}`, selectors))
+        const derived = parseColor(`rgb(${resolve(`--cc-${tier}-rgb`, selectors)})`)
+        expect(derived).toEqual(source)
+      }
+    })
+
+    it(`keeps the ${theme} open sidebar toggle visible after alpha compositing`, () => {
+      // This is an icon (3:1), not a text description. Its token alpha and
+      // the chevron's own 0.95 opacity both reduce the final contrast.
+      const trough = parseColor(resolve('--color-surface-sidebar', selectors))
+      const value = resolve('--color-text-secondary-a68', selectors).replace(
+        /var\((--[\w-]+)\)/g,
+        (_, token: string) => resolve(token, selectors),
+      )
+      const icon = parseColor(value)
+      expect(contrast(flatten({ ...icon, a: icon.a * 0.95 }, trough), trough)).toBeGreaterThanOrEqual(AA_CONTROL_BOUNDARY)
+    })
+  }
+})
 
 const STATUS_PAIRS = [
   { name: 'success', fill: '--color-success-container', text: '--color-on-success-container' },
   { name: 'warning', fill: '--color-warning-container', text: '--color-on-warning-container' },
   { name: 'danger', fill: '--color-error-container', text: '--color-on-error-container' },
   { name: 'info', fill: '--color-info-container', text: '--color-on-info-container' },
+  { name: 'merged', fill: '--color-merged-container', text: '--color-on-merged-container' },
   // `--color-brand` itself is the identity color, used for borders, icons and
   // underlines where AA against a soft fill does not apply. Chip text on the
   // soft fill uses the darkened pair — on the two ink palettes the raw accent
@@ -169,6 +228,29 @@ describe('status palette contrast', () => {
           ).toBeGreaterThanOrEqual(AA_SMALL_TEXT)
         })
       }
+    })
+  }
+})
+
+describe('workspace language icon palette', () => {
+  for (const [theme, selectors] of Object.entries(THEME_BLOCKS)) {
+    it(`keeps TypeScript blue and its small letters readable in ${theme}`, () => {
+      const fill = parseColor(resolve('--color-file-typescript-container', selectors))
+      const text = parseColor(resolve('--color-on-file-typescript-container', selectors))
+      expect(contrast(text, fill)).toBeGreaterThanOrEqual(AA_SMALL_TEXT)
+      // The app's info palette can be brown. A language badge must retain its
+      // identity when the selected application theme changes.
+      expect(text.b).toBeGreaterThan(text.r)
+      expect(text.b).toBeGreaterThan(text.g)
+    })
+
+    it(`keeps JavaScript yellow with readable dark letters in ${theme}`, () => {
+      const fill = parseColor(resolve('--color-file-javascript-container', selectors))
+      const text = parseColor(resolve('--color-on-file-javascript-container', selectors))
+      expect(contrast(text, fill)).toBeGreaterThanOrEqual(AA_SMALL_TEXT)
+      expect(fill.r).toBeGreaterThan(fill.b + 30)
+      expect(fill.g).toBeGreaterThan(fill.b + 30)
+      expect(luminance(text)).toBeLessThan(luminance(fill))
     })
   }
 })
@@ -284,6 +366,46 @@ describe('link affordance contrast', () => {
         ).toBeGreaterThanOrEqual(AA_SMALL_TEXT)
       }
     })
+  }
+})
+
+describe('waiting-on-you mark', () => {
+  /**
+   * `SessionAttentionMark` is a filled triangle and nothing else: no fill
+   * behind it, no text beside it to carry the meaning if the shape were lost. A
+   * graphic that conveys state answers to WCAG 1.4.11, so it needs 3:1 against
+   * every ground it can sit on: the strip's trough (idle tabs, and sidebar rows
+   * at rest), paper (the active tab), and the fills a sidebar row takes when
+   * hovered or selected.
+   *
+   * It is drawn in `--color-on-warning-container`. The plain `--color-warning`
+   * measured 2.92:1 on warm-classic's hovered sidebar row and was the reason
+   * for the switch; the two are the same colour in the ink themes. If a palette
+   * tweak drops a ground below the line, fix the colour, not this number.
+   */
+  const MARK = '--color-on-warning-container'
+  const GROUNDS = [
+    '--color-surface-sidebar',
+    '--color-surface',
+    '--color-sidebar-item-hover',
+    '--color-sidebar-item-active',
+  ] as const
+
+  for (const [theme, selectors] of Object.entries(THEME_BLOCKS)) {
+    for (const ground of GROUNDS) {
+      it(`keeps the warning triangle visible on ${ground} in ${theme}`, () => {
+        // Dark's row fills are translucent; composite them on the trough they sit on.
+        const trough = parseColor(resolve('--color-surface-sidebar', selectors))
+        const fill = flatten(parseColor(resolve(ground, selectors)), trough)
+        const mark = flatten(parseColor(resolve(MARK, selectors)), fill)
+        const ratio = contrast(mark, fill)
+
+        expect(
+          Number(ratio.toFixed(2)),
+          `${theme}: ${MARK} on ${ground} is ${ratio.toFixed(2)}:1, needs ${AA_CONTROL_BOUNDARY}:1`,
+        ).toBeGreaterThanOrEqual(AA_CONTROL_BOUNDARY)
+      })
+    }
   }
 })
 

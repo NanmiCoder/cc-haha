@@ -1,5 +1,5 @@
 import {
-  buildComputerUseTools,
+  buildPlatformComputerUseTools,
   createComputerUseMcpServer,
 } from '../../vendor/computer-use-mcp/index.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
@@ -47,7 +47,7 @@ async function tryGetInstalledAppNames(): Promise<string[] | undefined> {
  * Construct the in-process server. Delegates to the package's
  * `createComputerUseMcpServer` for the Server object + stub CallTool handler,
  * then REPLACES the ListTools handler with one that includes installed-app
- * names in the `request_access` description (the package's factory doesn't
+ * names in platform-specific tool descriptions (the package's factory doesn't
  * take `installedAppNames`, and Cowork builds its own tool array in
  * serverDef.ts for the same reason).
  *
@@ -64,8 +64,9 @@ export async function createComputerUseMcpServerForCli(): Promise<
   const coordinateMode = getChicagoCoordinateMode()
   const server = createComputerUseMcpServer(adapter, coordinateMode)
 
-  const installedAppNames = await tryGetInstalledAppNames()
-  const tools = buildComputerUseTools(
+  const installedAppNames = adapter.executor.capabilities.agentDesktop
+    ? undefined : await tryGetInstalledAppNames()
+  const tools = buildPlatformComputerUseTools(
     adapter.executor.capabilities,
     coordinateMode,
     installedAppNames,

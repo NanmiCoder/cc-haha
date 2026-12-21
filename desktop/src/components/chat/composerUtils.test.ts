@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  FALLBACK_SLASH_COMMANDS,
   appendAgentSlashCommands,
   buildAgentSlashCommands,
   filterSlashCommands,
@@ -8,6 +9,7 @@ import {
   getSlashCommandNameConflict,
   groupSlashCommands,
   insertSlashTrigger,
+  isTeamMemberSlashCommand,
   mergeSlashCommands,
   replaceSlashCommand,
   resolveSlashUiAction,
@@ -41,7 +43,7 @@ describe('composerUtils', () => {
     })
   })
 
-  it('merges fallback commands so built-in entries like /clear remain visible', () => {
+  it('merges fallback commands so built-in entries like /compact remain visible', () => {
     expect(
       mergeSlashCommands([
         { name: 'help', description: '' },
@@ -49,10 +51,26 @@ describe('composerUtils', () => {
     ).toEqual(
       expect.arrayContaining([
         { name: 'help', description: 'Show available desktop and agent commands' },
-        { name: 'clear', description: 'Clear conversation history' },
+        { name: 'compact', description: 'Compact conversation context' },
         { name: 'context', description: 'Show current context usage' },
       ]),
     )
+  })
+
+  it('keeps the desktop-owned /clear command searchable without recommending it by default', () => {
+    const commands = mergeSlashCommands([])
+    expect(filterSlashCommands(commands, '').map(command => command.name)).not.toContain('clear')
+    expect(filterSlashCommands(commands, 'clear').map(command => command.name)).toEqual(['clear'])
+  })
+
+  it('never falls back to commands this desktop cannot run', () => {
+    // The headless CLI answers these with "Unknown skill", so offering them in
+    // the menu is a dead end. They regressing back in means the fallback list
+    // drifted away from what the session can actually execute.
+    const names = FALLBACK_SLASH_COMMANDS.map(command => command.name)
+    for (const dead of ['vim', 'terminal-setup', 'permissions', 'commit', 'pr', 'bug', 'login', 'logout']) {
+      expect(names).not.toContain(dead)
+    }
   })
 
   it('keeps server-provided descriptions for non-built-in commands', () => {
@@ -102,6 +120,38 @@ describe('composerUtils', () => {
     )
   })
 
+  it('guards non-string runtime argumentHint and description values in merge and filter', () => {
+    const merged = mergeSlashCommands([
+      {
+        name: 'plugin:port',
+        description: 123 as unknown as string,
+        argumentHint: 8080 as unknown as string,
+        kind: 'command',
+      },
+    ], [])
+
+    expect(merged).toEqual([
+      {
+        name: 'plugin:port',
+        description: '',
+        kind: 'command',
+      },
+    ])
+    expect(
+      filterSlashCommands(
+        [
+          {
+            name: 'plugin:port',
+            description: 123 as unknown as string,
+            argumentHint: 8080 as unknown as string,
+            kind: 'command',
+          },
+        ],
+        'port',
+      ),
+    ).toHaveLength(1)
+  })
+
   it('keeps /goal as a single command with argument hints instead of pseudo subcommands', () => {
     const commands = filterSlashCommands(mergeSlashCommands([]), 'goal')
 
@@ -148,7 +198,7 @@ describe('composerUtils', () => {
     expect(replaceSlashCommand('/goal sta', 9, 'goal status')).toBeNull()
   })
 
-  it('ranks slash command name matches before broad description matches', () => {
+  it('keeps name matches free of broad description-only matches', () => {
     expect(
       filterSlashCommands([
         { name: 'lark-calendar', description: 'Includes shortcuts and suggestion helpers' },
@@ -159,8 +209,67 @@ describe('composerUtils', () => {
     ).toEqual([
       'superpowers:brainstorming',
       'superpowers:systematic-debugging',
-      'lark-calendar',
-      'agent-team-orchestrator',
+    ])
+  })
+
+  it('opens with frequent commands followed by skills and plugins regardless of CLI registration order', () => {
+    const commands = mergeSlashCommands([
+      { name: 'update-config', description: 'Configure' },
+      { name: 'debug', description: 'Debug' },
+      { name: 'heapdump', description: 'Heap dump' },
+      { name: 'video', description: 'Make videos', kind: 'skill' },
+      { name: 'draw', description: 'Draw diagrams', kind: 'plugin' },
+    ])
+    expect(filterSlashCommands(commands, '').map(command => command.name)).toEqual([
+      'compact', 'context', 'status', 'init', 'review', 'model', 'video', 'draw',
+    ])
+    expect(filterSlashCommands(commands, '  ')).toEqual(filterSlashCommands(commands, ''))
+    for (const name of ['update-config', 'debug', 'heapdump', 'video', 'draw', 'config', 'help']) {
+      expect(filterSlashCommands(commands, name).map(command => command.name)).toContain(name)
+    }
+  })
+
+  it('keeps a same-named skill in its skill group without duplicating it as a frequent command', () => {
+    const skill = { name: 'review', description: 'Custom review', kind: 'skill' as const }
+    const groups = groupSlashCommands(filterSlashCommands([skill], ''))
+    expect(groups.system).toEqual([])
+    expect(groups.skills).toEqual([skill])
+    expect(groups.ordered).toEqual([skill])
+  })
+
+  it('keeps CLI-reported frequent commands available in the default list', () => {
+    const commands = mergeSlashCommands([{ name: 'status', description: 'CLI status', kind: 'command' }])
+    expect(filterSlashCommands(commands, '').map(command => command.name)).toContain('status')
+  })
+
+  it('keeps the named command instead of description-only matches', () => {
+    const commands = [
+      { name: 'help', description: 'Show available commands' },
+      { name: 'compact', description: 'Compact conversation context' },
+      { name: 'update-config', description: 'Compact the config' },
+    ]
+    expect(filterSlashCommands(commands, 'comp').map((command) => command.name)).toEqual([
+      'compact',
+    ])
+  })
+
+  it('falls back to descriptions and arguments when no command name matches', () => {
+    const commands = [
+      { name: 'compact', description: 'Reduce conversation size' },
+      { name: 'run', description: 'Run a task', argumentHint: '<conversation>' },
+    ]
+    expect(filterSlashCommands(commands, 'conversation').map(command => command.name)).toEqual(['compact', 'run'])
+  })
+
+  it('ranks exact names, prefixes and name segments before substrings', () => {
+    const commands = [
+      { name: 'decompact', description: '' },
+      { name: 'workspace:compact', description: '' },
+      { name: 'compactor', description: '' },
+      { name: 'compact', description: '' },
+    ]
+    expect(filterSlashCommands(commands, 'compact').map(command => command.name)).toEqual([
+      'compact', 'compactor', 'workspace:compact', 'decompact',
     ])
   })
 
@@ -241,15 +350,22 @@ describe('composerUtils', () => {
     expect(resolveSlashUiAction('model')).toEqual({ type: 'model' })
   })
 
+  it('routes /fast and its arguments to the local fast mode action', () => {
+    expect(resolveSlashUiAction('fast')).toEqual({ type: 'fast', mode: 'toggle' })
+    expect(resolveSlashUiAction('fast on')).toEqual({ type: 'fast', mode: 'on' })
+    expect(resolveSlashUiAction('fast OFF')).toEqual({ type: 'fast', mode: 'off' })
+    expect(resolveSlashUiAction('fast invalid')).toEqual({ type: 'fast', mode: 'invalid' })
+  })
+
   it('falls back to the static English description when a translation key is missing', () => {
     // Simulate an i18n t() function that returns the raw key for missing entries
     // (this is what the real translate() does via zh[key] ?? en[key] ?? key).
     const mockT = (key: string) => key
 
     const commands = getLocalizedFallbackCommands(mockT)
-    const clearCmd = commands.find((c) => c.name === 'clear')
-    expect(clearCmd?.description).toBe('Clear conversation history')
-    expect(clearCmd?.description).not.toBe('slashCmd.clear.description')
+    const contextCmd = commands.find((c) => c.name === 'context')
+    expect(contextCmd?.description).toBe('Show current context usage')
+    expect(contextCmd?.description).not.toBe('slashCmd.context.description')
 
     // Verify every command renders a human-readable description, never a raw key
     for (const cmd of commands) {
@@ -260,18 +376,40 @@ describe('composerUtils', () => {
   it('uses the localized description when the translation key resolves to a real string', () => {
     const mockT = (key: string) => {
       const map: Record<string, string> = {
-        'slashCmd.clear.description': '清空会话历史',
+        'slashCmd.context.description': '当前上下文用量',
       }
       return map[key] ?? key
     }
 
     const commands = getLocalizedFallbackCommands(mockT)
-    const clearCmd = commands.find((c) => c.name === 'clear')
-    expect(clearCmd?.description).toBe('清空会话历史')
+    const contextCmd = commands.find((c) => c.name === 'context')
+    expect(contextCmd?.description).toBe('当前上下文用量')
 
     // A command without a translated key should still fall back to English
     const mcpCmd = commands.find((c) => c.name === 'mcp')
     expect(mcpCmd?.description).toBe('Open available MCP tools for the current chat context')
     expect(mcpCmd?.description).not.toBe('slashCmd.mcp.description')
   })
+})
+
+it('orders plugin mentions between commands and skills without changing their canonical ids', () => {
+  const groups = groupSlashCommands([
+    { name: 'skill:video', description: 'Video', kind: 'skill' },
+    { name: 'plugin:hyperframes', description: 'HyperFrames', kind: 'plugin' },
+    { name: 'help', description: 'Help', kind: 'command' },
+  ])
+  expect(groups.plugins?.map(item => item.name)).toEqual(['plugin:hyperframes'])
+  expect(groups.ordered.map(item => item.name)).toEqual(['help', 'skill:video', 'plugin:hyperframes'])
+})
+
+it('keeps a team member menu to commands its own CLI runs', () => {
+  // The server refuses these for a member; the model picker is the way to swap models.
+  for (const name of ['clear', 'reset', 'new', 'model', 'Model', 'fast', 'Fast']) expect(isTeamMemberSlashCommand(name)).toBe(false)
+  // Handled by this desktop against the chat on screen, so a member never sees them.
+  for (const name of ['btw', 'goal', 'context', 'status', 'cost', 'help', 'mcp', 'skills', 'save-workflow', 'config', 'settings', 'plugin', 'plugins', 'memory', 'doctor']) {
+    expect(isTeamMemberSlashCommand(name)).toBe(false)
+  }
+  for (const name of ['compact', 'review', 'init', 'agent', 'agent explorer', 'frontend-design', 'plugin:hyperframes']) {
+    expect(isTeamMemberSlashCommand(name)).toBe(true)
+  }
 })

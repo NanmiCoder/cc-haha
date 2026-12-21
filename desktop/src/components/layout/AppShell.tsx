@@ -1,11 +1,19 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type HTMLAttributes } from 'react'
+import { TaskEditorHost } from '@/components/tasks/TaskEditorHost'
+import { ThemeDiyStudioHost } from '@/features/themeDiy/ThemeDiyStudioHost'
+import { ThemeVisualBackdrop } from '@/features/themeDiy/ThemeVisualBackdrop'
+import { attachThemeStateBroadcastSync, useCustomThemeStore } from '@/stores/customThemeStore'
+import { useScheduledTasksSync } from '@/hooks/useScheduledTasksSync'
+import { Monitor } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Button } from '@/components/ui/Button'
+import { Spinner } from '@/components/ui/Spinner'
+import { LOCAL_SERVER_PROFILE_ID } from '@/lib/desktopHost/serverProfileConfiguration'
 import { Sidebar } from './Sidebar'
 import { ContentRouter } from './ContentRouter'
 import { ToastContainer } from '@/components/layout/Toast'
 import { UpdateChecker } from '@/components/layout/UpdateChecker'
-import { StatusDot } from '@/components/ui/Badge'
-import { IconButton } from '@/components/ui/IconButton'
 import { useSettingsStore } from '../../stores/settingsStore'
+import { useProviderStore } from '../../stores/providerStore'
 import { useUIStore, type SettingsTab } from '../../stores/uiStore'
 import { useKeyboardShortcuts } from '../../hooks/useKeyboardShortcuts'
 import { useElectronWindowDragRegions } from '../../hooks/useElectronWindowDragRegions'
@@ -15,6 +23,7 @@ import {
   initializeDesktopServerUrl,
   isDesktopRuntime,
   isH5ConnectionRequiredError,
+  readStoredH5Connection,
 } from '../../lib/desktopRuntime'
 import { getDesktopHost } from '../../lib/desktopHost'
 import {
@@ -27,18 +36,25 @@ import {
 } from '../../stores/projectDisplayNameStore'
 import { openDesktopNotificationTarget } from '../../lib/desktopNotificationNavigation'
 import { TabBar } from './TabBar'
+import { WindowControls, hasCustomWindowControls } from './WindowControls'
+import { WorkspaceHeaderProvider } from './WorkspaceHeaderContext'
 import { StartupErrorView } from './StartupErrorView'
 import { useTabStore, SETTINGS_TAB_ID } from '../../stores/tabStore'
 import { useChatStore } from '../../stores/chatStore'
+import { useServerConnectionStore } from '../../stores/serverConnectionStore'
 import { useSessionStore } from '../../stores/sessionStore'
+import { useWorkspaceStore } from '../../stores/workspaceStore'
+import { useUsageSummaryStore } from '../../stores/usageSummaryStore'
+import { useLivePreviewPipStore } from '../../stores/livePreviewPipStore'
+import { canUseLivePreviewPip } from '../../lib/livePreviewPipCapability'
 import { useTranslation } from '../../i18n'
 import { H5ConnectionView } from './H5ConnectionView'
-import { useMobileViewport } from '../../hooks/useMobileViewport'
+import { MobileShell } from '../mobile/MobileShell'
+import { useMobileShellLayout } from '../mobile/mobileShellLayout'
+import { phoneAppCanAuthenticate, useMobileH5Handoff } from '../mobile/mobileH5Handoff'
+import { getAuthToken, getBaseUrl } from '../../api/client'
+import { isLocalStoragePersistent } from '../../lib/browserStorage'
 import type { Tab } from '../../stores/tabStore'
-import { getTraceLaunchRequest } from '../../lib/traceLaunch'
-import { openTraceDetail } from '../../lib/traceNavigation'
-import { TraceList } from '../../pages/TraceList'
-import { TraceSession } from '../../pages/TraceSession'
 
 function isChatTab(tab: Tab | undefined) {
   return tab?.type === 'session'
@@ -47,13 +63,33 @@ function isChatTab(tab: Tab | undefined) {
 export function AppShell() {
   const fetchSettings = useSettingsStore((s) => s.fetchAll)
   const sidebarOpen = useUIStore((s) => s.sidebarOpen)
-  const toggleSidebar = useUIStore((s) => s.toggleSidebar)
-  const setSidebarOpen = useUIStore((s) => s.setSidebarOpen)
+  const sidebarPosition = useUIStore((s) => s.sidebarPosition)
   const [ready, setReady] = useState(false)
+  useScheduledTasksSync(ready)
   const [startupError, setStartupError] = useState<string | null>(null)
   const [h5StartupError, setH5StartupError] = useState<H5ConnectionRequiredError | null>(null)
   const [bootstrapNonce, setBootstrapNonce] = useState(0)
-  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false)
+  const bootstrapAbortRef = useRef<AbortController | null>(null)
+  const activeMode = useServerConnectionStore((s) => s.activeMode)
+  const activeProfileId = useServerConnectionStore((s) => s.activeProfileId)
+  const profiles = useServerConnectionStore((s) => s.profiles)
+  const switching = useServerConnectionStore((s) => s.switching)
+  const switchGeneration = useServerConnectionStore((s) => s.switchGeneration)
+  const activeRemoteProfile = useMemo(
+    () => (activeMode === 'remote' ? profiles.find((entry) => entry.id === activeProfileId) ?? null : null),
+    [activeMode, activeProfileId, profiles],
+  )
+  const handleSwitchBackToLocal = useCallback(async () => {
+    bootstrapAbortRef.current?.abort()
+    try {
+      await useServerConnectionStore.getState().requestSwitchProfile(LOCAL_SERVER_PROFILE_ID)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      setStartupError(message)
+      setH5StartupError(null)
+      setReady(false)
+    }
+  }, [])
   const [desktopUiPreferencesRequest, setDesktopUiPreferencesRequest] = useState<
     Promise<DesktopUiPreferencesResponse> | null
   >(null)
@@ -61,35 +97,36 @@ export function AppShell() {
     setDesktopUiPreferencesRequest((current) => current === request ? null : current)
   }, [])
   const t = useTranslation()
-  const traceLaunch = useMemo(() => getTraceLaunchRequest(), [])
   const desktopRuntime = isDesktopRuntime()
-  const isMobileShell = useMobileViewport() && !desktopRuntime
+  const shellLayout = useMobileShellLayout(desktopRuntime)
   const tabs = useTabStore((s) => s.tabs)
   const activeTabId = useTabStore((s) => s.activeTabId)
-  const setActiveTab = useTabStore((s) => s.setActiveTab)
   const sessions = useSessionStore((s) => s.sessions)
   const activeSession = activeTabId
     ? sessions.find((session) => session.id === activeTabId) ?? null
     : null
-  const wasMobileShellRef = useRef(false)
   const sidebarWidth = useUIStore((s) => s.sidebarWidth)
-  const effectiveSidebarOpen = isMobileShell ? mobileSidebarOpen : sidebarOpen
-  const sidebarResize = useSidebarResize(!isMobileShell)
+  const sidebarResize = useSidebarResize(shellLayout === 'desktop')
+  // Phones and tablets use the phone app once the connection is ready; this
+  // app's own phone shell remains wherever that app cannot take over.
+  const mobileHandoff = useMobileH5Handoff({
+    ready,
+    eligible: () =>
+      !desktopRuntime &&
+      shellLayout !== 'desktop' &&
+      phoneAppCanAuthenticate({
+        storagePersistent: isLocalStoragePersistent(),
+        authToken: getAuthToken(),
+        stored: readStoredH5Connection(),
+        pageOrigin: window.location.origin,
+      }),
+    serverUrl: getBaseUrl,
+  })
   const activeTab = tabs.find((tab) => tab.sessionId === activeTabId)
   const isActiveChatTab = isChatTab(activeTab)
-  const mobileSessionTitle = activeSession?.title || activeTab?.title || t('session.untitled')
-  const mobileSessionUpdated = (() => {
-    if (!activeSession?.modifiedAt) return ''
-    const diff = Date.now() - new Date(activeSession.modifiedAt).getTime()
-    if (diff < 60000) return t('session.timeJustNow')
-    if (diff < 3600000) return t('session.timeMinutes', { n: Math.floor(diff / 60000) })
-    if (diff < 86400000) return t('session.timeHours', { n: Math.floor(diff / 3600000) })
-    return t('session.timeDays', { n: Math.floor(diff / 86400000) })
-  })()
-  const sidebarHiddenProps: HTMLAttributes<HTMLDivElement> & { inert?: '' } =
-    isMobileShell && !effectiveSidebarOpen
-      ? { 'aria-hidden': true, inert: '' }
-      : {}
+  const isWorkspaceFullscreen = useWorkspaceStore((state) =>
+    isActiveChatTab && activeTabId ? state.bySession[activeTabId]?.layout === 'full' : false,
+  )
 
   useEffect(() => {
     const sessionStore = useSessionStore.getState()
@@ -114,6 +151,8 @@ export function AppShell() {
 
   useEffect(() => {
     let cancelled = false
+    const abortController = new AbortController()
+    bootstrapAbortRef.current = abortController
 
     const bootstrap = async () => {
       if (!cancelled) {
@@ -124,46 +163,56 @@ export function AppShell() {
       }
 
       try {
-        await initializeDesktopServerUrl()
-        await fetchSettings()
-        if (cancelled) return
-
-        if (!traceLaunch.windowMode) {
-          const displayNameHydrationRevision = captureProjectDisplayNameHydrationRevision()
-          const preferencesRequest = desktopUiPreferencesApi.getPreferences()
-          setDesktopUiPreferencesRequest(preferencesRequest)
-          void preferencesRequest
-            .then(({ preferences }) => {
-              if (cancelled) return
-              hydrateProjectDisplayNames(
-                preferences.projectDisplayNames ?? {},
-                displayNameHydrationRevision,
-              )
-              if (desktopRuntime && preferences.pet.enabled) {
-                return getDesktopHost().pets.show()
-              }
-            })
-            .catch(() => undefined)
+        if (desktopRuntime) {
+          await useServerConnectionStore.getState().hydrateFromHost()
+          if (cancelled || abortController.signal.aborted) return
         }
+        await initializeDesktopServerUrl({ signal: abortController.signal })
+        if (cancelled || abortController.signal.aborted) return
+        if (desktopRuntime) {
+          void useServerConnectionStore.getState().refreshServerStatus()
+        }
+        await fetchSettings()
+        if (cancelled || abortController.signal.aborted) return
+
+        const displayNameHydrationRevision = captureProjectDisplayNameHydrationRevision()
+        const preferencesRequest = desktopUiPreferencesApi.getPreferences()
+        setDesktopUiPreferencesRequest(preferencesRequest)
+        void preferencesRequest
+          .then(({ preferences }) => {
+            if (cancelled) return
+            hydrateProjectDisplayNames(
+              preferences.projectDisplayNames ?? {},
+              displayNameHydrationRevision,
+            )
+            if (preferences.usageWidget) {
+              void useUsageSummaryStore.getState().hydratePreferences(preferences.usageWidget)
+            }
+            if (canUseLivePreviewPip()) {
+              void useLivePreviewPipStore.getState().hydratePreferences(
+                preferences.livePreviewPip ?? { enabled: false },
+              )
+            }
+            if (desktopRuntime && preferences.usageWidget?.floatingEnabled) {
+              void getDesktopHost().usageWidget?.show({
+                compact: preferences.usageWidget.floatingCompact,
+                alwaysOnTop: preferences.usageWidget.floatingAlwaysOnTop,
+              }).then(() => {
+                useUsageSummaryStore.getState().setFloatingVisible(true)
+              }).catch(() => undefined)
+            }
+            if (desktopRuntime && preferences.pet.enabled) {
+              return getDesktopHost().pets.show()
+            }
+          })
+          .catch(() => undefined)
 
         setReady(true)
+        void useCustomThemeStore.getState().loadThemes().catch(() => undefined)
 
         void (async () => {
-          if (traceLaunch.windowMode) return
-
           await useTabStore.getState().restoreTabs()
           if (cancelled) return
-          if (traceLaunch.sessionId) {
-            // A deep link arrives before the session list is in the store often
-            // enough that the id prefix is the only title we can guarantee.
-            const launchedSession = useSessionStore.getState().sessions
-              .find((session) => session.id === traceLaunch.sessionId)
-            openTraceDetail(
-              traceLaunch.sessionId,
-              launchedSession?.title || traceLaunch.sessionId.slice(0, 8),
-            )
-            return
-          }
           const { activeTabId: activeId, tabs } = useTabStore.getState()
           const activeTab = tabs.find((tab) => tab.sessionId === activeId)
           if (activeId && activeTab?.type === 'session') {
@@ -171,12 +220,19 @@ export function AppShell() {
           }
         })().catch(() => {})
       } catch (error) {
-        if (!cancelled) {
+        if (!cancelled && !abortController.signal.aborted) {
           if (!desktopRuntime && isH5ConnectionRequiredError(error)) {
             setH5StartupError(error)
             setStartupError(null)
           } else {
-            setStartupError(error instanceof Error ? error.message : String(error))
+            const message = error instanceof Error ? error.message : String(error)
+            if (desktopRuntime) {
+              useServerConnectionStore.setState({
+                connectionStatus: 'error',
+                lastError: message,
+              })
+            }
+            setStartupError(message)
             setH5StartupError(null)
           }
           setReady(false)
@@ -188,8 +244,12 @@ export function AppShell() {
 
     return () => {
       cancelled = true
+      abortController.abort()
+      if (bootstrapAbortRef.current === abortController) {
+        bootstrapAbortRef.current = null
+      }
     }
-  }, [bootstrapNonce, fetchSettings, desktopRuntime, traceLaunch])
+  }, [bootstrapNonce, fetchSettings, desktopRuntime, switchGeneration])
 
   // Listen for macOS native menu navigation events (About / Settings)
   useEffect(() => {
@@ -197,9 +257,11 @@ export function AppShell() {
     if (!host.isDesktop) return
     let unlisten: (() => void) | undefined
     host.window.onNativeMenuNavigate((target) => {
-      const destination = target as SettingsTab | 'settings'
+      const destination = target as SettingsTab | 'settings' | 'settings:providers'
       if (destination === 'about') {
         useUIStore.getState().setPendingSettingsTab('about')
+      } else if (destination === 'settings:providers') {
+        useUIStore.getState().setPendingSettingsTab('providers')
       }
       useTabStore.getState().openTab(SETTINGS_TAB_ID, 'Settings', 'settings')
     })
@@ -207,6 +269,76 @@ export function AppShell() {
       .catch(() => {})
     return () => { unlisten?.() }
   }, [])
+
+  // Keep usage widget visibility and cross-window preference changes in sync with the main window.
+  const usageMenuBarEnabled = useUsageSummaryStore((s) => s.preferences.menuBarEnabled)
+  const usagePreferencesLoaded = useUsageSummaryStore((s) => s.preferencesLoaded)
+  useEffect(() => {
+    const host = getDesktopHost()
+    if (!host.isDesktop || !host.usageWidget) return
+    let unlistenVisibility: (() => void) | undefined
+    let unlistenPrefs: (() => void) | undefined
+    let disposed = false
+
+    host.usageWidget.onVisibilityChanged((visible) => {
+      useUsageSummaryStore.getState().handleExternalVisibilityChange(visible)
+    })
+      .then((fn) => {
+        if (disposed) fn()
+        else unlistenVisibility = fn
+      })
+      .catch(() => {})
+
+    host.usageWidget.onPreferencesChanged?.(() => {
+      void useUsageSummaryStore.getState().hydratePreferences()
+    })
+      .then((fn) => {
+        if (disposed) fn()
+        else unlistenPrefs = fn
+      })
+      .catch(() => {})
+
+    return () => {
+      disposed = true
+      unlistenVisibility?.()
+      unlistenPrefs?.()
+    }
+  }, [])
+
+  // Keep custom theme previews/selections synchronized across windows even when
+  // no session WebSocket is connected.
+  useEffect(() => attachThemeStateBroadcastSync(), [])
+
+  // Re-sync providers.json, active model, and custom themes when the user
+  // returns to the window after changes in another window or external tool.
+  useEffect(() => {
+    if (!ready) return
+    const syncOnReturn = () => {
+      if (document.visibilityState === 'hidden') return
+      void useProviderStore.getState().syncExternalChanges?.()
+      const themeStore = useCustomThemeStore.getState()
+      if (!themeStore.loading) {
+        void themeStore.loadThemes?.()
+      }
+    }
+    window.addEventListener('focus', syncOnReturn)
+    document.addEventListener('visibilitychange', syncOnReturn)
+    return () => {
+      window.removeEventListener('focus', syncOnReturn)
+      document.removeEventListener('visibilitychange', syncOnReturn)
+    }
+  }, [ready])
+
+  // Keep macOS menu bar / tray usage title fresh while menuBarEnabled is active.
+  useEffect(() => {
+    if (!desktopRuntime || !ready || !usagePreferencesLoaded || !usageMenuBarEnabled) return
+    void useUsageSummaryStore.getState().fetchSummary()
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return
+      void useUsageSummaryStore.getState().fetchSummary()
+    }, 5 * 60 * 1000)
+    return () => window.clearInterval(timer)
+  }, [desktopRuntime, ready, usageMenuBarEnabled, usagePreferencesLoaded])
 
   useEffect(() => {
     const host = getDesktopHost()
@@ -236,45 +368,6 @@ export function AppShell() {
   useKeyboardShortcuts()
   useElectronWindowDragRegions()
 
-  useEffect(() => {
-    if (isMobileShell && !wasMobileShellRef.current) {
-      setMobileSidebarOpen(false)
-      setSidebarOpen(false)
-    }
-    if (!isMobileShell && wasMobileShellRef.current) {
-      setMobileSidebarOpen(false)
-    }
-    wasMobileShellRef.current = isMobileShell
-  }, [isMobileShell, setSidebarOpen])
-
-  useEffect(() => {
-    if (!ready || !isMobileShell) return
-    if (isChatTab(activeTab) || (!activeTab && !activeTabId)) return
-    const nextChatTab = tabs.find(isChatTab)
-    if (nextChatTab) {
-      setActiveTab(nextChatTab.sessionId)
-      return
-    }
-    useTabStore.setState({ activeTabId: null })
-  }, [activeTab, activeTabId, isMobileShell, ready, setActiveTab, tabs])
-
-  const setEffectiveSidebarOpen = (open: boolean) => {
-    if (isMobileShell) {
-      setMobileSidebarOpen(open)
-      setSidebarOpen(open)
-      return
-    }
-    setSidebarOpen(open)
-  }
-
-  const toggleEffectiveSidebar = () => {
-    if (isMobileShell) {
-      setEffectiveSidebarOpen(!mobileSidebarOpen)
-      return
-    }
-    toggleSidebar()
-  }
-
   if (!desktopRuntime && h5StartupError) {
     return (
       <H5ConnectionView
@@ -286,124 +379,147 @@ export function AppShell() {
   }
 
   if (startupError) {
-    return <StartupErrorView error={startupError} />
+    return (
+      <StartupErrorView
+        error={startupError}
+        onRetry={() => setBootstrapNonce((value) => value + 1)}
+        onSwitchBackToLocal={handleSwitchBackToLocal}
+      />
+    )
   }
 
-  if (!ready) {
+  if (!ready || (shellLayout !== 'desktop' && mobileHandoff !== 'unavailable')) {
+    if (desktopRuntime && activeMode === 'remote') {
+      return (
+        <div className="app-shell-viewport v6c-main-canvas flex flex-col items-center justify-center gap-4 px-6 text-center">
+          <div className="flex flex-col items-center gap-1.5">
+            <div className="flex items-center gap-2 text-[13px] text-[var(--color-text-secondary)]">
+              <Spinner size={14} />
+              <span>
+                {activeRemoteProfile?.name
+                  ? t('app.connectingRemote', { name: activeRemoteProfile.name })
+                  : t('app.connectingRemoteGeneric')}
+              </span>
+            </div>
+            {activeRemoteProfile?.baseUrl ? (
+              <span className="font-mono text-[12px] text-[var(--color-text-tertiary)]">
+                {activeRemoteProfile.baseUrl}
+              </span>
+            ) : null}
+          </div>
+          <div className="[-webkit-app-region:no-drag]">
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              loading={switching}
+              icon={<Monitor size={14} strokeWidth={1.75} aria-hidden="true" />}
+              onClick={() => void handleSwitchBackToLocal()}
+            >
+              {t('serverConnection.switchBackToLocal')}
+            </Button>
+          </div>
+        </div>
+      )
+    }
+
     return (
-      <div className="app-shell-viewport flex items-center justify-center bg-[var(--color-surface)] text-[var(--color-text-secondary)]">
+      <div className="app-shell-viewport v6c-main-canvas flex items-center justify-center text-[13px] text-[var(--color-text-tertiary)]">
         {t('app.launching')}
       </div>
     )
   }
 
-  if (traceLaunch.windowMode) {
+  if (shellLayout !== 'desktop') {
     return (
-      <div className="app-shell-viewport flex overflow-hidden bg-[var(--color-surface)] text-[var(--color-text-primary)]">
-        {traceLaunch.sessionId ? (
-          <TraceSession sessionId={traceLaunch.sessionId} standalone />
-        ) : (
-          <TraceList />
-        )}
-        <ToastContainer />
-      </div>
+      <>
+        <MobileShell
+          layout={shellLayout}
+          preferencesRequest={desktopUiPreferencesRequest}
+          onPreferencesConsumed={consumeDesktopUiPreferencesRequest}
+        />
+        <TaskEditorHost />
+        <ThemeDiyStudioHost />
+      </>
     )
   }
 
+  const isRightSidebar = sidebarPosition === 'right'
+  const showRightSidebarWindowControls = isRightSidebar && hasCustomWindowControls()
+
   return (
-    <div className={`app-shell app-shell-viewport flex overflow-hidden bg-[var(--color-surface)]${isMobileShell ? ' app-shell--mobile' : ''}`}>
-      {isMobileShell && effectiveSidebarOpen ? (
-        <button
-          type="button"
-          data-testid="sidebar-backdrop"
-          className="app-shell-backdrop fixed inset-0 z-[var(--z-scrim)] border-0 p-0"
-          aria-label={t('sidebar.collapse')}
-          onClick={() => setEffectiveSidebarOpen(false)}
-        />
-      ) : null}
+    <div
+      data-sidebar-position={sidebarPosition}
+      className={`app-shell app-shell-viewport v6c-ambient-shell flex overflow-hidden${isRightSidebar ? ' flex-row-reverse' : ''}`}
+    >
       <div
         id="sidebar-shell"
         ref={sidebarResize.shellRef}
         data-testid="sidebar-shell"
-        data-state={effectiveSidebarOpen ? 'open' : 'closed'}
-        data-mobile={isMobileShell ? 'true' : 'false'}
-        className={`sidebar-shell${isMobileShell ? ' sidebar-shell--mobile' : ''}`}
-        {...sidebarHiddenProps}
+        data-state={sidebarOpen ? 'open' : 'closed'}
+        data-position={sidebarPosition}
+        data-mobile="false"
+        className="sidebar-shell"
       >
-        {!isMobileShell || effectiveSidebarOpen ? (
-          <Sidebar
-            isMobile={isMobileShell}
-            onRequestClose={() => setEffectiveSidebarOpen(false)}
-            desktopUiPreferencesRequest={desktopUiPreferencesRequest}
-            onDesktopUiPreferencesConsumed={consumeDesktopUiPreferencesRequest}
-          />
-        ) : null}
-        {!isMobileShell ? (
-          <div
-            data-testid="sidebar-resize-handle"
-            role="separator"
-            aria-orientation="vertical"
-            aria-label={t('sidebar.resize')}
-            aria-valuenow={effectiveSidebarOpen ? sidebarWidth : 0}
-            tabIndex={0}
-            className="sidebar-resize-handle"
-            {...sidebarResize.handleProps}
-          />
-        ) : null}
+        {/* Render the frosted backdrop as a non-wrapping sibling so `<aside>` and
+            its macOS `[data-desktop-drag-region]` header are not wrapped inside a
+            `backdrop-filter` compositor layer / fixed containing block. */}
+        <div
+          aria-hidden="true"
+          data-testid="sidebar-glass-backdrop"
+          className="v6c-sidebar-glass pointer-events-none absolute inset-0"
+        />
+        <ThemeVisualBackdrop surface="sidebar" />
+        <Sidebar
+          desktopUiPreferencesRequest={desktopUiPreferencesRequest}
+          onDesktopUiPreferencesConsumed={consumeDesktopUiPreferencesRequest}
+        />
+        <div
+          data-testid="sidebar-resize-handle"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={t('sidebar.resize')}
+          aria-valuenow={sidebarOpen ? sidebarWidth : 0}
+          tabIndex={0}
+          className="sidebar-resize-handle"
+          {...sidebarResize.handleProps}
+        />
       </div>
       <main
         id="content-area"
-        data-sidebar-state={effectiveSidebarOpen ? 'open' : 'closed'}
-        className={`min-w-0 flex-1 flex flex-col overflow-hidden${isMobileShell ? ' app-shell-main--mobile' : ''}`}
+        data-sidebar-state={sidebarOpen ? 'open' : 'closed'}
+        data-sidebar-position={sidebarPosition}
+        data-canvas-inset="false"
+        className={`relative min-w-0 flex-1 flex flex-col overflow-hidden v6c-main-canvas ${
+          isWorkspaceFullscreen
+            ? ''
+            : isRightSidebar
+              ? 'border-r border-[var(--color-border)]'
+              : 'border-l border-[var(--color-border)]'
+        }`}
       >
-        {isMobileShell ? (
-          <div
-            data-testid="mobile-session-header"
-            className="flex shrink-0 items-center gap-3 border-b border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-2"
-          >
-            <IconButton
-              data-testid="mobile-sidebar-toggle"
-              icon={effectiveSidebarOpen ? 'close' : 'menu'}
-              label={effectiveSidebarOpen ? t('sidebar.collapse') : t('sidebar.expand')}
-              onClick={toggleEffectiveSidebar}
-              size="2xl"
-              aria-controls="sidebar-shell"
-              aria-expanded={effectiveSidebarOpen}
-            />
-            {isActiveChatTab ? (
-              <div className="min-w-0 flex-1">
-                <h1 className="truncate text-[15px] font-bold leading-tight text-[var(--color-text-primary)]">
-                  {mobileSessionTitle}
-                </h1>
-                <div className="mt-0.5 flex min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap text-[10px] font-medium text-[var(--color-text-tertiary)]">
-                  {activeTab?.status === 'running' ? (
-                    <span className="flex shrink-0 items-center gap-1 text-[var(--color-text-secondary)]">
-                      <StatusDot tone="success" pulse />
-                      {t('session.active')}
-                    </span>
-                  ) : null}
-                  {activeSession?.messageCount !== undefined && activeSession.messageCount > 0 ? (
-                    <>
-                      {activeTab?.status === 'running' ? <span aria-hidden="true">·</span> : null}
-                      <span>{t('session.messages', { count: activeSession.messageCount })}</span>
-                    </>
-                  ) : null}
-                  {mobileSessionUpdated ? (
-                    <>
-                      {(activeTab?.status === 'running') || ((activeSession?.messageCount ?? 0) > 0) ? <span aria-hidden="true">·</span> : null}
-                      <span className="truncate">{t('session.lastUpdated', { time: mobileSessionUpdated })}</span>
-                    </>
-                  ) : null}
-                </div>
-              </div>
-            ) : null}
-          </div>
-        ) : null}
-        {!isMobileShell ? <TabBar /> : null}
-        <ContentRouter />
+        <ThemeVisualBackdrop surface="canvas" hideCornerMascot={!isActiveChatTab && activeTab?.type !== 'settings'} />
+        <div className="relative z-[3] flex min-h-0 flex-1 flex-col overflow-hidden">
+          <WorkspaceHeaderProvider>
+            <TabBar />
+            <ContentRouter />
+          </WorkspaceHeaderProvider>
+        </div>
       </main>
+      {showRightSidebarWindowControls && (
+        <div
+          data-testid="app-shell-window-controls"
+          className={`absolute right-0 top-0 z-[var(--z-sticky)] flex h-[52px] items-stretch [-webkit-app-region:no-drag] ${
+            sidebarOpen ? '' : 'border-b border-[var(--color-border)] bg-[var(--color-surface)]'
+          }`}
+        >
+          <WindowControls />
+        </div>
+      )}
       <ToastContainer />
       <UpdateChecker />
+      <TaskEditorHost />
+      <ThemeDiyStudioHost />
     </div>
   )
 }

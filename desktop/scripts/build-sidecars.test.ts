@@ -1,13 +1,15 @@
 // @vitest-environment node
 
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import { copyFile, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
+import { copyFile, cp, mkdir, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path, { join as joinPath } from 'node:path'
+import { promisify } from 'node:util'
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
+  ADAPTER_FLAGS,
   reserveLocalPort,
   resolveHostTriple,
   resolveSidecarExecutable,
@@ -364,12 +366,16 @@ describe('build-sidecars Windows x64 target mapping', () => {
     expect(extractWindowsX64BunTarget(readBuildScript())).toBe('bun-windows-x64-baseline')
   })
 
-  it('compiles the sidecar with the transcript classifier feature', () => {
-    expect(readBuildScript()).toContain("features: ['TRANSCRIPT_CLASSIFIER']")
+  it('compiles the sidecar with the transcript classifier and PowerShell auto mode features', () => {
+    expect(readBuildScript()).toContain(
+      "features: ['TRANSCRIPT_CLASSIFIER', 'POWERSHELL_AUTO_MODE']",
+    )
   })
 
-  it('starts the development CLI with the transcript classifier feature', () => {
-    expect(readCliLauncher()).toContain('--feature=TRANSCRIPT_CLASSIFIER')
+  it('starts the development CLI with the transcript classifier and PowerShell auto mode features', () => {
+    const launcher = readCliLauncher()
+    expect(launcher).toContain('--feature=TRANSCRIPT_CLASSIFIER')
+    expect(launcher).toContain('--feature=POWERSHELL_AUTO_MODE')
   })
 
   it('wires the opt-in compiled sidecar smoke into the native gate', () => {
@@ -378,6 +384,12 @@ describe('build-sidecars Windows x64 target mapping', () => {
 
     expect(desktopPackage.scripts?.['test:compiled-sidecar-smoke']).toContain(
       'CC_HAHA_RUN_COMPILED_SIDECAR_SMOKE=1',
+    )
+    expect(desktopPackage.scripts?.['test:compiled-sidecar-smoke']).toContain(
+      'scripts/image-processor-packaging.test.ts',
+    )
+    expect(desktopPackage.scripts?.['test:compiled-sidecar-smoke']).toContain(
+      'scripts/prepare-cloudflared.test.ts',
     )
     expect(rootPackage.scripts?.['check:native']).toContain(
       'test:compiled-sidecar-smoke',
@@ -457,6 +469,34 @@ describe('build-sidecars Windows x64 target mapping', () => {
     }
   })
 
+  it('does not start a request if the process-alive check exhausts the readiness deadline', async () => {
+    const originalFetch = globalThis.fetch
+    const fetchMock = vi.fn<typeof fetch>()
+    globalThis.fetch = fetchMock
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    try {
+      const readiness = expect(waitForCompiledSidecar({
+        baseUrl: 'http://127.0.0.1:1',
+        expectedSessionId: 'never-ready',
+        deadlineMs: 25,
+        exited: new Promise(() => {}),
+        logs: () => '',
+        localAccessToken: 'not-used',
+      })).rejects.toThrow(
+        'compiled sidecar did not become ready (compiled sidecar request deadline exceeded)',
+      )
+
+      // Model a busy event loop: wall time passes before the zero-delay alive check.
+      vi.setSystemTime(Date.now() + 25)
+      await vi.advanceTimersByTimeAsync(0)
+      await readiness
+      expect(fetchMock).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+      globalThis.fetch = originalFetch
+    }
+  })
+
   it('bounds a sidecar response with headers but a never-ending body and still cleans up', async () => {
     const originalFetch = globalThis.fetch
     const originalEnvironment = {
@@ -481,26 +521,32 @@ describe('build-sidecars Windows x64 target mapping', () => {
       logs: () => '',
     }
     let bodyCancelCount = 0
+    let responseBody: ReadableStream<Uint8Array> | undefined
     let rejectCancellation: ((error: Error) => void) | undefined
-    globalThis.fetch = (async () => new Response(new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(new TextEncoder().encode('{"partial":'))
-      },
-      cancel() {
-        bodyCancelCount += 1
-        return new Promise<void>((_resolve, reject) => {
-          rejectCancellation = reject
-        })
-      },
-    }), {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-    })) as typeof fetch
+    const fetchMock = vi.fn(async () => {
+      responseBody = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"partial":'))
+        },
+        cancel() {
+          bodyCancelCount += 1
+          return new Promise<void>((_resolve, reject) => {
+            rejectCancellation = reject
+          })
+        },
+      })
+      return new Response(responseBody, {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    })
+    globalThis.fetch = fetchMock as typeof fetch
 
-    const startedAt = performance.now()
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    const startedAt = Date.now()
     let guardTimer: ReturnType<typeof setTimeout> | undefined
     try {
-      await expect(Promise.race([
+      const readiness = expect(Promise.race([
         waitForCompiledSidecar({
           baseUrl: 'http://127.0.0.1:1',
           expectedSessionId: 'never-ready',
@@ -515,9 +561,26 @@ describe('build-sidecars Windows x64 target mapping', () => {
             250,
           )
         }),
-      ])).rejects.toThrow('compiled sidecar did not become ready')
+      ])).rejects.toThrow(
+        'compiled sidecar did not become ready (compiled sidecar request deadline exceeded)',
+      )
+
+      // Enter the body read before spending the request's deadline budget.
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(responseBody?.locked).toBe(true)
+      await vi.advanceTimersByTimeAsync(24)
+      expect(bodyCancelCount).toBe(0)
+      await vi.advanceTimersByTimeAsync(1)
+      await readiness
+      expect(Date.now() - startedAt).toBe(25)
+      expect(bodyCancelCount).toBe(1)
+      expect(rejectCancellation).toBeTypeOf('function')
+      rejectCancellation?.(new Error('late body cancellation rejection'))
+      await vi.advanceTimersByTimeAsync(0)
     } finally {
       if (guardTimer) clearTimeout(guardTimer)
+      vi.useRealTimers()
       globalThis.fetch = originalFetch
       try {
         await terminateCompiledSidecar(processHandle)
@@ -526,10 +589,6 @@ describe('build-sidecars Windows x64 target mapping', () => {
       }
     }
 
-    expect(performance.now() - startedAt).toBeLessThan(150)
-    expect(bodyCancelCount).toBeGreaterThan(0)
-    rejectCancellation?.(new Error('late body cancellation rejection'))
-    await new Promise(resolveWait => setTimeout(resolveWait, 0))
     expect(child.exitCode !== null || child.signalCode !== null).toBe(true)
     expect(await stat(rootDir).then(() => true, () => false)).toBe(false)
     expect(process.env.HOME).toBe(originalEnvironment.HOME)
@@ -652,4 +711,144 @@ describe.skipIf(!compiledSidecarSmokeEnabled)('compiled sidecar local-index smok
 
     expect(await stat(rootDir).then(() => true, () => false)).toBe(false)
   }, Math.max(90_000, compiledSidecarSmokeStarts * 10_000))
+})
+
+describe('build-sidecars cu-helper macOS gating', () => {
+  it('guards the cu-helper build behind a darwin platform check so Windows/Linux skip it', () => {
+    const source = readBuildScript()
+    // The cu-helper build entrypoint must be wrapped in a `process.platform === 'darwin'`
+    // guard, so non-macOS sidecar builds keep using the Python helper instead of
+    // attempting a macOS-only Swift build.
+    const guarded = source.match(
+      /if \(process\.platform === 'darwin' && cuHelperArch\) \{\s*await buildCuHelper\(cuHelperArch\)\s*\}/,
+    )
+    expect(guarded).not.toBeNull()
+  })
+
+  it('invokes native/cu-helper/build.sh from the cu-helper build step', () => {
+    const source = readBuildScript()
+    expect(source).toMatch(/'native',\s*'cu-helper',\s*'build\.sh'/)
+    expect(source).toContain('env: createCuHelperBuildEnv(targetTriple, process.env)')
+  })
+
+  it('preserves the helper app signature while staging the complete signed bundle', () => {
+    const source = readBuildScript()
+    const start = source.indexOf('async function buildCuHelper(')
+    expect(start).toBeGreaterThanOrEqual(0)
+    const end = source.indexOf('\nasync function copyPreserving(', start)
+    expect(end).toBeGreaterThan(start)
+    const buildCuHelperBody = source.slice(start, end)
+    expect(buildCuHelperBody).toContain('await copyPreserving(builtBinary, destApp)')
+    expect(buildCuHelperBody).not.toContain('signMacBinary(')
+    expect(buildCuHelperBody).not.toContain('codesign')
+  })
+})
+
+describe.skipIf(!compiledSidecarSmokeEnabled || process.platform !== 'darwin')('staged cu-helper resource smoke', () => {
+  it('loads optional cursor resources from a relocated staged app instead of the build tree', async context => {
+    const exec = promisify(execFile)
+    const sourceApp = path.resolve(import.meta.dirname, '../src-tauri/binaries/cc-haha-computer-use.app')
+    const inner = path.join('Contents', 'MacOS', 'cc-haha-computer-use')
+    const { stdout: architectures } = await exec('/usr/bin/lipo', ['-archs', path.join(sourceApp, inner)])
+    const hostArch = process.arch === 'arm64' ? 'arm64' : 'x86_64'
+    if (!architectures.trim().split(/\s+/).includes(hostArch)) {
+      console.warn(`[cu-helper resource smoke] skipped execution: target ${architectures.trim()}, host ${hostArch}`)
+      context.skip()
+      return
+    }
+    const fixtureRoot = await mkdtemp(path.join(tmpdir(), 'cu-helper-staged-resources-'))
+    try {
+      const app = path.join(fixtureRoot, 'cc-haha-computer-use.app')
+      await cp(sourceApp, app, { recursive: true, verbatimSymlinks: true })
+      const home = path.join(fixtureRoot, 'home')
+      const config = path.join(fixtureRoot, 'config')
+      const temp = path.join(fixtureRoot, 'tmp')
+      await Promise.all([home, config, temp].map(directory => mkdir(directory)))
+      const { stdout } = await exec(path.join(app, inner), ['--probe-cursor-resources'], {
+        cwd: fixtureRoot,
+        env: {
+          PATH: '/usr/bin:/bin:/usr/sbin:/sbin', HOME: home,
+          CFFIXED_USER_HOME: home, CLAUDE_CONFIG_DIR: config, TMPDIR: `${temp}/`,
+        },
+        timeout: 10_000,
+        maxBuffer: 1024 * 1024,
+      })
+      const report = JSON.parse(stdout) as {
+        resourceDirectory: string | null
+        frameCount: number
+        proceduralFallback: boolean
+      }
+      expect(report.resourceDirectory).not.toBeNull()
+      expect(await realpath(report.resourceDirectory!)).toBe(await realpath(path.join(
+        app, 'Contents', 'Resources', 'cu-helper_cc-haha-computer-use.bundle', 'LensSequence',
+      )))
+      expect(Number.isInteger(report.frameCount)).toBe(true)
+      expect(report.frameCount).toBeGreaterThanOrEqual(0)
+      expect(report.proceduralFallback).toBe(report.frameCount === 0)
+    } finally {
+      await rm(fixtureRoot, { recursive: true, force: true })
+    }
+  }, 20_000)
+})
+
+/**
+ * The adapters mode is the one launcher path no unit test can reach: nothing
+ * imports `claude-sidecar.ts`, and its module body runs `runAdapters` before
+ * the rest of the file is evaluated. A `const` declared below that call sits in
+ * its temporal dead zone, which crashed every adapter sidecar in the packaged
+ * app while every other check stayed green — so this exercises the real binary.
+ */
+describe.skipIf(!compiledSidecarSmokeEnabled)('compiled sidecar adapters mode', () => {
+  async function runAdaptersMode(args: string[]): Promise<{ code: number | null; output: string }> {
+    const desktopRoot = path.resolve(import.meta.dirname, '..')
+    const repoRoot = path.resolve(import.meta.dirname, '../..')
+    const executable = resolveSidecarExecutable(desktopRoot, resolveHostTriple())
+    await stat(executable)
+
+    // An isolated HOME/CLAUDE_CONFIG_DIR: the launcher reads adapters.json, and
+    // this must never see the developer's real credentials.
+    const rootDir = await mkdtemp(joinPath(tmpdir(), 'cc-haha-adapters-smoke-'))
+    try {
+      const child = spawn(executable, ['adapters', '--app-root', repoRoot, ...args], {
+        env: {
+          ...process.env,
+          HOME: rootDir,
+          USERPROFILE: rootDir,
+          CLAUDE_CONFIG_DIR: joinPath(rootDir, '.claude'),
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }) as ChildProcessWithoutNullStreams
+
+      let output = ''
+      child.stdout.on('data', (chunk) => { output += String(chunk) })
+      child.stderr.on('data', (chunk) => { output += String(chunk) })
+
+      const code = await new Promise<number | null>((resolve) => {
+        child.on('exit', (exitCode) => resolve(exitCode))
+      })
+      return { code, output }
+    } finally {
+      await rm(rootDir, { recursive: true, force: true })
+    }
+  }
+
+  it('recognises every adapter flag and skips the ones without credentials', async () => {
+    const { code, output } = await runAdaptersMode([...ADAPTER_FLAGS])
+
+    // Each flag must be reported by name: one the launcher does not know would
+    // fall through to the "ignoring unknown arg" branch instead.
+    for (const flag of ADAPTER_FLAGS) {
+      expect(output).toContain(`${flag} requested but`)
+    }
+    expect(output).not.toContain('ignoring unknown arg')
+    expect(output).toContain('no adapter could be started')
+    expect(code).toBe(1)
+  }, 60_000)
+
+  it('rejects an invocation with no adapter flag at all', async () => {
+    const { code, output } = await runAdaptersMode([])
+
+    expect(output).toContain('must enable at least one of')
+    expect(code).toBe(2)
+  }, 60_000)
 })

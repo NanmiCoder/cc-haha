@@ -42,16 +42,17 @@ export function DayOfWeekPicker({ selected, onChange }: Props) {
             onClick={() => toggle(day)}
             aria-pressed={isActive}
             className={`
-              h-8 w-8 cursor-pointer rounded-full border text-xs font-medium
-              transition-[background-color,color,border-color] duration-150 ease-out
+              v6c-pressable h-8 w-8 cursor-pointer rounded-[var(--radius-control)] border text-xs font-medium
+              transition-[background-color,color,border-color,box-shadow] duration-150 ease-out
               focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]
               focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface)]
               ${isActive
-                // The handoff's active chip: terracotta wash, its paired ink,
-                // and the accent border. `--color-brand` as the text would be
-                // 4.3:1 on this fill under the two ink palettes.
-                ? 'border-[var(--color-primary-fixed-dim)] bg-[var(--color-brand-soft)] text-[var(--color-on-brand-soft)]'
-                : 'border-[var(--color-border)] bg-[var(--color-surface)] text-[var(--color-text-tertiary)] hover:border-[var(--color-outline)] hover:bg-[var(--color-surface-hover)]'
+                // The ink fill of `SegmentedControl`'s picked chip, so "on"
+                // reads the same here as in every other chip row. The old
+                // terracotta wash made a selected weekday look like the brand
+                // action.
+                ? 'border-[var(--color-btn-primary-bg)] bg-[var(--color-btn-primary-bg)] text-[var(--color-btn-primary-fg)]'
+                : 'v6c-raised border-[var(--color-border)] text-[var(--color-text-secondary)] hover:border-[var(--color-outline)] hover:text-[var(--color-text-primary)]'
               }
             `}
           >

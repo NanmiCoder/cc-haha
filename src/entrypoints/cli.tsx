@@ -33,6 +33,13 @@ if (feature('ABLATION_BASELINE') && process.env.CLAUDE_CODE_ABLATION_BASELINE) {
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
 
+  // Sandboxed CU worker: no user configuration, providers or CLI startup.
+  if (args[0] === '--computer-use-repl-worker') {
+    const { runComputerUseReplWorker } = await import('../utils/computerUse/replWorker.js');
+    await runComputerUseReplWorker();
+    return;
+  }
+
   // Fast-path for --version/-v: zero module loading needed
   if (args.length === 1 && (args[0] === '--version' || args[0] === '-v' || args[0] === '-V')) {
     // MACRO.VERSION is inlined at build time
@@ -89,6 +96,36 @@ async function main(): Promise<void> {
       runComputerUseMcpServer
     } = await import('../utils/computerUse/mcpServer.js');
     await runComputerUseMcpServer();
+    return;
+  }
+
+  // Fast-path for standalone CC-Haha Server CLI (`claude-haha server ...`) and
+  // its supervised IM adapter worker (`--server-adapters-worker`).
+  if (args[0] === '--server-adapters-worker') {
+    const {
+      enableConfigs
+    } = await import('../utils/config.js');
+    enableConfigs();
+    const {
+      runStandaloneAdaptersWorker
+    } = await import('../server/services/standaloneAdaptersWorker.js');
+    await runStandaloneAdaptersWorker(args.slice(1));
+    return;
+  }
+
+  if (args[0] === 'server') {
+    profileCheckpoint('cli_server_path');
+    const {
+      enableConfigs
+    } = await import('../utils/config.js');
+    enableConfigs();
+    const {
+      runServerCli
+    } = await import('../server/cli/serverCli.js');
+    const exitCode = await runServerCli(args.slice(1));
+    if (exitCode !== 0) {
+      process.exitCode = exitCode;
+    }
     return;
   }
 

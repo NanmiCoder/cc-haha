@@ -26,6 +26,7 @@ function renderAnchored(options: {
   flip?: boolean
   shift?: boolean
   offset?: number
+  clampHeight?: boolean
 }) {
   const captured: { current: Result | null } = { current: null }
 
@@ -41,6 +42,7 @@ function renderAnchored(options: {
       flip: options.flip,
       shift: options.shift,
       offset: options.offset,
+      clampHeight: options.clampHeight,
     })
 
     // Stub through a ref callback: those run synchronously as the DOM is
@@ -86,6 +88,40 @@ describe('useAnchoredPosition', () => {
     expect(result.style.top).toBe(136)
     expect(result.style.left).toBe(200)
     expect(result.placement).toBe('bottom-start')
+  })
+
+  it('leaves the height alone unless clamping was asked for', () => {
+    const result = renderAnchored({
+      anchor: { top: 100, bottom: 130, left: 200, right: 300 },
+      floating: { width: 180, height: 2000 },
+    })
+
+    expect(result.style.maxHeight).toBeUndefined()
+  })
+
+  it('caps the overlay at the space left below it when clamping', () => {
+    // Taller than the viewport on both sides, so it is pinned to the top margin
+    // and the cap is everything from there to the bottom margin.
+    const result = renderAnchored({
+      anchor: { top: 400, bottom: 430, left: 200, right: 300 },
+      floating: { width: 180, height: 2000 },
+      clampHeight: true,
+    })
+
+    expect(result.style.top).toBe(8)
+    expect(result.style.maxHeight).toBe(800 - 8 - 8)
+  })
+
+  it('measures the cap from where the overlay ended up after flipping', () => {
+    const result = renderAnchored({
+      anchor: { top: 600, bottom: 630, left: 200, right: 300 },
+      floating: { width: 180, height: 400 },
+      clampHeight: true,
+    })
+
+    expect(result.placement).toBe('top-start')
+    expect(result.style.top).toBe(600 - 400 - 6)
+    expect(result.style.maxHeight).toBe(800 - 8 - (600 - 400 - 6))
   })
 
   it('aligns to the anchor right edge for an -end placement', () => {
@@ -203,6 +239,69 @@ describe('useAnchoredPosition', () => {
     expect(result.style.top).toBe(150)
   })
 
+  it('clears a previous maxHeight when closed so reopening does not inherit a stale clamp', () => {
+    const captured: { current: Result | null } = { current: null }
+    const observedMaxHeightAtMeasure: string[] = []
+
+    function Harness({ open, height, anchor }: { open: boolean; height: number; anchor: Partial<DOMRect> }) {
+      const anchorRef = useRef<HTMLDivElement | null>(null)
+      const floatingRef = useRef<HTMLDivElement | null>(null)
+      captured.current = useAnchoredPosition({
+        open,
+        anchorRef,
+        floatingRef,
+        clampHeight: true,
+      })
+      return (
+        <>
+          <div
+            ref={(element) => {
+              anchorRef.current = element
+              if (element) stubRect(element, anchor)
+            }}
+          />
+          {open && (
+            <div
+              style={captured.current.style}
+              ref={(element) => {
+                floatingRef.current = element
+                if (element) {
+                  element.getBoundingClientRect = () => {
+                    observedMaxHeightAtMeasure.push(element.style.maxHeight)
+                    const appliedCap = Number.parseFloat(element.style.maxHeight)
+                    const effectiveHeight = Number.isFinite(appliedCap) ? Math.min(height, appliedCap) : height
+                    return {
+                      top: 0, left: 0, right: 180, bottom: effectiveHeight, width: 180, height: effectiveHeight, x: 0, y: 0,
+                      toJSON: () => ({}),
+                    } as DOMRect
+                  }
+                }
+              }}
+            />
+          )}
+        </>
+      )
+    }
+
+    window.innerHeight = 200
+    const { rerender } = render(<Harness open height={300} anchor={{ top: 100, bottom: 130, left: 200, right: 300 }} />)
+    expect(captured.current!.style.top).toBe(8)
+    expect(captured.current!.style.maxHeight).toBe(200 - 8 - 8)
+
+    rerender(<Harness open={false} height={300} anchor={{ top: 100, bottom: 130, left: 200, right: 300 }} />)
+    expect(captured.current!.ready).toBe(false)
+    expect(captured.current!.style.maxHeight).toBeUndefined()
+
+    // Reopen near the bottom of a taller viewport: measurement must see the full
+    // 300px height (not the stale 184px clamp) so it flips to 600 - 300 - 6 = 294.
+    window.innerHeight = 800
+    rerender(<Harness open height={300} anchor={{ top: 600, bottom: 630, left: 200, right: 300 }} />)
+    expect(observedMaxHeightAtMeasure).toEqual(['', ''])
+    expect(captured.current!.placement).toBe('top-start')
+    expect(captured.current!.style.top).toBe(600 - 300 - 6)
+    expect(captured.current!.style.maxHeight).toBe(800 - 8 - (600 - 300 - 6))
+  })
+
   it('hides the overlay until it has been measured', () => {
     // Rendering at the initial guess and then correcting is visible as a jump;
     // the caller relies on `visibility` to avoid painting the wrong spot.
@@ -217,5 +316,27 @@ describe('useAnchoredPosition', () => {
     const probe = container.firstElementChild!
     expect(probe.getAttribute('data-ready')).toBe('false')
     expect(probe.getAttribute('data-visibility')).toBe('hidden')
+  })
+
+  it('supports right-start and left-start horizontal placements with viewport flipping and vertical clamping', () => {
+    const rightSide = renderAnchored({
+      anchor: { top: 100, bottom: 120, left: 40, right: 270 },
+      floating: { width: 300, height: 200 },
+      placement: 'right-start',
+      offset: 10,
+    })
+    expect(rightSide.placement).toBe('right-start')
+    expect(rightSide.style.left).toBe(280)
+    expect(rightSide.style.top).toBe(92)
+
+    // Near the right viewport edge, right-start flips to left-start.
+    const flippedLeft = renderAnchored({
+      anchor: { top: 100, bottom: 120, left: 720, right: 950 },
+      floating: { width: 300, height: 200 },
+      placement: 'right-start',
+      offset: 10,
+    })
+    expect(flippedLeft.placement).toBe('left-start')
+    expect(flippedLeft.style.left).toBe(410)
   })
 })

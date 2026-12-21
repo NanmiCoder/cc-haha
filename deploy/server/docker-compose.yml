@@ -1,0 +1,96 @@
+services:
+  cc-haha-server:
+    image: ${CC_HAHA_IMAGE:-cc-haha-server:local}
+    build:
+      context: ../..
+      dockerfile: deploy/server/Dockerfile
+      args:
+        BUN_IMAGE: ${BUN_IMAGE:-oven/bun:1.4.3-debian}
+        APP_VERSION: ${APP_VERSION:-0.9.3-docker}
+        # Set CN_MIRROR=1 on Mainland China servers to use Aliyun Debian APT
+        # mirrors and npmmirror for npm / Node downloads during image build.
+        CN_MIRROR: ${CN_MIRROR:-0}
+        APT_MIRROR: ${APT_MIRROR:-}
+        NPM_REGISTRY: ${NPM_REGISTRY:-}
+        NODE_MIRROR: ${NODE_MIRROR:-}
+        # Set INSTALL_H5=1 only if you also want the browser H5 bundle built inside
+        # this image (installs Node 22 and compiles desktop/ + mobile/; default 0 is
+        # faster and sufficient for CC-Haha Desktop Remote Mode).
+        INSTALL_H5: ${INSTALL_H5:-0}
+        # Set INSTALL_CHROMIUM=1 to bundle headless Chromium + CJK fonts directly
+        # inside this container, or use `--profile browser` below for an isolated
+        # Chromium sidecar.
+        INSTALL_CHROMIUM: ${INSTALL_CHROMIUM:-0}
+    container_name: cc-haha-server
+    restart: unless-stopped
+    ports:
+      # Defaults to 0.0.0.0:3456 so LAN / Tailscale clients can connect immediately.
+      # When fronting with Nginx/Caddy or Cloudflare Tunnel (`--profile tunnel`),
+      # set CC_HAHA_BIND=127.0.0.1:3456 so port 3456 is not exposed publicly.
+      - "${CC_HAHA_BIND:-0.0.0.0:3456}:3456"
+    environment:
+      CC_HAHA_SERVER_MODE: "remote"
+      CC_HAHA_WORKSPACE_ROOTS: "/workspace"
+      # Advertised public/domain URL embedded into `cchaha://connect?...` pairing
+      # strings (essential on cloud VPS/Docker where container IPs are 172.18.x.x):
+      # e.g. CC_HAHA_PUBLIC_URL=https://code.example.com
+      CC_HAHA_PUBLIC_URL: "${CC_HAHA_PUBLIC_URL:-}"
+      # Match host UID/GID when mounting an existing host workspace directory
+      # (e.g. CC_HAHA_WORKSPACE_DIR=/home/ubuntu/projects PUID=$(id -u) PGID=$(id -g)).
+      PUID: "${PUID:-10001}"
+      PGID: "${PGID:-10001}"
+      # Points Browser Use to the optional `--profile browser` Chromium sidecar by
+      # default. When `--profile browser` is not active, DNS fails fast and Browser
+      # Use falls back to local Chromium (if built with INSTALL_CHROMIUM=1).
+      CC_HAHA_CHROME_CDP_URL: "${CC_HAHA_CHROME_CDP_URL:-http://cc-haha-browser:9222}"
+      # Optional fixed admin token (otherwise an initial bootstrap token + one-time
+      # pairing string are printed on first start and only SHA-256 hashes are stored):
+      # CC_HAHA_SERVER_ADMIN_TOKEN: "replace-with-strong-random-token"
+    volumes:
+      - cc_haha_config:/home/cchaha/.claude
+      # Note: relative `./workspace` resolves under `deploy/server/workspace`.
+      # Set `CC_HAHA_WORKSPACE_DIR=/abs/path/to/projects` (and matching PUID/PGID)
+      # to mount an existing host workspace directory.
+      - ${CC_HAHA_WORKSPACE_DIR:-./workspace}:/workspace
+
+  # Optional isolated headless Chromium sidecar for remote Browser Use:
+  #   docker compose -f deploy/server/docker-compose.yml --profile browser up -d
+  cc-haha-browser:
+    profiles: ["browser"]
+    image: ${CC_HAHA_BROWSER_IMAGE:-chromedp/headless-shell:latest}
+    container_name: cc-haha-browser
+    restart: unless-stopped
+    shm_size: "2gb"
+    init: true
+    command:
+      - "--no-sandbox"
+      - "--disable-dev-shm-usage"
+      - "--remote-debugging-address=0.0.0.0"
+      - "--remote-debugging-port=9222"
+
+  # Optional Cloudflare Tunnel sidecar for zero-open-port HTTPS/WSS access:
+  # - Quick Tunnel (no CF account, temporary trycloudflare.com URL in container logs):
+  #     CC_HAHA_BIND=127.0.0.1:3456 docker compose -f deploy/server/docker-compose.yml --profile tunnel up -d
+  # - Named Tunnel (fixed custom domain with CF_TUNNEL_TOKEN):
+  #     CC_HAHA_BIND=127.0.0.1:3456 CC_HAHA_PUBLIC_URL=https://code.example.com CF_TUNNEL_TOKEN=<token> \
+  #       docker compose -f deploy/server/docker-compose.yml --profile tunnel up -d
+  cc-haha-tunnel:
+    profiles: ["tunnel"]
+    image: ${CC_HAHA_TUNNEL_IMAGE:-cloudflare/cloudflared:latest}
+    container_name: cc-haha-tunnel
+    restart: unless-stopped
+    depends_on:
+      - cc-haha-server
+    environment:
+      CF_TUNNEL_TOKEN: "${CF_TUNNEL_TOKEN:-}"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        if [ -n "$$CF_TUNNEL_TOKEN" ]; then
+          exec cloudflared tunnel --no-autoupdate --protocol http2 run --token "$$CF_TUNNEL_TOKEN"
+        else
+          exec cloudflared tunnel --no-autoupdate --protocol http2 --url http://cc-haha-server:3456
+        fi
+
+volumes:
+  cc_haha_config:

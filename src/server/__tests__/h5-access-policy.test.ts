@@ -1,6 +1,9 @@
 import { describe, expect, test } from 'bun:test'
 import {
   classifyH5Request,
+  isH5AccessControlPath,
+  resolveTrustedRendererOrigin,
+  isLocalCredentialOnlyPath,
   isLoopbackHost,
   requiresLocalAccessCredential,
   shouldBlockDisabledH5Access,
@@ -15,6 +18,22 @@ const localContext = { clientAddress: '127.0.0.1' }
 const remoteContext = { clientAddress: '192.168.0.44' }
 
 describe('h5AccessPolicy', () => {
+  test('validates the development renderer origin before granting a preflight exception', () => {
+    expect(resolveTrustedRendererOrigin('http://localhost:1420/app')).toBe('http://localhost:1420')
+    for (const value of [undefined, '', 'invalid', 'file://', 'https://remote.example', 'http://user:pass@localhost:1420']) {
+      expect(resolveTrustedRendererOrigin(value)).toBeNull()
+    }
+    const request = req('http://127.0.0.1:3456/api/settings', {
+      method: 'OPTIONS',
+      headers: { Origin: 'http://localhost:1420', 'Access-Control-Request-Method': 'GET' },
+    })
+    const context = { ...localContext, localAccessTokenConfigured: true, trustedRendererOrigin: 'http://localhost:1420' }
+    expect(classifyH5Request(request, new URL(request.url), context)).toBe('local-trusted')
+    expect(classifyH5Request(request, new URL(request.url), { ...context, ...remoteContext })).toBe('h5-browser')
+    request.headers.set('X-Forwarded-For', '192.168.0.44')
+    expect(classifyH5Request(request, new URL(request.url), context)).toBe('h5-browser')
+  })
+
   test('recognizes loopback hosts as local trusted requests', () => {
     expect(isLoopbackHost('localhost')).toBe(true)
     expect(isLoopbackHost('127.0.0.1')).toBe(true)
@@ -228,6 +247,81 @@ describe('h5AccessPolicy', () => {
     // and an unmanaged (tokenless) server must not lock itself out either.
     expect(requiresLocalAccessCredential('/api/h5-access/verify', unauthorizedContext)).toBe(false)
     expect(requiresLocalAccessCredential('/api/h5-access', { clientAddress: '127.0.0.1' })).toBe(false)
+  })
+
+  test('matches H5 control-plane slash variants the same way as the API router', () => {
+    for (const endpoint of ['', '/enable', '/disable', '/regenerate']) {
+      for (const pathname of [
+        `/api/h5-access${endpoint}`,
+        `/api//h5-access${endpoint}`,
+        `/api///h5-access/${endpoint}/`,
+        `//api//h5-access${endpoint}//`,
+      ]) {
+        expect(isH5AccessControlPath(pathname)).toBe(true)
+        expect(requiresLocalAccessCredential(pathname, {
+          ...remoteContext,
+          localAccessTokenConfigured: true,
+          localAccessAuthorized: false,
+        })).toBe(true)
+        expect(requiresLocalAccessCredential(pathname, {
+          ...localContext,
+          localAccessTokenConfigured: true,
+          localAccessAuthorized: true,
+        })).toBe(false)
+      }
+    }
+  })
+
+  test('keeps phone token verification outside the control plane after slash normalization', () => {
+    for (const pathname of [
+      '/api/h5-access/verify',
+      '/api/h5-access/verify/',
+      '/api//h5-access//verify//',
+    ]) {
+      expect(isH5AccessControlPath(pathname)).toBe(false)
+      expect(requiresLocalAccessCredential(pathname, {
+        ...remoteContext,
+        localAccessTokenConfigured: true,
+        localAccessAuthorized: false,
+      })).toBe(false)
+    }
+    for (const pathname of ['/api/h5-access/verify-extra', '/api//h5-access/verify/extra']) {
+      expect(isH5AccessControlPath(pathname)).toBe(true)
+    }
+    expect(isH5AccessControlPath('/api/status')).toBe(false)
+  })
+
+  test('keeps bulk session deletion off the H5 token', () => {
+    const unauthorizedContext = {
+      clientAddress: '10.0.0.5',
+      localAccessTokenConfigured: true,
+      localAccessAuthorized: false,
+    }
+    const authorizedContext = {
+      ...unauthorizedContext,
+      localAccessAuthorized: true,
+    }
+
+    // One request with days=0 wipes every transcript, so a paired phone's
+    // bearer token is not a strong enough credential for it.
+    expect(isLocalCredentialOnlyPath('/api/settings/session-cleanup')).toBe(true)
+    expect(requiresLocalAccessCredential('/api/settings/session-cleanup', unauthorizedContext)).toBe(true)
+    expect(requiresLocalAccessCredential('/api/settings/session-cleanup', authorizedContext)).toBe(false)
+
+    // The router splits on '/' and filters empties, so these shapes all reach
+    // the same handler and must be gated identically.
+    for (const pathname of [
+      '/api/settings/session-cleanup/',
+      '/api/settings//session-cleanup',
+      '//api/settings/session-cleanup//',
+    ]) {
+      expect(isLocalCredentialOnlyPath(pathname)).toBe(true)
+      expect(requiresLocalAccessCredential(pathname, unauthorizedContext)).toBe(true)
+    }
+
+    // Neighbouring settings endpoints stay reachable from the phone.
+    expect(requiresLocalAccessCredential('/api/settings/user', unauthorizedContext)).toBe(false)
+    expect(isLocalCredentialOnlyPath('/api/settings/session-cleanup-extra')).toBe(false)
   })
 
   test('keeps ordinary loopback capabilities usable without the desktop process token', () => {
@@ -557,5 +651,39 @@ describe('h5AccessPolicy', () => {
       explicitAuthRequired: true,
       context: remoteContext,
     })).toBe(false)
+  })
+
+  test('classifies authenticated remote desktop /preview-fs and /local-file requests as remote-desktop regardless of H5 state', () => {
+    const remoteDesktopContext = {
+      ...remoteContext,
+      remoteDesktopAuthorized: true,
+    }
+    for (const pathname of [
+      '/preview-fs/session-1/outputs/chart.png',
+      '/local-file/Users/alice/outputs/demo.mp4',
+    ]) {
+      const request = req(`http://192.168.0.20:3456${pathname}`, {
+        headers: {
+          Origin: 'file://',
+          Authorization: 'Bearer cch_srv_example',
+        },
+      })
+      const url = new URL(request.url)
+
+      expect(classifyH5Request(request, url, remoteDesktopContext)).toBe('remote-desktop')
+      expect(shouldBlockDisabledH5Access({
+        request,
+        url,
+        h5Enabled: false,
+        explicitAuthRequired: false,
+        context: remoteDesktopContext,
+      })).toBe(false)
+      expect(shouldRequireH5Token({
+        request,
+        url,
+        h5Enabled: true,
+        context: remoteDesktopContext,
+      })).toBe(false)
+    }
   })
 })

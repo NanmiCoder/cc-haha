@@ -1,4 +1,5 @@
 import { lstat, readdir, stat } from 'node:fs/promises'
+import { migrationMaintenance } from '../../migrationMaintenance.js'
 import { basename, join, relative, resolve, sep } from 'node:path'
 import { getClaudeConfigHomeDir } from '../../../utils/envUtils.js'
 import {
@@ -12,7 +13,10 @@ import {
 } from './database.js'
 import {
   createSessionIndex,
+  readCompatibleFileSummaries,
+  type FileListSummaryLookup,
   type LocalIndexGateway,
+  type IndexedSessionRow,
   type IndexedSessionSearchCandidate,
   type PersistedBackfillState,
   type SessionEntryLocatorPage,
@@ -23,6 +27,7 @@ import {
 } from './sessionIndex.js'
 import {
   createSessionProjector,
+  LOCAL_INDEX_SOURCE_LIMIT,
   SESSION_SUMMARY_PARSER_VERSION,
   type SessionProjector,
   type SessionSourceCandidate,
@@ -108,9 +113,25 @@ export type LocalIndexCoordinatorDependencies = {
   }) => Promise<LocalIndexBackupResult>
   storageLimitBytes?: number
   busyCooldownMs?: number
+  /** Lifecycle log sink. Defaults to `console.log` (the host captures stdout). */
+  log?: (line: string) => void
 }
 
 export const LOCAL_INDEX_STORAGE_LIMIT_BYTES = 512 * 1024 * 1024
+
+/**
+ * Failures that belong to a single transcript. The rest of the committed
+ * snapshot stays complete and current, so list reads can keep using it and
+ * read just these transcripts from disk. Anything else (storage, SQLite,
+ * discovery, watcher) leaves the whole snapshot suspect.
+ */
+const SOURCE_SCOPED_FAILURE_CODES = new Set([
+  LOCAL_INDEX_SOURCE_LIMIT,
+  'LOCAL_INDEX_SOURCE_CHANGED',
+  'LOCAL_INDEX_TRANSIENT_IO',
+])
+// Past this many the overlay would approach the cost of a full scan.
+export const MAX_SOURCE_SCOPED_FAILURES = 32
 
 const OFF_STATUS: LocalIndexStatus = {
   mode: 'off',
@@ -274,6 +295,49 @@ export async function discoverTranscriptSources(
  */
 const SUBAGENT_SCAN_MAX_DEPTH = 3
 
+function parseSubagentWatchedPath(
+  activeScope: string,
+  candidatePath: string,
+): { normalizedPath: string; projectPath: string; sessionId: string } | null {
+  const projectsRoot = resolve(activeScope, 'projects')
+  const normalizedPath = resolve(candidatePath)
+  const child = relative(projectsRoot, normalizedPath)
+  if (!child || child === '..' || child.startsWith(`..${sep}`)) return null
+  const parts = child.split(sep)
+  if (
+    parts.length < 4 ||
+    parts.length > 3 + SUBAGENT_SCAN_MAX_DEPTH ||
+    parts[2] !== 'subagents' ||
+    parts.some(part => !part || part === '.' || part === '..')
+  ) {
+    return null
+  }
+  const leaf = parts.at(-1)!
+  if (!leaf.startsWith('agent-') || !leaf.endsWith('.jsonl')) return null
+  return {
+    normalizedPath,
+    projectPath: parts[0]!,
+    sessionId: parts[1]!,
+  }
+}
+
+function isLocalIndexWatchedPath(activeScope: string, candidatePath: string): boolean {
+  const projectsRoot = resolve(activeScope, 'projects')
+  const normalizedPath = resolve(candidatePath)
+  const child = relative(projectsRoot, normalizedPath)
+  if (!child || child === '..' || child.startsWith(`..${sep}`)) return false
+  const parts = child.split(sep)
+  if (
+    parts.length === 2 &&
+    parts[0]!.length > 0 &&
+    parts[1]!.endsWith('.jsonl') &&
+    parts[1] !== '.jsonl'
+  ) {
+    return true
+  }
+  return parseSubagentWatchedPath(activeScope, normalizedPath) !== null
+}
+
 /**
  * Every `agent-*.jsonl` beneath one session's `subagents/` directory, at any nesting level up to
  * `SUBAGENT_SCAN_MAX_DEPTH`. Walking rather than reading one level is what brings workflow agent
@@ -395,13 +459,22 @@ export async function discoverActivityTranscriptSources(
   return { complete, candidates }
 }
 
+/**
+ * The public state describes whether a committed snapshot can be served, not
+ * whether a reconciliation happens to be running. `backfill_state.state` only
+ * records projection progress, so it cannot answer that; committed rows can.
+ * Reopening an index that already has some keeps it servable while the
+ * catch-up generation runs, and an empty one stays `building` so an empty page
+ * is read as "still loading" rather than "there are no sessions".
+ */
 function initialBuildingStatus(
   mode: Exclude<LocalIndexMode, 'off'>,
   persisted: PersistedBackfillState | null,
+  hasCommittedRows: boolean,
 ): LocalIndexStatus {
   return {
     mode,
-    state: 'building',
+    state: hasCommittedRows ? 'ready' : 'building',
     discovered: persisted?.discovered ?? 0,
     indexed: persisted?.indexed ?? 0,
     degradedSources: persisted?.degraded ?? 0,
@@ -446,6 +519,13 @@ export function createLocalIndexCoordinator(
     1,
     Math.trunc(dependencies.busyCooldownMs ?? 5_000),
   )
+  // Lifecycle logging is the only visibility into a startup that can run for
+  // minutes. Keep it to phase boundaries and throttled progress: per-file lines
+  // would turn the log itself into event-loop work (#1746). stdout is where the
+  // desktop host's `Recent server logs` capture reads from; tests stay quiet.
+  const log = dependencies.log ?? (process.env.NODE_ENV === 'test'
+    ? () => undefined
+    : (line: string) => console.log(`[local-index] ${line}`))
 
   let mode: LocalIndexMode = 'off'
   let status = cloneStatus(OFF_STATUS)
@@ -454,6 +534,12 @@ export function createLocalIndexCoordinator(
   let projector: SessionProjector | undefined
   let scope: string | undefined
   let databasePath: string | undefined
+  let unsupported: {
+    scope: string
+    path: string
+    retryAt: number
+    lookup?: FileListSummaryLookup | null
+  } | undefined
   let started = false
   let generation = 0
   let abortController: AbortController | undefined
@@ -462,27 +548,68 @@ export function createLocalIndexCoordinator(
   let watcher: ReconciliationWatcher | undefined
   let watcherHealthy = true
   let storageLimited = false
+  // Only the first full sweep after start() narrates itself. Later sweeps run
+  // every few minutes and stay silent unless they actually re-project files,
+  // so lifecycle lines cannot crowd the host's bounded diagnostics log.
+  let startupSweepPending = false
   let failedPaths = new Map<string, string>()
+  let failedActivityPaths = new Map<string, string>()
+  let retriedActivityPaths = new Set<string>()
   let fullSweepFailureCode: string | null = null
+  // A code restored from the previous run's backfill state describes that
+  // run; this run's first sweep replaces it.
+  let fullSweepFailureFromPreviousRun = false
+  // Set while the public state is degraded for a reason that is not tied to
+  // one transcript; cleared wherever the state is recomputed from bookkeeping.
+  let indexScopedFailureCode: string | null = null
+  // Whether committed rows describe a complete snapshot: rows existed at
+  // startup, or a discovery generation has finished.
+  let servableSnapshot = false
+  // Per-path failures recorded by the discovery generation that is still
+  // running. Its unattributed failures are only recorded at its end, together
+  // with `fullSweepFailureCode`.
+  let activeSweepFailures: {
+    generation: number
+    paths: Map<string, string>
+  } | null = null
   let lifecycleRevision = 0
   let startPromise: Promise<void> | undefined
   let stopPromise: Promise<void> | undefined
   let rebuildPromise: Promise<LocalIndexStatus> | undefined
   let runtimeReconfigurePromise: Promise<void> | undefined
   let databaseFailureCooldownUntil = 0
+  let checkpointBusy = false
   let scheduling: LocalIndexSchedulingMetrics = {
     maxBatchSize: 0,
     yieldCount: 0,
   }
 
+  const noteTransientDatabaseBusy = (): void => {
+    databaseFailureCooldownUntil = Math.max(
+      databaseFailureCooldownUntil,
+      now() + busyCooldownMs,
+    )
+  }
+
+  /**
+   * A busy passive checkpoint means some WAL frames are still in use, not that
+   * the committed snapshot is unreadable. Remember it so the checkpoint is not
+   * retried on every reconciliation, but keep serving reads: cutting them off
+   * for the whole cooldown would drop the sidebar back to a full JSONL scan
+   * each time a writer happens to be mid-transaction.
+   */
+  const noteCheckpointBusy = (): void => {
+    checkpointBusy = true
+    databaseFailureCooldownUntil = Math.max(
+      databaseFailureCooldownUntil,
+      now() + busyCooldownMs,
+    )
+  }
+
   const markDegraded = (error: unknown, fallback: string): void => {
     const code = errorCode(error, fallback)
-    if (code === 'SQLITE_BUSY') {
-      databaseFailureCooldownUntil = Math.max(
-        databaseFailureCooldownUntil,
-        now() + busyCooldownMs,
-      )
-    }
+    indexScopedFailureCode = code
+    if (code === 'SQLITE_BUSY') noteTransientDatabaseBusy()
     const currentStatus = status.mode === mode
       ? status
       : { ...OFF_STATUS, mode }
@@ -505,13 +632,37 @@ export function createLocalIndexCoordinator(
   const outstandingReconciliationFailures = (): number =>
     failedPaths.size + (fullSweepFailureCode ? 1 : 0)
 
+  /**
+   * The most common reason a first launch after an upgrade looks hung: a parser
+   * version bump invalidates every source fingerprint, so every transcript is
+   * re-projected on one event loop. Say so once, with counts (#1746).
+   */
+  const logPendingParserRebuild = (sources: readonly {
+    parserVersion: number
+    lastErrorCode: string | null
+  }[]): void => {
+    // A size-limited source keeps the parser version of its last successful
+    // projection, so counting it would repeat this line on every launch.
+    const pending = sources.filter(source =>
+      source.parserVersion !== SESSION_SUMMARY_PARSER_VERSION &&
+      source.lastErrorCode !== LOCAL_INDEX_SOURCE_LIMIT)
+    if (pending.length === 0) return
+    const previousVersions = [...new Set(pending.map(source => source.parserVersion))]
+      .sort((left, right) => left - right)
+    log(
+      `rebuilding ${pending.length} sources (parser ` +
+      `${previousVersions.map(version => `v${version}`).join('/')} → v${SESSION_SUMMARY_PARSER_VERSION})`,
+    )
+  }
+
   const refreshStorageStatus = (activeDatabase: LocalIndexDatabase): void => {
     try {
       const checkpoint = activeDatabase.checkpointPassive?.()
       if (checkpoint && checkpoint.busy > 0) {
-        markDegraded({ code: 'SQLITE_BUSY' }, 'LOCAL_INDEX_CHECKPOINT_FAILED')
+        noteCheckpointBusy()
         return
       }
+      checkpointBusy = false
       const storage = activeDatabase.getStorageStats?.()
       if (!storage) return
       status = {
@@ -588,6 +739,26 @@ export function createLocalIndexCoordinator(
     }
   }
 
+  const subagentCandidateFromWatchedPath = async (
+    activeScope: string,
+    path: string,
+  ): Promise<ActivitySourceCandidate | null> => {
+    const parsed = parseSubagentWatchedPath(activeScope, path)
+    if (!parsed) return null
+    const snapshot = await lstat(parsed.normalizedPath)
+    if (!snapshot.isFile()) return null
+    return {
+      path: parsed.normalizedPath,
+      sessionId: parsed.sessionId,
+      projectPath: parsed.projectPath,
+      fallbackCreatedAt: snapshot.birthtime.toISOString(),
+      fallbackModifiedAt: snapshot.mtime.toISOString(),
+      fallbackWorkDir: desanitizeProjectPath(parsed.projectPath),
+      modifiedAtMs: snapshot.mtimeMs,
+      isSubagent: true,
+    }
+  }
+
   const runActivityDiscoveryGeneration = async (
     signal: AbortSignal,
     activeScope: string,
@@ -595,6 +766,7 @@ export function createLocalIndexCoordinator(
     activeIndex: SessionIndex,
     activeProjector: SessionProjector,
     isActiveGeneration: () => boolean,
+    narrate = false,
   ): Promise<void> => {
     if (
       typeof activeIndex.listActivitySources !== 'function' ||
@@ -604,6 +776,8 @@ export function createLocalIndexCoordinator(
       return
     }
     const existingSources = activeIndex.listActivitySources()
+    const activityStartedAt = now()
+    if (narrate) log(`activity backfill start (${existingSources.length} known sources)`)
     const discovery = await discoverActivitySources(activeScope, signal)
     if (!isActiveGeneration()) return
     const complete = discovery.complete && !(
@@ -663,6 +837,10 @@ export function createLocalIndexCoordinator(
     if (!isActiveGeneration()) return
 
     const discovered = discovery.candidates.length
+    if (complete && degraded === 0 && indexed === discovered) {
+      failedActivityPaths.clear()
+      retriedActivityPaths.clear()
+    }
     activeDatabase.transaction(operation => {
       writeActivityBackfillState(operation, {
         scope: activeScope,
@@ -677,6 +855,12 @@ export function createLocalIndexCoordinator(
         updatedAtMs: now(),
       })
     })
+    if (narrate) {
+      log(
+        `activity backfill complete: ${indexed}/${discovered} indexed, ${degraded} degraded ` +
+        `in ${Math.max(0, now() - activityStartedAt)} ms`,
+      )
+    }
   }
 
   const runDiscoveryGeneration = async (
@@ -698,7 +882,11 @@ export function createLocalIndexCoordinator(
     if (!isActiveGeneration()) return
     refreshStorageStatus(activeDatabase)
     if (storageLimited) return
+    const narrate = startupSweepPending
+    startupSweepPending = false
+    const discoveryStartedAt = now()
     const existingSources = activeIndex.listSources()
+    if (narrate) log(`discovery start (${existingSources.length} known sources)`)
     const existingPaths = new Set(existingSources.map(source => source.path))
     const seenPaths = new Set<string>()
     const knownPaths = new Set(existingPaths)
@@ -707,10 +895,40 @@ export function createLocalIndexCoordinator(
     let genericFailureCount = 0
     let genericFailureCode: string | null = null
     let degraded = 0
+    const sweepFailures = {
+      generation: expectedGeneration,
+      paths: sweepFailedPaths,
+    }
+    activeSweepFailures = sweepFailures
+    let checked = 0
+    let reprojected = 0
+    let lastProgressAt = discoveryStartedAt
+    /**
+     * Progress over files that were actually re-read, at most one line per
+     * 5 s and only while the startup sweep narrates. A time budget keeps the
+     * line count tied to how long the rebuild runs rather than to how many
+     * transcripts exist, so the host's bounded log keeps its earlier lines.
+     */
+    const logProgress = (action: string): void => {
+      checked += 1
+      if (action === 'unchanged') return
+      reprojected += 1
+      if (!narrate || now() - lastProgressAt < 5_000) return
+      lastProgressAt = now()
+      log(`reprojected ${reprojected} sources (${checked}/${knownPaths.size} checked)`)
+    }
 
+    indexScopedFailureCode = null
     status = {
       ...status,
-      state: outstandingReconciliationFailures() > 0 ? 'degraded' : 'building',
+      // A catch-up over an already-served snapshot is not a rebuild. Keep
+      // serving it while this generation runs; only a snapshot that never
+      // finished (or one with rows still unaccounted for) is `building`.
+      state: outstandingReconciliationFailures() > 0
+        ? 'degraded'
+        : status.state === 'ready'
+          ? 'ready'
+          : 'building',
       // A new discovery generation resets to rows that are actually persisted.
       // From this point both counters only move forward until the generation ends.
       discovered: knownPaths.size,
@@ -788,6 +1006,7 @@ export function createLocalIndexCoordinator(
                 ...status,
                 indexed: committedPaths.size,
               }
+              logProgress(result.kind === 'indexed' ? result.action : 'unchanged')
             }
           } catch (error) {
             if (!isActiveGeneration()) return
@@ -885,6 +1104,14 @@ export function createLocalIndexCoordinator(
         for (const [path, code] of sweepFailedPaths) failedPaths.set(path, code)
         fullSweepFailureCode = genericFailureCode ?? 'LOCAL_INDEX_DISCOVERY_INCOMPLETE'
       }
+      fullSweepFailureFromPreviousRun = false
+      if (activeSweepFailures === sweepFailures) activeSweepFailures = null
+      if (narrate || reprojected > 0) {
+        log(
+          `discovery complete: ${knownPaths.size} discovered, ${committedPaths.size} indexed, ` +
+          `${reprojected} reprojected, ${degraded} degraded in ${Math.max(0, now() - discoveryStartedAt)} ms`,
+        )
+      }
       try {
         await runActivityDiscoveryGeneration(
           signal,
@@ -893,6 +1120,7 @@ export function createLocalIndexCoordinator(
           activeIndex,
           activeProjector,
           isActiveGeneration,
+          narrate,
         )
       } catch (error) {
         if (isActiveGeneration()) {
@@ -914,6 +1142,8 @@ export function createLocalIndexCoordinator(
       }
       if (!isActiveGeneration()) return
       const outstandingFailures = outstandingReconciliationFailures()
+      indexScopedFailureCode = null
+      servableSnapshot = true
       status = {
         ...status,
         state: outstandingFailures === 0 && watcherHealthy ? 'ready' : 'degraded',
@@ -928,8 +1158,11 @@ export function createLocalIndexCoordinator(
         isActiveGeneration()
       ) {
         fullSweepFailureCode = errorCode(error, 'LOCAL_INDEX_DISCOVERY_FAILED')
+        fullSweepFailureFromPreviousRun = false
         markDegraded({ code: fullSweepFailureCode }, 'LOCAL_INDEX_DISCOVERY_FAILED')
       }
+    } finally {
+      if (activeSweepFailures === sweepFailures) activeSweepFailures = null
     }
   }
 
@@ -953,16 +1186,139 @@ export function createLocalIndexCoordinator(
     if (!isActiveGeneration()) return
     refreshStorageStatus(activeDatabase)
     if (storageLimited) return
+    indexScopedFailureCode = null
     status = {
       ...status,
-      state: outstandingReconciliationFailures() > 0 ? 'degraded' : 'building',
+      // Reconciling a watched batch never withdraws a snapshot that is already
+      // being served. `building` is reserved for the first generation, before
+      // any complete snapshot exists.
+      state: outstandingReconciliationFailures() > 0
+        ? 'degraded'
+        : status.state === 'building'
+          ? 'building'
+          : 'ready',
       degradedSources: outstandingReconciliationFailures(),
       lastErrorCode: latestFailedPathCode() ?? fullSweepFailureCode,
+    }
+
+    const recordTargetedActivityFailure = (
+      normalizedPath: string,
+      code: string,
+      shouldRetryOnce: boolean,
+    ): void => {
+      failedActivityPaths.set(normalizedPath, code)
+      if (typeof activeIndex.getActivityBackfillState === 'function') {
+        try {
+          const previous = activeIndex.getActivityBackfillState(activeScope)
+          activeDatabase.transaction(operation => {
+            writeActivityBackfillState(operation, {
+              scope: activeScope,
+              state: 'degraded',
+              watermark: normalizedPath,
+              discovered: previous?.discovered ?? 0,
+              indexed: previous?.indexed ?? 0,
+              degraded: Math.max(1, failedActivityPaths.size),
+              lastErrorCode: code,
+              updatedAtMs: now(),
+            })
+          })
+        } catch {
+          // If SQLite itself cannot record degraded state, the next read/sweep will reconcile.
+        }
+      }
+      if (shouldRetryOnce && !retriedActivityPaths.has(normalizedPath)) {
+        retriedActivityPaths.add(normalizedPath)
+        watcher?.queueTranscriptPath(normalizedPath)
+      }
+    }
+
+    const clearTargetedActivityFailure = (normalizedPath: string): void => {
+      const hadFailure = failedActivityPaths.delete(normalizedPath)
+      retriedActivityPaths.delete(normalizedPath)
+      if (!hadFailure || typeof activeIndex.getActivityBackfillState !== 'function') return
+      try {
+        const previous = activeIndex.getActivityBackfillState(activeScope)
+        if (!previous || previous.state !== 'degraded') return
+        const remaining = failedActivityPaths.size
+        const remainingCode = [...failedActivityPaths.values()].at(-1) ?? null
+        activeDatabase.transaction(operation => {
+          writeActivityBackfillState(operation, {
+            scope: activeScope,
+            state: remaining === 0 && previous.discovered === previous.indexed
+              ? 'ready'
+              : 'degraded',
+            watermark: normalizedPath,
+            discovered: previous.discovered,
+            indexed: previous.indexed,
+            degraded: remaining,
+            lastErrorCode: remainingCode,
+            updatedAtMs: now(),
+          })
+        })
+      } catch {
+        // Leave activity state degraded until the next reconciliation pass.
+      }
     }
 
     for (const path of paths) {
       if (!isActiveGeneration()) return
       const normalizedPath = resolve(path)
+      if (parseSubagentWatchedPath(activeScope, normalizedPath)) {
+        if (
+          typeof activeProjector.projectActivitySource === 'function' &&
+          typeof activeProjector.deleteActivitySource === 'function'
+        ) {
+          try {
+            let subagentCandidate: ActivitySourceCandidate | null
+            try {
+              subagentCandidate = await subagentCandidateFromWatchedPath(activeScope, normalizedPath)
+            } catch (error) {
+              if (!isMissing(error)) throw error
+              subagentCandidate = null
+            }
+            if (!isActiveGeneration()) return
+            if (!subagentCandidate) {
+              if (activeIndex.getActivitySource?.(normalizedPath)) {
+                const deleted = await activeProjector.deleteActivitySource(normalizedPath)
+                if (!isActiveGeneration()) return
+                if (deleted.kind === 'retry') {
+                  recordTargetedActivityFailure(
+                    normalizedPath,
+                    'LOCAL_INDEX_ACTIVITY_DELETE_FAILED',
+                    true,
+                  )
+                  continue
+                }
+              }
+              clearTargetedActivityFailure(normalizedPath)
+            } else {
+              const projected = await activeProjector.projectActivitySource(subagentCandidate)
+              if (!isActiveGeneration()) return
+              if (projected.kind === 'retry') {
+                recordTargetedActivityFailure(
+                  normalizedPath,
+                  projected.reason === 'changed-during-read'
+                    ? 'LOCAL_INDEX_ACTIVITY_SOURCE_CHANGED'
+                    : 'LOCAL_INDEX_ACTIVITY_TRANSIENT_IO',
+                  true,
+                )
+                continue
+              }
+              clearTargetedActivityFailure(normalizedPath)
+            }
+          } catch (error) {
+            if (!isActiveGeneration()) return
+            // Degrade only activity readiness so /api/activity-stats falls back
+            // to disk accurately without degrading the session-list snapshot.
+            recordTargetedActivityFailure(
+              normalizedPath,
+              errorCode(error, 'LOCAL_INDEX_ACTIVITY_PROJECT_FAILED'),
+              false,
+            )
+          }
+        }
+        continue
+      }
       const existing = activeIndex.getSource(normalizedPath)
       const remainingFailureCount = failedPaths.size -
         (failedPaths.has(normalizedPath) ? 1 : 0) +
@@ -1020,6 +1376,7 @@ export function createLocalIndexCoordinator(
     if (!isActiveGeneration()) return
     const count = activeIndex.countSources()
     const outstandingFailures = outstandingReconciliationFailures()
+    indexScopedFailureCode = null
     status = {
       ...status,
       state: outstandingFailures === 0 && watcherHealthy ? 'ready' : 'degraded',
@@ -1040,6 +1397,11 @@ export function createLocalIndexCoordinator(
     let openedDatabase: LocalIndexDatabase | undefined
     try {
       const resolution = resolveMode()
+      // Every API request calls start(). Do not reopen an incompatible database
+      // for every request in the launch burst. A manual rebuild bypasses this.
+      if (unsupported && resolution.mode === mode && now() < unsupported.retryAt &&
+        unsupported.scope === resolveScope() && unsupported.path === resolveDatabasePath()) return
+      unsupported = undefined
       mode = resolution.mode
       if (mode === 'off') {
         status = {
@@ -1055,10 +1417,16 @@ export function createLocalIndexCoordinator(
       }
       const resolvedScope = resolveScope()
       const resolvedDatabasePath = resolveDatabasePath()
+      const openStartedAt = now()
+      log(`opening ${resolvedDatabasePath}`)
       try {
         openedDatabase = openDatabase(resolvedDatabasePath, resolvedScope)
       } catch (error) {
+        if (classifyLocalIndexFailure(error) === 'SCHEMA_UNSUPPORTED') {
+          unsupported = { scope: resolvedScope, path: resolvedDatabasePath, retryAt: now() + busyCooldownMs }
+        }
         if (!isConfirmedLocalIndexCorruption(error)) throw stableDatabaseError(error)
+        log('database is corrupt; backing it up and reopening')
         await backupDatabaseFamily({
           scope: resolvedScope,
           databasePath: resolvedDatabasePath,
@@ -1073,6 +1441,7 @@ export function createLocalIndexCoordinator(
       }
       const activeDatabase = openedDatabase
       const activeIndex = createIndex(activeDatabase)
+      log(`opened in ${Math.max(0, now() - openStartedAt)} ms`)
       const persisted = activeIndex.getBackfillState(resolvedScope)
       // A parser upgrade makes persisted activity aggregates semantically stale. Invalidate their
       // readiness before exposing the index so reads fall back until the rebuild finishes.
@@ -1113,16 +1482,26 @@ export function createLocalIndexCoordinator(
           scope === resolvedScope,
       })
       const activeProjector = projector
-      failedPaths = new Map(activeIndex.listSources()
+      const existingSources = activeIndex.listSources()
+      failedPaths = new Map(existingSources
         .filter(source => source.state === 'degraded')
         .map(source => [
           resolve(source.path),
           source.lastErrorCode ?? 'SOURCE_PARSE_DEGRADED',
         ]))
+      failedActivityPaths = new Map()
+      retriedActivityPaths = new Set()
       fullSweepFailureCode = persisted?.state === 'degraded' && failedPaths.size === 0
         ? persisted.lastErrorCode ?? 'LOCAL_INDEX_DISCOVERY_INCOMPLETE'
         : null
-      status = initialBuildingStatus(mode, persisted)
+      fullSweepFailureFromPreviousRun = fullSweepFailureCode !== null
+      indexScopedFailureCode = null
+      activeSweepFailures = null
+      const hasCommittedRows = activeIndex.countSources() > 0
+      servableSnapshot = hasCommittedRows
+      status = initialBuildingStatus(mode, persisted, hasCommittedRows)
+      log(`ready to reconcile (${existingSources.length} indexed sources)`)
+      logPendingParserRebuild(existingSources)
       if (outstandingReconciliationFailures() > 0) {
         status = {
           ...status,
@@ -1137,8 +1516,10 @@ export function createLocalIndexCoordinator(
       watcherHealthy = true
       storageLimited = false
       scheduling = { maxBatchSize: 0, yieldCount: 0 }
+      startupSweepPending = true
       const activeWatcher = createWatcher({
         scope: resolvedScope,
+        isTargetPath: isLocalIndexWatchedPath,
         yieldToForeground,
         onBatch: async (batch: ReconciliationBatch) => {
           await enqueueWriter(expectedGeneration, () => batch.fullSweep
@@ -1242,6 +1623,7 @@ export function createLocalIndexCoordinator(
       const activeDatabasePath = databasePath
       generation += 1
       started = false
+      unsupported = undefined
       const watcherStop = activeWatcher?.stop()
       activeController?.abort()
       if (abortController === activeController) abortController = undefined
@@ -1329,10 +1711,11 @@ export function createLocalIndexCoordinator(
 
   const indexReadAllowed = (): boolean =>
     synchronizeRuntimeConfiguration() &&
-    now() >= databaseFailureCooldownUntil
+    (checkpointBusy || now() >= databaseFailureCooldownUntil)
 
   const coordinator: LocalIndexCoordinator = {
     async start(): Promise<void> {
+      if (migrationMaintenance.isActive) return
       if (started) {
         if (synchronizeRuntimeConfiguration()) return
         await runtimeReconfigurePromise
@@ -1372,6 +1755,20 @@ export function createLocalIndexCoordinator(
       return cloneStatus(status)
     },
 
+    getFileListSummary(file, stat) {
+      if (!unsupported || mode !== 'on' || resolveMode().mode !== 'on' ||
+        unsupported.scope !== resolveScope() || unsupported.path !== resolveDatabasePath()) return
+      if (unsupported.lookup === undefined) {
+        try {
+          unsupported.lookup = readCompatibleFileSummaries(unsupported.scope, unsupported.path)
+        } catch {
+          // A different layout, unsafe path or busy reader leaves files authoritative.
+          unsupported.lookup = null
+        }
+      }
+      return unsupported.lookup?.(file, stat)
+    },
+
     isSessionScopeReady(): boolean {
       if (
         !indexReadAllowed() ||
@@ -1386,6 +1783,28 @@ export function createLocalIndexCoordinator(
         markDegraded(error, 'LOCAL_INDEX_READ_FAILED')
         return false
       }
+    },
+
+    getSourceScopedFailurePaths(): readonly string[] | null {
+      if (
+        !indexReadAllowed() ||
+        !index ||
+        !servableSnapshot ||
+        !watcherHealthy ||
+        storageLimited ||
+        indexScopedFailureCode !== null ||
+        (fullSweepFailureCode !== null && !fullSweepFailureFromPreviousRun)
+      ) return null
+      const sweep = activeSweepFailures?.generation === generation
+        ? activeSweepFailures
+        : null
+      const paths = new Map(failedPaths)
+      if (sweep) for (const [path, code] of sweep.paths) paths.set(path, code)
+      if (paths.size > MAX_SOURCE_SCOPED_FAILURES) return null
+      for (const code of paths.values()) {
+        if (!SOURCE_SCOPED_FAILURE_CODES.has(code)) return null
+      }
+      return [...paths.keys()]
     },
 
     isActivityScopeReady(): boolean {
@@ -1436,6 +1855,18 @@ export function createLocalIndexCoordinator(
       }
     },
 
+    getSessionSuggestionMetadata(sessionIds) {
+      if (!indexReadAllowed() || !index?.getSessionSuggestionMetadata) return null
+      try { return index.getSessionSuggestionMetadata(sessionIds) }
+      catch (error) { markDegraded(error, 'LOCAL_INDEX_READ_FAILED'); return null }
+    },
+
+    searchSessionMetadata(query, options): SessionIndexPage | null {
+      if (!indexReadAllowed() || !index?.searchSessionMetadata) return null
+      try { return index.searchSessionMetadata(query, options) }
+      catch (error) { markDegraded(error, 'LOCAL_INDEX_READ_FAILED'); return null }
+    },
+
     findSearchCandidates(
       filters: SessionSearchCandidateFilters,
     ): IndexedSessionSearchCandidate[] | null {
@@ -1455,6 +1886,26 @@ export function createLocalIndexCoordinator(
       } catch (error) {
         markDegraded(error, 'LOCAL_INDEX_READ_FAILED')
         return []
+      }
+    },
+
+    getSession(sessionId: string): IndexedSessionRow | null {
+      if (!indexReadAllowed() || !index?.getSession) return null
+      try {
+        return index.getSession(sessionId)
+      } catch (error) {
+        markDegraded(error, 'LOCAL_INDEX_READ_FAILED')
+        return null
+      }
+    },
+
+    updateSessionTitle(sessionId: string, title: string): boolean {
+      if (!synchronizeRuntimeConfiguration() || !index?.updateSessionTitle) return false
+      try {
+        return index.updateSessionTitle(sessionId, title)
+      } catch (error) {
+        markDegraded(error, 'LOCAL_INDEX_TITLE_WRITE_FAILED')
+        return false
       }
     },
 

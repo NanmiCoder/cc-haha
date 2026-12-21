@@ -7,7 +7,7 @@ order: 2
 
 # 环境变量
 
-Claude Code Haha 有两条配置路径：
+cc-haha 有两条配置路径：
 
 - 桌面端用户优先在 **设置 → 服务商** 中选择、测试并激活提供商。应用会管理对应的认证、模型映射和协议代理。
 - 从源码运行 CLI 时，可以使用 `.env`、Shell 环境变量或 Claude Code 的 `settings.json`。
@@ -59,6 +59,7 @@ AZURE_OPENAI_CODEX_DEPLOYMENT=your_codex_deployment
 | 变量 | 说明 |
 |------|------|
 | `CLAUDE_CONFIG_DIR` | 改用指定配置目录，而不是默认的 `~/.claude`；适合便携模式和隔离测试 |
+| `CC_HAHA_TRACE_DIR` | Agent Trace 的独立存储目录，必须是绝对路径；为空时仍使用配置目录下的 `cc-haha/traces`。详见 [设置](../desktop/settings.md) |
 | `CLAUDE_CODE_FORCE_RECOVERY_CLI` | 设为 `1` 使用简化的 Recovery CLI |
 | `CLAUDE_CODE_SHELL_PREFIX` | 为 Bash 工具增加 Shell 前缀，例如 Windows 下的 `wsl -e bash -lc` |
 | `DISABLE_TELEMETRY` | 设为 `1` 禁用遥测 |

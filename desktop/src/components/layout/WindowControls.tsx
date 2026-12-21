@@ -3,10 +3,12 @@ import { getDesktopHost } from '../../lib/desktopHost'
 import type { DesktopHost } from '../../lib/desktopHost'
 import { useTranslation } from '../../i18n'
 
-const isWindows = typeof navigator !== 'undefined' && /Win/.test(navigator.platform)
-
 /** Whether to render custom window controls (Windows + desktop host only) */
-export const showWindowControls = isWindows && getDesktopHost().capabilities.windowControls
+export function hasCustomWindowControls(): boolean {
+  return typeof navigator !== 'undefined' && /Win/.test(navigator.platform) && getDesktopHost().capabilities.windowControls
+}
+
+export const showWindowControls = hasCustomWindowControls()
 
 /**
  * These stay hand-rolled buttons rather than `IconButton`: they are OS chrome,
@@ -19,11 +21,12 @@ const WINDOW_CONTROL_CLASS =
 
 export function WindowControls() {
   const t = useTranslation()
+  const visible = hasCustomWindowControls()
   const [maximized, setMaximized] = useState(false)
   const [win, setWin] = useState<DesktopHost['window'] | null>(null)
 
   useEffect(() => {
-    if (!showWindowControls) return
+    if (!visible) return
     let unlisten: (() => void) | undefined
     let cancelled = false
 
@@ -48,7 +51,7 @@ export function WindowControls() {
       cancelled = true
       unlisten?.()
     }
-  }, [])
+  }, [visible])
 
   const runWindowAction = (action: () => Promise<void>) => {
     void action().catch((error) => {
@@ -56,7 +59,7 @@ export function WindowControls() {
     })
   }
 
-  if (!showWindowControls || !win) return null
+  if (!visible || !win) return null
 
   return (
     <div data-testid="window-controls" className="flex items-stretch flex-shrink-0 -my-px">

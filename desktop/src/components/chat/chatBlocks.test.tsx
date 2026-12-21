@@ -16,6 +16,29 @@ describe('chat blocks', () => {
     useChatStore.setState({ sessions: {} })
   })
 
+  it.each(['card', 'row'] as const)('marks a located %s by its tool id, on the chrome the highlight style keys off', (chrome) => {
+    const { container, rerender } = render(
+      <ToolCallBlock chrome={chrome} toolName="Bash" input={{ command: 'ls' }} result={{ content: 'a', isError: false }} toolUseId="toolu_mark" navigationHighlighted />,
+    )
+    const root = container.querySelector('[data-tool-use-id="toolu_mark"]')!
+    expect(root.getAttribute('data-tool-call-chrome')).toBe(chrome)
+    expect(root.className).toContain('chat-tool-navigation-target')
+
+    rerender(<ToolCallBlock chrome={chrome} toolName="Bash" input={{ command: 'ls' }} result={{ content: 'a', isError: false }} toolUseId="toolu_mark" />)
+    expect(container.querySelector('[data-tool-use-id="toolu_mark"]')!.className).not.toContain('chat-tool-navigation-target')
+  })
+
+  it.each(['card', 'row'] as const)('names the %s output copy action in the interface language', (chrome) => {
+    // Regression: tool output copy buttons fell back to CopyButton's English "Copy".
+    useSettingsStore.setState({ locale: 'zh' })
+    const { container } = render(
+      <ToolCallBlock chrome={chrome} toolName="Bash" input={{ command: 'ls' }} result={{ content: 'a.txt', isError: false }} />,
+    )
+    fireEvent.click(container.querySelector('[data-chat-disclosure="true"]')!)
+    expect(screen.getAllByRole('button', { name: '复制' }).length).toBeGreaterThan(0)
+    expect(screen.queryByRole('button', { name: 'Copy' })).toBeNull()
+  })
+
   it('keeps thinking collapsed by default', () => {
     const { container } = render(<ThinkingBlock content="this is a long internal reasoning trace" isActive />)
 
@@ -184,7 +207,7 @@ describe('chat blocks', () => {
 
     const thinkingRow = screen.getByRole('button', { name: /Thinking/ })
     expect(thinkingRow).toBeTruthy()
-    expect(thinkingRow.querySelector('.thinking-dots')).not.toBeNull()
+    expect(thinkingRow.querySelector('.codex-shimmer-text')).not.toBeNull()
   })
 
   it('replaces every image placeholder with the saved tool result', () => {
@@ -327,8 +350,9 @@ describe('chat blocks', () => {
     const content = Array.from({ length: 12 }, (_, index) => `line-${index + 1}`).join('\n')
     const { container } = render(<ThinkingBlock content={content} />)
 
-    // Collapsed shows the opening line only; the body stays shut.
-    expect(container.textContent).toContain('line-1')
+    // Collapsed stays completely quiet (`Thought`) until clicked; the body stays shut.
+    expect(container.textContent).toContain('Thought')
+    expect(container.textContent).not.toContain('line-1')
     expect(container.textContent).not.toContain('line-11')
     expect(container.querySelector('[data-thinking-content="expanded"]')).toBeNull()
 
@@ -397,7 +421,10 @@ describe('chat blocks', () => {
       />,
     )
 
-    expect(container.textContent).toContain('Bash')
+    // A described command is named by its description; the raw tool name and
+    // the command stay in the tooltip.
+    expect(container.textContent).toContain('List files')
+    expect(screen.getByRole('button').getAttribute('title')).toBe('Bash · ls -la')
     expect(container.textContent).not.toContain('file-a')
 
     fireEvent.click(screen.getByRole('button'))
@@ -691,7 +718,8 @@ describe('chat blocks', () => {
       />,
     )
 
-    expect(container.textContent).toContain('Write')
+    expect(container.textContent).toContain('Create')
+    expect(screen.getByRole('button').getAttribute('title')).toContain('Write')
     expect(container.textContent).toContain('ai-code-novel.md')
     expect(container.textContent).toContain('Generating content')
   })
@@ -817,8 +845,9 @@ describe('chat blocks', () => {
       />,
     )
 
-    expect(container.textContent).toContain('Bash')
+    expect(container.textContent).toContain('Show full diff of latest commit')
     expect(container.textContent).toContain('fatal: unrecognized argument: --no-stat')
+    expect(container.querySelector('[data-tool-status]')?.getAttribute('data-tool-status')).toBe('error')
   })
 
   it('shows full bash error output when the tool block is expanded', () => {
@@ -841,7 +870,9 @@ describe('chat blocks', () => {
 
     fireEvent.click(screen.getByRole('button'))
 
-    expect(container.textContent).toContain('Error Output')
+    // A failed command reads as failed in the terminal head — no exit code is
+    // recoverable from this payload, so the pill says so instead of guessing 1.
+    expect(container.querySelector('[data-shell-exit]')?.textContent).toBe('Failed')
     expect(container.textContent).toContain('detail line 8')
     expect(container.textContent).toContain('final remediation hint')
   })
@@ -1030,5 +1061,45 @@ describe('chat blocks', () => {
     expect(screen.getByRole('button', { name: 'Allow: /outside/one.ts' })).toBeTruthy()
     expect(screen.getByRole('button', { name: 'Allow: /outside/two.ts' })).toBeTruthy()
     expect(screen.queryByText('Responded')).toBeNull()
+  })
+
+  it('labels teammate permission prompts with the member name on the lead session', () => {
+    const teammatePermission = {
+      requestId: 'perm-teammate-1',
+      toolName: 'Bash',
+      toolUseId: 'tool-teammate-1',
+      input: { command: 'ls' },
+      displayName: 'researcher',
+    }
+    useChatStore.setState({
+      sessions: {
+        'active-tab': {
+          messages: [],
+          chatState: 'permission_pending',
+          connectionState: 'connected',
+          streamingText: '',
+          streamingToolInput: '',
+          activeToolUseId: null,
+          activeToolName: null,
+          activeThinkingId: null,
+          pendingPermission: teammatePermission,
+          pendingPermissions: {
+            [teammatePermission.requestId]: teammatePermission,
+          },
+          pendingComputerUsePermission: null,
+          tokenUsage: { input_tokens: 0, output_tokens: 0 },
+          streamingResponseChars: 0,
+          elapsedSeconds: 0,
+          statusVerb: '',
+          slashCommands: [],
+          agentTaskNotifications: {},
+          elapsedTimer: null,
+        },
+      },
+    })
+
+    render(<PermissionDialog {...teammatePermission} />)
+
+    expect(screen.getByText('Allow researcher to run this command?')).toBeTruthy()
   })
 })

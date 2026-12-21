@@ -20,12 +20,24 @@ export const paths = {
 }
 
 const excludedDirectoryNames = new Set(['superpowers', 'ui-clone', 'public', 'images'])
-const excludedFiles = new Set(['AGENTS.md'])
+const excludedFiles = new Set([
+  'AGENTS.md',
+  // Internal computer-use design notes and QA checklists: kept in the repo for
+  // agents and maintainers, but not part of the published documentation tree.
+  'computer-use-cef-injection.md',
+  'computer-use-codex-parity-review.md',
+  'computer-use-codex-redesign.md',
+  'computer-use-handoff.md',
+  'computer-use-native-manual-qa.md',
+  'computer-use-native-swift-design.md'
+])
 
 /** 分区顺序与标题。新增一个 docs/ 顶层目录时在这里登记，否则会排到最后并显示裸目录名。 */
 export const sections = [
   { id: 'start', zh: '开始使用', en: 'Get started' },
+  { id: 'cases', zh: '实战案例', en: 'Practical guides' },
   { id: 'desktop', zh: '桌面端功能', en: 'Desktop app' },
+  { id: 'server', zh: '云端部署', en: 'Cloud Server' },
   { id: 'im', zh: 'IM 接入', en: 'Messaging' },
   { id: 'cli', zh: '命令行', en: 'Command line' },
   { id: 'internals', zh: '深入原理', en: 'Internals' }
@@ -98,6 +110,7 @@ function parseFrontmatter(markdown) {
 function plainText(value) {
   return value
     .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/\s*\{#[A-Za-z][A-Za-z0-9_-]*\}/g, '')
     .replace(/!\[[^\]]*]\([^)]*\)/g, ' ')
     .replace(/\[([^\]]+)]\([^)]*\)/g, '$1')
     .replace(/<[^>]+>/g, ' ')

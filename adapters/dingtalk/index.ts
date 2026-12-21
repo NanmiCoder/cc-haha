@@ -1,3 +1,4 @@
+import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/migration-lifecycle.js'
 /**
  * DingTalk Adapter for Claude Code Desktop.
  *
@@ -10,7 +11,6 @@ import { DWClient, TOPIC_CARD, TOPIC_ROBOT } from 'dingtalk-stream'
 import { WsBridge, type ServerMessage, type AttachmentRef } from '../common/ws-bridge.js'
 import { MessageDedup } from '../common/message-dedup.js'
 import { MessageBuffer } from '../common/message-buffer.js'
-import { enqueue } from '../common/chat-queue.js'
 import { loadConfig } from '../common/config.js'
 import { formatImHelp, formatImStatus, formatPermissionRequest, splitMessage } from '../common/format.js'
 import {
@@ -20,13 +20,16 @@ import {
   type PermissionDecision,
 } from '../common/permission.js'
 import { SessionStore } from '../common/session-store.js'
+import { deliverImPermissionPrompt, syncImPermissionState } from '../common/permission-sync.js'
+import { SessionSelectionController } from '../common/session-selection.js'
 import { type RecentProject } from '../common/http-client.js'
+import { formatEmptyProjectListReply, formatProjectListScopeFooter } from '../common/project-scope.js'
 import { createAdapterClient } from '../common/adapter-client.js'
 import {
   formatProjectSelectionOutcome,
   ProjectSelectionController,
 } from '../common/project-selection-router.js'
-import { restoreStoredSessionBinding } from '../common/session-recovery.js'
+import { restoreStoredSessionBinding, SESSION_RECONNECT_NOTICE, type SessionRestoreResult } from '../common/session-recovery.js'
 import { isAllowedUser, tryPair } from '../common/pairing.js'
 import { AttachmentStore } from '../common/attachment/attachment-store.js'
 import { checkAttachmentLimit } from '../common/attachment/attachment-limits.js'
@@ -50,7 +53,8 @@ import {
   DINGTALK_PERMISSION_CARD_CALLBACK_ROUTE,
   parseDingTalkPermissionCardAction,
 } from './permission-card.js'
-import { finishAndResetDingTalkStreamingState, resetDingTalkStreamingState } from './stream-state.js'
+import { finishAndResetDingTalkStreamingState, flushDingTalkAiCard, resetDingTalkStreamingState } from './stream-state.js'
+import { sendDingTalkMarkdown } from './text-delivery.js'
 
 const DINGTALK_API = 'https://api.dingtalk.com'
 
@@ -59,7 +63,7 @@ if (!config.dingtalk.clientId || !config.dingtalk.clientSecret) {
   console.error('[DingTalk] Missing DINGTALK_CLIENT_ID / DINGTALK_CLIENT_SECRET. Bind with QR auth in Desktop Settings or set env.')
   process.exit(1)
 }
-const { httpClient, defaultWorkDir } = createAdapterClient(config, config.dingtalk)
+const { httpClient, defaultWorkDir, enqueue } = createAdapterClient(config, config.dingtalk)
 
 const bridge = new WsBridge(config.serverUrl, 'dingtalk')
 const dedup = new MessageDedup()
@@ -79,6 +83,9 @@ const aiCardBuffers = new Map<string, MessageBuffer>()
 const aiCardTargets = new Map<string, DingTalkAiCardTarget>()
 const streamingCards = new Map<string, Promise<DingTalkAiCardInstance | null>>()
 const streamingCardText = new Map<string, string>()
+// Failed final deliveries belong to their original turn, never the next stream.
+const undeliveredReplies = new Map<string, string[]>()
+const retryingReplies = new Map<string, Promise<void>>()
 const pendingPermissions = new Map<string, Set<string>>()
 const pendingPermissionChats = new Map<string, string>()
 
@@ -86,6 +93,21 @@ let accessTokenCache: { token: string; expiresAt: number } | null = null
 
 attachmentStore.gc().catch((err) => {
   console.warn('[DingTalk] AttachmentStore.gc failed:', err instanceof Error ? err.message : err)
+})
+
+const sessionSelectionController = new SessionSelectionController({
+  httpClient,
+  bridge,
+  sessionStore,
+  sendNotice: async (chatId, text) => { await sendText(chatId, text) },
+  onServerMessage: handleServerMessage,
+  clearTransientState: clearTransientChatState,
+  clearProjectSelection: (chatId) => { projectSelectionController.clear(chatId) },
+  isBusy: (chatId) => {
+    const runtime = getRuntimeState(chatId)
+    return runtime.state !== 'idle' || runtime.pendingPermissionCount > 0
+      || (pendingPermissions.get(chatId)?.size ?? 0) > 0
+  },
 })
 
 type ChatRuntimeState = {
@@ -130,32 +152,32 @@ async function getAccessToken(): Promise<string> {
   return data.accessToken
 }
 
-async function sendText(chatId: string, text: string): Promise<void> {
+async function sendText(chatId: string, text: string, options: {
+  requireDelivery?: boolean
+  onChunkDelivered?: (remainingText: string) => void
+} = {}): Promise<void> {
   const sessionWebhook = sessionWebhooks.get(chatId)
   if (!sessionWebhook) {
-    console.warn(`[DingTalk] Missing sessionWebhook for ${chatId}; cannot send response`)
+    const message = `[DingTalk] Missing sessionWebhook for ${chatId}; cannot send response`
+    if (options.requireDelivery) throw new Error(message)
+    console.warn(message)
     return
   }
 
   const token = await getAccessToken()
+  if (options.requireDelivery) {
+    await sendDingTalkMarkdown(sessionWebhook, token, text, options.onChunkDelivered)
+    return
+  }
   for (const chunk of splitMessage(text, 3500)) {
-    const res = await fetch(sessionWebhook, {
+    const response = await fetch(sessionWebhook, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-acs-dingtalk-access-token': token,
-      },
-      body: JSON.stringify({
-        msgtype: 'markdown',
-        markdown: {
-          title: 'Claude Code',
-          text: chunk,
-        },
-      }),
+      headers: { 'Content-Type': 'application/json', 'x-acs-dingtalk-access-token': token },
+      body: JSON.stringify({ msgtype: 'markdown', markdown: { title: 'Claude Code', text: chunk } }),
     })
-    if (!res.ok) {
-      const body = await res.text().catch(() => '')
-      console.warn(`[DingTalk] sendText failed: ${res.status} ${body}`)
+    if (!response.ok) {
+      const body = await response.text().catch(() => '')
+      console.warn(`[DingTalk] sendText failed: ${response.status} ${body}`)
     }
   }
 }
@@ -186,31 +208,54 @@ function getOrCreateAiCard(chatId: string): Promise<DingTalkAiCardInstance | nul
 }
 
 async function flushToAiCard(chatId: string, newText: string, isComplete: boolean): Promise<void> {
-  const fullText = (streamingCardText.get(chatId) ?? '') + newText
-  streamingCardText.set(chatId, fullText)
-  if (!fullText.trim()) return
+  await flushDingTalkAiCard(
+    { aiCardBuffers, streamingCards, streamingCardText },
+    chatId,
+    newText,
+    isComplete,
+    {
+      getOrCreateCard: () => getOrCreateAiCard(chatId),
+      sendText: async (text, onChunkDelivered) => {
+        await retryUndeliveredReplies(chatId)
+        await sendText(chatId, text, { requireDelivery: true, onChunkDelivered })
+      },
+      aiCards,
+    },
+  )
+}
 
-  const cardPromise = getOrCreateAiCard(chatId)
-  const card = cardPromise ? await cardPromise : null
-  if (!card) {
-    if (isComplete) await sendText(chatId, fullText)
-    return
-  }
-
-  try {
-    if (isComplete) {
-      await aiCards.finish(card, fullText)
-      streamingCards.delete(chatId)
-      streamingCardText.delete(chatId)
-      aiCardBuffers.get(chatId)?.reset()
-      aiCardBuffers.delete(chatId)
-    } else {
-      await aiCards.stream(card, `${fullText} ▍`, false)
+async function retryUndeliveredReplies(chatId: string): Promise<void> {
+  const active = retryingReplies.get(chatId)
+  if (active) return active
+  const replies = undeliveredReplies.get(chatId)
+  if (!replies) return
+  const retry = (async () => {
+    while (replies.length) {
+      if (replies[0]) await sendText(chatId, replies[0], { requireDelivery: true, onChunkDelivered: remaining => { replies[0] = remaining } })
+      replies.shift()
     }
-  } catch (err) {
-    console.warn('[DingTalk][AICard] stream failed, falling back to markdown:', err instanceof Error ? err.message : err)
-    streamingCards.delete(chatId)
-    if (isComplete) await sendText(chatId, fullText)
+    undeliveredReplies.delete(chatId)
+  })()
+  retryingReplies.set(chatId, retry)
+  try {
+    await retry
+  } finally {
+    if (retryingReplies.get(chatId) === retry) retryingReplies.delete(chatId)
+  }
+}
+
+async function finishStreamingReply(chatId: string): Promise<void> {
+  try {
+    await finishAndResetDingTalkStreamingState({ aiCardBuffers, streamingCards, streamingCardText, finalize: () => flushToAiCard(chatId, '', true) }, chatId)
+  } catch (error) {
+    const remaining = streamingCardText.get(chatId)
+    if (remaining?.trim()) {
+      const replies = undeliveredReplies.get(chatId) ?? []
+      replies.push(remaining)
+      undeliveredReplies.set(chatId, replies)
+    }
+    resetDingTalkStreamingState({ aiCardBuffers, streamingCards, streamingCardText }, chatId)
+    throw error
   }
 }
 
@@ -231,7 +276,7 @@ function clearPendingPermissions(chatId: string): void {
   pendingPermissions.delete(chatId)
 }
 
-async function ensureExistingSession(chatId: string): Promise<{ sessionId: string; workDir: string } | null> {
+async function ensureExistingSession(chatId: string): Promise<SessionRestoreResult> {
   return await restoreStoredSessionBinding({
     chatId,
     bridge,
@@ -244,8 +289,10 @@ async function ensureExistingSession(chatId: string): Promise<{ sessionId: strin
 }
 
 async function buildStatusText(chatId: string): Promise<string> {
-  const stored = await ensureExistingSession(chatId)
-  if (!stored) return formatImStatus(null)
+  const result = await ensureExistingSession(chatId)
+  if (result.status === 'unavailable') return SESSION_RECONNECT_NOTICE
+  if (result.status === 'missing') return formatImStatus(null)
+  const stored = result.session
 
   const runtime = getRuntimeState(chatId)
   let projectName = path.basename(stored.workDir) || stored.workDir
@@ -295,13 +342,18 @@ async function buildStatusText(chatId: string): Promise<string> {
 }
 
 async function ensureSession(chatId: string): Promise<boolean> {
-  const stored = await ensureExistingSession(chatId)
-  if (stored) return true
+  const result = await ensureExistingSession(chatId)
+  if (result.status === 'restored') return true
+  if (result.status === 'unavailable') {
+    await sendText(chatId, SESSION_RECONNECT_NOTICE)
+    return false
+  }
 
   return await createSessionForChat(chatId, defaultWorkDir)
 }
 
 async function createSessionForChat(chatId: string, workDir: string): Promise<boolean> {
+  sessionSelectionController.clear(chatId)
   try {
     bridge.resetSession(chatId)
     clearTransientChatState(chatId)
@@ -331,19 +383,21 @@ function formatProjectList(projects: RecentProject[]): string {
 }
 
 async function showProjectPicker(chatId: string): Promise<void> {
+  sessionSelectionController.clear(chatId)
   try {
-    const projects = await projectSelectionController.listProjects(chatId)
+    const { projects, outOfScopeCount } = await projectSelectionController.listProjectsWithScope(chatId)
     if (projects.length === 0) {
-      await sendText(chatId, `没有找到最近的项目。发送 /new 会使用默认工作目录：${defaultWorkDir}\n也可以发送 /new /path/to/project 指定项目。`)
+      await sendText(chatId, formatEmptyProjectListReply(defaultWorkDir, outOfScopeCount))
       return
     }
-    await sendText(chatId, formatProjectList(projects))
+    await sendText(chatId, formatProjectList(projects) + (formatProjectListScopeFooter(outOfScopeCount) ?? ''))
   } catch (err) {
     await sendText(chatId, `❌ 无法获取项目列表: ${err instanceof Error ? err.message : String(err)}`)
   }
 }
 
 function prepareNewSession(chatId: string): void {
+  sessionSelectionController.clear(chatId)
   bridge.resetSession(chatId)
   sessionStore.delete(chatId)
   clearTransientChatState(chatId)
@@ -352,10 +406,12 @@ function prepareNewSession(chatId: string): void {
 
 async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<void> {
   const runtime = getRuntimeState(chatId)
+  if (syncImPermissionState(chatId, msg, runtime, pendingPermissions)) return
 
   switch (msg.type) {
     case 'connected':
       break
+
     case 'status':
       runtime.state = msg.state
       runtime.verb = typeof msg.verb === 'string' ? msg.verb : undefined
@@ -379,7 +435,8 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
     case 'message_complete':
       runtime.state = 'idle'
       runtime.verb = undefined
-      await finishAndResetDingTalkStreamingState({ aiCardBuffers, streamingCards, streamingCardText, finalize: () => flushToAiCard(chatId, '', true) }, chatId)
+      await finishStreamingReply(chatId)
+      await retryUndeliveredReplies(chatId)
       break
     case 'error':
       runtime.state = 'idle'
@@ -400,34 +457,34 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
 
 async function sendPermissionRequest(chatId: string, msg: ServerMessage): Promise<void> {
   const runtime = getRuntimeState(chatId)
-  runtime.pendingPermissionCount += 1
-  runtime.state = 'permission_pending'
-  await finishAndResetDingTalkStreamingState({ aiCardBuffers, streamingCards, streamingCardText, finalize: () => flushToAiCard(chatId, '', true) }, chatId)
+  await deliverImPermissionPrompt(chatId, msg.requestId, runtime, pendingPermissions, async (isCurrent) => {
+    pendingPermissionChats.set(msg.requestId, chatId)
+    await finishStreamingReply(chatId)
+    if (!isCurrent()) return
 
-  const set = pendingPermissions.get(chatId) ?? new Set<string>()
-  set.add(msg.requestId)
-  pendingPermissions.set(chatId, set)
-  pendingPermissionChats.set(msg.requestId, chatId)
+    const requestText = formatPermissionRequest(msg.toolName, msg.input, msg.requestId)
+    const instructions = formatPermissionInstructions(msg.requestId)
+    const templateId = config.dingtalk.permissionCardTemplateId.trim()
+    const target = aiCardTargets.get(chatId)
 
-  const requestText = formatPermissionRequest(msg.toolName, msg.input, msg.requestId)
-  const instructions = formatPermissionInstructions(msg.requestId)
-  const templateId = config.dingtalk.permissionCardTemplateId.trim()
-  const target = aiCardTargets.get(chatId)
-
-  if (templateId && target) {
-    const card = await aiCards.createForTarget(target, {
-      cardTemplateId: templateId,
-      outTrackId: `permission_${msg.requestId}`,
-      callbackRouteKey: DINGTALK_PERMISSION_CARD_CALLBACK_ROUTE,
-      cardParamMap: buildDingTalkPermissionCardParams(msg.toolName, msg.input, msg.requestId),
-    })
-    if (card) {
-      await sendText(chatId, `${requestText}\n\n已发送钉钉权限卡片；如果卡片不可见，也可以${instructions}`)
-      return
+    if (templateId && target) {
+      const card = await aiCards.createForTarget(target, {
+        cardTemplateId: templateId,
+        outTrackId: `permission_${msg.requestId}`,
+        callbackRouteKey: DINGTALK_PERMISSION_CARD_CALLBACK_ROUTE,
+        cardParamMap: buildDingTalkPermissionCardParams(msg.toolName, msg.input, msg.requestId),
+      })
+      if (!isCurrent()) return
+      if (card) {
+        // The actionable card was delivered. A failed supplementary notice
+        // must not cause replay to send another copy of that card.
+        await sendText(chatId, `${requestText}\n\n已发送钉钉权限卡片；如果卡片不可见，也可以${instructions}`, { requireDelivery: true })
+          .catch(error => console.warn('[DingTalk] Permission card notice failed:', error))
+        return
+      }
     }
-  }
-
-  await sendText(chatId, `${requestText}\n\n${instructions}`)
+    await sendText(chatId, `${requestText}\n\n${instructions}`, { requireDelivery: true })
+  })
 }
 
 function handlePermissionCommand(chatId: string, text: string): boolean {
@@ -437,7 +494,7 @@ function handlePermissionCommand(chatId: string, text: string): boolean {
   const sent = applyPermissionDecision(chatId, decision)
   if (!sent) return true
 
-  void sendText(chatId, formatPermissionDecisionStatus(decision))
+  void sendText(chatId, formatPermissionDecisionStatus(decision)).catch(error => console.warn('[DingTalk] Permission notice failed:', error))
   return true
 }
 
@@ -445,13 +502,13 @@ function applyPermissionDecision(chatId: string, decision: PermissionDecision): 
   const { requestId, allowed, rule } = decision
   const pending = pendingPermissions.get(chatId)
   if (!pending?.has(requestId)) {
-    void sendText(chatId, `未找到待确认的权限请求：${requestId}`)
+    void sendText(chatId, `未找到待确认的权限请求：${requestId}`).catch(error => console.warn('[DingTalk] Permission notice failed:', error))
     return false
   }
 
   const sent = bridge.sendPermissionResponse(chatId, requestId, allowed, rule)
   if (!sent) {
-    void sendText(chatId, '权限响应发送失败，请检查会话状态。')
+    void sendText(chatId, '权限响应发送失败，请检查会话状态。').catch(error => console.warn('[DingTalk] Permission notice failed:', error))
     return false
   }
 
@@ -462,12 +519,18 @@ function applyPermissionDecision(chatId: string, decision: PermissionDecision): 
   return sent
 }
 
-async function routeUserMessage(chatId: string, text: string, attachments: AttachmentRef[] = []): Promise<void> {
-  enqueue(chatId, async () => {
+async function routeUserMessage(chatId: string, text: string, attachmentsOrLoader: AttachmentRef[] | (() => Promise<AttachmentRef[]>) = []): Promise<void> {
+  return enqueue(chatId, async () => {
+    // Keep failed replies isolated, but do not lose a newly accepted platform
+    // message just because its predecessor still cannot be delivered.
+    await retryUndeliveredReplies(chatId).catch(error => console.warn('[DingTalk] Previous reply is still pending:', error))
+    const attachments = typeof attachmentsOrLoader === 'function' ? await attachmentsOrLoader() : attachmentsOrLoader
     const trimmed = text.trim()
     const hasAttachments = attachments.length > 0
 
     if (!hasAttachments && handlePermissionCommand(chatId, trimmed)) return
+
+    if (!hasAttachments && await sessionSelectionController.handleInput(chatId, trimmed)) return
 
     const projectOutcome = !hasAttachments
       ? await projectSelectionController.handleInput(chatId, trimmed)
@@ -486,9 +549,9 @@ async function routeUserMessage(chatId: string, text: string, attachments: Attac
       return
     }
     if (!hasAttachments && (trimmed === '/clear' || trimmed === '清空')) {
-      const stored = await ensureExistingSession(chatId)
-      if (!stored) {
-        await sendText(chatId, formatImStatus(null))
+      const result = await ensureExistingSession(chatId)
+      if (result.status !== 'restored') {
+        await sendText(chatId, result.status === 'unavailable' ? SESSION_RECONNECT_NOTICE : formatImStatus(null))
         return
       }
       clearTransientChatState(chatId)
@@ -496,13 +559,14 @@ async function routeUserMessage(chatId: string, text: string, attachments: Attac
         await sendText(chatId, '⚠️ 无法发送 /clear，请先发送 /new 重新连接会话。')
         return
       }
+      getRuntimeState(chatId).state = 'thinking'
       await sendText(chatId, '🧹 已清空当前会话上下文。')
       return
     }
     if (!hasAttachments && (trimmed === '/stop' || trimmed === '停止')) {
-      const stored = await ensureExistingSession(chatId)
-      if (!stored) {
-        await sendText(chatId, formatImStatus(null))
+      const result = await ensureExistingSession(chatId)
+      if (result.status !== 'restored') {
+        await sendText(chatId, result.status === 'unavailable' ? SESSION_RECONNECT_NOTICE : formatImStatus(null))
         return
       }
       bridge.sendStopGeneration(chatId)
@@ -518,7 +582,10 @@ async function routeUserMessage(chatId: string, text: string, attachments: Attac
     if (!ready) return
     const effectiveText = trimmed || (attachments.length > 0 ? '(用户发送了附件)' : '')
     if (!effectiveText && attachments.length === 0) return
-    if (!bridge.sendUserMessage(chatId, effectiveText, attachments.length ? attachments : undefined)) {
+    const sent = bridge.sendUserMessage(chatId, effectiveText, attachments.length ? attachments : undefined)
+    if (sent) {
+      getRuntimeState(chatId).state = 'thinking'
+    } else {
       await sendText(chatId, '⚠️ 消息发送失败，连接可能已断开。请发送 /new 重新开始。')
     }
   })
@@ -547,8 +614,7 @@ async function handleRobotMessage(data: DingTalkRobotMessage): Promise<void> {
   }
 
   aiCardTargets.set(chatId, { type: 'user', userId })
-  const attachments = await collectAttachments(chatId, mediaCandidates)
-  await routeUserMessage(chatId, text, attachments)
+  await routeUserMessage(chatId, text, () => collectAttachments(chatId, mediaCandidates))
 }
 
 async function handleCardCallback(raw: unknown): Promise<void> {
@@ -640,6 +706,12 @@ async function start(): Promise<void> {
     keepAlive: true,
   } as any)
 
+  registerAdapterShutdown(async () => {
+    bridge.destroy()
+    dedup.destroy()
+    await client.disconnect()
+  })
+
   client.registerCallbackListener(TOPIC_ROBOT, async (res: any) => {
     const messageId = res.headers?.messageId
     if (messageId) {
@@ -651,7 +723,7 @@ async function start(): Promise<void> {
     if (!data) return
     if (data.msgId && !dedup.tryRecord(`body:${data.msgId}`)) return
 
-    await handleRobotMessage(data)
+    await adapterMigrationLifecycle.track(handleRobotMessage(data))
   })
 
   client.registerCallbackListener(TOPIC_CARD, async (res: any) => {
@@ -661,28 +733,18 @@ async function start(): Promise<void> {
       if (!dedup.tryRecord(`card:${messageId}`)) return
     }
 
-    await handleCardCallback(res.data ?? res)
+    await adapterMigrationLifecycle.track(handleCardCallback(res.data ?? res))
   })
 
+  if (adapterMigrationLifecycle.isQuiescing) return
   await client.connect()
   console.log(`[DingTalk] Stream connected. Server: ${config.serverUrl}`)
 
-  const shutdown = async () => {
-    console.log('[DingTalk] Shutting down...')
-    bridge.destroy()
-    dedup.destroy()
-    try {
-      await client.disconnect()
-    } catch {
-      // ignore
-    }
-    process.exit(0)
-  }
-  process.once('SIGINT', () => void shutdown())
-  process.once('SIGTERM', () => void shutdown())
 }
 
-start().catch((err) => {
+if (import.meta.main || process.argv.includes('--dingtalk')) adapterMigrationLifecycle.track(start()).catch((err) => {
   console.error('[DingTalk] Fatal:', err instanceof Error ? err.message : err)
   process.exit(1)
 })
+
+export { bridge, dedup, sessionStore, sessionSelectionController, handleServerMessage, getRuntimeState, clearTransientChatState, createSessionForChat, showProjectPicker, routeUserMessage, handleRobotMessage, prepareNewSession }

@@ -1,23 +1,61 @@
 import { forwardRef, useEffect, useLayoutEffect, useState, useCallback, useMemo, useRef } from 'react'
-import { Check, ChevronDown, Clock, Folder, FolderOpen, FolderPlus, GitBranch, MoreHorizontal, Pin, PinOff, RefreshCw, RotateCcw, SquarePen, X } from 'lucide-react'
+import { createPortal } from 'react-dom'
+import { Archive, Bell, CalendarClock, Check, ChevronRight, Clock, Copy, Download, Ellipsis, Folder, FolderOpen, FolderPlus, ListChecks, Pencil, Pin, PinOff, Plus, Puzzle, RefreshCw, RotateCcw, Search, Settings, Smartphone, SquarePen, Trash2, X } from 'lucide-react'
+import { releaseWorkspaceSession } from '../../lib/workspace/releaseSession'
 import { useSessionStore } from '../../stores/sessionStore'
-import { useUIStore } from '../../stores/uiStore'
+import { useUIStore, type SidebarPosition } from '../../stores/uiStore'
 import { useTranslation, type TranslationKey } from '../../i18n'
 import { BrandSeal } from '@/components/composite/BrandSeal'
 import { Button } from '@/components/ui/Button'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { EmptyState } from '@/components/ui/EmptyState'
-import { ErrorState } from '@/components/ui/ErrorState'
 import { IconButton } from '@/components/ui/IconButton'
-import { Spinner } from '@/components/ui/Spinner'
+import { Kbd } from '@/components/ui/Kbd'
+import { ScrollArea } from '@/components/ui/ScrollArea'
+import { Tooltip } from '@/components/ui/Tooltip'
+import { useAnchoredPosition } from '@/hooks/useAnchoredPosition'
 import { useDismissable } from '@/hooks/useDismissable'
 import { GlobalSearchModal } from '../search/GlobalSearchModal'
 import { FindInPageModal } from '../search/FindInPageModal'
 import { ProjectEditorModal, type ProjectEditorSubmission } from './ProjectEditorModal'
-import { sessionsApi } from '../../api/sessions'
+import { ServerEnvironmentSwitcher } from './ServerEnvironmentSwitcher'
+import { hasCustomWindowControls } from './WindowControls'
+import { SidebarSessionCard } from './SidebarSessionCard'
+import { SidebarGitPrPopover } from './SidebarGitPrPopover'
+import { SidebarProjectGitPrBar } from './SidebarProjectGitPrBar'
+import { SidebarTaskList } from './SidebarTaskList'
+import { useGitPrStatusStore } from '@/stores/gitPrStatusStore'
+import { useSidebarGitPrStatuses } from '@/hooks/useSidebarGitPrStatuses'
+import {
+  buildAddressReviewPrompt,
+  buildFixCiPrompt,
+  buildResolveConflictPrompt,
+  normalizeGitPrWorkDirKey,
+  pickPrimaryMainWorkspaceSession,
+  resolveProjectMainGitPrStatus,
+  selectSessionGitPrStatusesForFlatList,
+  type ProjectMainGitPrResolution,
+} from '@/lib/gitPrStatusPresentation'
+import { SIDEBAR_PROJECT_SESSION_PREVIEW_LIMIT } from '../../lib/sessionListPagination'
+import { ProjectSessionList, notifyProjectHistoryAtSidebarBottom } from '@/components/layout/ProjectSessionList'
+import { ArchivedSessionsPanel } from '@/components/layout/ArchivedSessionsPanel'
+import { SidebarMenuItem } from '@/components/layout/SidebarMenuItem'
+import { ApiError } from '@/api/client'
+import {
+  buildSidebarTaskGroups,
+  getSessionProjectCompareKey,
+  getSessionProjectKey,
+  getSessionWorkspaceLabel,
+  getSessionWorktreeName,
+  isWorktreeSession,
+  normalizePathForCompare,
+  normalizePathKey,
+  projectTitle,
+} from './sidebarTaskGroups'
 import type { SessionListItem } from '../../types/session'
-import { useTabStore, SETTINGS_TAB_ID, SCHEDULED_TAB_ID, MARKET_TAB_ID } from '../../stores/tabStore'
+import { useTabStore, SETTINGS_TAB_ID, SCHEDULED_TAB_ID, MARKET_TAB_ID, CONNECTORS_TAB_ID } from '../../stores/tabStore'
 import { useChatStore } from '../../stores/chatStore'
+import { useShallow } from 'zustand/react/shallow'
 import { useOpenTargetStore } from '../../stores/openTargetStore'
 import {
   resetProjectDisplayName,
@@ -32,23 +70,46 @@ import {
 } from '../../api/desktopUiPreferences'
 import { getDesktopHost } from '../../lib/desktopHost'
 import { hasRunningBackgroundTasks } from '../../lib/backgroundTasks'
-import { getSessionWorkspaceState } from '../../lib/sessionWorkspace'
+import { collectAttentionIds } from '../../lib/sessionAttention'
+import { getSessionSeedWorkDir } from '../../lib/sessionWorkspace'
+import { detectPlatform } from '../../lib/workspace/shortcuts'
+import {
+  buildSidebarProjectPreferences,
+  hasSidebarProjectPreferences,
+  normalizeProjectKeyList,
+  normalizeSidebarProjectPreferences,
+  readCachedSidebarProjectPreferences,
+  readStoredProjectCollapsed,
+  readStoredProjectHidden,
+  readStoredProjectOrder,
+  readStoredProjectOrganization,
+  readStoredProjectPins,
+  readStoredProjectSortBy,
+  writeCachedSidebarProjectPreferences,
+  writeStoredProjectCollapsed,
+  type SidebarProjectOrganization,
+  type SidebarProjectSortBy,
+} from './sidebarProjectPreferenceStorage'
+import { useSessionListAutoRefresh } from '../../hooks/useSessionListAutoRefresh'
+import { useLiveSessionActivity } from '../../hooks/useLiveSessionActivity'
+import { useSidebarTransition } from '../../hooks/useSidebarTransition'
+import { useTeamRunningSessionIds } from '@/hooks/useTeamRunningSessionIds'
+import { runSessionMarkdownAction, type SessionMarkdownActionMode } from '@/lib/sessionMarkdown'
+import { copyTextToClipboard } from '@/lib/clipboard'
+import { SERVER_CONNECTION_UI_ENABLED } from '@/lib/serverModeState'
+import { useServerConnectionStore } from '../../stores/serverConnectionStore'
 
 const desktopHost = getDesktopHost()
 const isDesktopRuntime = desktopHost.isDesktop
-const isWindows = typeof navigator !== 'undefined' && /Win/.test(navigator.platform)
-const SESSION_LIST_AUTO_REFRESH_MS = 30_000
-const SESSION_LIST_FOCUS_REFRESH_MIN_MS = 5_000
-const PROJECT_ORDER_STORAGE_KEY = 'cc-haha-sidebar-project-order'
-const PROJECT_PINNED_STORAGE_KEY = 'cc-haha-sidebar-pinned-projects'
-const PROJECT_HIDDEN_STORAGE_KEY = 'cc-haha-sidebar-hidden-projects'
-const PROJECT_ORGANIZATION_STORAGE_KEY = 'cc-haha-sidebar-project-organization'
-const PROJECT_SORT_STORAGE_KEY = 'cc-haha-sidebar-project-sort'
-const PROJECT_GROUP_VISIBLE_COUNT = 6
-const PROJECT_GROUP_SCROLL_COUNT = 12
+const MOD_KEY = detectPlatform() === 'mac' ? '⌘' : 'Ctrl+'
+/** V6C raised glass active highlight on the frosted sidebar surface. */
+const SIDEBAR_ROW_RAISED =
+  'v6c-raised text-[var(--color-text-primary)]'
+const ICON_STROKE = 1.75
+const PROJECT_GROUP_VISIBLE_COUNT = SIDEBAR_PROJECT_SESSION_PREVIEW_LIMIT
+// Long enough to notice a mistaken archive and take it back.
+const ARCHIVE_UNDO_DURATION_MS = 6000
 
-type SidebarProjectOrganization = 'project' | 'recentProject' | 'time'
-type SidebarProjectSortBy = 'createdAt' | 'updatedAt'
 type SidebarHeaderMenuType = 'main' | 'organize' | 'sort' | 'create'
 
 type ProjectGroup = {
@@ -72,8 +133,6 @@ type ProjectEditorState =
   }
 
 type SidebarProps = {
-  isMobile?: boolean
-  onRequestClose?: () => void
   desktopUiPreferencesRequest?: Promise<DesktopUiPreferencesResponse> | null
   onDesktopUiPreferencesConsumed?: (request: Promise<DesktopUiPreferencesResponse>) => void
 }
@@ -97,16 +156,18 @@ function openInFileManagerKey(platform: string | null): TranslationKey {
 }
 
 export function Sidebar({
-  isMobile = false,
-  onRequestClose,
   desktopUiPreferencesRequest,
   onDesktopUiPreferencesConsumed,
 }: SidebarProps) {
   const t = useTranslation()
   const sessions = useSessionStore((s) => s.sessions)
+  const projectHistory = useSessionStore((s) => s.projectHistory)
+  const recentHistory = useSessionStore((s) => s.recentHistory)
+  const projectSessionTotals = useSessionStore((s) => s.projectSessionTotals)
+  const projectArchivedTotals = useSessionStore((s) => s.projectArchivedTotals)
   const isLoading = useSessionStore((s) => s.isLoading)
-  const error = useSessionStore((s) => s.error)
   const indexStatus = useSessionStore((s) => s.indexStatus)
+  const indexBuilding = indexStatus?.mode === 'on' && indexStatus.state === 'building'
   const fetchSessions = useSessionStore((s) => s.fetchSessions)
   const deleteSession = useSessionStore((s) => s.deleteSession)
   const deleteSessions = useSessionStore((s) => s.deleteSessions)
@@ -118,36 +179,87 @@ export function Sidebar({
   const selectSessions = useSessionStore((s) => s.selectSessions)
   const deselectSessions = useSessionStore((s) => s.deselectSessions)
   const renameSession = useSessionStore((s) => s.renameSession)
+  const setSessionArchived = useSessionStore((s) => s.setSessionArchived)
+  const setSessionsArchived = useSessionStore((s) => s.setSessionsArchived)
   const addToast = useUIStore((s) => s.addToast)
   const sidebarOpen = useUIStore((s) => s.sidebarOpen)
+  const sidebarPosition = useUIStore((s) => s.sidebarPosition)
+  const setSidebarOpen = useUIStore((s) => s.setSidebarOpen)
   const toggleSidebar = useUIStore((s) => s.toggleSidebar)
   const activeModal = useUIStore((s) => s.activeModal)
   const openModal = useUIStore((s) => s.openModal)
   const closeModal = useUIStore((s) => s.closeModal)
   const activeTabId = useTabStore((s) => s.activeTabId)
   const tabs = useTabStore((s) => s.tabs)
-  const chatSessions = useChatStore((s) => s.sessions)
+  const activeSettingsTab = useUIStore((s) => s.activeSettingsTab)
+  const isRemoteMode = useServerConnectionStore((s) => s.activeMode === 'remote')
+  const showPhoneConnection = getDesktopHost().isDesktop
+  const showServerEnvironmentSwitcher = SERVER_CONNECTION_UI_ENABLED && showPhoneConnection
+  const phoneConnectionActive = showPhoneConnection && activeTabId === SETTINGS_TAB_ID && activeSettingsTab === 'h5Access'
+  // Only which sessions are running or waiting, never the session map itself:
+  // that changes on every streamed token of every session, and re-rendering the
+  // whole project tree for each one kept the window busy while long runs
+  // streamed (#1480). `useShallow` keeps an unchanged id list from re-rendering.
+  const runningChatSessionIds = useChatStore(useShallow((s) =>
+    Object.keys(s.sessions).filter((sessionId) => {
+      const sessionState = s.sessions[sessionId]!
+      return (
+        sessionState.chatState !== 'idle' ||
+        sessionState.isPreparingTurn === true ||
+        sessionState.cliRunState === 'running' ||
+        hasRunningBackgroundTasks(sessionState.backgroundAgentTasks)
+      )
+    })))
+  const connectedChatSessionIds = useChatStore(useShallow((s) =>
+    Object.keys(s.sessions).filter((sessionId) => s.sessions[sessionId]?.connectionState === 'connected'),
+  ))
+  const attentionSessionIdList = useChatStore(useShallow((s) => collectAttentionIds(s.sessions)))
+  const liveActivity = useLiveSessionActivity()
   const closeTab = useTabStore((s) => s.closeTab)
   const disconnectSession = useChatStore((s) => s.disconnectSession)
   const fileManagerPlatform = useOpenTargetStore((s) => (
     s.platform ?? s.targets.find((target) => target.kind === 'file_manager')?.platform ?? null
   ))
   const ensureOpenTargets = useOpenTargetStore((s) => s.ensureTargets)
-  const [contextMenu, setContextMenu] = useState<{ id: string; x: number; y: number } | null>(null)
+  const [contextMenu, setContextMenu] = useState<{ id: string; x: number; y: number; anchorTop?: number } | null>(null)
+  // Archived sessions replace the project list in place, for one project or all.
+  const [archiveView, setArchiveView] = useState<{ projectRoot?: string } | null>(null)
   const [projectContextMenu, setProjectContextMenu] = useState<{ key: string; x: number; y: number } | null>(null)
   const [projectHeaderMenu, setProjectHeaderMenu] = useState<{ type: SidebarHeaderMenuType; x: number; y: number } | null>(null)
   const [projectHeaderSubmenu, setProjectHeaderSubmenu] = useState<{ type: 'organize' | 'sort'; x: number; y: number } | null>(null)
   const [pendingDeleteSessionId, setPendingDeleteSessionId] = useState<string | null>(null)
   const [pendingBatchDeleteSessionIds, setPendingBatchDeleteSessionIds] = useState<string[] | null>(null)
   const [isBatchDeleting, setIsBatchDeleting] = useState(false)
+  const [isBatchArchiving, setIsBatchArchiving] = useState(false)
   const [renamingId, setRenamingId] = useState<string | null>(null)
   const [renameValue, setRenameValue] = useState('')
   const [lastSelectedSessionId, setLastSelectedSessionId] = useState<string | null>(null)
   const [expandedProjectKeys, setExpandedProjectKeys] = useState<Set<string>>(new Set())
-  const [collapsedProjectKeys, setCollapsedProjectKeys] = useState<Set<string>>(new Set())
+  const [collapsedProjectKeys, setCollapsedProjectKeys] = useState<Set<string>>(() => readStoredProjectCollapsed())
+  const collapsedProjectCompareKeys = useMemo(
+    () => new Set([...collapsedProjectKeys].map(normalizePathKey)),
+    [collapsedProjectKeys],
+  )
   const [projectOrder, setProjectOrder] = useState<string[]>(() => readStoredProjectOrder())
-  const [pinnedProjectKeys, setPinnedProjectKeys] = useState<Set<string>>(() => readStoredProjectPins())
+  const [pinnedProjectKeys, setPinnedProjectKeys] = useState<string[]>(() => readStoredProjectPins())
+  const pinnedProjectCompareKeySet = useMemo(
+    () => new Set(pinnedProjectKeys.map(normalizePathKey)),
+    [pinnedProjectKeys],
+  )
+  const pinnedSessionIds = useSessionStore((s) => s.pinnedSessionIds)
   const [hiddenProjectKeys, setHiddenProjectKeys] = useState<Set<string>>(() => readStoredProjectHidden())
+  const hiddenProjectCompareKeys = useMemo(
+    () => new Set([...hiddenProjectKeys].map(normalizePathKey)),
+    [hiddenProjectKeys],
+  )
+  const projectSessionTotalsByCompareKey = useMemo(() => {
+    const totals = new Map<string, number>()
+    for (const [key, count] of Object.entries(projectSessionTotals)) {
+      const compareKey = normalizePathKey(key)
+      totals.set(compareKey, (totals.get(compareKey) ?? 0) + count)
+    }
+    return totals
+  }, [projectSessionTotals])
   const [projectOrganization, setProjectOrganizationState] = useState<SidebarProjectOrganization>(() => readStoredProjectOrganization())
   const [projectSortBy, setProjectSortByState] = useState<SidebarProjectSortBy>(() => readStoredProjectSortBy())
   const [draggingProjectKey, setDraggingProjectKey] = useState<string | null>(null)
@@ -155,22 +267,51 @@ export function Sidebar({
   const [projectEditor, setProjectEditor] = useState<ProjectEditorState | null>(null)
   const [projectEditorError, setProjectEditorError] = useState<string | null>(null)
   const [projectEditorLoading, setProjectEditorLoading] = useState(false)
+  const [highlightedProject, setHighlightedProject] = useState<{ key: string; nonce: number } | null>(null)
+  const [hoveredGitPr, setHoveredGitPr] = useState<
+    | {
+        kind: 'session'
+        sessionId: string
+        anchorRect: Pick<DOMRect, 'top' | 'right' | 'bottom' | 'left'>
+        pinned?: boolean
+      }
+    | {
+        kind: 'project'
+        projectKey: string
+        sessionId: string
+        title: string
+        anchorRect: Pick<DOMRect, 'top' | 'right' | 'bottom' | 'left'>
+        pinned?: boolean
+      }
+    | null
+  >(null)
+  const gitPrShowTimerRef = useRef<number | null>(null)
+  const gitPrHideTimerRef = useRef<number | null>(null)
+  const gitPrStatuses = useGitPrStatusStore((s) => s.statusesBySessionId)
+  const refreshingGitPrIds = useGitPrStatusStore((s) => s.refreshingSessionIds)
   const projectDisplayNameRevision = useProjectDisplayNameRevision()
   const suppressProjectClickRef = useRef<string | null>(null)
+  const pendingLocateProjectKeyRef = useRef<string | null>(null)
+  const highlightProjectNonceRef = useRef(0)
+  const highlightProjectTimerRef = useRef<number | null>(null)
   const sessionContextMenuRef = useRef<HTMLDivElement>(null)
   const projectContextMenuRef = useRef<HTMLDivElement>(null)
   const projectHeaderMenuRef = useRef<HTMLDivElement>(null)
   const projectHeaderSubmenuRef = useRef<HTMLDivElement>(null)
   const projectHeaderActionsRef = useRef<HTMLDivElement>(null)
   const sidebarPreferenceRevisionRef = useRef(0)
-  const projectRootLookupRevisionRef = useRef(0)
-  const projectRootLookupRef = useRef<{
-    sourceFolder: string
-    request: ReturnType<typeof sessionsApi.getRepositoryContext>
-  } | null>(null)
+  const pinnedSessionIdsRef = useRef<string[]>(pinnedSessionIds)
+  pinnedSessionIdsRef.current = pinnedSessionIds
+  useEffect(() => {
+    useSessionStore.getState().hydratePinnedSessionsFromCache()
+  }, [])
   const sessionScrollAreaRef = useRef<HTMLDivElement>(null)
   const pendingSessionScrollAnchorRef = useRef<SessionScrollAnchor | null>(null)
-  const refreshSessionsNow = useSessionListAutoRefresh(fetchSessions)
+  const refreshSessionList = useCallback(async () => {
+    await fetchSessions()
+    return (useSessionStore.getState().consecutiveRefreshFailures ?? 0) === 0
+  }, [fetchSessions])
+  const refreshSessionsNow = useSessionListAutoRefresh(refreshSessionList, indexBuilding)
 
   useEffect(() => useSessionStore.subscribe((nextState, previousState) => {
     if (nextState.sessions === previousState.sessions) return
@@ -213,91 +354,473 @@ export function Sidebar({
   }, [sidebarOpen])
 
   useEffect(() => {
-    if (!projectContextMenu) return
+    if (!projectContextMenu || isRemoteMode) return
     void ensureOpenTargets()
-  }, [ensureOpenTargets, projectContextMenu])
+  }, [ensureOpenTargets, isRemoteMode, projectContextMenu])
 
   const closeAllSidebarMenus = useCallback(() => {
     setContextMenu(null)
     setProjectContextMenu(null)
     setProjectHeaderMenu(null)
     setProjectHeaderSubmenu(null)
+    setHoveredGitPr(null)
   }, [])
+
+  const hasOpenSidebarMenu = contextMenu !== null || projectContextMenu !== null || projectHeaderMenu !== null || projectHeaderSubmenu !== null
 
   // Each menu already stops propagation on its own container, so listing them
   // as "inside" reproduces the previous behavior. `triggerRef` covers the two
   // project-header buttons: without it their own click would reopen the menu
   // this hook just closed.
   useDismissable({
-    open: contextMenu !== null || projectContextMenu !== null || projectHeaderMenu !== null || projectHeaderSubmenu !== null,
+    open: hasOpenSidebarMenu,
     refs: [sessionContextMenuRef, projectContextMenuRef, projectHeaderMenuRef, projectHeaderSubmenuRef],
     triggerRef: projectHeaderActionsRef,
     onDismiss: closeAllSidebarMenus,
   })
 
-  // Title filtering moved into the global search modal (Cmd+K); the list shows all sessions.
-  const filteredSessions = sessions
+  // Scope scroll dismissal to the sidebar's own scroll container instead of
+  // `useDismissable`'s global capture scroll listener, so live chat streaming
+  // auto-scroll in `#content-area` does not dismiss open sidebar menus.
+  useEffect(() => {
+    if (!hasOpenSidebarMenu) return
+    const scrollArea = sessionScrollAreaRef.current
+    window.addEventListener('resize', closeAllSidebarMenus)
+    scrollArea?.addEventListener('scroll', closeAllSidebarMenus)
+    return () => {
+      window.removeEventListener('resize', closeAllSidebarMenus)
+      scrollArea?.removeEventListener('scroll', closeAllSidebarMenus)
+    }
+  }, [closeAllSidebarMenus, hasOpenSidebarMenu])
+
+  const isRightSidebar = sidebarPosition === 'right'
+
+  const sessionContextMenuPosition = useAnchoredPosition({
+    open: contextMenu !== null,
+    anchorRect: {
+      top: contextMenu?.anchorTop ?? contextMenu?.y ?? 0,
+      bottom: contextMenu?.y ?? 0,
+      left: contextMenu?.x ?? 0,
+      right: contextMenu?.x ?? 0,
+    },
+    floatingRef: sessionContextMenuRef,
+    placement: isRightSidebar ? 'bottom-end' : 'bottom-start',
+    offset: 0,
+    clampHeight: true,
+  })
+
+  // Open archive tabs keep their metadata in the store, outside the default list.
+  const filteredSessions = useMemo(() => sessions.filter((session) => !session.archived), [sessions])
+  const pinnedSessionIdSet = useMemo(() => new Set(pinnedSessionIds), [pinnedSessionIds])
+  const visiblePinnedSessions = useMemo(() => {
+    if (pinnedSessionIds.length === 0) return []
+    const visibleById = new Map<string, SessionListItem>()
+    for (const session of filteredSessions) {
+      if (hiddenProjectCompareKeys.size > 0 && hiddenProjectCompareKeys.has(getSessionProjectCompareKey(session))) continue
+      visibleById.set(session.id, session)
+    }
+    const ordered: SessionListItem[] = []
+    for (const id of pinnedSessionIds) {
+      const session = visibleById.get(id)
+      if (session) ordered.push(session)
+    }
+    return ordered
+  }, [filteredSessions, hiddenProjectCompareKeys, pinnedSessionIds])
+  const visiblePinnedSessionIdSet = useMemo(
+    () => new Set(visiblePinnedSessions.map((session) => session.id)),
+    [visiblePinnedSessions],
+  )
+  const visiblePinnedSessionIds = useMemo(
+    () => visiblePinnedSessions.map((session) => session.id),
+    [visiblePinnedSessions],
+  )
 
   const projectGroups = useMemo(
-    () => groupByProject(filteredSessions, projectSortBy, resolveProjectDisplayName),
-    [filteredSessions, projectDisplayNameRevision, projectSortBy],
+    () => groupByProject(filteredSessions, projectSortBy, resolveProjectDisplayName, projectArchivedTotals),
+    [filteredSessions, projectDisplayNameRevision, projectSortBy, projectArchivedTotals],
   )
   const orderedProjectGroups = useMemo(
     () => applyProjectOrder(projectGroups, projectOrder, pinnedProjectKeys, projectOrganization, projectSortBy),
     [projectGroups, projectOrder, pinnedProjectKeys, projectOrganization, projectSortBy],
   )
   const visibleProjectGroups = useMemo(() => {
-    if (hiddenProjectKeys.size === 0) return orderedProjectGroups
+    if (hiddenProjectCompareKeys.size === 0) return orderedProjectGroups
     return orderedProjectGroups.filter((project) => (
-      !hiddenProjectKeys.has(project.key)
+      !hiddenProjectCompareKeys.has(normalizePathKey(project.key))
     ))
-  }, [hiddenProjectKeys, orderedProjectGroups])
-  const showInitialLoading = isLoading && sessions.length === 0
+  }, [hiddenProjectCompareKeys, orderedProjectGroups])
+  /**
+   * 任务视图和「整理侧边栏 → 按时间顺序」是同一个状态：铃铛亮 ⟺ 组织方式是
+   * `time`。这个选项本来就承诺按时间排，此前却仍旧按工作区分组，两个入口指向
+   * 一份持久化偏好比再引入一个平行开关更省事，也不会有两处互相说不通的状态。
+   */
+  const isTaskView = projectOrganization === 'time'
+  const showInitialLoading = (isLoading || (isTaskView && recentHistory.isLoading)) && sessions.length === 0
   const showRefreshLoading = showInitialLoading
-  // Index building/ready/off are implementation details of how the list is
-  // loaded, not something the user acts on, so they stay silent in both the
-  // visible sidebar and the live region. Only `degraded` is announced: there
-  // the list really is served a different way, which the user can perceive.
-  const showIndexDegraded = indexStatus?.state === 'degraded'
-  const indexAnnouncement = showIndexDegraded ? t('sidebar.indexDegraded') : ''
-  const filteredSessionIds = useMemo(() => filteredSessions.map((session) => session.id), [filteredSessions])
+  // Every index state is an implementation detail of how the list is loaded,
+  // not something the user acts on. Even `degraded` only changes the source
+  // the list is read from — the rows, their order, and search results stay
+  // identical — so it stays silent in both the visible sidebar and the live
+  // region instead of taking a row to explain itself.
   const selectedCount = selectedSessionIds.size
+  const batchArchiveLabel = isBatchMode ? t('sidebar.batchArchiveSelected', { count: selectedCount }) : ''
+  const batchDeleteLabel = isBatchMode ? t('sidebar.batchDeleteSelected', { count: selectedCount }) : ''
   const sessionsById = useMemo(
     () => new Map(sessions.map((session) => [session.id, session])),
     [sessions],
   )
-  const runningSessionIds = useMemo(() => {
-    const ids = new Set<string>()
+  // A lead whose own turn is idle while its teammates still work (#2111).
+  // Merged into `runningSessionIds` so the row spinner, task-view grouping, and
+  // single/batch archive guards stay consistent with the tab bar (#1524).
+  const teamRunningSessionIds = useTeamRunningSessionIds()
+  const connectedChatSessionIdSet = useMemo(() => new Set(connectedChatSessionIds), [connectedChatSessionIds])
+  const { runningSessionIds, attentionSessionIds } = useMemo(() => {
+    const running = new Set<string>()
+    const attention = new Set<string>(attentionSessionIdList)
     for (const tab of tabs) {
-      if (tab.type === 'session' && tab.status === 'running') ids.add(tab.sessionId)
+      if (tab.type === 'session' && tab.status === 'running') running.add(tab.sessionId)
     }
-    for (const [sessionId, sessionState] of Object.entries(chatSessions)) {
-      if (sessionState.chatState !== 'idle' || hasRunningBackgroundTasks(sessionState.backgroundAgentTasks)) {
-        ids.add(sessionId)
+    for (const sessionId of runningChatSessionIds) running.add(sessionId)
+    for (const sessionId of teamRunningSessionIds) running.add(sessionId)
+    // Merge server-reported live activity for sessions this renderer does not
+    // hold a connected socket to (restored unvisited tabs, backgrounded runs,
+    // detached Antigravity ACP wakeups, or sessions active in another window).
+    for (const [sessionId, state] of liveActivity) {
+      if (connectedChatSessionIdSet.has(sessionId)) continue
+      if (state === 'waiting') {
+        attention.add(sessionId)
+        running.add(sessionId)
+      } else {
+        running.add(sessionId)
+      }
+    }
+    return { runningSessionIds: running, attentionSessionIds: attention }
+  }, [attentionSessionIdList, connectedChatSessionIdSet, liveActivity, runningChatSessionIds, tabs, teamRunningSessionIds])
+  const lastMissingLiveFetchKeyRef = useRef('')
+  useEffect(() => {
+    if (liveActivity.size === 0) {
+      lastMissingLiveFetchKeyRef.current = ''
+      return
+    }
+    if (isLoading) return
+    const missingIds = [...liveActivity.keys()].filter((id) => !sessionsById.has(id)).sort()
+    if (missingIds.length === 0) {
+      lastMissingLiveFetchKeyRef.current = ''
+      return
+    }
+    const missingKey = missingIds.join(',')
+    if (lastMissingLiveFetchKeyRef.current === missingKey) return
+    lastMissingLiveFetchKeyRef.current = missingKey
+    void fetchSessions()
+  }, [fetchSessions, isLoading, liveActivity, sessionsById])
+  useEffect(() => {
+    if (!isTaskView || archiveView) return
+    if (!recentHistory.initialized && !recentHistory.isLoading && !recentHistory.error) {
+      void useSessionStore.getState().loadMoreRecentSessions()
+    }
+  }, [archiveView, isTaskView, recentHistory.error, recentHistory.initialized, recentHistory.isLoading])
+  useEffect(() => {
+    if (isTaskView) return
+    useSessionStore.getState().releaseRecentHistory()
+  }, [isTaskView])
+  useEffect(() => () => {
+    useSessionStore.getState().releaseRecentHistory()
+  }, [])
+  // Row times ("10m ago") and the task view's day buckets read the clock. They
+  // used to refresh as a side effect of re-rendering on every streamed token;
+  // a minute tick keeps them current without that.
+  const [clockMinute, setClockMinute] = useState(() => Date.now())
+  useEffect(() => {
+    const timer = window.setInterval(() => setClockMinute(Date.now()), 60_000)
+    return () => window.clearInterval(timer)
+  }, [])
+  const taskGroups = useMemo(() => {
+    if (!isTaskView) return []
+    // 隐藏的项目在任务视图里也要隐藏，否则两个视图对「有哪些会话」说法不一致。
+    const visibleSessions = hiddenProjectCompareKeys.size === 0
+      ? filteredSessions
+      : filteredSessions.filter((session) => !hiddenProjectCompareKeys.has(getSessionProjectCompareKey(session)))
+    // `clockMinute` only schedules the regrouping; the buckets read the clock now.
+    void clockMinute
+    return buildSidebarTaskGroups(visibleSessions, runningSessionIds, Date.now(), pinnedSessionIds)
+  }, [clockMinute, filteredSessions, hiddenProjectCompareKeys, isTaskView, pinnedSessionIds, runningSessionIds])
+  // Batch Shift+Click range selection must follow visual rendered order so
+  // adjacent rows in the Pinned section or across projects never select
+  // intermediate unpinned or hidden-project rows by timestamp.
+  const renderedSessionIds = useMemo(() => {
+    if (isTaskView) {
+      return taskGroups.flatMap((group) => group.sessions.map((session) => session.id))
+    }
+    const ids = [...visiblePinnedSessionIds]
+    for (const project of visibleProjectGroups) {
+      if (collapsedProjectCompareKeys.has(normalizePathKey(project.key))) continue
+      const unpinnedSessions = visiblePinnedSessionIdSet.size === 0
+        ? project.sessions
+        : project.sessions.filter((session) => !visiblePinnedSessionIdSet.has(session.id))
+      const visibleItems = getVisibleProjectSessions(
+        unpinnedSessions,
+        expandedProjectKeys.has(project.key),
+        activeTabId,
+        attentionSessionIds,
+      )
+      for (const session of visibleItems) ids.push(session.id)
+    }
+    return ids
+  }, [
+    activeTabId,
+    attentionSessionIds,
+    collapsedProjectCompareKeys,
+    expandedProjectKeys,
+    isTaskView,
+    taskGroups,
+    visiblePinnedSessionIdSet,
+    visiblePinnedSessionIds,
+    visibleProjectGroups,
+  ])
+  const visibleBatchSessionIds = useMemo(() => {
+    if (isTaskView) {
+      return taskGroups.flatMap((group) => group.sessions.map((session) => session.id))
+    }
+    const ids = [...visiblePinnedSessionIds]
+    for (const project of visibleProjectGroups) {
+      for (const session of project.sessions) {
+        if (!visiblePinnedSessionIdSet.has(session.id)) ids.push(session.id)
       }
     }
     return ids
-  }, [chatSessions, tabs])
+  }, [isTaskView, taskGroups, visiblePinnedSessionIdSet, visiblePinnedSessionIds, visibleProjectGroups])
+  const workspaceLabelFor = useCallback(
+    (session: SessionListItem) => getSessionWorkspaceLabel(session, resolveProjectDisplayName),
+    // 改过的项目名要跟着变；与 projectGroups 同一个 revision 依赖。
+    [projectDisplayNameRevision],
+  )
   const pendingBatchDeleteSessions = useMemo(
     () => (pendingBatchDeleteSessionIds ?? [])
       .map((sessionId) => sessionsById.get(sessionId))
       .filter((session): session is SessionListItem => Boolean(session)),
     [pendingBatchDeleteSessionIds, sessionsById],
   )
-  const expanded = isMobile ? true : sidebarOpen
-  const closeMobileDrawer = useCallback(() => {
-    if (isMobile) onRequestClose?.()
-  }, [isMobile, onRequestClose])
+  const expanded = sidebarOpen
+  const activeSessionTabId = useMemo(() => {
+    if (!activeTabId) return null
+    const current = tabs.find((tab) => tab.sessionId === activeTabId)
+    return current?.type === 'session' ? current.sessionId : null
+  }, [activeTabId, tabs])
 
-  const applySidebarProjectPreferences = useCallback((preferences: SidebarProjectPreferences) => {
-    setProjectOrder(preferences.projectOrder)
-    setPinnedProjectKeys(new Set(preferences.pinnedProjects))
-    setHiddenProjectKeys(new Set(preferences.hiddenProjects))
-    setProjectOrganizationState(preferences.projectOrganization)
-    setProjectSortByState(preferences.projectSortBy)
+  const projectMainGitPrByKey = useMemo(() => {
+    if (isTaskView) return new Map<string, ProjectMainGitPrResolution<SessionListItem>>()
+    const resolved = new Map<string, ProjectMainGitPrResolution<SessionListItem>>()
+    for (const project of visibleProjectGroups) {
+      const entry = resolveProjectMainGitPrStatus(project.sessions, gitPrStatuses, {
+        projectWorkDir: project.workDir,
+        activeSessionId: activeTabId,
+        runningSessionIds,
+      })
+      if (entry) resolved.set(project.key, entry)
+    }
+    return resolved
+  }, [activeTabId, gitPrStatuses, isTaskView, runningSessionIds, visibleProjectGroups])
+
+  const coveredProjectMainWorkDirKeys = useMemo(() => {
+    const keys = new Set<string>()
+    for (const project of visibleProjectGroups) {
+      const entry = projectMainGitPrByKey.get(project.key)
+      if (!entry) continue
+      const statusDirKey = normalizeGitPrWorkDirKey(entry.status.workDir)
+      if (statusDirKey) keys.add(statusDirKey)
+      const projectDirKey = normalizeGitPrWorkDirKey(project.workDir)
+      if (projectDirKey) keys.add(projectDirKey)
+    }
+    return keys
+  }, [projectMainGitPrByKey, visibleProjectGroups])
+
+  const pinnedGitPrStatuses = useMemo(
+    () => (
+      isTaskView
+        ? {}
+        : selectSessionGitPrStatusesForFlatList(visiblePinnedSessions, gitPrStatuses, {
+            runningSessionIds,
+            excludedWorkDirKeys: coveredProjectMainWorkDirKeys,
+          })
+    ),
+    [coveredProjectMainWorkDirKeys, gitPrStatuses, isTaskView, runningSessionIds, visiblePinnedSessions],
+  )
+
+  const taskViewGitPrStatuses = useMemo(() => {
+    if (!isTaskView) return {}
+    const flatSessions = taskGroups.flatMap((group) => group.sessions)
+    return selectSessionGitPrStatusesForFlatList(flatSessions, gitPrStatuses, {
+      runningSessionIds,
+    })
+  }, [gitPrStatuses, isTaskView, runningSessionIds, taskGroups])
+
+  const gitPrTrackedSessionIds = useMemo(() => {
+    if (!expanded || archiveView) return []
+    if (isTaskView) return renderedSessionIds
+    const ids = [...renderedSessionIds]
+    const seen = new Set(ids)
+    for (const project of visibleProjectGroups) {
+      const primaryMainSession = pickPrimaryMainWorkspaceSession(project.sessions)
+      if (primaryMainSession && !seen.has(primaryMainSession.id)) {
+        seen.add(primaryMainSession.id)
+        ids.push(primaryMainSession.id)
+      }
+    }
+    return ids
+  }, [archiveView, expanded, isTaskView, renderedSessionIds, visibleProjectGroups])
+
+  useSidebarGitPrStatuses({
+    sessionIds: gitPrTrackedSessionIds,
+    activeSessionId: activeSessionTabId,
+    runningSessionIds,
+    enabled: (expanded && !archiveView) || Boolean(activeSessionTabId),
+  })
+
+  const clearGitPrHoverTimers = useCallback(() => {
+    if (gitPrShowTimerRef.current !== null) {
+      window.clearTimeout(gitPrShowTimerRef.current)
+      gitPrShowTimerRef.current = null
+    }
+    if (gitPrHideTimerRef.current !== null) {
+      window.clearTimeout(gitPrHideTimerRef.current)
+      gitPrHideTimerRef.current = null
+    }
   }, [])
 
-  const persistSidebarProjectPreferences = useCallback((preferences: SidebarProjectPreferences) => {
+  const handleGitPrDismiss = useCallback(() => {
+    clearGitPrHoverTimers()
+    setHoveredGitPr(null)
+  }, [clearGitPrHoverTimers])
+
+  useEffect(() => () => clearGitPrHoverTimers(), [clearGitPrHoverTimers])
+
+  useEffect(() => {
+    if (!expanded || hasOpenSidebarMenu) {
+      clearGitPrHoverTimers()
+      setHoveredGitPr(null)
+    }
+  }, [clearGitPrHoverTimers, expanded, hasOpenSidebarMenu])
+
+  const handleGitPrHoverStart = useCallback((session: SessionListItem, rect: DOMRect) => {
+    if (hasOpenSidebarMenu || isBatchMode) return
+    clearGitPrHoverTimers()
+    const anchorRect = { top: rect.top, right: rect.right, bottom: rect.bottom, left: rect.left }
+    gitPrShowTimerRef.current = window.setTimeout(() => {
+      setHoveredGitPr((current) => (
+        current?.pinned
+          ? current
+          : { kind: 'session', sessionId: session.id, anchorRect, pinned: false }
+      ))
+    }, 220)
+  }, [clearGitPrHoverTimers, hasOpenSidebarMenu, isBatchMode])
+
+  const handleGitPrHoverEnd = useCallback(() => {
+    clearGitPrHoverTimers()
+    gitPrHideTimerRef.current = window.setTimeout(() => {
+      setHoveredGitPr((current) => (current?.pinned ? current : null))
+    }, 160)
+  }, [clearGitPrHoverTimers])
+
+  const handleGitPrOpenPopover = useCallback((session: SessionListItem, rect: DOMRect) => {
+    if (hasOpenSidebarMenu || isBatchMode) return
+    clearGitPrHoverTimers()
+    const anchorRect = { top: rect.top, right: rect.right, bottom: rect.bottom, left: rect.left }
+    setHoveredGitPr((current) => (
+      current?.kind === 'session' && current.sessionId === session.id && current.pinned
+        ? null
+        : { kind: 'session', sessionId: session.id, anchorRect, pinned: true }
+    ))
+  }, [clearGitPrHoverTimers, hasOpenSidebarMenu, isBatchMode])
+
+  const handleProjectGitPrHoverStart = useCallback((
+    projectKey: string,
+    title: string,
+    sessionId: string,
+    rect: DOMRect,
+  ) => {
+    if (hasOpenSidebarMenu || isBatchMode) return
+    clearGitPrHoverTimers()
+    const anchorRect = { top: rect.top, right: rect.right, bottom: rect.bottom, left: rect.left }
+    gitPrShowTimerRef.current = window.setTimeout(() => {
+      setHoveredGitPr((current) => (
+        current?.pinned
+          ? current
+          : { kind: 'project', projectKey, title, sessionId, anchorRect, pinned: false }
+      ))
+    }, 220)
+  }, [clearGitPrHoverTimers, hasOpenSidebarMenu, isBatchMode])
+
+  const handleProjectGitPrOpenPopover = useCallback((
+    projectKey: string,
+    title: string,
+    sessionId: string,
+    rect: DOMRect,
+  ) => {
+    if (hasOpenSidebarMenu || isBatchMode) return
+    clearGitPrHoverTimers()
+    const anchorRect = { top: rect.top, right: rect.right, bottom: rect.bottom, left: rect.left }
+    setHoveredGitPr((current) => (
+      current?.kind === 'project' && current.projectKey === projectKey && current.pinned
+        ? null
+        : { kind: 'project', projectKey, title, sessionId, anchorRect, pinned: true }
+    ))
+  }, [clearGitPrHoverTimers, hasOpenSidebarMenu, isBatchMode])
+
+  const handleGitPrPopoverMouseEnter = useCallback(() => {
+    clearGitPrHoverTimers()
+  }, [clearGitPrHoverTimers])
+
+  const handleGitPrPromptAction = useCallback((sessionId: string, promptText: string | null) => {
+    if (!promptText) return
+    const targetSession = sessionsById.get(sessionId)
+    if (targetSession) {
+      useSessionStore.getState().openHistoricalSession(targetSession)
+    }
+    useChatStore.getState().connectToSession(sessionId)
+    useChatStore.getState().queueComposerPrefill(
+      sessionId,
+      { text: promptText, mode: 'append' },
+      { restoreMissingSession: true },
+    )
+  }, [sessionsById])
+  // Only the packaged app has a version worth showing; the browser host
+  // answers with a placeholder.
+  const [appVersion, setAppVersion] = useState<string | null>(null)
+  useEffect(() => {
+    if (!isDesktopRuntime) return
+    let cancelled = false
+    Promise.resolve()
+      .then(() => desktopHost.app.getVersion())
+      .then((version) => {
+        if (!cancelled && typeof version === 'string' && version.trim()) setAppVersion(version.trim())
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  const applySidebarProjectPreferences = useCallback((
+    preferences: SidebarProjectPreferences,
+    options?: { authoritative?: boolean },
+  ) => {
+    const normalized = normalizeSidebarProjectPreferences(preferences)
+    setProjectOrder(normalized.projectOrder)
+    setPinnedProjectKeys(normalized.pinnedProjects)
+    if (options?.authoritative) {
+      useSessionStore.getState().hydratePinnedSessionsFromPreferences(normalized.pinnedSessions, {
+        authoritative: true,
+      })
+    }
+    setHiddenProjectKeys(new Set(normalized.hiddenProjects))
+    setProjectOrganizationState(normalized.projectOrganization)
+    setProjectSortByState(normalized.projectSortBy)
+  }, [])
+
+  const persistSidebarProjectPreferences = useCallback((
+    preferences: SidebarProjectPreferences,
+    serverPatch?: Partial<SidebarProjectPreferences>,
+  ) => {
     const normalized = normalizeSidebarProjectPreferences(preferences)
     sidebarPreferenceRevisionRef.current += 1
     writeCachedSidebarProjectPreferences(normalized)
@@ -305,13 +828,24 @@ export function Sidebar({
       const request = desktopUiPreferencesRequest
       queueMicrotask(() => onDesktopUiPreferencesConsumed?.(request))
     }
-    void desktopUiPreferencesApi.updateSidebarPreferences(normalized).catch(() => undefined)
+    // Send field-scoped patches so project-level sidebar edits on Desktop
+    // never overwrite `pinnedSessions` modified from Mobile/H5 (and vice versa).
+    const payload: Partial<SidebarProjectPreferences> = serverPatch ?? {
+      projectOrder: normalized.projectOrder,
+      pinnedProjects: normalized.pinnedProjects,
+      hiddenProjects: normalized.hiddenProjects,
+      projectOrganization: normalized.projectOrganization,
+      projectSortBy: normalized.projectSortBy,
+    }
+    return desktopUiPreferencesApi.updateSidebarPreferences(payload).catch(() => undefined)
   }, [desktopUiPreferencesRequest, onDesktopUiPreferencesConsumed])
 
-  const restoreHiddenProjectForWorkDir = useCallback((workDir: string | null | undefined) => {
+  const restoreHiddenProjectForWorkDir = useCallback((workDir: string | null | undefined, exact = false) => {
     if (!workDir) return
     setHiddenProjectKeys((current) => {
-      const next = new Set([...current].filter((projectKey) => !projectPathMatches(projectKey, workDir)))
+      const next = new Set([...current].filter((projectKey) => exact
+        ? normalizePathKey(projectKey) !== normalizePathKey(workDir)
+        : !projectPathMatches(projectKey, workDir)))
       if (next.size === current.size) return current
       persistSidebarProjectPreferences(buildSidebarProjectPreferences(
         projectOrder,
@@ -319,6 +853,7 @@ export function Sidebar({
         next,
         projectOrganization,
         projectSortBy,
+        pinnedSessionIdsRef.current,
       ))
       return next
     })
@@ -340,11 +875,28 @@ export function Sidebar({
         const serverPreferences = normalizeSidebarProjectPreferences(response.preferences.sidebar)
         const effectivePreferences = response.exists ? serverPreferences : localPreferences
 
-        applySidebarProjectPreferences(effectivePreferences)
-        writeCachedSidebarProjectPreferences(effectivePreferences)
+        applySidebarProjectPreferences(effectivePreferences, { authoritative: response.exists })
+        if (!response.exists && serverPreferences.pinnedSessions.length > 0) {
+          useSessionStore.getState().hydratePinnedSessionsFromPreferences(serverPreferences.pinnedSessions, {
+            authoritative: true,
+          })
+        }
+        writeCachedSidebarProjectPreferences({
+          ...effectivePreferences,
+          pinnedSessions: useSessionStore.getState().pinnedSessionIds,
+        })
 
         if (!response.exists && hasSidebarProjectPreferences(localPreferences)) {
-          void desktopUiPreferencesApi.updateSidebarPreferences(localPreferences).catch(() => undefined)
+          // Omit `pinnedSessions` from legacy localStorage backfill: pins are
+          // server-authoritative in `session-pins.json`, so backfilling local
+          // cache would race startup and could upload pins across servers.
+          void desktopUiPreferencesApi.updateSidebarPreferences({
+            projectOrder: localPreferences.projectOrder,
+            pinnedProjects: localPreferences.pinnedProjects,
+            hiddenProjects: localPreferences.hiddenProjects,
+            projectOrganization: localPreferences.projectOrganization,
+            projectSortBy: localPreferences.projectSortBy,
+          }).catch(() => undefined)
         }
       })
       .catch(() => {
@@ -362,11 +914,23 @@ export function Sidebar({
   const handleContextMenu = useCallback((e: React.MouseEvent, id: string) => {
     e.preventDefault()
     if (isBatchMode) return
+    setProjectContextMenu(null)
+    setProjectHeaderMenu(null)
+    setProjectHeaderSubmenu(null)
     setContextMenu({ id, x: e.clientX, y: e.clientY })
   }, [isBatchMode])
 
+  const handleOpenSessionMenu = useCallback((event: React.MouseEvent<HTMLButtonElement>, id: string) => {
+    if (isBatchMode) return
+    const rect = event.currentTarget.getBoundingClientRect()
+    setProjectContextMenu(null)
+    setProjectHeaderMenu(null)
+    setProjectHeaderSubmenu(null)
+    setContextMenu({ id, x: rect.right, y: rect.bottom + 4, anchorTop: rect.top - 4 })
+  }, [isBatchMode])
+
   const handleProjectDragStart = useCallback((event: React.DragEvent, projectKey: string) => {
-    if (isBatchMode) {
+    if (isBatchMode || (!pinnedProjectCompareKeySet.has(normalizePathKey(projectKey)) && projectOrganization === 'project')) {
       event.preventDefault()
       return
     }
@@ -374,11 +938,17 @@ export function Sidebar({
     setDraggingProjectKey(projectKey)
     event.dataTransfer.effectAllowed = 'move'
     event.dataTransfer.setData('text/plain', projectKey)
-  }, [isBatchMode])
+  }, [isBatchMode, pinnedProjectCompareKeySet, projectOrganization])
 
   const handleProjectDragOver = useCallback((event: React.DragEvent<HTMLElement>, projectKey: string) => {
     const sourceProjectKey = draggingProjectKey || event.dataTransfer.getData('text/plain')
-    if (!sourceProjectKey || sourceProjectKey === projectKey) return
+    if (!sourceProjectKey || normalizePathKey(sourceProjectKey) === normalizePathKey(projectKey)) return
+    const sourcePinned = pinnedProjectCompareKeySet.has(normalizePathKey(sourceProjectKey))
+    const targetPinned = pinnedProjectCompareKeySet.has(normalizePathKey(projectKey))
+    if (sourcePinned !== targetPinned || (!sourcePinned && projectOrganization === 'project')) {
+      setProjectDropTarget((current) => (current ? null : current))
+      return
+    }
     event.preventDefault()
     event.dataTransfer.dropEffect = 'move'
     const position = getProjectDropPosition(event)
@@ -387,7 +957,7 @@ export function Sidebar({
         ? current
         : { key: projectKey, position }
     ))
-  }, [draggingProjectKey])
+  }, [draggingProjectKey, pinnedProjectCompareKeySet, projectOrganization])
 
   const clearProjectDragState = useCallback(() => {
     setDraggingProjectKey(null)
@@ -403,36 +973,89 @@ export function Sidebar({
     const dropPosition = projectDropTarget?.key === targetProjectKey
       ? projectDropTarget.position
       : getProjectDropPosition(event)
-    if (!sourceProjectKey || sourceProjectKey === targetProjectKey) {
+    if (!sourceProjectKey || normalizePathKey(sourceProjectKey) === normalizePathKey(targetProjectKey)) {
       clearProjectDragState()
       return
     }
 
+    const sourcePinned = pinnedProjectCompareKeySet.has(normalizePathKey(sourceProjectKey))
+    const targetPinned = pinnedProjectCompareKeySet.has(normalizePathKey(targetProjectKey))
+    if (sourcePinned !== targetPinned || (!sourcePinned && projectOrganization === 'project')) {
+      clearProjectDragState()
+      return
+    }
+
+    if (sourcePinned) {
+      const nextPinned = moveProjectKey(
+        pinnedProjectKeys,
+        sourceProjectKey,
+        targetProjectKey,
+        dropPosition,
+      )
+      const pinnedUnchanged = nextPinned.length === pinnedProjectKeys.length
+        && nextPinned.every((key, index) => key === pinnedProjectKeys[index])
+      if (!pinnedUnchanged) {
+        setPinnedProjectKeys(nextPinned)
+        persistSidebarProjectPreferences(buildSidebarProjectPreferences(
+          projectOrder,
+          nextPinned,
+          hiddenProjectKeys,
+          projectOrganization,
+          projectSortBy,
+          pinnedSessionIdsRef.current,
+        ))
+      }
+      clearProjectDragState()
+      return
+    }
+
+    const unpinnedProjectKeys = orderedProjectGroups
+      .filter((project) => !pinnedProjectCompareKeySet.has(normalizePathKey(project.key)))
+      .map((project) => project.key)
     const nextOrder = moveProjectKey(
-      orderedProjectGroups.map((project) => project.key),
+      unpinnedProjectKeys,
       sourceProjectKey,
       targetProjectKey,
       dropPosition,
     )
     setProjectOrder(nextOrder)
-    persistSidebarProjectPreferences(buildSidebarProjectPreferences(nextOrder, pinnedProjectKeys, hiddenProjectKeys, projectOrganization, projectSortBy))
+    persistSidebarProjectPreferences(buildSidebarProjectPreferences(nextOrder, pinnedProjectKeys, hiddenProjectKeys, projectOrganization, projectSortBy, pinnedSessionIdsRef.current))
     clearProjectDragState()
-  }, [clearProjectDragState, draggingProjectKey, hiddenProjectKeys, orderedProjectGroups, persistSidebarProjectPreferences, pinnedProjectKeys, projectDropTarget, projectOrganization, projectSortBy])
+  }, [clearProjectDragState, draggingProjectKey, hiddenProjectKeys, orderedProjectGroups, persistSidebarProjectPreferences, pinnedProjectKeys, pinnedProjectCompareKeySet, projectDropTarget, projectOrder, projectOrganization, projectSortBy])
 
-  const createSessionForWorkDir = useCallback(async (workDir?: string) => {
-    try {
-      const sessionId = await useSessionStore.getState().createSession(workDir)
-      restoreHiddenProjectForWorkDir(workDir)
-      useTabStore.getState().openTab(sessionId, t('sidebar.newSession'))
-      useChatStore.getState().connectToSession(sessionId)
-      closeMobileDrawer()
-    } catch (error) {
-      addToast({
-        type: 'error',
-        message: error instanceof Error ? error.message : t('sidebar.sessionListFailed'),
-      })
+  const openDraftForWorkDir = useCallback((workDir?: string) => {
+    // Do not allocate a standard server session before the user can choose
+    // the immutable agent profile in the new-chat composer.
+    useUIStore.getState().startNewSessionDraft(workDir)
+    const draft = useUIStore.getState().newSessionDraft
+    restoreHiddenProjectForWorkDir(draft?.workDir ?? workDir)
+    // An empty draft has just moved to the requested project. Only one holding
+    // unsent content stays where it was, and that is worth saying.
+    if (draft && workDir !== undefined && draft.workDir !== workDir) {
+      addToast({ type: 'info', message: t('sidebar.draftResumed') })
     }
-  }, [addToast, closeMobileDrawer, restoreHiddenProjectForWorkDir, t])
+    useSessionStore.getState().setActiveSession(null)
+    useTabStore.getState().setActiveTab(null)
+  }, [addToast, restoreHiddenProjectForWorkDir, t])
+
+  // "New session" and its Cmd+N shortcut: a session in the project of the
+  // chat on screen, with profile selection before its first send.
+  const createSessionInCurrentProject = useCallback(() => {
+    const currentTabId = useTabStore.getState().activeTabId
+    const currentSession = currentTabId
+      ? useSessionStore.getState().sessions.find((s) => s.id === currentTabId)
+      : null
+    const workDir = getSessionSeedWorkDir(currentSession)
+      ?? (!currentTabId ? useUIStore.getState().newSessionDraft?.workDir : undefined)
+    void openDraftForWorkDir(workDir)
+  }, [openDraftForWorkDir])
+  const newSessionRequest = useUIStore((s) => s.newSessionRequest)
+  const handledNewSessionRequest = useRef(newSessionRequest)
+  useEffect(() => {
+    if (newSessionRequest === handledNewSessionRequest.current) return
+    handledNewSessionRequest.current = newSessionRequest
+    createSessionInCurrentProject()
+  }, [createSessionInCurrentProject, newSessionRequest])
 
   const openProjectHeaderMenu = useCallback((event: React.MouseEvent, type: SidebarHeaderMenuType) => {
     event.stopPropagation()
@@ -452,9 +1075,11 @@ export function Sidebar({
     event.stopPropagation()
     const rect = event.currentTarget.getBoundingClientRect()
     const width = type === 'sort' ? 230 : 260
+    const fitsRight = rect.right + 8 + width <= window.innerWidth - 10
+    const preferredX = fitsRight ? rect.right + 8 : rect.left - width - 8
     setProjectHeaderSubmenu({
       type,
-      x: Math.max(10, Math.min(rect.right + 8, window.innerWidth - width - 10)),
+      x: Math.max(10, Math.min(preferredX, window.innerWidth - width - 10)),
       y: Math.max(10, Math.min(rect.top - 8, window.innerHeight - 170)),
     })
   }, [])
@@ -471,8 +1096,22 @@ export function Sidebar({
       hiddenProjectKeys,
       organization,
       projectSortBy,
+      pinnedSessionIdsRef.current,
     ))
   }, [hiddenProjectKeys, persistSidebarProjectPreferences, pinnedProjectKeys, projectOrder, projectSortBy])
+
+  /**
+   * 关掉任务视图要回到「上一次用的分组方式」，而不是硬回默认值：按项目排过的
+   * 人切一次任务视图再切回来，不该被悄悄改成近期项目。
+   */
+  const lastGroupedOrganizationRef = useRef<SidebarProjectOrganization>('recentProject')
+  useEffect(() => {
+    if (projectOrganization !== 'time') lastGroupedOrganizationRef.current = projectOrganization
+  }, [projectOrganization])
+
+  const toggleTaskView = useCallback(() => {
+    updateProjectOrganization(isTaskView ? lastGroupedOrganizationRef.current : 'time')
+  }, [isTaskView, updateProjectOrganization])
 
   const updateProjectSortBy = useCallback((sortBy: SidebarProjectSortBy) => {
     setProjectHeaderMenu(null)
@@ -486,19 +1125,16 @@ export function Sidebar({
       hiddenProjectKeys,
       projectOrganization,
       sortBy,
+      pinnedSessionIdsRef.current,
     ))
   }, [hiddenProjectKeys, persistSidebarProjectPreferences, pinnedProjectKeys, projectOrganization])
 
   const closeProjectEditor = useCallback(() => {
-    projectRootLookupRevisionRef.current += 1
-    projectRootLookupRef.current = null
     setProjectEditor(null)
     setProjectEditorError(null)
   }, [])
 
   const openProjectCreator = useCallback(() => {
-    projectRootLookupRevisionRef.current += 1
-    projectRootLookupRef.current = null
     setProjectHeaderMenu(null)
     setProjectHeaderSubmenu(null)
     setProjectEditorError(null)
@@ -511,64 +1147,30 @@ export function Sidebar({
   }, [])
 
   const updateProjectCreatorSourceFolder = useCallback((sourceFolder: string) => {
-    const lookupRevision = ++projectRootLookupRevisionRef.current
-    const fallbackSuggestedName = sourceFolder ? projectTitle(sourceFolder) : ''
     setProjectEditor((current) => current?.mode === 'create'
       ? {
         ...current,
         sourceFolder,
         logicalRoot: sourceFolder,
-        suggestedName: fallbackSuggestedName,
+        suggestedName: sourceFolder ? projectTitle(sourceFolder) : '',
       }
       : current)
-
-    if (!sourceFolder.trim()) {
-      projectRootLookupRef.current = null
-      return
-    }
-
-    const request = sessionsApi.getRepositoryContext(sourceFolder)
-    projectRootLookupRef.current = { sourceFolder, request }
-    void request
-      .then((context) => {
-        if (projectRootLookupRevisionRef.current !== lookupRevision) return
-        const logicalRoot = context.repoRoot || context.workDir || sourceFolder
-        setProjectEditor((current) => current?.mode === 'create' && current.sourceFolder === sourceFolder
-          ? {
-            ...current,
-            logicalRoot,
-            suggestedName: projectTitle(logicalRoot),
-          }
-          : current)
-      })
-      .catch(() => {
-        if (projectRootLookupRef.current?.request === request) {
-          projectRootLookupRef.current = null
-        }
-      })
   }, [])
 
-  const submitProjectCreation = useCallback(async ({ name, sourceFolder, logicalRoot }: ProjectEditorSubmission) => {
+  const submitProjectCreation = useCallback(async ({ name, sourceFolder, additionalDirectories }: ProjectEditorSubmission) => {
     setProjectEditorLoading(true)
     setProjectEditorError(null)
     try {
-      const cachedLookup = projectRootLookupRef.current
-      const contextRequest = (cachedLookup?.sourceFolder === sourceFolder
-        ? cachedLookup.request
-        : sessionsApi.getRepositoryContext(sourceFolder))
-        .catch(() => null)
+      const project = await desktopUiPreferencesApi.updateProjectDirectories(sourceFolder, additionalDirectories, { createProject: true })
       const sessionId = await useSessionStore.getState().createSession(sourceFolder)
-      restoreHiddenProjectForWorkDir(sourceFolder)
+      restoreHiddenProjectForWorkDir(project.projectKey, true)
 
       useTabStore.getState().openTab(sessionId, t('sidebar.newSession'))
       useChatStore.getState().connectToSession(sessionId)
-      closeMobileDrawer()
       closeProjectEditor()
 
-      const context = await contextRequest
-      const resolvedLogicalRoot = context?.repoRoot || context?.workDir || logicalRoot || sourceFolder
       try {
-        await saveProjectDisplayName(resolvedLogicalRoot, name)
+        await saveProjectDisplayName(project.projectKey, name)
       } catch (displayNameError) {
         addToast({
           type: 'error',
@@ -582,20 +1184,20 @@ export function Sidebar({
     } finally {
       setProjectEditorLoading(false)
     }
-  }, [addToast, closeMobileDrawer, closeProjectEditor, restoreHiddenProjectForWorkDir, t])
+  }, [addToast, closeProjectEditor, restoreHiddenProjectForWorkDir, t])
 
   const openProjectEditor = useCallback((project: ProjectGroup) => {
     if (project.key === 'unknown' || !project.workDir) return
-    projectRootLookupRevisionRef.current += 1
     setProjectContextMenu(null)
     setProjectEditorError(null)
     setProjectEditor({ mode: 'edit', logicalRoot: project.key })
   }, [])
 
-  const submitProjectEdit = useCallback(async ({ name, logicalRoot }: ProjectEditorSubmission) => {
+  const submitProjectEdit = useCallback(async ({ name, logicalRoot, additionalDirectories }: ProjectEditorSubmission) => {
     setProjectEditorLoading(true)
     setProjectEditorError(null)
     try {
+      await desktopUiPreferencesApi.updateProjectDirectories(logicalRoot, additionalDirectories)
       await saveProjectDisplayName(logicalRoot, name)
       closeProjectEditor()
     } catch (error) {
@@ -618,16 +1220,26 @@ export function Sidebar({
     }
   }, [t])
 
+  const togglePinnedSession = useCallback((sessionId: string) => {
+    setContextMenu(null)
+    const nextPinned = !useSessionStore.getState().pinnedSessionIds.includes(sessionId)
+    void useSessionStore.getState().setSessionPinned(sessionId, nextPinned).catch(() => {
+      addToast({ type: 'error', message: t('sidebar.pinSessionFailed') })
+    })
+  }, [addToast, t])
+
+  const prunePinnedSessions = useCallback((deletedIds: readonly string[]) => {
+    useSessionStore.getState().pruneLocalPinnedSessions(deletedIds)
+  }, [])
+
   const togglePinnedProject = useCallback((projectKey: string) => {
     setProjectContextMenu(null)
+    const targetCompareKey = normalizePathKey(projectKey)
     setPinnedProjectKeys((current) => {
-      const next = new Set(current)
-      if (next.has(projectKey)) {
-        next.delete(projectKey)
-      } else {
-        next.add(projectKey)
-      }
-      persistSidebarProjectPreferences(buildSidebarProjectPreferences(projectOrder, next, hiddenProjectKeys, projectOrganization, projectSortBy))
+      const next = current.some((key) => normalizePathKey(key) === targetCompareKey)
+        ? current.filter((key) => normalizePathKey(key) !== targetCompareKey)
+        : normalizeProjectKeyList([projectKey, ...current])
+      persistSidebarProjectPreferences(buildSidebarProjectPreferences(projectOrder, next, hiddenProjectKeys, projectOrganization, projectSortBy, pinnedSessionIdsRef.current))
       return next
     })
   }, [hiddenProjectKeys, persistSidebarProjectPreferences, projectOrder, projectOrganization, projectSortBy])
@@ -644,22 +1256,29 @@ export function Sidebar({
         next,
         projectOrganization,
         projectSortBy,
+        pinnedSessionIdsRef.current,
       ))
       return next
     })
   }, [persistSidebarProjectPreferences, pinnedProjectKeys, projectOrder, projectOrganization, projectSortBy])
 
   const toggleHiddenProject = useCallback((project: ProjectGroup) => {
-    const wasHidden = hiddenProjectKeys.has(project.key)
+    const targetCompareKey = normalizePathKey(project.key)
+    const wasHidden = hiddenProjectCompareKeys.has(targetCompareKey)
     setProjectContextMenu(null)
     setHiddenProjectKeys((current) => {
       const next = new Set(current)
-      if (next.has(project.key)) {
-        next.delete(project.key)
-      } else {
+      let removed = false
+      for (const key of current) {
+        if (normalizePathKey(key) === targetCompareKey) {
+          next.delete(key)
+          removed = true
+        }
+      }
+      if (!removed) {
         next.add(project.key)
       }
-      persistSidebarProjectPreferences(buildSidebarProjectPreferences(projectOrder, pinnedProjectKeys, next, projectOrganization, projectSortBy))
+      persistSidebarProjectPreferences(buildSidebarProjectPreferences(projectOrder, pinnedProjectKeys, next, projectOrganization, projectSortBy, pinnedSessionIdsRef.current))
       return next
     })
     if (!wasHidden) {
@@ -668,24 +1287,35 @@ export function Sidebar({
         message: t('sidebar.projectHidden', { project: project.title }),
       })
     }
-  }, [addToast, hiddenProjectKeys, persistSidebarProjectPreferences, pinnedProjectKeys, projectOrder, projectOrganization, projectSortBy, t])
+  }, [addToast, hiddenProjectCompareKeys, persistSidebarProjectPreferences, pinnedProjectKeys, projectOrder, projectOrganization, projectSortBy, t])
 
   const hideProjectFromSidebar = useCallback((project: ProjectGroup) => {
+    const targetCompareKey = normalizePathKey(project.key)
     setProjectContextMenu(null)
-    if (hiddenProjectKeys.has(project.key)) return
+    if (hiddenProjectCompareKeys.has(targetCompareKey)) return
 
     setHiddenProjectKeys((current) => {
-      if (current.has(project.key)) return current
+      if ([...current].some((key) => normalizePathKey(key) === targetCompareKey)) return current
       const next = new Set(current)
       next.add(project.key)
-      persistSidebarProjectPreferences(buildSidebarProjectPreferences(projectOrder, pinnedProjectKeys, next, projectOrganization, projectSortBy))
+      persistSidebarProjectPreferences(buildSidebarProjectPreferences(projectOrder, pinnedProjectKeys, next, projectOrganization, projectSortBy, pinnedSessionIdsRef.current))
       return next
     })
     addToast({
       type: 'info',
       message: t('sidebar.projectHidden', { project: project.title }),
     })
-  }, [addToast, hiddenProjectKeys, persistSidebarProjectPreferences, pinnedProjectKeys, projectOrder, projectOrganization, projectSortBy, t])
+  }, [addToast, hiddenProjectCompareKeys, persistSidebarProjectPreferences, pinnedProjectKeys, projectOrder, projectOrganization, projectSortBy, t])
+
+  const copyRemoteProjectPath = useCallback(async (project: ProjectGroup) => {
+    setProjectContextMenu(null)
+    if (!project.workDir) return
+    const ok = await copyTextToClipboard(project.workDir)
+    addToast({
+      type: ok ? 'success' : 'error',
+      message: ok ? t('serverConnection.remotePathCopied') : t('common.copyFailed'),
+    })
+  }, [addToast, t])
 
   const openProjectInFileManager = useCallback(async (project: ProjectGroup) => {
     setProjectContextMenu(null)
@@ -715,21 +1345,62 @@ export function Sidebar({
     setPendingDeleteSessionId(id)
   }, [])
 
+  const handleMarkdown = useCallback((id: string, mode: SessionMarkdownActionMode) => {
+    setContextMenu(null)
+    const session = sessions.find((item) => item.id === id)
+    if (!session) return
+    void runSessionMarkdownAction({
+      sessionId: session.id,
+      title: session.title || t('tabs.untitled'),
+      mode,
+      addToast,
+      t,
+    })
+  }, [addToast, sessions, t])
+
+  const restoreArchivedSessions = useCallback(async (ids: string[]) => {
+    const { failures } = await setSessionsArchived(ids, false)
+    if (failures.length > 0) addToast({ type: 'error', message: t('sidebar.archiveRestoreFailed') })
+  }, [addToast, setSessionsArchived, t])
+
+  const handleArchive = useCallback(async (id: string) => {
+    setContextMenu(null)
+    const title = sessions.find((session) => session.id === id)?.title || t('tabs.untitled')
+    try {
+      await setSessionArchived(id, true)
+    } catch (error) {
+      addToast({
+        type: 'error',
+        message: t(error instanceof ApiError && error.status === 409 ? 'sidebar.archiveBusy' : 'sidebar.archiveFailed'),
+      })
+      return
+    }
+    addToast({
+      type: 'success',
+      message: t('sidebar.archivedToast', { title }),
+      duration: ARCHIVE_UNDO_DURATION_MS,
+      action: { label: t('common.undo'), onClick: () => void restoreArchivedSessions([id]) },
+    })
+  }, [addToast, restoreArchivedSessions, sessions, setSessionArchived, t])
+
   const confirmDelete = useCallback(async () => {
     if (!pendingDeleteSessionId) return
-    await deleteSession(pendingDeleteSessionId)
-    disconnectSession(pendingDeleteSessionId)
-    closeTab(pendingDeleteSessionId)
+    const sessionId = pendingDeleteSessionId
+    await deleteSession(sessionId)
+    prunePinnedSessions([sessionId])
+    disconnectSession(sessionId)
+    releaseWorkspaceSession(sessionId)
+    closeTab(sessionId)
     setPendingDeleteSessionId(null)
-  }, [closeTab, deleteSession, disconnectSession, pendingDeleteSessionId])
+  }, [closeTab, deleteSession, disconnectSession, pendingDeleteSessionId, prunePinnedSessions])
 
   const handleBatchSessionClick = useCallback((event: React.MouseEvent, id: string) => {
     if (event.shiftKey && lastSelectedSessionId) {
-      const start = filteredSessionIds.indexOf(lastSelectedSessionId)
-      const end = filteredSessionIds.indexOf(id)
+      const start = renderedSessionIds.indexOf(lastSelectedSessionId)
+      const end = renderedSessionIds.indexOf(id)
       if (start >= 0 && end >= 0) {
         const [from, to] = start < end ? [start, end] : [end, start]
-        selectSessions(filteredSessionIds.slice(from, to + 1))
+        selectSessions(renderedSessionIds.slice(from, to + 1))
         setLastSelectedSessionId(id)
         return
       }
@@ -737,13 +1408,58 @@ export function Sidebar({
 
     toggleSessionSelected(id)
     setLastSelectedSessionId(id)
-  }, [filteredSessionIds, lastSelectedSessionId, selectSessions, toggleSessionSelected])
+  }, [lastSelectedSessionId, renderedSessionIds, selectSessions, toggleSessionSelected])
+
+  /** 两个视图共用一份「点会话行」的行为，避免任务视图漏掉批量模式这一支。 */
+  const handleSessionRowClick = useCallback((event: React.MouseEvent, session: SessionListItem) => {
+    if (isBatchMode) {
+      handleBatchSessionClick(event, session.id)
+      return
+    }
+    useSessionStore.getState().openHistoricalSession(session)
+    useChatStore.getState().connectToSession(session.id)
+  }, [handleBatchSessionClick, isBatchMode])
 
   const handleExitBatchMode = useCallback(() => {
     exitBatchMode()
     setLastSelectedSessionId(null)
     setPendingBatchDeleteSessionIds(null)
   }, [exitBatchMode])
+
+  const openArchiveView = useCallback((projectRoot?: string) => {
+    closeAllSidebarMenus()
+    if (isBatchMode) handleExitBatchMode()
+    setArchiveView({ projectRoot })
+  }, [closeAllSidebarMenus, handleExitBatchMode, isBatchMode])
+
+  const handleBatchArchive = useCallback(async (ids: string[]) => {
+    // Running or waiting sessions would be refused one by one; skip them up
+    // front and count them with the server's refusals.
+    const busyIds = ids.filter((id) => runningSessionIds.has(id) || attentionSessionIds.has(id))
+    const eligibleIds = ids.filter((id) => !busyIds.includes(id))
+    setIsBatchArchiving(true)
+    try {
+      const { successes, failures } = eligibleIds.length > 0
+        ? await setSessionsArchived(eligibleIds, true)
+        : { successes: [], failures: [] }
+      if (successes.length > 0) {
+        addToast({
+          type: 'success',
+          message: t('sidebar.batchArchiveSucceeded', { count: successes.length }),
+          duration: ARCHIVE_UNDO_DURATION_MS,
+          action: { label: t('common.undo'), onClick: () => void restoreArchivedSessions(successes) },
+        })
+      }
+      const failedCount = busyIds.length + failures.length
+      if (failedCount > 0) {
+        addToast({ type: 'error', message: t('sidebar.batchArchiveFailed', { count: failedCount }) })
+      } else {
+        handleExitBatchMode()
+      }
+    } finally {
+      setIsBatchArchiving(false)
+    }
+  }, [addToast, attentionSessionIds, handleExitBatchMode, restoreArchivedSessions, runningSessionIds, setSessionsArchived, t])
 
   const requestBatchDelete = useCallback((ids: string[]) => {
     if (ids.length === 0) return
@@ -757,8 +1473,10 @@ export function Sidebar({
     setIsBatchDeleting(true)
     try {
       const result = await deleteSessions(ids)
+      prunePinnedSessions(result.successes)
       for (const sessionId of result.successes) {
         disconnectSession(sessionId)
+        releaseWorkspaceSession(sessionId)
         closeTab(sessionId)
       }
 
@@ -783,7 +1501,7 @@ export function Sidebar({
     } finally {
       setIsBatchDeleting(false)
     }
-  }, [addToast, closeTab, deleteSessions, disconnectSession, handleExitBatchMode, pendingBatchDeleteSessionIds, t])
+  }, [addToast, closeTab, deleteSessions, disconnectSession, handleExitBatchMode, pendingBatchDeleteSessionIds, prunePinnedSessions, t])
 
   const toggleGroupSelection = useCallback((ids: string[]) => {
     const allSelected = ids.every((id) => selectedSessionIds.has(id))
@@ -799,18 +1517,125 @@ export function Sidebar({
       suppressProjectClickRef.current = null
       return
     }
+    const targetCompareKey = normalizePathKey(projectKey)
     setCollapsedProjectKeys((current) => {
       const next = new Set(current)
-      if (next.has(projectKey)) {
-        next.delete(projectKey)
-      } else {
+      let removed = false
+      for (const key of current) {
+        if (normalizePathKey(key) === targetCompareKey) {
+          next.delete(key)
+          removed = true
+        }
+      }
+      if (!removed) {
         next.add(projectKey)
       }
+      writeStoredProjectCollapsed(next)
       return next
     })
   }, [])
 
-  const toggleProjectSessionExpansion = useCallback((projectKey: string) => {
+  const handleLocateProject = useCallback((projectKey: string) => {
+    if (!useUIStore.getState().sidebarOpen) setSidebarOpen(true)
+    setArchiveView(null)
+
+    const nextOrganization = isTaskView ? lastGroupedOrganizationRef.current : projectOrganization
+    const nextOrder = isTaskView && nextOrganization === 'project' ? [] : projectOrder
+    const normalizedTarget = normalizePathKey(projectKey)
+    const nextHidden = new Set(
+      [...hiddenProjectKeys].filter(
+        (key) => normalizePathKey(key) !== normalizedTarget,
+      ),
+    )
+    const organizationChanged = nextOrganization !== projectOrganization
+    const hiddenChanged = nextHidden.size !== hiddenProjectKeys.size
+
+    if (organizationChanged) {
+      setProjectHeaderMenu(null)
+      setProjectHeaderSubmenu(null)
+      setProjectOrganizationState(nextOrganization)
+      if (nextOrder !== projectOrder) setProjectOrder(nextOrder)
+    }
+    if (hiddenChanged) {
+      setHiddenProjectKeys(nextHidden)
+    }
+    if (organizationChanged || hiddenChanged) {
+      persistSidebarProjectPreferences(buildSidebarProjectPreferences(
+        nextOrder,
+        pinnedProjectKeys,
+        nextHidden,
+        nextOrganization,
+        projectSortBy,
+        pinnedSessionIdsRef.current,
+      ))
+    }
+
+    const nextCollapsed = new Set(
+      [...collapsedProjectKeys].filter((key) => normalizePathKey(key) !== normalizedTarget),
+    )
+    if (nextCollapsed.size !== collapsedProjectKeys.size) {
+      setCollapsedProjectKeys(nextCollapsed)
+      writeStoredProjectCollapsed(nextCollapsed)
+    }
+
+    pendingLocateProjectKeyRef.current = projectKey
+    const nextNonce = ++highlightProjectNonceRef.current
+    if (highlightProjectTimerRef.current !== null) {
+      window.clearTimeout(highlightProjectTimerRef.current)
+    }
+    setHighlightedProject({ key: projectKey, nonce: nextNonce })
+    highlightProjectTimerRef.current = window.setTimeout(() => {
+      setHighlightedProject((latest) => (latest?.nonce === nextNonce ? null : latest))
+      highlightProjectTimerRef.current = null
+    }, 1800)
+  }, [
+    collapsedProjectCompareKeys,
+    hiddenProjectKeys,
+    isTaskView,
+    persistSidebarProjectPreferences,
+    pinnedProjectKeys,
+    projectOrder,
+    projectOrganization,
+    projectSortBy,
+    setSidebarOpen,
+  ])
+
+  useEffect(() => () => {
+    if (highlightProjectTimerRef.current !== null) {
+      window.clearTimeout(highlightProjectTimerRef.current)
+    }
+  }, [])
+
+  useEffect(() => {
+    const targetKey = pendingLocateProjectKeyRef.current
+    if (!targetKey || !sidebarOpen || isTaskView || archiveView) return
+    if (!visibleProjectGroups.some((project) => project.key === targetKey)) {
+      pendingLocateProjectKeyRef.current = null
+      return
+    }
+    const scrollArea = sessionScrollAreaRef.current
+    if (!scrollArea) return
+    const sections = scrollArea.querySelectorAll<HTMLElement>('[data-sidebar-project-key]')
+    let targetSection: HTMLElement | null = null
+    for (const section of sections) {
+      if (section.dataset.sidebarProjectKey === targetKey) {
+        targetSection = section
+        break
+      }
+    }
+    if (!targetSection) {
+      pendingLocateProjectKeyRef.current = null
+      return
+    }
+    pendingLocateProjectKeyRef.current = null
+    const headerButton = targetSection.querySelector<HTMLButtonElement>('[data-sidebar-project-header]')
+    // Scroll the header button rather than the whole section so tall expanded
+    // project groups do not push their title and highlight ring above the viewport.
+    ;(headerButton ?? targetSection).scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+    headerButton?.focus({ preventScroll: true })
+  }, [archiveView, highlightedProject, isTaskView, sidebarOpen, visibleProjectGroups])
+
+  const toggleProjectSessionExpansion = useCallback((projectKey: string, shouldLoadMore = false) => {
     setExpandedProjectKeys((current) => {
       const next = new Set(current)
       if (next.has(projectKey)) {
@@ -820,6 +1645,9 @@ export function Sidebar({
       }
       return next
     })
+    if (shouldLoadMore) {
+      void useSessionStore.getState().loadMoreProjectSessions(projectKey)
+    }
   }, [])
 
   const handleStartRename = useCallback((id: string, currentTitle: string) => {
@@ -836,6 +1664,11 @@ export function Sidebar({
     setRenameValue('')
   }, [renamingId, renameValue, renameSession])
 
+  const cancelRename = useCallback(() => {
+    setRenamingId(null)
+    setRenameValue('')
+  }, [])
+
   useEffect(() => {
     if (!isBatchMode) return
 
@@ -849,195 +1682,334 @@ export function Sidebar({
 
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'a') {
         event.preventDefault()
-        selectSessions(filteredSessionIds)
+        selectSessions(visibleBatchSessionIds)
       }
     }
 
     document.addEventListener('keydown', handleKeyDown)
     return () => document.removeEventListener('keydown', handleKeyDown)
-  }, [filteredSessionIds, handleExitBatchMode, isBatchMode, selectSessions])
+  }, [handleExitBatchMode, isBatchMode, selectSessions, visibleBatchSessionIds])
+
+  const isMacDesktop = getDesktopHost().isDesktop && detectPlatform() === 'mac'
+  const reserveMacTrafficLights = isMacDesktop && !isRightSidebar
+  const reserveWindowsControls = hasCustomWindowControls() && isRightSidebar
+  const reserveRailTopBar = reserveMacTrafficLights || reserveWindowsControls
+  const sidebarTransition = useSidebarTransition(expanded)
+  const expandedLayerRef = useCallback((node: HTMLDivElement | null) => {
+    if (node) node.inert = sidebarTransition.expandedExiting
+  }, [sidebarTransition.expandedExiting])
+  const railLayerRef = useCallback((node: HTMLDivElement | null) => {
+    if (node) node.inert = sidebarTransition.railExiting
+  }, [sidebarTransition.railExiting])
+
+  const renderPrimaryNav = (collapsed: boolean, activeLayer: boolean, extraClassName = '') => {
+    const iconSize = collapsed ? 16 : 15
+    return (
+      <div
+        data-testid={activeLayer ? 'sidebar-primary-nav' : undefined}
+        className={`${collapsed ? 'mt-0.5 flex flex-col items-center gap-1.5' : 'flex flex-none flex-col gap-0.5 px-2 pb-1.5'}${extraClassName ? ` ${extraClassName}` : ''}`}
+      >
+        <NavItem
+          active={activeTabId === SCHEDULED_TAB_ID}
+          collapsed={collapsed}
+          label={t('sidebar.scheduled')}
+          tooltipPlacement={isRightSidebar ? 'bottom-end' : 'bottom-start'}
+          onClick={() => {
+            useTabStore.getState().openTab(SCHEDULED_TAB_ID, t('sidebar.scheduled'), 'scheduled')
+          }}
+          icon={<CalendarClock size={iconSize} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+        >
+          {t('sidebar.scheduled')}
+        </NavItem>
+        {showPhoneConnection && (
+          <NavItem
+            active={phoneConnectionActive}
+            collapsed={collapsed}
+            label={t('settings.tab.h5Access')}
+            tooltipPlacement={isRightSidebar ? 'bottom-end' : 'bottom-start'}
+            onClick={() => {
+              useUIStore.getState().setPendingSettingsTab('h5Access')
+              useUIStore.getState().setActiveSettingsTab('h5Access')
+              useTabStore.getState().openTab(SETTINGS_TAB_ID, t('sidebar.settings'), 'settings')
+            }}
+            icon={<Smartphone size={iconSize} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+          >
+            {t('settings.tab.h5Access')}
+          </NavItem>
+        )}
+        <NavItem
+          active={activeTabId === MARKET_TAB_ID || activeTabId === CONNECTORS_TAB_ID}
+          collapsed={collapsed}
+          label={t('sidebar.extensions')}
+          tooltipPlacement={isRightSidebar ? 'bottom-end' : 'bottom-start'}
+          onClick={() => {
+            useTabStore.getState().openTab(MARKET_TAB_ID, t('sidebar.extensions'), 'market')
+          }}
+          icon={<Puzzle size={iconSize} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+        >
+          {t('sidebar.extensions')}
+        </NavItem>
+      </div>
+    )
+  }
+
+  const renderSettingsDock = (collapsed: boolean, activeLayer: boolean, extraClassName = '') => {
+    const iconSize = collapsed ? 16 : 15
+    return (
+      <div
+        data-testid={activeLayer ? 'sidebar-settings-dock' : undefined}
+        className={`sidebar-settings-dock absolute bottom-0 left-0 right-0 flex items-center border-t border-[var(--color-border)] p-2 ${
+          collapsed ? 'justify-center' : 'gap-1'
+        }${extraClassName ? ` ${extraClassName}` : ''}`}
+      >
+        <div className={collapsed ? 'flex' : 'flex min-w-0 flex-1'}>
+          <NavItem
+            active={activeTabId === SETTINGS_TAB_ID && !phoneConnectionActive}
+            collapsed={collapsed}
+            label={t('sidebar.settings')}
+            tooltip={appVersion ? `${t('sidebar.settings')} · v${appVersion}` : t('sidebar.settings')}
+            tooltipPlacement={isRightSidebar ? 'top-end' : 'top-start'}
+            icon={<Settings size={iconSize} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+            onClick={() => {
+              if (showPhoneConnection && activeSettingsTab === 'h5Access') {
+                useUIStore.getState().setPendingSettingsTab(null)
+                useUIStore.getState().setActiveSettingsTab('general')
+              }
+              useTabStore.getState().openTab(SETTINGS_TAB_ID, t('sidebar.settings'), 'settings')
+            }}
+          >
+            {t('sidebar.settings')}
+          </NavItem>
+        </div>
+        {!collapsed && appVersion ? (
+          <Tooltip placement="top-end" appearance="surface" content={`cc-haha v${appVersion}`}>
+            <span
+              data-testid={activeLayer ? 'sidebar-app-version' : undefined}
+              className="shrink-0 cursor-default px-2 font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]"
+            >
+              v{appVersion}
+            </span>
+          </Tooltip>
+        ) : null}
+      </div>
+    )
+  }
+
+  const expandedLayerActive = !sidebarTransition.expandedExiting
+  const railLayerActive = !sidebarTransition.railExiting
 
   return (
     <aside
-      className="sidebar-panel relative h-full flex flex-col bg-[var(--color-surface-sidebar)] border-r border-[var(--color-border)] select-none"
+      className="sidebar-panel relative h-full select-none"
       data-state={expanded ? 'open' : 'closed'}
-      aria-label="Sidebar"
+      data-position={sidebarPosition}
+      data-transition-phase={sidebarTransition.phase}
+      aria-label={t('sidebar.regionLabel')}
     >
-      <div
-        data-testid="sidebar-title-region"
-        data-desktop-drag-region
-        className={`px-3 pb-2 ${isDesktopRuntime && !isWindows ? 'pt-[44px]' : 'pt-3'}`}
-      >
-        <div className={`flex ${expanded ? 'items-center justify-between gap-3' : 'flex-col items-center gap-2'}`}>
-          {/* The mark only stands in for the wordmark on the rail. Expanded,
-              the name says it better and the icon beside it is just clutter;
-              collapsed, the copy is width-clamped to zero and the header would
-              otherwise be empty. `sm` is the cleanest cut of the mark — two C's
-              and the seal bar, no cursor or sparkles to turn to mush at 24px. */}
-          {/* Expanded, `pl-3` lands the wordmark on the same 24px line as the
-              nav icons, the search glyph and the settings gear below it —
-              the section's own `px-3` alone left it sticking out on its own.
-              Collapsed, the mark is centered on the rail instead. */}
-          <div className={`flex min-w-0 items-center ${expanded ? 'gap-2.5 pl-3' : 'justify-center'}`}>
-            {!expanded ? <BrandSeal size="sm" /> : null}
-            {/* One form, at every width. The header used to carry "Claude Code
-                Haha" and swap to this below ~230px of title region, which meant
-                the app answered to two names depending on how the sidebar was
-                dragged. It goes by the short one. */}
-            <span
-              className={`sidebar-copy ${expanded ? 'sidebar-copy--visible' : 'sidebar-copy--hidden'} text-base font-bold tracking-tight text-[var(--color-text-primary)]`}
-              style={{ fontFamily: 'var(--font-headline)' }}
-            >
-              cc-<span className="text-[var(--color-brand)]">haha</span>
-            </span>
-          </div>
-          <div className={`flex items-center ${expanded ? 'gap-1.5' : 'flex-col gap-2'}`}>
-            <a
-              href="https://github.com/NanmiCoder/cc-haha"
-              target="_blank"
-              rel="noopener noreferrer"
-              className={`sidebar-copy ${expanded ? 'sidebar-copy--visible' : 'sidebar-copy--hidden'} inline-flex items-center justify-center rounded-[var(--radius-sm)] p-1 text-[var(--color-text-tertiary)] transition-colors hover:text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)]`}
-              title="GitHub"
-              tabIndex={expanded ? undefined : -1}
-              aria-hidden={!expanded}
-            >
-              <GitHubIcon />
-            </a>
-            {isMobile ? (
-              <button
-                type="button"
-                onClick={closeMobileDrawer}
-                className="sidebar-toggle-button flex h-11 w-11 items-center justify-center rounded-[var(--radius-lg)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface-sidebar)]"
-                aria-label={t('sidebar.collapse')}
-                title={t('sidebar.collapse')}
-              >
-                <span className="material-symbols-outlined text-[20px]">close</span>
-              </button>
+      {sidebarTransition.renderExpanded && (
+        <div
+          ref={expandedLayerRef}
+          data-sidebar-layer="expanded"
+          data-sidebar-layer-state={
+            sidebarTransition.expandedExiting
+              ? 'exiting'
+              : sidebarTransition.expandedEntering
+                ? 'entering'
+                : 'settled'
+          }
+          aria-hidden={sidebarTransition.expandedExiting || undefined}
+          className={`sidebar-layer sidebar-layer--expanded ${
+            sidebarTransition.expandedExiting
+              ? 'sidebar-layer--expanded-exiting pointer-events-none'
+              : sidebarTransition.expandedEntering
+                ? 'sidebar-layer--expanded-entering'
+                : ''
+          }`}
+        >
+          <div
+            data-testid={expandedLayerActive ? 'sidebar-title-region' : undefined}
+            data-desktop-drag-region={expandedLayerActive ? true : undefined}
+            style={reserveMacTrafficLights
+              ? { paddingLeft: 'calc(88px / var(--app-zoom, 1))' }
+              : reserveWindowsControls
+                ? { paddingRight: '142px' }
+                : undefined}
+            className={`sidebar-band sidebar-band--header flex h-[52px] shrink-0 items-center ${
+              isRightSidebar
+                ? `pl-2 ${reserveWindowsControls ? '' : 'pr-2.5'}`
+                : `pr-2 ${reserveMacTrafficLights ? '' : 'pl-2.5'}`
+            }`}
+          >
+            {isRightSidebar ? (
+              <div className="flex w-full min-w-0 items-center justify-between gap-1.5">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={toggleSidebar}
+                    data-testid={expandedLayerActive ? 'sidebar-collapse-button' : undefined}
+                    className="sidebar-toggle-button sidebar-toggle-button--open flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-control)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface-sidebar)]"
+                    aria-label={t('sidebar.collapse')}
+                    title={t('sidebar.collapse')}
+                    tabIndex={expandedLayerActive ? undefined : -1}
+                  >
+                    <SidebarToggleIcon collapsed={false} position={sidebarPosition} />
+                  </button>
+                  <div
+                    data-testid={expandedLayerActive ? 'sidebar-brand-slot' : undefined}
+                    className="flex min-w-0 items-center gap-2"
+                  >
+                    <span className="truncate text-[15px] font-semibold leading-5 tracking-tight text-[var(--color-text-primary)]">
+                      cc-<span className="text-[var(--color-brand)]">haha</span>
+                    </span>
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-0.5">
+                  <a
+                    href="https://github.com/NanmiCoder/cc-haha"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-[var(--radius-control)] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-sidebar-item-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
+                    title="GitHub"
+                    tabIndex={expandedLayerActive ? undefined : -1}
+                    aria-hidden={!expandedLayerActive || undefined}
+                  >
+                    <GitHubIcon />
+                  </a>
+                </div>
+              </div>
             ) : (
-              <button
-                type="button"
-                onClick={toggleSidebar}
-                data-testid={expanded ? 'sidebar-collapse-button' : 'sidebar-expand-button'}
-                className={`sidebar-toggle-button ${expanded ? 'sidebar-toggle-button--open h-8 w-8' : 'sidebar-toggle-button--collapsed h-8 w-8'} flex items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface-sidebar)]`}
-                aria-label={expanded ? t('sidebar.collapse') : t('sidebar.expand')}
-                title={expanded ? t('sidebar.collapse') : t('sidebar.expand')}
-              >
-                <SidebarToggleIcon collapsed={!expanded} />
-              </button>
+              <div className="flex w-full items-center justify-between gap-2">
+                {/* Expanded, the wordmark sits cleanly beside the macOS traffic lights
+                    (x ≈ 16..76 DIPs on macOS 26+, 16..68 DIPs on earlier releases, unscaled
+                    by webContents zoom) inside the shared 52px window topbar. */}
+                <div
+                  data-testid={expandedLayerActive ? 'sidebar-brand-slot' : undefined}
+                  className="flex min-w-0 items-center gap-2"
+                >
+                  <span className="truncate text-[15px] font-semibold leading-5 tracking-tight text-[var(--color-text-primary)]">
+                    cc-<span className="text-[var(--color-brand)]">haha</span>
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-0.5">
+                  <a
+                    href="https://github.com/NanmiCoder/cc-haha"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-[var(--radius-control)] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-sidebar-item-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
+                    title="GitHub"
+                    tabIndex={expandedLayerActive ? undefined : -1}
+                    aria-hidden={!expandedLayerActive || undefined}
+                  >
+                    <GitHubIcon />
+                  </a>
+                  <button
+                    type="button"
+                    onClick={toggleSidebar}
+                    data-testid={expandedLayerActive ? 'sidebar-collapse-button' : undefined}
+                    className="sidebar-toggle-button sidebar-toggle-button--open flex h-7 w-7 items-center justify-center rounded-[var(--radius-control)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface-sidebar)]"
+                    aria-label={t('sidebar.collapse')}
+                    title={t('sidebar.collapse')}
+                    tabIndex={expandedLayerActive ? undefined : -1}
+                  >
+                    <SidebarToggleIcon collapsed={false} position={sidebarPosition} />
+                  </button>
+                </div>
+              </div>
             )}
           </div>
-        </div>
-      </div>
 
-      <div className={`px-3 pb-3 flex flex-col ${expanded ? 'gap-0.5' : 'items-center gap-2'}`}>
-        <NavItem
-          active={false}
-          collapsed={!expanded}
-          label={t('sidebar.newSession')}
-          touchFriendly={isMobile}
-          onClick={() => {
-            const currentTabId = useTabStore.getState().activeTabId
-            const currentSession = currentTabId
-              ? useSessionStore.getState().sessions.find((s) => s.id === currentTabId)
-              : null
-            void createSessionForWorkDir(currentSession?.workDir || currentSession?.projectRoot || undefined)
-          }}
-          icon={<PlusIcon />}
-        >
-          {t('sidebar.newSession')}
-        </NavItem>
-        {!isMobile && (
-          <NavItem
-            active={activeTabId === SCHEDULED_TAB_ID}
-            collapsed={!expanded}
-            label={t('sidebar.scheduled')}
-            touchFriendly={isMobile}
-            onClick={() => {
-              useTabStore.getState().openTab(SCHEDULED_TAB_ID, t('sidebar.scheduled'), 'scheduled')
-              closeMobileDrawer()
-            }}
-            icon={<ClockIcon />}
-          >
-            {t('sidebar.scheduled')}
-          </NavItem>
-        )}
-        {!isMobile && (
-          <NavItem
-            active={activeTabId === MARKET_TAB_ID}
-            collapsed={!expanded}
-            label={t('sidebar.market')}
-            touchFriendly={isMobile}
-            onClick={() => {
-              useTabStore.getState().openTab(MARKET_TAB_ID, t('sidebar.market'), 'market')
-              closeMobileDrawer()
-            }}
-            icon={<StorefrontIcon />}
-          >
-            {t('sidebar.market')}
-          </NavItem>
-        )}
-      </div>
-
-      {expanded ? (
-        <>
           <div
-            data-testid="sidebar-search-controls-section"
-            className="sidebar-section sidebar-section--visible relative z-20 flex-none px-3 pb-2"
+            data-testid={expandedLayerActive ? 'sidebar-search-controls-section' : undefined}
+            className="sidebar-band sidebar-band--search sidebar-section sidebar-section--visible relative z-[var(--z-sticky)] flex-none px-2 pb-1.5 pt-1"
             style={{ overflow: 'visible' }}
           >
-            <div className="flex items-center gap-1.5">
+            <div className="flex h-8 items-center gap-1">
               <button
                 type="button"
                 onClick={() => openModal('globalSearch')}
-                className={`flex min-w-0 flex-1 items-center gap-2 rounded-[var(--radius-md)] border border-[var(--color-sidebar-search-border)] bg-[var(--color-sidebar-search-bg)] pl-3 pr-2 text-left text-[13px] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-sidebar-item-hover)] focus-visible:border-[var(--color-border-focus)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface-sidebar)] ${isMobile ? 'h-11' : 'h-9'}`}
+                className="v6c-field flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-[var(--radius-card-inner)] pl-2.5 pr-1.5 text-left text-[12px] text-[var(--color-text-tertiary)] transition-[background-color,color,box-shadow] duration-150 hover:text-[var(--color-text-secondary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--color-surface-sidebar)]"
                 aria-label={t('search.global.trigger')}
                 title={t('search.global.trigger')}
               >
-                <span className="pointer-events-none flex shrink-0 items-center text-[var(--color-text-tertiary)]">
-                  <SearchIcon />
-                </span>
-                <span className="min-w-0 flex-1 truncate pl-2">{t('search.global.trigger')}</span>
-                <kbd className="pointer-events-none shrink-0 rounded border border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-1 font-mono text-[10px] leading-tight text-[var(--color-text-tertiary)]">⌘K</kbd>
+                <Search size={13} strokeWidth={ICON_STROKE} className="pointer-events-none shrink-0" aria-hidden="true" />
+                <span className="min-w-0 flex-1 truncate">{t('search.global.trigger')}</span>
+                <Kbd size="xs" appearance="subtle">{MOD_KEY}K</Kbd>
               </button>
               <IconButton
-                icon={<RefreshCw className={`h-4 w-4 ${showRefreshLoading ? 'animate-spin' : ''}`} strokeWidth={1.9} aria-hidden="true" />}
-                label={t('sidebar.refreshSessions')}
-                onClick={() => void refreshSessionsNow()}
-                size={isMobile ? '2xl' : 'lg'}
-                tone="secondary"
+                icon={<Bell size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+                label={t('sidebar.taskView')}
+                onClick={toggleTaskView}
+                size="md"
+                tone="muted"
+                pressed={isTaskView}
+                bordered={isTaskView}
                 surface="sidebar"
-                className="border border-[var(--color-sidebar-search-border)] bg-[var(--color-sidebar-search-bg)]"
+                data-testid={expandedLayerActive ? 'sidebar-task-view-toggle' : undefined}
               />
-              <IconButton
-                icon={isBatchMode ? 'close' : 'delete_sweep'}
-                label={isBatchMode ? t('sidebar.batchExit') : t('sidebar.batchManage')}
-                onClick={isBatchMode ? handleExitBatchMode : enterBatchMode}
-                size={isMobile ? '2xl' : 'lg'}
-                tone={isBatchMode ? 'brand' : 'secondary'}
-                surface="sidebar"
-                aria-pressed={isBatchMode}
-                className={isBatchMode
-                  ? 'border border-[var(--color-brand)] bg-[var(--color-sidebar-item-active)]'
-                  : 'border border-[var(--color-sidebar-search-border)] bg-[var(--color-sidebar-search-bg)]'}
-              />
+              <Tooltip
+                placement="bottom-end"
+                appearance="surface"
+                content={(
+                  <span className="flex items-center gap-2 whitespace-nowrap font-medium">
+                    {t('sidebar.newSession')}
+                    <Kbd size="xs">{MOD_KEY}N</Kbd>
+                  </span>
+                )}
+              >
+                <IconButton
+                  icon={<Plus size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+                  label={t('sidebar.newSession')}
+                  showTooltip={false}
+                  onClick={createSessionInCurrentProject}
+                  size="md"
+                  tone="default"
+                  filled
+                  surface="sidebar"
+                  data-testid={expandedLayerActive ? 'sidebar-new-session-button' : undefined}
+                />
+              </Tooltip>
             </div>
           </div>
 
+          {showServerEnvironmentSwitcher && (
+            <div className="sidebar-band sidebar-band--nav flex-none">
+              <ServerEnvironmentSwitcher expanded activeLayer={expandedLayerActive} />
+            </div>
+          )}
+
+          {renderPrimaryNav(false, expandedLayerActive, 'sidebar-band sidebar-band--nav')}
+
           <div
-            data-testid="sidebar-session-list-section"
-            className="sidebar-section sidebar-section--visible flex flex-1 min-h-0 flex-col"
+            data-testid={expandedLayerActive ? 'sidebar-session-list-section' : undefined}
+            className="sidebar-band sidebar-band--list sidebar-section sidebar-section--visible flex flex-1 min-h-0 flex-col"
           >
             {isBatchMode && (
-              <div className="mx-3 mb-2 rounded-[8px] border border-[var(--color-border)] bg-[var(--color-surface)] px-2.5 py-2 shadow-sm">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="min-w-0 text-xs font-medium text-[var(--color-text-primary)]">
+              <div className="v6c-glass-card mx-2 mb-1 mt-1.5 rounded-[var(--radius-lg)] border border-[var(--color-border)] p-2">
+                <div className="flex items-center gap-1 pl-1">
+                  <span className="min-w-0 flex-1 text-[12px] font-medium tabular-nums text-[var(--color-text-primary)]">
                     {t('sidebar.batchSelectedCount', { count: selectedCount })}
                   </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (visibleBatchSessionIds.every((id) => selectedSessionIds.has(id))) {
+                        deselectSessions(visibleBatchSessionIds)
+                      } else {
+                        selectSessions(visibleBatchSessionIds)
+                      }
+                    }}
+                    disabled={visibleBatchSessionIds.length === 0}
+                    className="h-6 flex-shrink-0 rounded-[var(--radius-sm)] px-1.5 text-[11px] font-medium text-[var(--color-text-secondary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] disabled:opacity-50"
+                  >
+                    {visibleBatchSessionIds.length > 0 && visibleBatchSessionIds.every((id) => selectedSessionIds.has(id))
+                      ? t('sidebar.batchDeselectAll')
+                      : t('sidebar.batchSelectAll')}
+                  </button>
                   <IconButton
-                    icon={<span className="material-symbols-outlined text-[17px]" aria-hidden="true">close</span>}
+                    icon={<X size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />}
                     label={t('sidebar.batchExit')}
                     onClick={handleExitBatchMode}
-                    size="sm"
+                    size="xs"
                     tone="muted"
                   />
                 </div>
@@ -1045,96 +2017,246 @@ export function Sidebar({
                   <Button
                     variant="secondary"
                     size="base"
-                    onClick={() => {
-                      if (filteredSessionIds.every((id) => selectedSessionIds.has(id))) {
-                        deselectSessions(filteredSessionIds)
-                      } else {
-                        selectSessions(filteredSessionIds)
-                      }
-                    }}
-                    disabled={filteredSessionIds.length === 0}
+                    icon={<Archive size={14} strokeWidth={ICON_STROKE} className="shrink-0" aria-hidden="true" />}
+                    className="min-w-0 whitespace-nowrap tabular-nums"
+                    title={batchArchiveLabel}
+                    onClick={() => void handleBatchArchive([...selectedSessionIds])}
+                    disabled={selectedCount === 0 || isBatchArchiving}
+                    loading={isBatchArchiving}
                   >
-                    {filteredSessionIds.length > 0 && filteredSessionIds.every((id) => selectedSessionIds.has(id))
-                      ? t('sidebar.batchDeselectAll')
-                      : t('sidebar.batchSelectAll')}
+                    <span className="min-w-0 truncate">{batchArchiveLabel}</span>
                   </Button>
                   <Button
                     variant="danger"
                     size="base"
+                    icon={<Trash2 size={14} strokeWidth={ICON_STROKE} className="shrink-0" aria-hidden="true" />}
+                    className="min-w-0 whitespace-nowrap tabular-nums"
+                    title={batchDeleteLabel}
                     onClick={() => requestBatchDelete([...selectedSessionIds])}
-                    disabled={selectedCount === 0}
+                    disabled={selectedCount === 0 || isBatchArchiving}
                   >
-                    {t('sidebar.batchDeleteSelected', { count: selectedCount })}
+                    <span className="min-w-0 truncate">{batchDeleteLabel}</span>
                   </Button>
                 </div>
               </div>
             )}
-            <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
-              {indexAnnouncement}
-            </div>
-            {showIndexDegraded && (
-              <div
-                data-testid="sidebar-index-degraded"
-                aria-hidden="true"
-                className="mx-4 mb-1 flex-none text-[11px] leading-5 text-[var(--color-text-tertiary)]"
-              >
-                {t('sidebar.indexDegraded')}
-              </div>
-            )}
-            <div
+            <ScrollArea
               ref={sessionScrollAreaRef}
+              autohide
+              fadeTop
+              fadeBottom
+              onScroll={(event) => {
+                const el = event.currentTarget
+                if (isTaskView && !archiveView) {
+                  const history = useSessionStore.getState().recentHistory
+                  if (
+                    history.initialized &&
+                    history.hasMore &&
+                    !history.isLoading &&
+                    !history.error &&
+                    el.scrollHeight - el.clientHeight - el.scrollTop <= 96
+                  ) {
+                    void useSessionStore.getState().loadMoreRecentSessions()
+                  }
+                  return
+                }
+                notifyProjectHistoryAtSidebarBottom(el)
+              }}
+              onScrollCapture={() => {
+                clearGitPrHoverTimers()
+                setHoveredGitPr((current) => (current ? null : current))
+              }}
               data-testid="sidebar-session-scroll-area"
-              className="sidebar-scroll-area min-h-0 flex-1 overflow-y-auto px-3 pb-20"
+              className="sidebar-scroll-area group/sidebar-list min-h-0 flex-1 px-2 pb-16 pt-1"
             >
-              {error && (
-                <ErrorState
-                  className="mx-1 mt-2 break-words"
-                  size="sm"
-                  tone="strong"
-                  title={t('sidebar.sessionListFailed')}
-                  detail={error}
-                  onRetry={() => fetchSessions()}
-                  retryLabel={t('common.retry')}
-                />
-              )}
-              {showInitialLoading ? (
-                <div className="px-3 py-4 text-center text-xs text-[var(--color-text-tertiary)]">
-                  {t('common.loading')}
-                </div>
-              ) : !error && filteredSessions.length === 0 && (
-                <div className="px-3 py-2">
-                  <EmptyState variant="inline" title={t('sidebar.noSessions')} />
-                </div>
-              )}
-              {!showInitialLoading && (
+              {/* Refresh and batch-manage used to sit beside the search box as
+                  two full-size bordered buttons, which made them read as peers
+                  of search. They are list maintenance, so they live with the
+                  list: in this section header, revealed on hover like its other
+                  actions. The header stays
+                  rendered while the first load is in flight, so a stuck load can
+                  still be retried by hand. */}
+              {!archiveView && (
                 <ProjectHeaderActions
-                  title={t('sidebar.projects')}
+                  title={isTaskView ? t('sidebar.tasks') : t('sidebar.projects')}
                   menuLabel={t('sidebar.projectMenu')}
                   createLabel={t('sidebar.newProject')}
+                  refreshLabel={t('sidebar.refreshSessions')}
+                  refreshing={showRefreshLoading}
+                  onRefresh={() => void refreshSessionsNow()}
+                  batchLabel={isBatchMode ? t('sidebar.batchExit') : t('sidebar.batchManage')}
+                  batchActive={isBatchMode}
+                  onToggleBatch={isBatchMode ? handleExitBatchMode : enterBatchMode}
                   onOpenMenu={(event) => openProjectHeaderMenu(event, 'main')}
                   onOpenCreate={(event) => openProjectHeaderMenu(event, 'create')}
                   actionsRef={projectHeaderActionsRef}
-                  isMobile={isMobile}
                 />
               )}
-              {visibleProjectGroups.map((project) => {
-                const projectCollapsed = collapsedProjectKeys.has(project.key)
-                const sessionsExpanded = expandedProjectKeys.has(project.key)
-                const visibleItems = projectCollapsed
-                  ? []
-                  : getVisibleProjectSessions(project.sessions, sessionsExpanded, activeTabId)
-                const hiddenCount = project.sessions.length - visibleItems.length
-                const groupIds = project.sessions.map((session) => session.id)
-                const groupSelectedCount = groupIds.filter((id) => selectedSessionIds.has(id)).length
-                const hasInternalScroll = sessionsExpanded && project.sessions.length > PROJECT_GROUP_SCROLL_COUNT
+              {archiveView ? null : showInitialLoading ? (
+                <div className="px-2 py-4 text-center text-[12px] text-[var(--color-text-tertiary)]">
+                  {t('common.loading')}
+                </div>
+              ) : filteredSessions.length === 0 && !(isTaskView && recentHistory.error) && (isTaskView || visibleProjectGroups.length === 0) && (
+                <div className="px-2 py-2">
+                  <EmptyState variant="inline" title={t('sidebar.noSessions')} />
+                </div>
+              )}
+              {archiveView ? (
+                <ArchivedSessionsPanel projectRoot={archiveView.projectRoot} onBack={() => setArchiveView(null)} />
+              ) : isTaskView ? (
+                <SidebarTaskList
+                  groups={taskGroups}
+                  activeTabId={activeTabId}
+                  runningSessionIds={runningSessionIds}
+                  attentionSessionIds={attentionSessionIds}
+                  pinnedSessionIds={pinnedSessionIdSet}
+                  selectedSessionIds={selectedSessionIds}
+                  isBatchMode={isBatchMode}
+                  renamingId={renamingId}
+                  renameValue={renameValue}
+                  workspaceLabelFor={workspaceLabelFor}
+                  onRenameChange={setRenameValue}
+                  onFinishRename={handleFinishRename}
+                  onCancelRename={cancelRename}
+                  onSessionClick={handleSessionRowClick}
+                  onSessionContextMenu={handleContextMenu}
+                  onSessionOpenMenu={handleOpenSessionMenu}
+                  gitPrStatuses={taskViewGitPrStatuses}
+                  openGitPrSessionId={hoveredGitPr?.kind === 'session' ? hoveredGitPr.sessionId : null}
+                  onGitPrHoverStart={handleGitPrHoverStart}
+                  onGitPrHoverEnd={handleGitPrHoverEnd}
+                  onGitPrOpenPopover={handleGitPrOpenPopover}
+                  hasMore={recentHistory.initialized && recentHistory.hasMore}
+                  isLoadingMore={recentHistory.isLoading && !showInitialLoading}
+                  loadMoreError={recentHistory.error}
+                  onLoadMore={() => void useSessionStore.getState().loadMoreRecentSessions()}
+                  t={t}
+                />
+              ) : (
+                <>
+                  {visiblePinnedSessions.length > 0 && (() => {
+                    const pinnedSelectedCount = visiblePinnedSessionIds.filter((id) => selectedSessionIds.has(id)).length
+                    return (
+                      <section
+                        data-testid="sidebar-pinned-sessions-section"
+                        aria-label={t('sidebar.pinnedSessions')}
+                        className="mb-3"
+                      >
+                        <div className="flex h-7 items-center gap-1.5 px-2">
+                          <Pin size={12} strokeWidth={ICON_STROKE} className="flex-shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
+                          <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-[var(--color-text-secondary)]">
+                            {t('sidebar.pinnedSessions')}
+                          </span>
+                          {isBatchMode ? (
+                            <button
+                              type="button"
+                              onClick={() => toggleGroupSelection(visiblePinnedSessionIds)}
+                              className={`h-6 rounded-[var(--radius-sm)] px-1.5 text-[11px] font-medium transition-colors hover:bg-[var(--color-sidebar-item-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
+                                pinnedSelectedCount > 0
+                                  ? 'text-[var(--color-text-primary)]'
+                                  : 'text-[var(--color-text-tertiary)] hover:text-[var(--color-text-secondary)]'
+                              }`}
+                              aria-label={t('sidebar.batchSelectGroup', { group: t('sidebar.pinnedSessions') })}
+                            >
+                              {pinnedSelectedCount === visiblePinnedSessionIds.length
+                                ? t('sidebar.batchDeselectAll')
+                                : t('sidebar.batchSelectAll')}
+                            </button>
+                          ) : (
+                            <span
+                              data-testid="sidebar-pinned-sessions-count"
+                              className="flex-shrink-0 text-[11px] font-medium tabular-nums text-[var(--color-text-tertiary)]"
+                            >
+                              {visiblePinnedSessions.length}
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-px">
+                          {visiblePinnedSessions.map((session) => (
+                            <div
+                              key={session.id}
+                              data-sidebar-session-id={session.id}
+                              className="group/session-row relative mb-px last:mb-0"
+                            >
+                              {renamingId === session.id ? (
+                                <input
+                                  autoFocus
+                                  aria-label={t('common.rename')}
+                                  value={renameValue}
+                                  onChange={(e) => setRenameValue(e.target.value)}
+                                  onBlur={handleFinishRename}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') handleFinishRename()
+                                    if (e.key === 'Escape') cancelRename()
+                                  }}
+                                  className="v6c-field h-[30px] w-full rounded-[var(--radius-control)] border border-[var(--color-border-focus)] px-2 text-[13px] text-[var(--color-text-primary)] outline-none"
+                                />
+                              ) : (
+                                <SidebarSessionCard
+                                  session={session}
+                                  variant="task"
+                                  workspaceLabel={workspaceLabelFor(session)}
+                                  isPinned
+                                  isActive={session.id === activeTabId}
+                                  isSelected={selectedSessionIds.has(session.id)}
+                                  isRunning={runningSessionIds.has(session.id)}
+                                  needsAttention={attentionSessionIds.has(session.id)}
+                                  isBatchMode={isBatchMode}
+                                  gitPrStatus={pinnedGitPrStatuses[session.id] ?? null}
+                                  isGitPrPopoverOpen={hoveredGitPr?.kind === 'session' && hoveredGitPr.sessionId === session.id}
+                                  onGitPrHoverStart={handleGitPrHoverStart}
+                                  onGitPrHoverEnd={handleGitPrHoverEnd}
+                                  onGitPrOpenPopover={handleGitPrOpenPopover}
+                                  onClick={handleSessionRowClick}
+                                  onContextMenu={handleContextMenu}
+                                  onOpenMenu={handleOpenSessionMenu}
+                                  t={t}
+                                />
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </section>
+                    )
+                  })()}
+                  {visibleProjectGroups.map((project) => {
+                    const projectCompareKey = normalizePathKey(project.key)
+                    const projectCollapsed = collapsedProjectCompareKeys.has(projectCompareKey)
+                    const sessionsExpanded = expandedProjectKeys.has(project.key)
+                    const unpinnedSessions = visiblePinnedSessionIdSet.size === 0
+                      ? project.sessions
+                      : project.sessions.filter((session) => !visiblePinnedSessionIdSet.has(session.id))
+                    const visibleItems = projectCollapsed
+                      ? []
+                      : getVisibleProjectSessions(unpinnedSessions, sessionsExpanded, activeTabId, attentionSessionIds)
+                    const hiddenCount = unpinnedSessions.length - visibleItems.length
+                    const projectSessionTotal = projectSessionTotalsByCompareKey.get(projectCompareKey)
+                    // Kept in the list only by its archive: no session left to show.
+                    const archiveOnly = project.sessions.length === 0 && !projectSessionTotal
+                    const hasUnloadedSessions = projectSessionTotal === undefined
+                      ? false
+                      : projectSessionTotal > project.sessions.length
+                    const showSessionFoldControl = unpinnedSessions.length > PROJECT_GROUP_VISIBLE_COUNT ||
+                      hasUnloadedSessions ||
+                      (sessionsExpanded && project.sessions.length > PROJECT_GROUP_VISIBLE_COUNT)
+                    const groupIds = unpinnedSessions.map((session) => session.id)
+                    const groupSelectedCount = groupIds.filter((id) => selectedSessionIds.has(id)).length
+                const history = projectHistory[project.key]
                 const isProjectDragging = draggingProjectKey === project.key
-                const isProjectPinned = pinnedProjectKeys.has(project.key)
+                const isProjectPinned = pinnedProjectCompareKeySet.has(projectCompareKey)
+                const canDragProject = !isBatchMode && (isProjectPinned || projectOrganization !== 'project')
                 const dropBefore = projectDropTarget?.key === project.key && projectDropTarget.position === 'before'
                 const dropAfter = projectDropTarget?.key === project.key && projectDropTarget.position === 'after'
+                const projectMainGitPr = projectMainGitPrByKey.get(project.key) ?? null
+                const isProjectGitPrPopoverOpen =
+                  hoveredGitPr?.kind === 'project' && hoveredGitPr.projectKey === project.key
+                const isHighlightedProject = highlightedProject !== null
+                  && normalizePathKey(highlightedProject.key) === projectCompareKey
                 return (
                   <section
                     key={project.key}
                     data-testid={`sidebar-project-group-${domSafeProjectKey(project.key)}`}
+                    data-sidebar-project-key={project.key}
                     onDragOver={(event) => handleProjectDragOver(event, project.key)}
                     onDrop={(event) => handleProjectDrop(event, project.key)}
                     onDragLeave={(event) => {
@@ -1142,20 +2264,25 @@ export function Sidebar({
                         setProjectDropTarget((current) => current?.key === project.key ? null : current)
                       }
                     }}
-                    className={`group/project relative mb-3.5 transition-opacity ${isProjectDragging ? 'opacity-50' : ''}`}
+                    className={`group/project relative mb-2 transition-opacity ${isProjectDragging ? 'opacity-50' : ''}`}
                   >
                     {dropBefore && (
-                      <div className="pointer-events-none absolute -top-1 left-1 right-1 z-10 h-0.5 rounded-full bg-[var(--color-brand)]" />
+                      <div className="pointer-events-none absolute -top-1 left-1 right-1 z-[var(--z-raised)] h-0.5 rounded-full bg-[var(--color-brand)]" />
                     )}
-                    <div className="flex items-center gap-1">
+                    <div className="flex items-center gap-0.5">
                       <button
                         type="button"
-                        draggable={!isBatchMode}
+                        data-sidebar-project-header
+                        draggable={canDragProject}
                         onDragStart={(event) => handleProjectDragStart(event, project.key)}
                         onDragEnd={clearProjectDragState}
                         onClick={() => toggleProjectCollapsed(project.key)}
                         data-state={projectCollapsed ? 'closed' : 'open'}
-                        className={`flex min-w-0 flex-1 cursor-grab items-center gap-2 rounded-[var(--radius-md)] px-1.5 text-left transition-[background,color] active:cursor-grabbing hover:bg-[var(--color-sidebar-item-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${isMobile ? 'min-h-11 py-2.5' : 'py-2'}`}
+                        className={`flex h-7 min-w-0 flex-1 ${canDragProject ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} items-center gap-2 rounded-[var(--radius-control)] px-2 text-left transition-colors hover:bg-[var(--color-sidebar-item-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
+                          isHighlightedProject
+                            ? 'v6c-raised text-[var(--color-text-primary)]'
+                            : ''
+                        }`}
                         aria-expanded={!projectCollapsed}
                         aria-label={t(projectCollapsed ? 'sidebar.expandProject' : 'sidebar.collapseProject', { project: project.title })}
                         title={project.subtitle || project.title}
@@ -1163,38 +2290,44 @@ export function Sidebar({
                         <span
                           data-testid={`sidebar-project-icon-${domSafeProjectKey(project.key)}`}
                           data-icon-state={projectCollapsed ? 'closed' : 'open'}
-                          className={`flex h-5 w-5 flex-shrink-0 items-center justify-center transition-colors ${
-                            projectCollapsed
-                              ? 'text-[var(--color-text-secondary)]'
-                              : 'text-[var(--color-text-primary)]'
-                          }`}
+                          className="flex h-4 w-4 flex-shrink-0 items-center justify-center text-[var(--color-text-tertiary)]"
                         >
                           {projectCollapsed ? (
-                            <Folder className="h-[18px] w-[18px]" strokeWidth={1.9} aria-hidden="true" />
+                            <Folder size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />
                           ) : (
-                            <FolderOpen className="h-[18px] w-[18px]" strokeWidth={1.9} aria-hidden="true" />
+                            <FolderOpen size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />
                           )}
                         </span>
-                        <span className={`min-w-0 flex-1 truncate text-[13px] font-semibold leading-5 transition-colors ${
-                          projectCollapsed
-                            ? 'text-[var(--color-text-secondary)]'
-                            : 'text-[var(--color-text-primary)]'
-                        }`}>
+                        <span
+                          className={`min-w-0 flex-1 truncate text-[12px] font-semibold ${
+                            isHighlightedProject
+                              ? 'text-[var(--color-text-primary)]'
+                              : 'text-[var(--color-text-secondary)]'
+                          }`}
+                        >
                           {project.title}
                         </span>
                         {isProjectPinned && (
-                          <Pin className="h-3.5 w-3.5 flex-shrink-0 text-[var(--color-text-tertiary)]" strokeWidth={1.8} aria-hidden="true" />
+                          <Pin size={12} strokeWidth={ICON_STROKE} className="flex-shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
+                        )}
+                        {!isBatchMode && !archiveOnly && (
+                          <span
+                            data-testid={`sidebar-project-count-${domSafeProjectKey(project.key)}`}
+                            className="flex-shrink-0 text-[11px] font-medium tabular-nums text-[var(--color-text-tertiary)] group-hover/project:hidden group-focus-within/project:hidden"
+                          >
+                            {projectSessionTotal ?? project.sessions.length}
+                          </span>
                         )}
                       </button>
                       <div className="flex flex-shrink-0 items-center gap-1">
-                        {isBatchMode && (
+                        {isBatchMode && !archiveOnly && groupIds.length > 0 && (
                           <button
                             type="button"
                             onClick={() => toggleGroupSelection(groupIds)}
-                            className={`rounded-[var(--radius-sm)] px-1.5 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
+                            className={`h-6 rounded-[var(--radius-sm)] px-1.5 text-[11px] font-medium transition-colors hover:bg-[var(--color-sidebar-item-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
                               groupSelectedCount > 0
-                                ? 'text-[var(--color-brand)] hover:bg-[var(--color-brand-soft)]'
-                                : 'text-[var(--color-text-tertiary)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-secondary)]'
+                                ? 'text-[var(--color-text-primary)]'
+                                : 'text-[var(--color-text-tertiary)] hover:text-[var(--color-text-secondary)]'
                             }`}
                             aria-label={t('sidebar.batchSelectGroup', { group: project.title })}
                           >
@@ -1204,35 +2337,28 @@ export function Sidebar({
                           </button>
                         )}
                         {!isBatchMode && (
-                          // Desktop reveals these on row hover. The touch drawer
-                          // has neither hover nor a way to focus through
-                          // `pointer-events: none`, so there they stay put — two
-                          // 44px targets with enough gap not to catch each other.
-                          <div className={`flex items-center transition-opacity duration-150 ${
-                            isMobile
-                              ? 'gap-1.5 opacity-100'
-                              : 'pointer-events-none gap-0.5 opacity-0 group-hover/project:pointer-events-auto group-hover/project:opacity-100 group-focus-within/project:pointer-events-auto group-focus-within/project:opacity-100'
-                          }`}>
+                          // Revealed on row hover or keyboard focus (Safari 15-safe focus-within).
+                          <div className="flex items-center pointer-events-none max-w-0 gap-0.5 overflow-hidden opacity-0 transition-opacity duration-150 group-hover/project:pointer-events-auto group-hover/project:max-w-none group-hover/project:overflow-visible group-hover/project:opacity-100 group-focus-within/project:pointer-events-auto group-focus-within/project:max-w-none group-focus-within/project:overflow-visible group-focus-within/project:opacity-100">
                             <IconButton
-                              icon={<MoreHorizontal className="h-[17px] w-[17px]" strokeWidth={2} aria-hidden="true" />}
+                              icon={<Ellipsis size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
                               label={t('sidebar.projectActions', { project: project.title })}
                               onClick={(event) => {
                                 event.stopPropagation()
                                 setContextMenu(null)
                                 setProjectContextMenu({ key: project.key, x: event.clientX, y: event.clientY })
                               }}
-                              size={isMobile ? '2xl' : 'sm'}
+                              size="sm"
                               tone="muted"
                               surface="sidebar"
                             />
                             <IconButton
-                              icon={<SquarePen className="h-[16px] w-[16px]" strokeWidth={2} aria-hidden="true" />}
+                              icon={<SquarePen size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />}
                               label={t('sidebar.newSessionInProject', { project: project.title })}
                               onClick={(event) => {
                                 event.stopPropagation()
-                                void createSessionForWorkDir(project.workDir)
+                                void openDraftForWorkDir(project.workDir)
                               }}
-                              size={isMobile ? '2xl' : 'sm'}
+                              size="sm"
                               tone="muted"
                               surface="sidebar"
                             />
@@ -1240,104 +2366,104 @@ export function Sidebar({
                         )}
                       </div>
                     </div>
+                    {projectMainGitPr && (
+                      <SidebarProjectGitPrBar
+                        status={projectMainGitPr.status}
+                        isPopoverOpen={isProjectGitPrPopoverOpen}
+                        disabled={isBatchMode}
+                        onHoverStart={(rect) =>
+                          handleProjectGitPrHoverStart(
+                            project.key,
+                            project.title,
+                            projectMainGitPr.targetSession.id,
+                            rect,
+                          )}
+                        onHoverEnd={handleGitPrHoverEnd}
+                        onOpenPopover={(rect) =>
+                          handleProjectGitPrOpenPopover(
+                            project.key,
+                            project.title,
+                            projectMainGitPr.targetSession.id,
+                            rect,
+                          )}
+                        t={t}
+                      />
+                    )}
                     {!projectCollapsed && (
-                      <div className="mt-0.5 pl-5">
-                        <div
-                          className={hasInternalScroll ? 'max-h-[420px] overflow-y-auto pr-1' : undefined}
-                          data-testid={`sidebar-project-session-list-${domSafeProjectKey(project.key)}`}
+                      <div className="mt-px">
+                        <ProjectSessionList
+                          projectKey={project.key}
+                          outerScrollRef={sessionScrollAreaRef}
+                          testId={`sidebar-project-session-list-${domSafeProjectKey(project.key)}`}
+                          expanded={sessionsExpanded}
+                          hasHiddenSessions={hiddenCount > 0 || hasUnloadedSessions}
+                          itemCount={visibleItems.length}
+                          nextCursor={history?.nextCursor}
+                          isLoading={history?.isLoading ?? false}
+                          hasMore={history?.hasMore ?? (projectSessionTotal === undefined || hasUnloadedSessions)}
+                          error={history?.error}
+                          onExpand={() => setExpandedProjectKeys((current) => new Set([...current, project.key]))}
+                          onLoadMore={() => useSessionStore.getState().loadMoreProjectSessions(project.key)}
+                          onRelease={() => useSessionStore.getState().releaseProjectHistory(project.key)}
                         >
                           {visibleItems.map((session) => (
                             <div
                               key={session.id}
                               data-sidebar-session-id={session.id}
-                              className="relative mb-0.5 last:mb-0"
+                              className="group/session-row relative mb-px last:mb-0"
                             >
                               {renamingId === session.id ? (
                                 <input
                                   autoFocus
+                                  aria-label={t('common.rename')}
                                   value={renameValue}
                                   onChange={(e) => setRenameValue(e.target.value)}
                                   onBlur={handleFinishRename}
                                   onKeyDown={(e) => {
                                     if (e.key === 'Enter') handleFinishRename()
-                                    if (e.key === 'Escape') {
-                                      setRenamingId(null)
-                                      setRenameValue('')
-                                    }
+                                    if (e.key === 'Escape') cancelRename()
                                   }}
-                                  className="w-full rounded-[var(--radius-md)] border border-[var(--color-border-focus)] bg-[var(--color-surface)] px-3 py-2 text-sm text-[var(--color-text-primary)] outline-none"
+                                  className="v6c-field h-[30px] w-full rounded-[var(--radius-control)] border border-[var(--color-border-focus)] pl-[31px] pr-2 text-[13px] text-[var(--color-text-primary)] outline-none"
                                 />
                               ) : (
-                                <button
-                                  onClick={(event) => {
-                                    if (isBatchMode) {
-                                      handleBatchSessionClick(event, session.id)
-                                      return
-                                    }
-                                    useTabStore.getState().openTab(session.id, session.title)
-                                    useChatStore.getState().connectToSession(session.id)
-                                    closeMobileDrawer()
-                                  }}
-                                  onContextMenu={(e) => handleContextMenu(e, session.id)}
-                                  className={`
-                                    group/session w-full rounded-[var(--radius-md)] px-2 ${isMobile ? 'py-3' : 'py-1.5'} text-left text-[13px] transition-[background,filter,color,box-shadow] duration-200
-                                    focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--color-surface-sidebar)]
-                                    ${selectedSessionIds.has(session.id)
-                                      ? 'sidebar-session-row--selected bg-[var(--color-sidebar-item-active)] text-[var(--color-text-primary)] shadow-[var(--shadow-card)]'
-                                      : session.id === activeTabId
-                                      // The handoff marks the open session as a card lifted off the
-                                      // sidebar ground: page-white fill plus the resting shadow step.
-                                      ? 'sidebar-session-row--active bg-[var(--color-sidebar-item-active)] text-[var(--color-text-primary)] shadow-[var(--shadow-card)]'
-                                      : 'sidebar-session-row--idle text-[var(--color-text-secondary)] hover:bg-[var(--color-sidebar-item-hover)] hover:text-[var(--color-text-primary)]'
-                                    }
-                                  `}
-                                  aria-pressed={isBatchMode ? selectedSessionIds.has(session.id) : undefined}
-                                  title={session.title || 'Untitled'}
-                                >
-                                  <span className="flex min-w-0 items-center gap-1.5">
-                                    {isBatchMode ? (
-                                      <span
-                                        className={`flex h-4 w-4 flex-shrink-0 items-center justify-center rounded-[5px] border transition-colors ${
-                                          selectedSessionIds.has(session.id)
-                                            ? 'border-[var(--color-brand)] bg-[var(--color-brand)] text-[var(--color-on-primary)]'
-                                            // Hairline `--color-border` only reaches 1.2:1 here; a control
-                                            // boundary needs 3:1 (WCAG 1.4.11).
-                                            : 'border-[var(--color-border-strong)] bg-[var(--color-surface)]'
-                                        }`}
-                                        aria-hidden="true"
-                                      >
-                                        {selectedSessionIds.has(session.id) && (
-                                          <span className="material-symbols-outlined text-[12px]">check</span>
-                                        )}
-                                      </span>
-                                    ) : null}
-                                    <span className="min-w-0 flex-1 truncate font-medium tracking-normal">{session.title || 'Untitled'}</span>
-                                    {getSessionWorkspaceState(session) === 'missing' && (
-                                      <span
-                                        className="flex-shrink-0 text-[10px] text-[var(--color-warning)]"
-                                        title={session.workDir ?? ''}
-                                      >
-                                        {t('sidebar.missingDir')}
-                                      </span>
-                                    )}
-                                    <SessionRowMeta
-                                      isRunning={runningSessionIds.has(session.id)}
-                                      isWorktree={isWorktreeSession(session)}
-                                      modifiedAt={session.modifiedAt}
-                                      t={t}
-                                    />
-                                  </span>
-                                </button>
+                                <SidebarSessionCard
+                                  session={session}
+                                  variant="project"
+                                  isActive={session.id === activeTabId}
+                                  isSelected={selectedSessionIds.has(session.id)}
+                                  isRunning={runningSessionIds.has(session.id)}
+                                  needsAttention={attentionSessionIds.has(session.id)}
+                                  isBatchMode={isBatchMode}
+                                  gitPrStatus={isWorktreeSession(session) ? (gitPrStatuses[session.id] ?? null) : null}
+                                  isGitPrPopoverOpen={hoveredGitPr?.kind === 'session' && hoveredGitPr.sessionId === session.id}
+                                  onGitPrHoverStart={handleGitPrHoverStart}
+                                  onGitPrHoverEnd={handleGitPrHoverEnd}
+                                  onGitPrOpenPopover={handleGitPrOpenPopover}
+                                  onClick={handleSessionRowClick}
+                                  onContextMenu={handleContextMenu}
+                                  onOpenMenu={handleOpenSessionMenu}
+                                  t={t}
+                                />
                               )}
                             </div>
                           ))}
-                        </div>
-                        {(hiddenCount > 0 || sessionsExpanded) && (
-                          <div className="mt-2 flex justify-start px-2.5">
+                        </ProjectSessionList>
+                        {archiveOnly && (
+                          // Every session here is archived. The project keeps its
+                          // place; its menu opens the archive.
+                          <div className="flex h-[30px] items-center pl-8 pr-2 text-[12px] text-[var(--color-text-tertiary)]">
+                            {t('sidebar.projectAllArchived')}
+                          </div>
+                        )}
+                        {showSessionFoldControl && (
+                          <div className="mt-px flex justify-start">
                             <button
                               type="button"
-                              onClick={() => toggleProjectSessionExpansion(project.key)}
-                              className={`inline-flex items-center justify-start text-[13px] font-semibold text-[var(--color-text-tertiary)] opacity-75 transition-[color,opacity] hover:text-[var(--color-text-secondary)] hover:opacity-100 focus-visible:rounded-[var(--radius-sm)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${isMobile ? 'min-h-11 py-2' : 'py-1'}`}
+                              onClick={() => toggleProjectSessionExpansion(
+                                project.key,
+                                !sessionsExpanded && hiddenCount === 0 && hasUnloadedSessions,
+                              )}
+                              className="inline-flex h-7 items-center justify-start rounded-[var(--radius-control)] pl-8 pr-2 text-[12px] text-[var(--color-text-tertiary)] transition-colors hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
                               aria-expanded={sessionsExpanded}
                             >
                               {sessionsExpanded
@@ -1349,108 +2475,292 @@ export function Sidebar({
                       </div>
                     )}
                     {dropAfter && (
-                      <div className="pointer-events-none absolute -bottom-1 left-1 right-1 z-10 h-0.5 rounded-full bg-[var(--color-brand)]" />
+                      <div className="pointer-events-none absolute -bottom-1 left-1 right-1 z-[var(--z-raised)] h-0.5 rounded-full bg-[var(--color-brand)]" />
                     )}
                   </section>
-                )
-              })}
-            </div>
+                    )
+                  })}
+                </>
+              )}
+            </ScrollArea>
           </div>
-        </>
-      ) : (
-        <div className="flex-1" aria-hidden="true" />
-      )}
 
-      {!isMobile && (
-        <div
-          data-testid="sidebar-settings-dock"
-          className={`sidebar-settings-dock absolute bottom-0 left-0 right-0 border-t border-[var(--color-border)] p-3 ${expanded ? '' : 'flex justify-center'}`}
-        >
-          <NavItem
-            active={activeTabId === SETTINGS_TAB_ID}
-            collapsed={!expanded}
-            label={t('sidebar.settings')}
-            touchFriendly={isMobile}
-            onClick={() => {
-              useTabStore.getState().openTab(SETTINGS_TAB_ID, t('sidebar.settings'), 'settings')
-              closeMobileDrawer()
-            }}
-            icon={<span className="material-symbols-outlined text-[18px]">settings</span>}
-          >
-            {t('sidebar.settings')}
-          </NavItem>
+          {renderSettingsDock(false, expandedLayerActive, 'sidebar-band sidebar-band--dock')}
         </div>
       )}
 
-      {contextMenu && (
+      {sidebarTransition.renderRail && (
+        <div
+          ref={railLayerRef}
+          data-sidebar-layer="rail"
+          data-sidebar-layer-state={
+            sidebarTransition.railExiting
+              ? 'exiting'
+              : sidebarTransition.railEntering
+                ? 'entering'
+                : 'settled'
+          }
+          aria-hidden={sidebarTransition.railExiting || undefined}
+          className={`sidebar-layer sidebar-layer--rail ${
+            sidebarTransition.railExiting
+              ? 'sidebar-layer--rail-exiting pointer-events-none'
+              : sidebarTransition.railEntering
+                ? 'sidebar-layer--rail-entering'
+                : ''
+          }`}
+        >
+          <div
+            data-testid={railLayerActive ? 'sidebar-title-region' : undefined}
+            data-desktop-drag-region={railLayerActive ? true : undefined}
+            className={`px-2 pb-2 ${reserveRailTopBar ? 'pt-[52px]' : 'pt-3'}`}
+          >
+            <div className="flex w-full flex-col items-center gap-2">
+              <div
+                data-testid={railLayerActive ? 'sidebar-brand-slot' : undefined}
+                className="flex min-w-0 items-center justify-center"
+              >
+                <BrandSeal size="sm" />
+              </div>
+              <div className="flex shrink-0 flex-col items-center gap-2">
+                <button
+                  type="button"
+                  onClick={toggleSidebar}
+                  data-testid={railLayerActive ? 'sidebar-expand-button' : undefined}
+                  className="sidebar-toggle-button sidebar-toggle-button--collapsed flex h-8 w-8 items-center justify-center rounded-[var(--radius-control)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface-sidebar)]"
+                  aria-label={t('sidebar.expand')}
+                  title={t('sidebar.expand')}
+                  tabIndex={railLayerActive ? undefined : -1}
+                >
+                  <SidebarToggleIcon collapsed position={sidebarPosition} />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-1 flex-col items-center gap-1.5 px-2 pt-1">
+            <Tooltip
+              placement={isRightSidebar ? 'bottom-end' : 'bottom-start'}
+              appearance="surface"
+              content={(
+                <span className="flex items-center gap-2 whitespace-nowrap font-medium">
+                  {t('sidebar.newSession')}
+                  <Kbd size="xs">{MOD_KEY}N</Kbd>
+                </span>
+              )}
+            >
+              <IconButton
+                icon={<Plus size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+                label={t('sidebar.newSession')}
+                showTooltip={false}
+                onClick={createSessionInCurrentProject}
+                size="lg"
+                tone="default"
+                filled
+                surface="sidebar"
+              />
+            </Tooltip>
+            {showServerEnvironmentSwitcher && (
+              <ServerEnvironmentSwitcher expanded={false} activeLayer={railLayerActive} />
+            )}
+            {renderPrimaryNav(true, railLayerActive)}
+            {/* Kept clamped and removed from AT/tab order while collapsed. */}
+            <span className="sidebar-copy sidebar-copy--hidden inline-flex" aria-hidden="true">
+              <IconButton
+                icon={<Bell size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+                label={t('sidebar.taskView')}
+                onClick={toggleTaskView}
+                size="sm"
+                tone="muted"
+                pressed={isTaskView}
+                surface="sidebar"
+                tabIndex={-1}
+                data-testid={railLayerActive ? 'sidebar-task-view-toggle' : undefined}
+              />
+            </span>
+          </div>
+
+          {renderSettingsDock(true, railLayerActive)}
+        </div>
+      )}
+
+      {hoveredGitPr && (() => {
+        if (hoveredGitPr.kind === 'project') {
+          const projectMain = projectMainGitPrByKey.get(hoveredGitPr.projectKey)
+          const targetSessionId = projectMain?.targetSession.id ?? hoveredGitPr.sessionId
+          const hoveredStatus = projectMain?.status ?? gitPrStatuses[targetSessionId]
+          if (!hoveredStatus) return null
+          return (
+            <SidebarGitPrPopover
+              open
+              sessionTitle={hoveredGitPr.title}
+              status={hoveredStatus}
+              worktree={null}
+              anchorRect={hoveredGitPr.anchorRect}
+              preferLeft={isRightSidebar}
+              isRefreshing={Boolean(refreshingGitPrIds[targetSessionId])}
+              canArchive={false}
+              onMouseEnter={handleGitPrPopoverMouseEnter}
+              onMouseLeave={handleGitPrHoverEnd}
+              onDismiss={handleGitPrDismiss}
+              onRefresh={() => void useGitPrStatusStore.getState().fetchStatuses([targetSessionId], { force: true })}
+              onFixCi={() => handleGitPrPromptAction(targetSessionId, buildFixCiPrompt(hoveredStatus, t))}
+              onResolveConflict={() => handleGitPrPromptAction(targetSessionId, buildResolveConflictPrompt(hoveredStatus, t))}
+              onAddressReview={() => handleGitPrPromptAction(targetSessionId, buildAddressReviewPrompt(hoveredStatus, t))}
+              t={t}
+            />
+          )
+        }
+        const hoveredSession = sessionsById.get(hoveredGitPr.sessionId)
+        const hoveredStatus = gitPrStatuses[hoveredGitPr.sessionId]
+        if (!hoveredSession || !hoveredStatus) return null
+        const canArchive = !runningSessionIds.has(hoveredSession.id) && !attentionSessionIds.has(hoveredSession.id)
+        const hoveredWorktree = isWorktreeSession(hoveredSession) && hoveredSession.workDir
+          ? {
+              name: getSessionWorktreeName(hoveredSession),
+              path: hoveredSession.workDir,
+            }
+          : null
+        return (
+          <SidebarGitPrPopover
+            open
+            sessionTitle={hoveredSession.title || t('tabs.untitled')}
+            status={hoveredStatus}
+            worktree={hoveredWorktree}
+            anchorRect={hoveredGitPr.anchorRect}
+            preferLeft={isRightSidebar}
+            isRefreshing={Boolean(refreshingGitPrIds[hoveredSession.id])}
+            canArchive={canArchive}
+            onMouseEnter={handleGitPrPopoverMouseEnter}
+            onMouseLeave={handleGitPrHoverEnd}
+            onDismiss={handleGitPrDismiss}
+            onRefresh={() => void useGitPrStatusStore.getState().fetchStatuses([hoveredSession.id], { force: true })}
+            onFixCi={() => handleGitPrPromptAction(hoveredSession.id, buildFixCiPrompt(hoveredStatus, t))}
+            onResolveConflict={() => handleGitPrPromptAction(hoveredSession.id, buildResolveConflictPrompt(hoveredStatus, t))}
+            onAddressReview={() => handleGitPrPromptAction(hoveredSession.id, buildAddressReviewPrompt(hoveredStatus, t))}
+            onArchiveSession={() => void handleArchive(hoveredSession.id)}
+            t={t}
+          />
+        )
+      })()}
+
+      {contextMenu && createPortal(
         <div
           ref={sessionContextMenuRef}
-          className="fixed z-[var(--z-dropdown)] min-w-[180px] overflow-hidden rounded-[var(--radius-xl)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] py-2 shadow-[var(--shadow-dropdown)]"
-          style={{ left: contextMenu.x, top: contextMenu.y }}
+          role="menu"
+          className="dropdown-glass popover-motion fixed z-[var(--z-dropdown)] min-w-[180px] overflow-y-auto rounded-[var(--radius-xl)] p-[5px] [-webkit-app-region:no-drag]"
+          style={sessionContextMenuPosition.style}
         >
-          <button
+          <SidebarMenuItem
+            icon={pinnedSessionIdSet.has(contextMenu.id)
+              ? <PinOff size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />
+              : <Pin size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+            onClick={() => togglePinnedSession(contextMenu.id)}
+          >
+            {t(pinnedSessionIdSet.has(contextMenu.id) ? 'sidebar.unpinSession' : 'sidebar.pinSession')}
+          </SidebarMenuItem>
+          <SidebarMenuItem
+            icon={<Pencil size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
             onClick={() => {
               const session = sessions.find((s) => s.id === contextMenu.id)
               handleStartRename(contextMenu.id, session?.title || '')
             }}
-            className="w-full px-4 py-2 text-left text-[13px] text-[var(--color-text-primary)] transition-colors hover:bg-[var(--color-surface-hover)]"
           >
             {t('common.rename')}
-          </button>
-          <button
+          </SidebarMenuItem>
+          <SidebarMenuItem
+            icon={<Copy size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+            onClick={() => handleMarkdown(contextMenu.id, 'copy')}
+          >
+            {t('sidebar.copyMarkdown')}
+          </SidebarMenuItem>
+          <SidebarMenuItem
+            icon={<Download size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+            onClick={() => handleMarkdown(contextMenu.id, 'export')}
+          >
+            {t('sidebar.exportMarkdown')}
+          </SidebarMenuItem>
+          <SidebarMenuItem
+            icon={<Archive size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+            disabled={runningSessionIds.has(contextMenu.id) || attentionSessionIds.has(contextMenu.id)}
+            title={runningSessionIds.has(contextMenu.id) || attentionSessionIds.has(contextMenu.id) ? t('sidebar.archiveBusy') : undefined}
+            onClick={() => void handleArchive(contextMenu.id)}
+          >
+            {t('sidebar.archiveSession')}
+          </SidebarMenuItem>
+          <div className="mx-1 my-1 border-t border-[var(--color-border)]" role="separator" />
+          <SidebarMenuItem
+            icon={<Trash2 size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
             onClick={() => handleDelete(contextMenu.id)}
-            className="w-full px-4 py-2 text-left text-[13px] text-[var(--color-error)] transition-colors hover:bg-[var(--color-error-container)]"
+            danger
           >
             {t('common.delete')}
-          </button>
-        </div>
+          </SidebarMenuItem>
+        </div>,
+        document.body,
       )}
 
       {projectContextMenu && (() => {
         const project = orderedProjectGroups.find((group) => group.key === projectContextMenu.key)
         if (!project) return null
-        const pinned = pinnedProjectKeys.has(project.key)
-        const hidden = hiddenProjectKeys.has(project.key)
-        return (
+        const projectCompareKey = normalizePathKey(project.key)
+        const pinned = pinnedProjectCompareKeySet.has(projectCompareKey)
+        const hidden = hiddenProjectCompareKeys.has(projectCompareKey)
+        return createPortal(
           <div
             ref={projectContextMenuRef}
             role="menu"
-            className="fixed z-[var(--z-dropdown)] min-w-[230px] overflow-hidden rounded-[var(--radius-xl)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] py-2 shadow-[var(--shadow-dropdown)]"
+            className="dropdown-glass popover-motion fixed z-[var(--z-dropdown)] min-w-[230px] overflow-hidden rounded-[var(--radius-xl)] p-[5px] [-webkit-app-region:no-drag]"
             style={positionProjectMenu(projectContextMenu.x, projectContextMenu.y)}
             onClick={(event) => event.stopPropagation()}
           >
             {project.key !== 'unknown' && project.workDir && (
-              <ProjectMenuItem
-                icon={<SquarePen size={18} aria-hidden="true" />}
+              <SidebarMenuItem
+                icon={<SquarePen size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
                 onClick={() => openProjectEditor(project)}
               >
                 {t('sidebar.projectEditor.editTitle')}
-              </ProjectMenuItem>
+              </SidebarMenuItem>
             )}
-            <ProjectMenuItem
-              icon={pinned ? <PinOff size={18} aria-hidden="true" /> : <Pin size={18} aria-hidden="true" />}
+            <SidebarMenuItem
+              icon={<Archive size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+              onClick={() => openArchiveView(project.key)}
+            >
+              {t('sidebar.archivedSessions')}
+            </SidebarMenuItem>
+            <SidebarMenuItem
+              icon={pinned ? <PinOff size={16} strokeWidth={ICON_STROKE} aria-hidden="true" /> : <Pin size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
               onClick={() => togglePinnedProject(project.key)}
             >
               {t(pinned ? 'sidebar.unpinProject' : 'sidebar.pinProject')}
-            </ProjectMenuItem>
-            <ProjectMenuItem
-              icon={<FolderOpen size={18} aria-hidden="true" />}
-              onClick={() => void openProjectInFileManager(project)}
-            >
-              {t(openInFileManagerKey(fileManagerPlatform))}
-            </ProjectMenuItem>
-            <ProjectMenuItem
-              icon={hidden ? <RotateCcw size={18} aria-hidden="true" /> : <X size={18} aria-hidden="true" />}
+            </SidebarMenuItem>
+            {isRemoteMode ? (
+              <SidebarMenuItem
+                icon={<Copy size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+                onClick={() => void copyRemoteProjectPath(project)}
+              >
+                {t('serverConnection.copyRemotePath')}
+              </SidebarMenuItem>
+            ) : (
+              <SidebarMenuItem
+                icon={<FolderOpen size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+                onClick={() => void openProjectInFileManager(project)}
+              >
+                {t(openInFileManagerKey(fileManagerPlatform))}
+              </SidebarMenuItem>
+            )}
+            <SidebarMenuItem
+              icon={hidden ? <RotateCcw size={16} strokeWidth={ICON_STROKE} aria-hidden="true" /> : <X size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
               onClick={() => toggleHiddenProject(project)}
               danger={!hidden}
             >
               {t(hidden ? 'sidebar.restoreProjectToSidebar' : 'sidebar.hideProjectFromSidebar')}
-            </ProjectMenuItem>
-          </div>
+            </SidebarMenuItem>
+          </div>,
+          document.body,
         )
       })()}
 
-      {projectHeaderMenu && (
+      {projectHeaderMenu && createPortal(
         <ProjectHeaderMenu
           ref={projectHeaderMenuRef}
           type={projectHeaderMenu.type}
@@ -1461,15 +2771,17 @@ export function Sidebar({
           onOpenSubmenu={openProjectHeaderSubmenu}
           onSetOrganization={updateProjectOrganization}
           onSetSortBy={updateProjectSortBy}
-          onCreateBlank={() => void createSessionForWorkDir()}
+          onCreateBlank={() => void openDraftForWorkDir('')}
           onUseExistingFolder={openProjectCreator}
           onRestoreHiddenProjects={restoreAllHiddenProjects}
+          onOpenArchives={() => openArchiveView()}
           hiddenProjectCount={hiddenProjectKeys.size}
           t={t}
-        />
+        />,
+        document.body,
       )}
 
-      {projectHeaderSubmenu && (
+      {projectHeaderSubmenu && createPortal(
         <ProjectHeaderMenu
           ref={projectHeaderSubmenuRef}
           type={projectHeaderSubmenu.type}
@@ -1480,12 +2792,14 @@ export function Sidebar({
           onOpenSubmenu={openProjectHeaderSubmenu}
           onSetOrganization={updateProjectOrganization}
           onSetSortBy={updateProjectSortBy}
-          onCreateBlank={() => void createSessionForWorkDir()}
+          onCreateBlank={() => void openDraftForWorkDir('')}
           onUseExistingFolder={openProjectCreator}
           onRestoreHiddenProjects={restoreAllHiddenProjects}
+          onOpenArchives={() => openArchiveView()}
           hiddenProjectCount={hiddenProjectKeys.size}
           t={t}
-        />
+        />,
+        document.body,
       )}
 
       {projectEditor?.mode === 'create' && (
@@ -1555,10 +2869,10 @@ export function Sidebar({
               <div className="mb-1.5 text-xs font-medium text-[var(--color-text-primary)]">
                 {t('sidebar.batchDeleteConfirmBody')}
               </div>
-              <ul className="max-h-40 space-y-1 overflow-y-auto rounded-[8px] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] p-2">
+              <ul className="max-h-40 space-y-1 overflow-y-auto rounded-[var(--radius-md)] bg-[var(--color-surface-container)] p-2">
                 {pendingBatchDeleteSessions.slice(0, 5).map((session) => (
                   <li key={session.id} className="truncate text-xs text-[var(--color-text-secondary)]">
-                    {session.title || 'Untitled'}
+                    {session.title || t('tabs.untitled')}
                   </li>
                 ))}
                 {(pendingBatchDeleteSessionIds?.length ?? 0) > 5 && (
@@ -1576,64 +2890,14 @@ export function Sidebar({
         loading={isBatchDeleting}
       />
 
-      <GlobalSearchModal open={activeModal === 'globalSearch'} onClose={closeModal} />
+      <GlobalSearchModal
+        open={activeModal === 'globalSearch'}
+        onClose={closeModal}
+        onSelectProject={handleLocateProject}
+      />
       <FindInPageModal open={activeModal === 'findInPage'} onClose={closeModal} />
     </aside>
   )
-}
-
-function useSessionListAutoRefresh(fetchSessions: () => Promise<void>): () => Promise<void> {
-  const inFlightRef = useRef<Promise<void> | null>(null)
-  const lastStartedAtRef = useRef(0)
-
-  const refreshSessions = useCallback((force = false) => {
-    if (inFlightRef.current && !force) return inFlightRef.current
-
-    const now = Date.now()
-    if (!force && now - lastStartedAtRef.current < SESSION_LIST_FOCUS_REFRESH_MIN_MS) {
-      return Promise.resolve()
-    }
-
-    lastStartedAtRef.current = now
-    const request = Promise.resolve()
-      .then(() => fetchSessions())
-      .catch(() => undefined)
-      .finally(() => {
-        if (inFlightRef.current === request) {
-          inFlightRef.current = null
-        }
-      })
-    inFlightRef.current = request
-    return request
-  }, [fetchSessions])
-
-  useEffect(() => {
-    void refreshSessions(true)
-
-    const refreshIfVisible = () => {
-      if (!isDocumentVisible()) return
-      void refreshSessions()
-    }
-
-    window.addEventListener('focus', refreshIfVisible)
-    document.addEventListener('visibilitychange', refreshIfVisible)
-    const timer = window.setInterval(() => {
-      if (!isDocumentVisible()) return
-      void refreshSessions()
-    }, SESSION_LIST_AUTO_REFRESH_MS)
-
-    return () => {
-      window.removeEventListener('focus', refreshIfVisible)
-      document.removeEventListener('visibilitychange', refreshIfVisible)
-      window.clearInterval(timer)
-    }
-  }, [refreshSessions])
-
-  return useCallback(() => refreshSessions(true), [refreshSessions])
-}
-
-function isDocumentVisible(): boolean {
-  return typeof document === 'undefined' || document.visibilityState !== 'hidden'
 }
 
 function readFirstVisibleSessionAnchor(scrollArea: HTMLElement): SessionScrollAnchor | null {
@@ -1664,52 +2928,78 @@ function ProjectHeaderActions({
   title,
   menuLabel,
   createLabel,
+  refreshLabel,
+  refreshing,
+  onRefresh,
+  batchLabel,
+  batchActive,
+  onToggleBatch,
   onOpenMenu,
   onOpenCreate,
   actionsRef,
-  isMobile = false,
 }: {
   title: string
   menuLabel: string
   createLabel: string
+  refreshLabel: string
+  refreshing: boolean
+  onRefresh: () => void
+  batchLabel: string
+  batchActive: boolean
+  onToggleBatch: () => void
   onOpenMenu: (event: React.MouseEvent) => void
   onOpenCreate: (event: React.MouseEvent) => void
   /** Handed to `useDismissable` as the trigger, so opening does not self-close. */
   actionsRef: React.RefObject<HTMLDivElement>
-  isMobile?: boolean
 }) {
+  const size = 'xs'
   return (
     <div
       data-testid="sidebar-projects-header"
-      className="group/sidebar-projects flex items-center justify-between px-1.5 pb-2 pt-1"
+      className="group/sidebar-projects flex h-7 items-center justify-between pl-2 pr-0.5"
     >
-      <div className="text-[12px] font-semibold tracking-normal text-[var(--color-text-primary)]">
+      <div className="text-[12px] font-semibold text-[var(--color-text-tertiary)]">
         {title}
       </div>
-      {/* Hover-revealed on desktop. A touch drawer has no hover, and these kept
-          `pointer-events`, so on the phone they were invisible but still
-          tappable — a blind target. */}
+      {/* Hover-revealed anywhere over the list, not only this row — and held
+          open while batch mode is on, so the pressed toggle that ends it
+          stays in sight. */}
       <div
         ref={actionsRef}
-        className={`flex items-center transition-opacity focus-within:opacity-100 ${
-          isMobile
-            ? 'gap-1.5 opacity-100'
-            : 'gap-1 opacity-0 group-hover/sidebar-projects:opacity-100'
-        }`}
+        className={`flex items-center gap-0.5 transition-opacity focus-within:opacity-100 ${batchActive ? 'opacity-100' : 'opacity-0'} group-hover/sidebar-projects:opacity-100 group-hover/sidebar-list:opacity-100`}
       >
         <IconButton
-          icon={<MoreHorizontal className="h-[18px] w-[18px]" strokeWidth={2} aria-hidden="true" />}
-          label={menuLabel}
-          onClick={onOpenMenu}
-          size={isMobile ? '2xl' : 'md'}
+          icon={<RefreshCw size={14} strokeWidth={ICON_STROKE} className={refreshing ? 'animate-spin' : undefined} aria-hidden="true" />}
+          label={refreshLabel}
+          onClick={onRefresh}
+          size={size}
           tone="muted"
           surface="sidebar"
         />
         <IconButton
-          icon={<FolderPlus className="h-[18px] w-[18px]" strokeWidth={1.9} aria-hidden="true" />}
+          icon={batchActive
+            ? <X size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />
+            : <ListChecks size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+          label={batchLabel}
+          onClick={onToggleBatch}
+          size={size}
+          tone="muted"
+          surface="sidebar"
+          pressed={batchActive}
+        />
+        <IconButton
+          icon={<Ellipsis size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+          label={menuLabel}
+          onClick={onOpenMenu}
+          size={size}
+          tone="muted"
+          surface="sidebar"
+        />
+        <IconButton
+          icon={<FolderPlus size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />}
           label={createLabel}
           onClick={onOpenCreate}
-          size={isMobile ? '2xl' : 'md'}
+          size={size}
           tone="muted"
           surface="sidebar"
         />
@@ -1735,6 +3025,7 @@ const ProjectHeaderMenu = forwardRef<HTMLDivElement, {
   onCreateBlank: () => void
   onUseExistingFolder: () => void
   onRestoreHiddenProjects: () => void
+  onOpenArchives: () => void
   hiddenProjectCount: number
   t: ReturnType<typeof useTranslation>
 }>(function ProjectHeaderMenu({
@@ -1749,20 +3040,21 @@ const ProjectHeaderMenu = forwardRef<HTMLDivElement, {
   onCreateBlank,
   onUseExistingFolder,
   onRestoreHiddenProjects,
+  onOpenArchives,
   hiddenProjectCount,
   t,
 }, ref) {
   const width = type === 'sort' ? 230 : type === 'create' ? 250 : 270
-  const style: React.CSSProperties = { left: x, top: y, width, boxShadow: 'var(--shadow-dropdown)' }
-  const className = 'fixed z-[var(--z-dropdown)] overflow-hidden rounded-[var(--radius-xl)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] py-2 shadow-[var(--shadow-dropdown)]'
+  const style: React.CSSProperties = { left: x, top: y, width }
+  const className = 'dropdown-glass popover-motion fixed z-[var(--z-dropdown)] overflow-hidden rounded-[var(--radius-xl)] p-[5px] [-webkit-app-region:no-drag]'
 
   if (type === 'create') {
     return (
       <div ref={ref} role="menu" className={className} style={style} onClick={(event) => event.stopPropagation()}>
-        <HeaderMenuItem icon={<SquarePen size={18} aria-hidden="true" />} onClick={onCreateBlank}>
+        <HeaderMenuItem icon={<SquarePen size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} onClick={onCreateBlank}>
           {t('sidebar.newBlankSession')}
         </HeaderMenuItem>
-        <HeaderMenuItem icon={<FolderOpen size={18} aria-hidden="true" />} onClick={onUseExistingFolder}>
+        <HeaderMenuItem icon={<FolderOpen size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} onClick={onUseExistingFolder}>
           {t('sidebar.useExistingFolder')}
         </HeaderMenuItem>
       </div>
@@ -1772,13 +3064,13 @@ const ProjectHeaderMenu = forwardRef<HTMLDivElement, {
   if (type === 'organize') {
     return (
       <div ref={ref} role="menu" className={className} style={style} onClick={(event) => event.stopPropagation()}>
-        <HeaderMenuItem icon={<Folder size={18} aria-hidden="true" />} checked={organization === 'project'} onClick={() => onSetOrganization('project')}>
+        <HeaderMenuItem icon={<Folder size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} checked={organization === 'project'} onClick={() => onSetOrganization('project')}>
           {t('sidebar.organizeByProject')}
         </HeaderMenuItem>
-        <HeaderMenuItem icon={<FolderOpen size={18} aria-hidden="true" />} checked={organization === 'recentProject'} onClick={() => onSetOrganization('recentProject')}>
+        <HeaderMenuItem icon={<FolderOpen size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} checked={organization === 'recentProject'} onClick={() => onSetOrganization('recentProject')}>
           {t('sidebar.organizeByRecentProject')}
         </HeaderMenuItem>
-        <HeaderMenuItem icon={<Clock size={18} aria-hidden="true" />} checked={organization === 'time'} onClick={() => onSetOrganization('time')}>
+        <HeaderMenuItem icon={<Clock size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} checked={organization === 'time'} onClick={() => onSetOrganization('time')}>
           {t('sidebar.organizeByTime')}
         </HeaderMenuItem>
       </div>
@@ -1788,10 +3080,10 @@ const ProjectHeaderMenu = forwardRef<HTMLDivElement, {
   if (type === 'sort') {
     return (
       <div ref={ref} role="menu" className={className} style={style} onClick={(event) => event.stopPropagation()}>
-        <HeaderMenuItem icon={<Clock size={18} aria-hidden="true" />} checked={sortBy === 'createdAt'} onClick={() => onSetSortBy('createdAt')}>
+        <HeaderMenuItem icon={<Clock size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} checked={sortBy === 'createdAt'} onClick={() => onSetSortBy('createdAt')}>
           {t('sidebar.sortByCreatedAt')}
         </HeaderMenuItem>
-        <HeaderMenuItem icon={<RefreshCw size={18} aria-hidden="true" />} checked={sortBy === 'updatedAt'} onClick={() => onSetSortBy('updatedAt')}>
+        <HeaderMenuItem icon={<RefreshCw size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} checked={sortBy === 'updatedAt'} onClick={() => onSetSortBy('updatedAt')}>
           {t('sidebar.sortByUpdatedAt')}
         </HeaderMenuItem>
       </div>
@@ -1801,7 +3093,7 @@ const ProjectHeaderMenu = forwardRef<HTMLDivElement, {
   return (
     <div ref={ref} role="menu" className={className} style={style} onClick={(event) => event.stopPropagation()}>
       <HeaderMenuItem
-        icon={<Folder size={18} aria-hidden="true" />}
+        icon={<Folder size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
         trailing
         onMouseEnter={(event) => onOpenSubmenu(event, 'organize')}
         onClick={(event) => onOpenSubmenu(event, 'organize')}
@@ -1809,7 +3101,7 @@ const ProjectHeaderMenu = forwardRef<HTMLDivElement, {
         {t('sidebar.organizeSidebar')}
       </HeaderMenuItem>
       <HeaderMenuItem
-        icon={<Clock size={18} aria-hidden="true" />}
+        icon={<Clock size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
         trailing
         onMouseEnter={(event) => onOpenSubmenu(event, 'sort')}
         onClick={(event) => onOpenSubmenu(event, 'sort')}
@@ -1818,12 +3110,15 @@ const ProjectHeaderMenu = forwardRef<HTMLDivElement, {
       </HeaderMenuItem>
       {hiddenProjectCount > 0 && (
         <HeaderMenuItem
-          icon={<RotateCcw size={18} aria-hidden="true" />}
+          icon={<RotateCcw size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
           onClick={onRestoreHiddenProjects}
         >
           {t('sidebar.restoreHiddenProjects', { count: hiddenProjectCount })}
         </HeaderMenuItem>
       )}
+      <HeaderMenuItem icon={<Archive size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} onClick={onOpenArchives}>
+        {t('sidebar.archivedSessions')}
+      </HeaderMenuItem>
     </div>
   )
 })
@@ -1849,15 +3144,15 @@ function HeaderMenuItem({
       role="menuitem"
       onClick={onClick}
       onMouseEnter={onMouseEnter}
-      className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-sm font-semibold text-[var(--color-text-primary)] transition-colors hover:bg-[var(--color-surface-hover)] focus-visible:outline-none focus-visible:bg-[var(--color-surface-hover)]"
+      className={`flex h-8 w-full items-center gap-2.5 rounded-[var(--radius-control)] px-2.5 text-left text-[13px] text-[var(--color-text-primary)] transition-colors hover:bg-[var(--color-surface-hover)] focus-visible:outline-none focus-visible:bg-[var(--color-surface-hover)] ${checked ? 'v6c-row-highlight font-medium' : ''}`}
     >
-      <span className="flex h-5 w-5 shrink-0 items-center justify-center text-[var(--color-text-secondary)]">
+      <span className="flex h-4 w-4 shrink-0 items-center justify-center text-[var(--color-text-tertiary)]">
         {icon}
       </span>
       <span className="min-w-0 flex-1 truncate">{children}</span>
-      {checked && <Check className="h-[17px] w-[17px] text-[var(--color-text-secondary)]" strokeWidth={2} aria-hidden="true" />}
+      {checked && <Check size={14} strokeWidth={ICON_STROKE} className="shrink-0 text-[var(--color-brand)]" aria-hidden="true" />}
       {trailing && !checked && (
-        <ChevronDown className="-rotate-90 h-[17px] w-[17px] text-[var(--color-text-tertiary)]" strokeWidth={2} aria-hidden="true" />
+        <ChevronRight size={14} strokeWidth={ICON_STROKE} className="shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
       )}
     </button>
   )
@@ -1867,18 +3162,32 @@ function groupByProject(
   sessions: SessionListItem[],
   sortBy: SidebarProjectSortBy,
   displayNameForProject: (projectKey: string) => string | null,
+  archivedTotals: Record<string, number>,
 ): ProjectGroup[] {
-  const groupsByKey = new Map<string, SessionListItem[]>()
+  const groupsByKey = new Map<string, { fallbackKey: string; sessions: SessionListItem[] }>()
   for (const session of sessions) {
-    const key = getSessionProjectKey(session)
-    const items = groupsByKey.get(key) ?? []
-    items.push(session)
-    groupsByKey.set(key, items)
+    const rawKey = getSessionProjectKey(session)
+    const compareKey = normalizePathKey(rawKey)
+    const entry = groupsByKey.get(compareKey)
+    if (entry) {
+      entry.sessions.push(session)
+    } else {
+      groupsByKey.set(compareKey, { fallbackKey: rawKey, sessions: [session] })
+    }
+  }
+  for (const [root, count] of Object.entries(archivedTotals)) {
+    if (count > 0) {
+      const compareKey = normalizePathKey(root)
+      if (!groupsByKey.has(compareKey)) {
+        groupsByKey.set(compareKey, { fallbackKey: root, sessions: [] })
+      }
+    }
   }
 
-  const groups = [...groupsByKey.entries()].map(([key, items]) => {
+  const groups = [...groupsByKey.values()].map(({ fallbackKey, sessions: items }) => {
     const sortedSessions = [...items].sort((a, b) => compareSessionsByTimestamp(a, b, sortBy))
     const newest = sortedSessions[0]
+    const key = newest ? getSessionProjectKey(newest) : fallbackKey
     const projectRoot = newest?.projectRoot || newest?.workDir || key
     return {
       key,
@@ -1895,21 +3204,36 @@ function groupByProject(
 function applyProjectOrder(
   groups: ProjectGroup[],
   projectOrder: string[],
-  pinnedProjectKeys: Set<string>,
+  pinnedProjects: readonly string[],
   organization: SidebarProjectOrganization,
   sortBy: SidebarProjectSortBy,
 ): ProjectGroup[] {
-  const orderIndex = new Map(projectOrder.map((key, index) => [key, index]))
+  const pinnedIndex = new Map<string, number>()
+  for (const key of pinnedProjects) {
+    const compareKey = normalizePathKey(key)
+    if (!pinnedIndex.has(compareKey)) pinnedIndex.set(compareKey, pinnedIndex.size)
+  }
+  const orderIndex = new Map<string, number>()
+  for (const key of projectOrder) {
+    const compareKey = normalizePathKey(key)
+    if (!orderIndex.has(compareKey)) orderIndex.set(compareKey, orderIndex.size)
+  }
   return [...groups].sort((a, b) => {
-    const aPinned = pinnedProjectKeys.has(a.key)
-    const bPinned = pinnedProjectKeys.has(b.key)
-    if (aPinned !== bPinned) return aPinned ? -1 : 1
+    const aCompareKey = normalizePathKey(a.key)
+    const bCompareKey = normalizePathKey(b.key)
+    const aPinnedIndex = pinnedIndex.get(aCompareKey)
+    const bPinnedIndex = pinnedIndex.get(bCompareKey)
+    if (aPinnedIndex !== undefined && bPinnedIndex !== undefined) {
+      return aPinnedIndex - bPinnedIndex
+    }
+    if (aPinnedIndex !== undefined) return -1
+    if (bPinnedIndex !== undefined) return 1
     if (organization === 'project') {
       const titleOrder = a.title.localeCompare(b.title)
       return titleOrder || a.key.localeCompare(b.key)
     }
-    const aIndex = orderIndex.get(a.key)
-    const bIndex = orderIndex.get(b.key)
+    const aIndex = orderIndex.get(aCompareKey)
+    const bIndex = orderIndex.get(bCompareKey)
     if (aIndex !== undefined && bIndex !== undefined) return aIndex - bIndex
     if (aIndex !== undefined) return -1
     if (bIndex !== undefined) return 1
@@ -1923,8 +3247,10 @@ function moveProjectKey(
   targetKey: string,
   position: 'before' | 'after',
 ): string[] {
-  const withoutSource = projectKeys.filter((key) => key !== sourceKey)
-  const targetIndex = withoutSource.indexOf(targetKey)
+  const sourceCompareKey = normalizePathKey(sourceKey)
+  const targetCompareKey = normalizePathKey(targetKey)
+  const withoutSource = projectKeys.filter((key) => normalizePathKey(key) !== sourceCompareKey)
+  const targetIndex = withoutSource.findIndex((key) => normalizePathKey(key) === targetCompareKey)
   if (targetIndex < 0) return projectKeys
   const insertIndex = position === 'before' ? targetIndex : targetIndex + 1
   return [
@@ -1939,200 +3265,38 @@ function getProjectDropPosition(event: React.DragEvent<HTMLElement>): 'before' |
   return event.clientY <= rect.top + rect.height / 2 ? 'before' : 'after'
 }
 
-function readStoredProjectOrder(): string[] {
-  if (typeof localStorage === 'undefined') return []
-  try {
-    const parsed = JSON.parse(localStorage.getItem(PROJECT_ORDER_STORAGE_KEY) ?? '[]')
-    return Array.isArray(parsed) ? parsed.filter((value): value is string => typeof value === 'string') : []
-  } catch {
-    return []
-  }
-}
-
-function writeStoredProjectOrder(projectOrder: string[]): void {
-  if (typeof localStorage === 'undefined') return
-  try {
-    localStorage.setItem(PROJECT_ORDER_STORAGE_KEY, JSON.stringify(projectOrder))
-  } catch {
-    // Sidebar ordering is a UI preference; ignore storage failures.
-  }
-}
-
-function readStoredProjectPins(): Set<string> {
-  if (typeof localStorage === 'undefined') return new Set()
-  try {
-    const parsed = JSON.parse(localStorage.getItem(PROJECT_PINNED_STORAGE_KEY) ?? '[]')
-    return new Set(Array.isArray(parsed) ? parsed.filter((value): value is string => typeof value === 'string') : [])
-  } catch {
-    return new Set()
-  }
-}
-
-function writeStoredProjectPins(projectKeys: Set<string>): void {
-  if (typeof localStorage === 'undefined') return
-  try {
-    localStorage.setItem(PROJECT_PINNED_STORAGE_KEY, JSON.stringify([...projectKeys]))
-  } catch {
-    // Sidebar pinning is a UI preference; ignore storage failures.
-  }
-}
-
-function readStoredProjectHidden(): Set<string> {
-  if (typeof localStorage === 'undefined') return new Set()
-  try {
-    const parsed = JSON.parse(localStorage.getItem(PROJECT_HIDDEN_STORAGE_KEY) ?? '[]')
-    return new Set(Array.isArray(parsed) ? parsed.filter((value): value is string => typeof value === 'string') : [])
-  } catch {
-    return new Set()
-  }
-}
-
-function writeStoredProjectHidden(projectKeys: Set<string>): void {
-  if (typeof localStorage === 'undefined') return
-  try {
-    localStorage.setItem(PROJECT_HIDDEN_STORAGE_KEY, JSON.stringify([...projectKeys]))
-  } catch {
-    // Hidden projects are a local UI preference; ignore storage failures.
-  }
-}
-
-function readStoredProjectOrganization(): SidebarProjectOrganization {
-  if (typeof localStorage === 'undefined') return 'recentProject'
-  return normalizeProjectOrganization(localStorage.getItem(PROJECT_ORGANIZATION_STORAGE_KEY))
-}
-
-function writeStoredProjectOrganization(organization: SidebarProjectOrganization): void {
-  if (typeof localStorage === 'undefined') return
-  try {
-    localStorage.setItem(PROJECT_ORGANIZATION_STORAGE_KEY, organization)
-  } catch {
-    // Sidebar organization is a UI preference; ignore storage failures.
-  }
-}
-
-function readStoredProjectSortBy(): SidebarProjectSortBy {
-  if (typeof localStorage === 'undefined') return 'updatedAt'
-  return normalizeProjectSortBy(localStorage.getItem(PROJECT_SORT_STORAGE_KEY))
-}
-
-function writeStoredProjectSortBy(sortBy: SidebarProjectSortBy): void {
-  if (typeof localStorage === 'undefined') return
-  try {
-    localStorage.setItem(PROJECT_SORT_STORAGE_KEY, sortBy)
-  } catch {
-    // Sidebar sorting is a UI preference; ignore storage failures.
-  }
-}
-
-function buildSidebarProjectPreferences(
-  projectOrder: string[],
-  pinnedProjectKeys: Set<string>,
-  hiddenProjectKeys: Set<string>,
-  projectOrganization: SidebarProjectOrganization,
-  projectSortBy: SidebarProjectSortBy,
-): SidebarProjectPreferences {
-  return normalizeSidebarProjectPreferences({
-    projectOrder,
-    pinnedProjects: [...pinnedProjectKeys],
-    hiddenProjects: [...hiddenProjectKeys],
-    projectOrganization,
-    projectSortBy,
-  })
-}
-
-function readCachedSidebarProjectPreferences(): SidebarProjectPreferences {
-  return {
-    projectOrder: readStoredProjectOrder(),
-    pinnedProjects: [...readStoredProjectPins()],
-    hiddenProjects: [...readStoredProjectHidden()],
-    projectOrganization: readStoredProjectOrganization(),
-    projectSortBy: readStoredProjectSortBy(),
-  }
-}
-
-function writeCachedSidebarProjectPreferences(preferences: SidebarProjectPreferences): void {
-  const normalized = normalizeSidebarProjectPreferences(preferences)
-  writeStoredProjectOrder(normalized.projectOrder)
-  writeStoredProjectPins(new Set(normalized.pinnedProjects))
-  writeStoredProjectHidden(new Set(normalized.hiddenProjects))
-  writeStoredProjectOrganization(normalized.projectOrganization)
-  writeStoredProjectSortBy(normalized.projectSortBy)
-}
-
-function normalizeSidebarProjectPreferences(preferences: Partial<SidebarProjectPreferences> | undefined): SidebarProjectPreferences {
-  return {
-    projectOrder: normalizeProjectKeyList(preferences?.projectOrder),
-    pinnedProjects: normalizeProjectKeyList(preferences?.pinnedProjects),
-    hiddenProjects: normalizeProjectKeyList(preferences?.hiddenProjects),
-    projectOrganization: normalizeProjectOrganization(preferences?.projectOrganization),
-    projectSortBy: normalizeProjectSortBy(preferences?.projectSortBy),
-  }
-}
-
-function normalizeProjectKeyList(values: unknown): string[] {
-  if (!Array.isArray(values)) return []
-  const seen = new Set<string>()
-  const normalized: string[] = []
-
-  for (const value of values) {
-    if (typeof value !== 'string' || value.length === 0 || seen.has(value)) continue
-    seen.add(value)
-    normalized.push(value)
-  }
-
-  return normalized
-}
-
-function normalizeProjectPathForComparison(value: string): string {
-  const normalized = value.replace(/\\/g, '/').replace(/\/+$/g, '') || value
-  return isWindows ? normalized.toLowerCase() : normalized
-}
-
 function isDriveRootComparisonPath(value: string): boolean {
-  return /^[a-z]:$/i.test(value)
+  return /^[a-z]:\/?$/i.test(value)
 }
 
 function projectPathMatches(projectKey: string, workDir: string): boolean {
-  const normalizedProjectKey = normalizeProjectPathForComparison(projectKey)
-  const normalizedWorkDir = normalizeProjectPathForComparison(workDir)
+  const normalizedProjectKey = normalizePathKey(projectKey)
+  const normalizedWorkDir = normalizePathKey(workDir)
 
   if (normalizedProjectKey === normalizedWorkDir) return true
   if (isDriveRootComparisonPath(normalizedProjectKey)) return false
   return normalizedWorkDir.startsWith(`${normalizedProjectKey}/`)
 }
 
-function hasSidebarProjectPreferences(preferences: SidebarProjectPreferences): boolean {
-  return preferences.projectOrder.length > 0
-    || preferences.pinnedProjects.length > 0
-    || preferences.hiddenProjects.length > 0
-    || preferences.projectOrganization !== 'recentProject'
-    || preferences.projectSortBy !== 'updatedAt'
-}
-
-function normalizeProjectOrganization(value: unknown): SidebarProjectOrganization {
-  return value === 'project' || value === 'recentProject' || value === 'time' ? value : 'recentProject'
-}
-
-function normalizeProjectSortBy(value: unknown): SidebarProjectSortBy {
-  return value === 'createdAt' || value === 'updatedAt' ? value : 'updatedAt'
-}
-
 function getVisibleProjectSessions(
   sessions: SessionListItem[],
   expanded: boolean,
   activeSessionId: string | null,
+  attentionSessionIds: ReadonlySet<string>,
 ): SessionListItem[] {
   if (expanded || sessions.length <= PROJECT_GROUP_VISIBLE_COUNT) return sessions
 
   const visible = sessions.slice(0, PROJECT_GROUP_VISIBLE_COUNT)
-  if (!activeSessionId || visible.some((session) => session.id === activeSessionId)) return visible
-
-  const activeSession = sessions.find((session) => session.id === activeSessionId)
-  return activeSession ? [...visible, activeSession] : visible
-}
-
-function getSessionProjectKey(session: SessionListItem): string {
-  return session.projectRoot || session.workDir || session.projectPath || 'unknown'
+  // 折叠掉的行是要人自己去翻的。当前打开的会话不该被翻到看不见，正在等人的会话
+  // 更不该：手机上没有 tab 栏，汉堡按钮上的提示点指向的就是抽屉里这一行，
+  // 折叠起来等于信号在最后一步断了。它们按列表原有顺序排在前几行之后。
+  // 只管已经加载进列表的行：侧边栏每个项目只预取最近
+  // `SIDEBAR_PROJECT_SESSION_PREVIEW_LIMIT` 条，更早的会话在列表里根本没有行，
+  // 桌面上由 tab 栏兜底，手机上要展开历史后才看得到。
+  const pinned = sessions
+    .slice(PROJECT_GROUP_VISIBLE_COUNT)
+    .filter((session) => session.id === activeSessionId || attentionSessionIds.has(session.id))
+  return pinned.length > 0 ? [...visible, ...pinned] : visible
 }
 
 function compareSessionsByTimestamp(
@@ -2149,15 +3313,6 @@ function getSessionTimestamp(session: SessionListItem | undefined, sortBy: Sideb
   return Number.isFinite(timestamp) ? timestamp : 0
 }
 
-function projectTitle(pathLike: string | null | undefined): string {
-  if (!pathLike) return 'Unknown project'
-  const normalized = pathLike.replace(/[\\/]+$/, '')
-  const segments = normalized.split(/[\\/]/).filter(Boolean)
-  const last = segments[segments.length - 1]
-  if (last) return last
-  return normalized || 'Unknown project'
-}
-
 async function saveProjectDisplayName(projectKey: string, displayName: string): Promise<void> {
   const defaultDisplayName = projectTitle(projectKey).trim().replace(/\s+/g, ' ')
   if (displayName === defaultDisplayName) {
@@ -2171,23 +3326,6 @@ async function saveProjectDisplayName(projectKey: string, displayName: string): 
 function projectSubtitle(projectRoot: string | null | undefined, fallbackKey: string): string | null {
   if (!projectRoot) return fallbackKey === 'unknown' ? null : fallbackKey
   return compactProjectPath(projectRoot)
-}
-
-function isWorktreeSession(session: SessionListItem): boolean {
-  if (!session.workDir) return false
-  if (/[\\/]\.claude[\\/]worktrees[\\/]/.test(session.workDir)) return true
-  if (!session.projectRoot || session.workDir === session.projectRoot) return false
-  return !isSameOrChildPath(session.workDir, session.projectRoot)
-}
-
-function isSameOrChildPath(childPath: string, parentPath: string): boolean {
-  const child = normalizePathForCompare(childPath)
-  const parent = normalizePathForCompare(parentPath)
-  return child === parent || child.startsWith(`${parent}/`)
-}
-
-function normalizePathForCompare(pathLike: string): string {
-  return pathLike.replace(/\\/g, '/').replace(/\/+$/, '')
 }
 
 function compactProjectPath(pathLike: string): string {
@@ -2211,192 +3349,76 @@ function positionProjectMenu(clientX: number, clientY: number): React.CSSPropert
   }
 }
 
-function ProjectMenuItem({
-  icon,
-  children,
-  onClick,
-  disabled = false,
-  danger = false,
-}: {
-  icon: React.ReactNode
-  children: React.ReactNode
-  onClick?: () => void
-  disabled?: boolean
-  danger?: boolean
-}) {
-  return (
-    <button
-      type="button"
-      role="menuitem"
-      disabled={disabled}
-      onClick={disabled ? undefined : onClick}
-      className={`flex w-full items-center gap-3 px-4 py-2.5 text-left text-sm font-semibold transition-colors focus-visible:outline-none focus-visible:bg-[var(--color-surface-hover)] disabled:cursor-default disabled:opacity-45 ${
-        danger
-          ? 'text-[var(--color-error)] enabled:hover:bg-[var(--color-error-container)]'
-          : 'text-[var(--color-text-primary)] enabled:hover:bg-[var(--color-surface-hover)]'
-      }`}
-    >
-      <span className="flex h-5 w-5 shrink-0 items-center justify-center text-current">
-        {icon}
-      </span>
-      <span className="min-w-0 truncate">{children}</span>
-    </button>
-  )
-}
-
-function SessionRowMeta({
-  isRunning,
-  isWorktree,
-  modifiedAt,
-  t,
-}: {
-  isRunning: boolean
-  isWorktree: boolean
-  modifiedAt: string
-  t: (key: TranslationKey, params?: Record<string, string | number>) => string
-}) {
-  const relativeTime = formatRelativeTime(modifiedAt, t)
-  const updatedLabel = t('session.lastUpdated', { time: relativeTime })
-
-  return (
-    <span
-      className="ml-auto flex h-5 flex-shrink-0 items-center justify-end gap-1.5 whitespace-nowrap text-[10px] font-medium tabular-nums text-[var(--color-text-tertiary)]"
-      title={updatedLabel}
-    >
-      {isRunning && (
-        <span
-          className="inline-flex h-4 w-4 flex-shrink-0 items-center justify-center text-[var(--color-success)]"
-          aria-label={t('sidebar.sessionRunning')}
-          title={t('sidebar.sessionRunning')}
-        >
-          {/* The wrapper already carries the name, so the spinner stays silent. */}
-          <Spinner size={14} />
-        </span>
-      )}
-      {isWorktree && (
-        <span
-          className="inline-flex h-4 w-4 flex-shrink-0 items-center justify-center rounded-[5px] text-[var(--color-text-tertiary)]"
-          title={t('sidebar.worktree')}
-        >
-          <GitBranch className="h-3.5 w-3.5" strokeWidth={2} aria-hidden="true" />
-          <span className="sr-only">{t('sidebar.worktree')}</span>
-        </span>
-      )}
-      <span className="inline-flex min-w-[42px] flex-shrink-0 items-center justify-end">
-        <span>{relativeTime}</span>
-      </span>
-    </span>
-  )
-}
-
 function NavItem({
   active,
   collapsed,
   label,
-  touchFriendly,
+  tooltip,
+  tooltipPlacement = 'bottom-start',
   onClick,
   icon,
+  shortcut,
   children,
 }: {
   active: boolean
   collapsed: boolean
   label: string
-  touchFriendly?: boolean
+  tooltip?: string
+  tooltipPlacement?: 'top-start' | 'top-end' | 'bottom-start' | 'bottom-end'
   onClick: () => void
   icon: React.ReactNode
+  /** Shown as a kbd on hover; desktop only. */
+  shortcut?: string
   children: React.ReactNode
 }) {
-  return (
+  const button = (
     <button
+      type="button"
       onClick={onClick}
       aria-label={label}
-      title={collapsed ? label : undefined}
+      aria-current={active ? 'page' : undefined}
       className={`
-        flex items-center transition-colors duration-200
-        focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface-sidebar)]
-        ${collapsed ? 'h-10 w-10 justify-center rounded-[var(--radius-md)] px-0 py-0' : `w-full gap-2.5 rounded-[var(--radius-md)] px-3 ${touchFriendly ? 'py-3' : 'py-2.5'} text-[14.5px]`}
+        group/nav flex items-center text-[13px] transition-[background-color,color,box-shadow] duration-150
+        focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--color-surface-sidebar)]
+        ${collapsed ? 'h-9 w-9 justify-center rounded-[var(--radius-control)] px-0 py-0' : 'h-[30px] w-full min-w-0 gap-2.5 rounded-[var(--radius-control)] px-2'}
         ${active
-          ? 'bg-[var(--color-sidebar-item-active)] font-medium text-[var(--color-text-primary)]'
+          ? `${SIDEBAR_ROW_RAISED} font-medium`
           : 'text-[var(--color-text-secondary)] hover:bg-[var(--color-sidebar-item-hover)] hover:text-[var(--color-text-primary)]'
         }
       `}
     >
-      <span className="flex h-5 w-5 flex-shrink-0 items-center justify-center">
+      <span className={`flex h-4 w-4 flex-shrink-0 items-center justify-center ${active ? 'text-[var(--color-text-primary)]' : 'text-[var(--color-text-tertiary)] group-hover/nav:text-[var(--color-text-secondary)]'}`}>
         {icon}
       </span>
-      <span className={`sidebar-copy ${collapsed ? 'sidebar-copy--hidden' : 'sidebar-copy--visible'}`}>
+      <span className={`sidebar-copy min-w-0 flex-1 text-left ${collapsed ? 'sidebar-copy--hidden' : 'sidebar-copy--visible'}`}>
         {children}
       </span>
+      {shortcut && !collapsed ? (
+        <span className="opacity-0 transition-opacity group-hover/nav:opacity-100 group-focus-visible/nav:opacity-100 group-focus-within/nav:opacity-100">
+          <Kbd size="xs" appearance="subtle">{shortcut}</Kbd>
+        </span>
+      ) : null}
     </button>
   )
-}
 
-function formatRelativeTime(
-  dateStr: string,
-  t: (key: TranslationKey, params?: Record<string, string | number>) => string,
-): string {
-  const date = new Date(dateStr)
-  const timestamp = date.getTime()
-  if (!Number.isFinite(timestamp)) return ''
-
-  const diff = Date.now() - timestamp
-  const min = Math.floor(diff / 60000)
-  if (min < 1) return t('session.timeJustNow')
-  if (min < 60) return t('session.timeMinutes', { n: min })
-  const hr = Math.floor(min / 60)
-  if (hr < 24) return t('session.timeHours', { n: hr })
-  const day = Math.floor(hr / 24)
-  if (day < 30) return t('session.timeDays', { n: day })
-  return new Intl.DateTimeFormat(undefined, { month: 'numeric', day: 'numeric' }).format(date)
+  if (!collapsed) return button
+  return (
+    <Tooltip placement={tooltipPlacement} appearance="surface" content={tooltip ?? label}>
+      {button}
+    </Tooltip>
+  )
 }
 
 function GitHubIcon() {
   return (
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
       <path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0 0 24 12c0-6.63-5.37-12-12-12z" />
     </svg>
   )
 }
 
-function PlusIcon() {
-  return (
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <line x1="12" y1="5" x2="12" y2="19" />
-      <line x1="5" y1="12" x2="19" y2="12" />
-    </svg>
-  )
-}
-
-function ClockIcon() {
-  return (
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <circle cx="12" cy="12" r="10" />
-      <polyline points="12 6 12 12 16 14" />
-    </svg>
-  )
-}
-
-function StorefrontIcon() {
-  return (
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M3 9l1.5-5h15L21 9" />
-      <path d="M4 9v11h16V9" />
-      <path d="M4 9c0 1.5 1.3 2.5 2.8 2.5S9.7 10.5 9.7 9c0 1.5 1.3 2.5 2.8 2.5s2.8-1 2.8-2.5c0 1.5 1.3 2.5 2.8 2.5S21 10.5 21 9" />
-      <path d="M9 20v-6h6v6" />
-    </svg>
-  )
-}
-
-function SearchIcon() {
-  return (
-    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <circle cx="11" cy="11" r="7" />
-      <line x1="21" y1="21" x2="16.65" y2="16.65" />
-    </svg>
-  )
-}
-
-function SidebarToggleIcon({ collapsed }: { collapsed: boolean }) {
+function SidebarToggleIcon({ collapsed, position = 'left' }: { collapsed: boolean; position?: SidebarPosition }) {
+  const pointsRight = position === 'right' ? !collapsed : collapsed
   return (
     <svg
       width={collapsed ? 16 : 14}
@@ -2407,7 +3429,7 @@ function SidebarToggleIcon({ collapsed }: { collapsed: boolean }) {
       aria-hidden="true"
     >
       <path
-        d={collapsed ? 'M5 3 9 7l-4 4' : 'M9 3 5 7l4 4'}
+        d={pointsRight ? 'M5 3 9 7l-4 4' : 'M9 3 5 7l4 4'}
         className="sidebar-toggle-chevron"
       />
     </svg>

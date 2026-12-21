@@ -1,10 +1,10 @@
 #!/usr/bin/env bun
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, relative, sep, win32 } from 'node:path'
+import { dirname, join, relative, resolve, sep, win32 } from 'node:path'
 import { rootBunTestFilter } from '../pr/bun-test-filter'
-import { createSandboxedTestEnvironment } from '../pr/test-environment'
+import { createSandboxedTestEnvironment, removeTestSandbox } from '../pr/test-environment'
 import { loadQuarantineManifest, quarantinedPathSet } from './quarantine'
 
 type CoverageMetric = {
@@ -95,12 +95,15 @@ type ChangedLineCoverage = {
   covered: number
   total: number
   pct: number
+  /** Changed lines in scopes whose suite failed: not counted, never shown as 0%. */
+  unmeasured?: number
   files: Array<{
     file: string
     suiteId: string
     covered: number
     total: number
     pct: number
+    unmeasured?: true
     reason?: string
   }>
   failures: string[]
@@ -114,21 +117,21 @@ const ROOT_COVERAGE_SCOPES: CoverageScope[] = [
     id: 'server-api',
     title: 'Server/API',
     includePrefixes: ['src/server/'],
-    excludePathFragments: ['/__tests__/', '/fixtures/'],
+    excludePathFragments: ['/__tests__/', '/fixtures/', '/__fixtures__/'],
     excludeSuffixes: ['.test.ts', '.test.tsx'],
   },
   {
     id: 'agent-tools',
     title: 'Agent tools',
     includePrefixes: ['src/tools/'],
-    excludePathFragments: ['/__tests__/', '/fixtures/'],
+    excludePathFragments: ['/__tests__/', '/fixtures/', '/__fixtures__/'],
     excludeSuffixes: ['.test.ts', '.test.tsx'],
   },
   {
     id: 'agent-utils',
     title: 'Agent utils',
     includePrefixes: ['src/utils/'],
-    excludePathFragments: ['/__tests__/', '/fixtures/'],
+    excludePathFragments: ['/__tests__/', '/fixtures/', '/__fixtures__/'],
     excludeSuffixes: ['.test.ts', '.test.tsx'],
   },
 ]
@@ -138,6 +141,7 @@ const ADAPTERS_SCOPE: CoverageScope = {
   title: 'IM adapters',
   includePrefixes: ['adapters/'],
   excludePrefixes: ['adapters/node_modules/'],
+  excludePathFragments: ['/__tests__/', '/fixtures/', '/__fixtures__/'],
   excludeSuffixes: ['.test.ts', '.test.tsx', '.d.ts'],
 }
 
@@ -156,6 +160,7 @@ const DESKTOP_SCOPE: CoverageScope = {
   includePrefixes: ['desktop/src/'],
   excludePrefixes: [
     'desktop/src/types/',
+    'desktop/src/test/',
     // Dev-only tooling, same category as mocks/. `dev/` holds the component
     // gallery, which Vite never bundles (its build input is index.html alone)
     // and which exists precisely to be looked at by a person — unit-testing a
@@ -171,11 +176,11 @@ const ROOT_RUNTIME_CHANGED_SCOPE: CoverageScope = {
   title: 'Root runtime',
   includePrefixes: ['src/'],
   excludePrefixes: ['src/server/', 'src/tools/', 'src/utils/'],
-  excludePathFragments: ['/__tests__/', '/fixtures/'],
+  excludePathFragments: ['/__tests__/', '/fixtures/', '/__fixtures__/'],
   excludeSuffixes: ['.test.ts', '.test.tsx', '.d.ts'],
 }
 
-const CHANGED_LINE_SCOPES = [
+export const CHANGED_LINE_SCOPES = [
   ...ROOT_COVERAGE_SCOPES,
   ROOT_RUNTIME_CHANGED_SCOPE,
   ADAPTERS_SCOPE,
@@ -357,15 +362,29 @@ function isUsableLcovRecord(record: LcovRecord) {
 
 export function parseBunTestFileCount(output: string) {
   const match = output.match(/Ran \d+ tests? across (\d+) files?\./)
-  return match ? Number(match[1]) : null
+  if (match) return Number(match[1])
+
+  const groupedTestFiles = new Set<string>()
+  for (const group of output.matchAll(/^::group::(.+):\r?$/gm)) {
+    const file = group[1]?.trim()
+    if (file && TEST_FILE_PATTERN.test(file)) {
+      groupedTestFiles.add(file.replace(/\\/g, '/'))
+    }
+  }
+  return groupedTestFiles.size > 0 ? groupedTestFiles.size : null
 }
 
-export function buildRootCoverageCommand(outputDir: string, serverFiles: string[]) {
+export function buildRootCoverageCommand(outputDir: string, serverFiles: string[], rootDir = ROOT_DIR) {
   return [
     'bun',
     '--no-env-file',
     '--feature=TRANSCRIPT_CLASSIFIER',
+    '--feature=POWERSHELL_AUTO_MODE',
     'test',
+    // Preserve one LCOV universe without sharing globals/module caches across files.
+    '--isolate',
+    '--preload',
+    resolve(rootDir, 'preload.ts'),
     '--timeout=20000',
     '--coverage',
     '--coverage-reporter=lcov',
@@ -373,6 +392,20 @@ export function buildRootCoverageCommand(outputDir: string, serverFiles: string[
     '--coverage-dir',
     join(outputDir, 'root-server'),
     ...serverFiles.map(rootBunTestFilter),
+  ]
+}
+
+export function buildAdaptersCoverageCommand(outputDir: string) {
+  return [
+    'bun',
+    '--no-env-file',
+    'test',
+    '--isolate',
+    '--coverage',
+    '--coverage-reporter=lcov',
+    '--coverage-reporter=text',
+    '--coverage-dir',
+    join(outputDir, 'adapters'),
   ]
 }
 
@@ -448,30 +481,47 @@ export function hasUsableCoverageSummary(summary: CoverageSummary) {
   return Object.values(summary).some((coverage) => coverage.total > 0)
 }
 
-async function runCommand(command: string[], cwd: string, logPath: string) {
+/**
+ * Remove a suite's sandbox HOME without letting a test's leftovers discard the
+ * finished coverage run. See `removeTestSandbox`.
+ */
+export function removeSandboxHome(directory: string, warn: (message: string) => void = console.warn) {
+  removeTestSandbox(directory, 'coverage', warn)
+}
+
+export async function runCommand(command: string[], cwd: string, logPath: string) {
   const started = Date.now()
   const sandboxHome = mkdtempSync(join(tmpdir(), 'cc-haha-coverage-test-'))
+  const header = `$ ${command.join(' ')}\n`
+  const capturePath = join(sandboxHome, 'coverage-output.log')
+  let logFd: number | undefined
   try {
+    // Reporters such as Vitest delete their output directory on startup. Keep
+    // the live capture outside that directory until the process has finished.
+    logFd = openSync(capturePath, 'w')
+    // Bun's synchronous text coverage reporter can fail while writing a large
+    // report to a pipe, before it emits LCOV or its test-count summary. Give
+    // both streams a regular file descriptor, with no pipe buffer to exhaust.
     const proc = Bun.spawn(command, {
       cwd,
       env: createSandboxedTestEnvironment(sandboxHome),
-      stdout: 'pipe',
-      stderr: 'pipe',
+      stdout: logFd,
+      stderr: logFd,
     })
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ])
+    const exitCode = await proc.exited
+    closeSync(logFd)
+    logFd = undefined
+    const output = readFileSync(capturePath, 'utf8')
     mkdirSync(dirname(logPath), { recursive: true })
-    writeFileSync(logPath, `$ ${command.join(' ')}\n${stdout}${stderr}`)
+    writeFileSync(logPath, `${header}${output}`)
     return {
       exitCode,
       durationMs: Date.now() - started,
-      output: `${stdout}${stderr}`,
+      output,
     }
   } finally {
-    rmSync(sandboxHome, { recursive: true, force: true })
+    if (logFd !== undefined) closeSync(logFd)
+    removeSandboxHome(sandboxHome)
   }
 }
 
@@ -624,16 +674,33 @@ export function evaluateChangedLineCoverage(
   coverageByFile: Map<string, FileLineCoverage>,
   scopes: CoverageScope[],
   minimumPercent: number,
+  /** Scope id -> why its suite produced no coverage. The suite failure is reported on its own. */
+  unavailableScopes: Map<string, string> = new Map(),
 ): ChangedLineCoverage {
   const files: ChangedLineCoverage['files'] = []
   let total = 0
   let covered = 0
+  let unmeasured = 0
 
   for (const [file, lines] of [...changedLines.entries()].sort(([a], [b]) => a.localeCompare(b))) {
     const scope = scopes.find((candidate) => matchesScope(file, candidate))
     if (!scope) continue
 
     const fileCoverage = coverageByFile.get(file)
+    const unavailable = unavailableScopes.get(scope.id)
+    if (!fileCoverage && unavailable) {
+      unmeasured += lines.size
+      files.push({
+        file,
+        suiteId: scope.id,
+        covered: 0,
+        total: lines.size,
+        pct: 0,
+        unmeasured: true,
+        reason: `not measured: ${unavailable}`,
+      })
+      continue
+    }
     if (!fileCoverage) {
       const lineCount = lines.size
       total += lineCount
@@ -672,6 +739,7 @@ export function evaluateChangedLineCoverage(
     covered,
     total,
     pct: coverage,
+    ...(unmeasured > 0 ? { unmeasured } : {}),
     files,
     failures,
   }
@@ -778,8 +846,17 @@ function renderReport(report: CoverageReport) {
   }
 
   lines.push('', '## Changed Lines', '')
+  if (report.changedLines?.unmeasured) {
+    lines.push(`- Not measured: ${report.changedLines.unmeasured} changed lines belong to a suite that failed (see Failures); they are not counted as uncovered.`)
+  }
   if (!report.changedLines) {
     lines.push('- not evaluated')
+  } else if (report.changedLines.total === 0 && report.changedLines.unmeasured) {
+    lines.push(`- No measured changed lines. Minimum: ${report.changedLines.minimumPercent}%`)
+    lines.push('', '| File | Suite | Lines | Reason |', '| --- | --- | ---: | --- |')
+    for (const file of report.changedLines.files) {
+      lines.push(`| ${file.file} | ${file.suiteId} | - (${file.total} lines) | ${file.reason ?? '-'} |`)
+    }
   } else if (report.changedLines.total === 0) {
     lines.push(`- No changed executable production lines matched the coverage scopes. Minimum: ${report.changedLines.minimumPercent}%`)
   } else {
@@ -791,7 +868,8 @@ function renderReport(report: CoverageReport) {
       '| --- | --- | ---: | --- |',
     )
     for (const file of report.changedLines.files) {
-      lines.push(`| ${file.file} | ${file.suiteId} | ${file.pct}% (${file.covered}/${file.total}) | ${file.reason ?? '-'} |`)
+      const measured = file.unmeasured ? `- (${file.total} lines)` : `${file.pct}% (${file.covered}/${file.total})`
+      lines.push(`| ${file.file} | ${file.suiteId} | ${measured} | ${file.reason ?? '-'} |`)
     }
   }
 
@@ -836,7 +914,7 @@ export async function runCoverageGate(options: {
   const coverageByFile = new Map<string, FileLineCoverage>()
 
   mkdirSync(join(outputDir, 'root-server'), { recursive: true })
-  const rootCommand = buildRootCoverageCommand(outputDir, serverFiles)
+  const rootCommand = buildRootCoverageCommand(outputDir, serverFiles, rootDir)
   const rootLogPath = join(outputDir, 'root-server', 'coverage.log')
   const rootResult = await runCommand(rootCommand, rootDir, rootLogPath)
   const rootLcovPath = join(outputDir, 'root-server', 'lcov.info')
@@ -900,7 +978,7 @@ export async function runCoverageGate(options: {
   const adapters = await runSuite(
     'adapters',
     'IM adapters',
-    ['bun', '--no-env-file', 'test', '--coverage', '--coverage-reporter=lcov', '--coverage-reporter=text', '--coverage-dir', join(outputDir, 'adapters')],
+    buildAdaptersCoverageCommand(outputDir),
     join(rootDir, 'adapters'),
     join(outputDir, 'adapters'),
     () => parseLcov(readFileSync(join(outputDir, 'adapters', 'lcov.info'), 'utf8')),
@@ -946,12 +1024,21 @@ export async function runCoverageGate(options: {
   const thresholds = loadThresholds(options.thresholdsPath ?? join(rootDir, 'scripts', 'quality-gate', 'coverage-thresholds.json'))
   const failures = evaluateThresholds(suites, thresholds, rootDir, baselineRef)
   const changedLineMinimum = thresholds.changedLines?.minimumPercent
+  // A failed suite is already a failure above. Its changed lines were never
+  // measured, so they must not also read as 0% covered.
+  const unavailableScopes = new Map(suites
+    .filter((suite) => suite.status !== 'passed' || !suite.summary)
+    .map((suite) => [suite.id, `${suite.id}: ${suite.error ?? 'coverage suite failed'}`]))
+  if (!rootCoverageAvailable) {
+    unavailableScopes.set(ROOT_RUNTIME_CHANGED_SCOPE.id, `${ROOT_RUNTIME_CHANGED_SCOPE.id}: root coverage run produced no usable LCOV`)
+  }
   const changedLines = typeof changedLineMinimum === 'number'
     ? evaluateChangedLineCoverage(
       collectChangedLines(rootDir, options.changedBaseRef ?? process.env.COVERAGE_BASE_REF),
       coverageByFile,
       CHANGED_LINE_SCOPES,
       changedLineMinimum,
+      unavailableScopes,
     )
     : undefined
   if (changedLines) {

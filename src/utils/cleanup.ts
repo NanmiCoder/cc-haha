@@ -1,6 +1,6 @@
 import * as fs from 'fs/promises'
 import { homedir } from 'os'
-import { join } from 'path'
+import { basename, join } from 'path'
 import { logEvent } from '../services/analytics/index.js'
 import { CACHE_PATHS } from './cachePaths.js'
 import { logForDebugging } from './debug.js'
@@ -19,15 +19,37 @@ import {
 } from './settings/settings.js'
 import { TOOL_RESULTS_SUBDIR } from './toolResultStorage.js'
 import { cleanupStaleAgentWorktrees } from './worktree.js'
+import { readSessionArchives, withSessionArchiveLock } from './sessionArchiveStore.js'
+import { readPinnedSessionIds } from './pinnedSessionsStore.js'
 
-const DEFAULT_CLEANUP_PERIOD_DAYS = 30
+/** Subagent transcripts live under `<projectsDir>/<project>/<sessionId>/subagents`. */
+const SUBAGENTS_SUBDIR = 'subagents'
 
-function getCutoffDate(): Date {
+const MS_PER_DAY = 24 * 60 * 60 * 1000
+
+/**
+ * Transcripts default to a year: losing chat history to a background sweep was
+ * the single most reported complaint about the previous 30-day default.
+ */
+const DEFAULT_SESSION_RETENTION_DAYS = 365
+
+/**
+ * Everything else (plans, file-history, session-env, debug logs, pastes, stale
+ * agent worktrees) keeps the old 30-day window. Those are derived or
+ * regenerable, and a year of agent worktrees is real disk. Only transcripts
+ * follow `cleanupPeriodDays`; the setting is labelled accordingly in the UI.
+ */
+const GENERAL_CLEANUP_PERIOD_DAYS = 30
+
+function getSessionRetentionCutoffDate(): Date {
   const settings = getSettings_DEPRECATED() || {}
   const cleanupPeriodDays =
-    settings.cleanupPeriodDays ?? DEFAULT_CLEANUP_PERIOD_DAYS
-  const cleanupPeriodMs = cleanupPeriodDays * 24 * 60 * 60 * 1000
-  return new Date(Date.now() - cleanupPeriodMs)
+    settings.cleanupPeriodDays ?? DEFAULT_SESSION_RETENTION_DAYS
+  return new Date(Date.now() - cleanupPeriodDays * MS_PER_DAY)
+}
+
+function getGeneralCleanupCutoffDate(): Date {
+  return new Date(Date.now() - GENERAL_CLEANUP_PERIOD_DAYS * MS_PER_DAY)
 }
 
 export type CleanupResult = {
@@ -92,7 +114,7 @@ async function cleanupOldFilesInDirectory(
 
 export async function cleanupOldMessageFiles(): Promise<CleanupResult> {
   const fsImpl = getFsImplementation()
-  const cutoffDate = getCutoffDate()
+  const cutoffDate = getGeneralCleanupCutoffDate()
   const errorPath = CACHE_PATHS.errors()
   const baseCachePath = CACHE_PATHS.baseLogs()
 
@@ -131,15 +153,37 @@ export async function cleanupOldMessageFiles(): Promise<CleanupResult> {
   return result
 }
 
+function readRetentionProtectedSessionIds(configDir: string): ReadonlySet<string> {
+  // Saved archives and pinned conversations are explicit retention choices.
+  // If either metadata file is unreadable/corrupt, stop this sweep rather than
+  // silently deleting protected history.
+  const archivedIds = readSessionArchives(configDir).ids
+  const pinnedIds = readPinnedSessionIds(configDir, { strict: true }).ids
+  if (pinnedIds.size === 0) return archivedIds
+  if (archivedIds.size === 0) return pinnedIds
+  return new Set([...archivedIds, ...pinnedIds])
+}
+
+function isSessionRetentionProtected(configDir: string, sessionId: string): boolean {
+  return readSessionArchives(configDir).ids.has(sessionId)
+    || readPinnedSessionIds(configDir, { strict: true }).ids.has(sessionId)
+}
+
 async function unlinkIfOld(
   filePath: string,
   cutoffDate: Date,
   fsImpl: FsOperations,
+  dryRun = false,
+  archiveSessionId?: string,
 ): Promise<boolean> {
   const stats = await fsImpl.stat(filePath)
   if (stats.mtime < cutoffDate) {
-    await fsImpl.unlink(filePath)
-    return true
+    const remove = async () => {
+      if (archiveSessionId && isSessionRetentionProtected(getClaudeConfigHomeDir(), archiveSessionId)) return false
+      if (!dryRun) await fsImpl.unlink(filePath)
+      return true
+    }
+    return archiveSessionId ? withSessionArchiveLock(getClaudeConfigHomeDir(), remove) : remove()
   }
   return false
 }
@@ -152,11 +196,94 @@ async function tryRmdir(dirPath: string, fsImpl: FsOperations): Promise<void> {
   }
 }
 
-export async function cleanupOldSessionFiles(): Promise<CleanupResult> {
-  const cutoffDate = getCutoffDate()
+/**
+ * Delete transcripts (plus their tool-results and subagent transcripts) older
+ * than the cutoff.
+ *
+ * @param cutoffDateOverride Explicit cutoff. Callers that just changed the
+ *   retention setting should pass it rather than rely on the settings cache:
+ *   `SettingsService` does reset that cache, but the CLI also refreshes it
+ *   asynchronously from a file watcher, so reading it back can still race.
+ * @param options.dryRun Count matches without deleting anything (used by the
+ *   desktop confirmation dialog to preview the impact).
+ */
+export async function cleanupOldSessionFiles(
+  cutoffDateOverride?: Date,
+  options?: { dryRun?: boolean },
+): Promise<CleanupResult> {
+  const cutoffDate = cutoffDateOverride ?? getSessionRetentionCutoffDate()
+  const dryRun = options?.dryRun ?? false
   const result: CleanupResult = { messages: 0, errors: 0 }
   const projectsDir = getProjectsDir()
   const fsImpl = getFsImplementation()
+  const protectedIds = readRetentionProtectedSessionIds(getClaudeConfigHomeDir())
+  const removeEmptyDir = async (dirPath: string): Promise<void> => {
+    if (!dryRun) {
+      await tryRmdir(dirPath, fsImpl)
+    }
+  }
+
+  /** Recursively unlink expired files under a nested session directory. */
+  const cleanupNestedDir = async (dirPath: string, sessionId: string): Promise<void> => {
+    let entries
+    try {
+      entries = await fsImpl.readdir(dirPath)
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const entryPath = join(dirPath, entry.name)
+      if (entry.isDirectory()) {
+        await cleanupNestedDir(entryPath, sessionId)
+        await removeEmptyDir(entryPath)
+      } else if (entry.isFile()) {
+        try {
+          if (await unlinkIfOld(entryPath, cutoffDate, fsImpl, dryRun, sessionId)) {
+            result.messages++
+          }
+        } catch {
+          result.errors++
+        }
+      }
+    }
+  }
+
+  /** `tool-results/<toolDir>/*` — a flat file or a directory per tool call. */
+  const cleanupToolResultsDir = async (
+    toolResultsDir: string,
+    sessionId: string,
+  ): Promise<void> => {
+    let toolDirs
+    try {
+      toolDirs = await fsImpl.readdir(toolResultsDir)
+    } catch {
+      return
+    }
+    for (const toolEntry of toolDirs) {
+      if (toolEntry.isFile()) {
+        try {
+          if (
+            await unlinkIfOld(
+              join(toolResultsDir, toolEntry.name),
+              cutoffDate,
+              fsImpl,
+              dryRun,
+              sessionId,
+            )
+          ) {
+            result.messages++
+          }
+        } catch {
+          result.errors++
+        }
+      } else if (toolEntry.isDirectory()) {
+        const toolDirPath = join(toolResultsDir, toolEntry.name)
+        await cleanupNestedDir(toolDirPath, sessionId)
+        await removeEmptyDir(toolDirPath)
+      }
+    }
+    await removeEmptyDir(toolResultsDir)
+  }
 
   let projectDirents
   try {
@@ -183,9 +310,16 @@ export async function cleanupOldSessionFiles(): Promise<CleanupResult> {
         if (!entry.name.endsWith('.jsonl') && !entry.name.endsWith('.cast')) {
           continue
         }
+        if (protectedIds.has(entry.name.replace(/\.(jsonl|cast)$/, ''))) continue
         try {
           if (
-            await unlinkIfOld(join(projectDir, entry.name), cutoffDate, fsImpl)
+            await unlinkIfOld(
+              join(projectDir, entry.name),
+              cutoffDate,
+              fsImpl,
+              dryRun,
+              entry.name.replace(/\.(jsonl|cast)$/, ''),
+            )
           ) {
             result.messages++
           }
@@ -193,65 +327,20 @@ export async function cleanupOldSessionFiles(): Promise<CleanupResult> {
           result.errors++
         }
       } else if (entry.isDirectory()) {
-        // Session directory — clean up tool-results/<toolDir>/* beneath it
+        if (protectedIds.has(entry.name)) continue
+        // Session directory — subagent transcripts and tool results live
+        // beneath it; both follow the same mtime rule so the reported count
+        // matches what disappears. Other session subdirectories (workflows,
+        // remote-agents, session-memory) are left alone and can keep the
+        // directory itself alive.
         const sessionDir = join(projectDir, entry.name)
-        const toolResultsDir = join(sessionDir, TOOL_RESULTS_SUBDIR)
-        let toolDirs
-        try {
-          toolDirs = await fsImpl.readdir(toolResultsDir)
-        } catch {
-          // No tool-results dir — still try to remove an empty session dir
-          await tryRmdir(sessionDir, fsImpl)
-          continue
-        }
-        for (const toolEntry of toolDirs) {
-          if (toolEntry.isFile()) {
-            try {
-              if (
-                await unlinkIfOld(
-                  join(toolResultsDir, toolEntry.name),
-                  cutoffDate,
-                  fsImpl,
-                )
-              ) {
-                result.messages++
-              }
-            } catch {
-              result.errors++
-            }
-          } else if (toolEntry.isDirectory()) {
-            const toolDirPath = join(toolResultsDir, toolEntry.name)
-            let toolFiles
-            try {
-              toolFiles = await fsImpl.readdir(toolDirPath)
-            } catch {
-              continue
-            }
-            for (const tf of toolFiles) {
-              if (!tf.isFile()) continue
-              try {
-                if (
-                  await unlinkIfOld(
-                    join(toolDirPath, tf.name),
-                    cutoffDate,
-                    fsImpl,
-                  )
-                ) {
-                  result.messages++
-                }
-              } catch {
-                result.errors++
-              }
-            }
-            await tryRmdir(toolDirPath, fsImpl)
-          }
-        }
-        await tryRmdir(toolResultsDir, fsImpl)
-        await tryRmdir(sessionDir, fsImpl)
+        await cleanupNestedDir(join(sessionDir, SUBAGENTS_SUBDIR), entry.name)
+        await cleanupToolResultsDir(join(sessionDir, TOOL_RESULTS_SUBDIR), entry.name)
+        await removeEmptyDir(sessionDir)
       }
     }
 
-    await tryRmdir(projectDir, fsImpl)
+    await removeEmptyDir(projectDir)
   }
 
   return result
@@ -268,7 +357,7 @@ async function cleanupSingleDirectory(
   extension: string,
   removeEmptyDir: boolean = true,
 ): Promise<CleanupResult> {
-  const cutoffDate = getCutoffDate()
+  const cutoffDate = getGeneralCleanupCutoffDate()
   const result: CleanupResult = { messages: 0, errors: 0 }
   const fsImpl = getFsImplementation()
 
@@ -303,9 +392,10 @@ export function cleanupOldPlanFiles(): Promise<CleanupResult> {
 }
 
 export async function cleanupOldFileHistoryBackups(): Promise<CleanupResult> {
-  const cutoffDate = getCutoffDate()
+  const cutoffDate = getGeneralCleanupCutoffDate()
   const result: CleanupResult = { messages: 0, errors: 0 }
   const fsImpl = getFsImplementation()
+  const protectedIds = readRetentionProtectedSessionIds(getClaudeConfigHomeDir())
 
   try {
     const configDir = getClaudeConfigHomeDir()
@@ -319,7 +409,7 @@ export async function cleanupOldFileHistoryBackups(): Promise<CleanupResult> {
     }
 
     const fileHistorySessionsDirs = dirents
-      .filter(dirent => dirent.isDirectory())
+      .filter(dirent => dirent.isDirectory() && !protectedIds.has(dirent.name))
       .map(dirent => join(fileHistoryStorageDir, dirent.name))
 
     await Promise.all(
@@ -327,11 +417,14 @@ export async function cleanupOldFileHistoryBackups(): Promise<CleanupResult> {
         try {
           const stats = await fsImpl.stat(fileHistorySessionDir)
           if (stats.mtime < cutoffDate) {
-            await fsImpl.rm(fileHistorySessionDir, {
-              recursive: true,
-              force: true,
+            await withSessionArchiveLock(configDir, async () => {
+              if (isSessionRetentionProtected(configDir, basename(fileHistorySessionDir))) return
+              await fsImpl.rm(fileHistorySessionDir, {
+                recursive: true,
+                force: true,
+              })
+              result.messages++
             })
-            result.messages++
           }
         } catch {
           result.errors++
@@ -348,9 +441,10 @@ export async function cleanupOldFileHistoryBackups(): Promise<CleanupResult> {
 }
 
 export async function cleanupOldSessionEnvDirs(): Promise<CleanupResult> {
-  const cutoffDate = getCutoffDate()
+  const cutoffDate = getGeneralCleanupCutoffDate()
   const result: CleanupResult = { messages: 0, errors: 0 }
   const fsImpl = getFsImplementation()
+  const protectedIds = readRetentionProtectedSessionIds(getClaudeConfigHomeDir())
 
   try {
     const configDir = getClaudeConfigHomeDir()
@@ -364,15 +458,18 @@ export async function cleanupOldSessionEnvDirs(): Promise<CleanupResult> {
     }
 
     const sessionEnvDirs = dirents
-      .filter(dirent => dirent.isDirectory())
+      .filter(dirent => dirent.isDirectory() && !protectedIds.has(dirent.name))
       .map(dirent => join(sessionEnvBaseDir, dirent.name))
 
     for (const sessionEnvDir of sessionEnvDirs) {
       try {
         const stats = await fsImpl.stat(sessionEnvDir)
         if (stats.mtime < cutoffDate) {
-          await fsImpl.rm(sessionEnvDir, { recursive: true, force: true })
-          result.messages++
+          await withSessionArchiveLock(configDir, async () => {
+            if (isSessionRetentionProtected(configDir, basename(sessionEnvDir))) return
+            await fsImpl.rm(sessionEnvDir, { recursive: true, force: true })
+            result.messages++
+          })
         }
       } catch {
         result.errors++
@@ -394,7 +491,7 @@ export async function cleanupOldSessionEnvDirs(): Promise<CleanupResult> {
  * and accumulate indefinitely without this cleanup.
  */
 export async function cleanupOldDebugLogs(): Promise<CleanupResult> {
-  const cutoffDate = getCutoffDate()
+  const cutoffDate = getGeneralCleanupCutoffDate()
   const result: CleanupResult = { messages: 0, errors: 0 }
   const fsImpl = getFsImplementation()
   const debugDir = join(getClaudeConfigHomeDir(), 'debug')
@@ -574,7 +671,7 @@ export async function cleanupOldVersionsThrottled(): Promise<void> {
 
 export async function cleanupOldMessageFilesInBackground(): Promise<void> {
   // If settings have validation errors but the user explicitly set cleanupPeriodDays,
-  // skip cleanup entirely rather than falling back to the default (30 days).
+  // skip cleanup entirely rather than falling back to the default (365 days).
   // This prevents accidentally deleting files when the user intended a different retention period.
   const { errors } = getSettingsWithAllErrors()
   if (errors.length > 0 && rawSettingsContainsKey('cleanupPeriodDays')) {
@@ -591,8 +688,8 @@ export async function cleanupOldMessageFilesInBackground(): Promise<void> {
   await cleanupOldSessionEnvDirs()
   await cleanupOldDebugLogs()
   await cleanupOldImageCaches()
-  await cleanupOldPastes(getCutoffDate())
-  const removedWorktrees = await cleanupStaleAgentWorktrees(getCutoffDate())
+  await cleanupOldPastes(getGeneralCleanupCutoffDate())
+  const removedWorktrees = await cleanupStaleAgentWorktrees(getGeneralCleanupCutoffDate())
   if (removedWorktrees > 0) {
     logEvent('tengu_worktree_cleanup', { removed: removedWorktrees })
   }

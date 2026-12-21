@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ComponentType, type CSSProperties } from 'react'
 import { Highlight, type PrismTheme } from 'prism-react-renderer'
+import { Check, Copy, FileCode2, WrapText } from 'lucide-react'
 import { CopyButton } from '@/components/ui/CopyButton'
 import { useTranslation } from '../../i18n'
 
@@ -13,6 +14,12 @@ type Props = {
   wrapLongLines?: boolean
   chrome?: CodeViewerChrome
   label?: string
+  /**
+   * Drop the 420px cap on the code area and let it grow with its content.
+   * For hosts that already scroll (a side panel): a capped box inside a
+   * scrolling panel leaves the panel's own space empty below it.
+   */
+  unboundedHeight?: boolean
 }
 
 const warmPrismTheme: PrismTheme = {
@@ -21,7 +28,9 @@ const warmPrismTheme: PrismTheme = {
     backgroundColor: 'transparent',
   },
   styles: [
-    { types: ['comment', 'prolog', 'doctype', 'cdata'], style: { color: 'var(--color-code-comment)', fontStyle: 'italic' as const } },
+    // Comments are told apart by colour alone: a slanted comment is often
+    // Chinese, and CJK has no italic — the browser just shears the glyphs.
+    { types: ['comment', 'prolog', 'doctype', 'cdata'], style: { color: 'var(--color-code-comment)' } },
     { types: ['string', 'attr-value', 'template-string'], style: { color: 'var(--color-code-string)' } },
     { types: ['keyword', 'selector', 'important', 'atrule'], style: { color: 'var(--color-code-keyword)' } },
     { types: ['function'], style: { color: 'var(--color-code-function)' } },
@@ -44,7 +53,7 @@ const warmShikiTheme = {
   fg: 'var(--color-code-fg)',
   bg: 'transparent',
   tokenColors: [
-    { scope: ['comment', 'punctuation.definition.comment'], settings: { foreground: 'var(--color-code-comment)', fontStyle: 'italic' } },
+    { scope: ['comment', 'punctuation.definition.comment'], settings: { foreground: 'var(--color-code-comment)' } },
     { scope: ['string', 'string.quoted', 'string.template', 'string.other.link'], settings: { foreground: 'var(--color-code-string)' } },
     { scope: ['string.regexp'], settings: { foreground: 'var(--color-primary-container)' } },
     { scope: ['keyword', 'keyword.control', 'storage', 'storage.type', 'storage.modifier'], settings: { foreground: 'var(--color-code-keyword)' } },
@@ -63,14 +72,14 @@ const warmShikiTheme = {
     { scope: ['meta.decorator', 'punctuation.decorator'], settings: { foreground: 'var(--color-code-type)' } },
     { scope: ['markup.inserted', 'punctuation.definition.inserted'], settings: { foreground: 'var(--color-code-inserted)' } },
     { scope: ['markup.deleted', 'punctuation.definition.deleted'], settings: { foreground: 'var(--color-code-deleted)' } },
-    { scope: ['markup.heading', 'entity.name.section'], settings: { foreground: 'var(--color-code-function)', fontStyle: 'bold' } },
-    { scope: ['markup.bold'], settings: { fontStyle: 'bold' } },
-    { scope: ['markup.italic'], settings: { fontStyle: 'italic' } },
+    // No bold: the mono face ships at 400 only, so "bold" is synthesized smear.
+    { scope: ['markup.heading', 'entity.name.section'], settings: { foreground: 'var(--color-code-function)' } },
   ],
 }
 
-const CODE_AREA_PADDING = '0.5rem 12px'
-const CODE_LINE_HEIGHT = 1.7
+/** Vertical only: the 14px gutter sits on each line (globals.css), so a hovered line is a full-width band. */
+const CODE_AREA_PADDING = '10px 0 12px'
+const CODE_LINE_HEIGHT = 1.65
 
 type ShikiHighlighterProps = {
   language: string
@@ -155,7 +164,7 @@ function PrismCodeContent({
             margin: 0,
             padding: CODE_AREA_PADDING,
             fontFamily: 'var(--font-mono)',
-            fontSize: '13px',
+            fontSize: 'var(--code-viewer-font-size, 13px)',
             lineHeight: String(CODE_LINE_HEIGHT),
             whiteSpace: wrapLongLines ? 'pre-wrap' : 'pre',
             wordBreak: wrapLongLines ? 'break-word' : 'normal',
@@ -169,7 +178,7 @@ function PrismCodeContent({
               data-line-number={showLineNumbers ? index + 1 : undefined}
             >
               {showLineNumbers && (
-                <span className="mr-3 inline-block min-w-[2.5ch] select-none text-right text-[var(--color-text-tertiary)]">
+                <span className="mr-3 inline-block min-w-[2.5ch] select-none text-right text-[11px] text-[var(--color-text-tertiary)]">
                   {index + 1}
                 </span>
               )}
@@ -189,11 +198,13 @@ function CodeArea({
   language,
   showLineNumbers,
   wrapLongLines,
+  unboundedHeight,
 }: {
   code: string
   language?: string
   showLineNumbers: boolean
   wrapLongLines: boolean
+  unboundedHeight: boolean
 }) {
   const containerRef = useRef<HTMLDivElement>(null)
   const [runtime, setRuntime] = useState<ShikiRuntime | null>(null)
@@ -236,7 +247,8 @@ function CodeArea({
     <div
       ref={containerRef}
       data-has-line-numbers={showLineNumbers ? 'true' : 'false'}
-      className="code-viewer-area relative max-h-[420px] overflow-auto bg-[var(--color-code-bg)]"
+      data-unbounded-height={unboundedHeight ? 'true' : undefined}
+      className={`code-viewer-area scrollbar-autohide relative overflow-auto bg-[var(--color-code-bg)] ${unboundedHeight ? '' : 'max-h-[420px]'}`}
     >
       {(!ShikiHighlighter || !loaded) && (
         <PrismCodeContent
@@ -272,7 +284,7 @@ function CodeArea({
             style={{
               margin: 0,
               fontFamily: 'var(--font-mono)',
-              fontSize: '13px',
+              fontSize: 'var(--code-viewer-font-size, 13px)',
               lineHeight: String(CODE_LINE_HEIGHT),
               whiteSpace: wrapLongLines ? 'pre-wrap' : 'pre',
               wordBreak: wrapLongLines ? 'break-word' : 'normal',
@@ -294,9 +306,14 @@ export function CodeViewer({
   wrapLongLines = false,
   chrome = 'card',
   label,
+  unboundedHeight = false,
 }: Props) {
   const t = useTranslation()
   const [expanded, setExpanded] = useState(false)
+  const [wrapped, setWrapped] = useState(wrapLongLines)
+  useEffect(() => {
+    setWrapped(wrapLongLines)
+  }, [wrapLongLines])
   const isEmbedded = chrome === 'embedded'
 
   const allLines = code.split('\n')
@@ -305,40 +322,65 @@ export function CodeViewer({
 
   const effectiveShowLineNumbers = showLineNumbers && !!language && language !== 'text'
   const languageLabel = language || 'code'
-  const lineCountLabel = `${allLines.length} ${allLines.length === 1 ? 'line' : 'lines'}`
+  const lineCountLabel = t(
+    allLines.length === 1 ? 'tool.lineCountSingular' : 'tool.lineCountPlural',
+    { count: allLines.length },
+  )
   const showExpandToggle = allLines.length > maxLines
+  const wrapToggleLabel = t(wrapped ? 'workspace.review.disableWrap' : 'workspace.review.enableWrap')
 
   return (
     <div
       data-code-viewer-chrome={chrome}
+      style={{ fontFamily: 'var(--font-body)' }}
       className={
         isEmbedded
           ? 'overflow-hidden bg-[var(--color-code-bg)]'
-          : 'overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-code-bg)]'
+          : 'overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-code-bg)]'
       }
     >
-      {/* Header */}
-      <div className="flex items-center justify-between border-b border-[var(--color-border)] bg-[var(--color-surface-container)] px-3 py-1.5 text-[11px] text-[var(--color-text-tertiary)]">
-        <div className="flex items-center gap-2.5">
+      {/* Header: one quiet 30px line with language icon, wrap toggle, and beveled copy. */}
+      <div
+        className={`flex h-[30px] items-center justify-between gap-2 border-b border-[var(--color-border)] pl-3 pr-1.5 text-[11px] text-[var(--color-text-tertiary)] ${
+          isEmbedded ? '' : 'bg-[var(--color-surface-container-low)]'
+        }`}
+      >
+        <div className="flex min-w-0 items-center gap-1.5">
+          <FileCode2 size={13} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
           {label ? (
             <>
-              <span className="font-semibold uppercase tracking-[0.14em]">{label}</span>
-              <span aria-hidden="true">·</span>
+              <span className="shrink-0 font-medium text-[var(--color-text-secondary)]">{label}</span>
+              <span aria-hidden="true" className="h-[3px] w-[3px] shrink-0 rounded-full bg-[var(--color-text-tertiary)]" />
             </>
           ) : null}
-          <span className={`${label ? 'font-medium' : 'font-semibold'} uppercase tracking-[0.14em]`}>
-            {languageLabel}
-          </span>
-          <span>{lineCountLabel}</span>
+          <span className="truncate font-mono">{languageLabel}</span>
+          <span aria-hidden="true" className="h-[3px] w-[3px] shrink-0 rounded-full bg-[var(--color-text-tertiary)]" />
+          <span className="shrink-0 tabular-nums">{lineCountLabel}</span>
         </div>
-        <CopyButton
-          text={code}
-          className={
-            isEmbedded
-              ? 'rounded-[var(--radius-sm)] px-2 py-1 text-[11px] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-surface-container-high)] hover:text-[var(--color-text-primary)]'
-              : 'rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] px-2 py-1 text-[11px] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-surface-container-high)] hover:text-[var(--color-text-primary)]'
-          }
-        />
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            aria-pressed={wrapped}
+            aria-label={wrapToggleLabel}
+            title={wrapToggleLabel}
+            onClick={() => setWrapped((value) => !value)}
+            className={`inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[var(--radius-xs)] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
+              wrapped
+                ? 'bg-[var(--color-surface-selected)] text-[var(--color-text-primary)]'
+                : 'text-[var(--color-text-tertiary)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]'
+            }`}
+          >
+            <WrapText size={12} strokeWidth={1.75} aria-hidden="true" />
+          </button>
+          <CopyButton
+            text={code}
+            label={t('common.copy')}
+            copiedLabel={t('common.copied')}
+            displayLabel={<><Copy size={12} strokeWidth={1.75} aria-hidden="true" />{t('common.copy')}</>}
+            displayCopiedLabel={<><Check size={12} strokeWidth={1.75} aria-hidden="true" />{t('common.copied')}</>}
+            className="control-bevel inline-flex h-[22px] shrink-0 items-center gap-1 rounded-[var(--radius-xs)] bg-[var(--color-surface-container)] px-1.5 text-[11px] text-[var(--color-text-secondary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
+          />
+        </div>
       </div>
 
       {/* Code area */}
@@ -346,14 +388,16 @@ export function CodeViewer({
         code={visibleCode}
         language={language}
         showLineNumbers={effectiveShowLineNumbers}
-        wrapLongLines={wrapLongLines}
+        wrapLongLines={wrapped}
+        unboundedHeight={unboundedHeight}
       />
 
       {/* Expand/collapse toggle */}
       {showExpandToggle && (
         <button
+          type="button"
           onClick={() => setExpanded((value) => !value)}
-          className="w-full border-t border-[var(--color-border)] bg-[var(--color-surface-container)] py-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-surface-container-high)] hover:text-[var(--color-text-primary)]"
+          className="flex h-[30px] w-full items-center justify-center border-t border-[var(--color-border)] text-[11px] font-medium text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]"
         >
           {expanded
             ? t('codeViewer.collapse')

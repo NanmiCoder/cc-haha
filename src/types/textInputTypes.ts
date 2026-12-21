@@ -334,6 +334,14 @@ export type QueuedCommand = {
    */
   isMeta?: boolean
   /**
+   * System-generated input the user did not type (teammate mail, host
+   * notices sent as SDK user messages with `isSynthetic`). Kept separate from
+   * human prompts when batched, stamped as top-level `isSynthetic: true` on
+   * persisted transcript `user` records and replays, and excluded from
+   * user-started turn tracking (e.g. for next-prompt suggestions).
+   */
+  isSynthetic?: boolean
+  /**
    * Provenance of this command. Stamped onto the resulting UserMessage so the
    * transcript records origin structurally (not just via XML tags in content).
    * undefined = human (keyboard).

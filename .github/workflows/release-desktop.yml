@@ -15,8 +15,20 @@ on:
         required: false
         default: true
         type: boolean
+      windows_signing:
+        description: 'Windows signing: auto follows the WINDOWS_SIGNING_ENABLED repository variable'
+        required: false
+        default: auto
+        type: choice
+        options: [auto, unsigned, signed]
+      publish_draft_release:
+        description: 'Publish manual draft artifacts to GitHub Releases'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
+  actions: read
   contents: write
 
 concurrency:
@@ -28,7 +40,33 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       macos_signed: ${{ steps.validate.outputs.macos_signed }}
+      windows_signed: ${{ steps.validate.outputs.windows_signed }}
     steps:
+      - name: Checkout release version
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            desktop/package.json
+            scripts/assert-release-unpublished.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Read version
+        id: version
+        shell: bash
+        run: |
+          VERSION=$(node -p "require('./desktop/package.json').version")
+          echo "value=$VERSION" >> "$GITHUB_OUTPUT"
+
+      # Fail in seconds instead of after a full build when this run would write
+      # to a release that is already public (for example a manual run started
+      # after the tag-push run already published the tag).
+      - name: Refuse to overwrite an existing published release
+        if: github.event_name == 'push' || inputs.draft == false || inputs.publish_draft_release == true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/assert-release-unpublished.sh "${{ steps.version.outputs.value }}"
+
       - name: Validate release signing and notarization secrets
         id: validate
         shell: bash
@@ -38,13 +76,20 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          WIN_CSC_LINK: ${{ secrets.WINDOWS_CERTIFICATE }}
-          WIN_CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ github.event_name == 'workflow_dispatch' && inputs.draft == true && vars.SIGNPATH_TEST_SIGNING_POLICY_SLUG || vars.SIGNPATH_RELEASE_SIGNING_POLICY_SLUG }}
+          SIGNPATH_APPLICATION_ARTIFACT_CONFIGURATION_SLUG: ${{ vars.SIGNPATH_APPLICATION_ARTIFACT_CONFIGURATION_SLUG }}
+          SIGNPATH_INSTALLER_ARTIFACT_CONFIGURATION_SLUG: ${{ vars.SIGNPATH_INSTALLER_ARTIFACT_CONFIGURATION_SLUG }}
           RELEASE_DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft == true }}
+          WINDOWS_SIGNING_ENABLED: ${{ vars.WINDOWS_SIGNING_ENABLED == 'true' }}
+          WINDOWS_SIGNING_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_signing || 'auto' }}
         run: |
           # macOS signing + notarization is preferred: Squirrel.Mac auto-update and
-          # first-launch Gatekeeper approval work best with a notarized Developer ID build.
-          # Drafts may still build unsigned while Apple Developer ID setup is being tested.
+          # first-launch Gatekeeper approval and Computer Use client attestation
+          # require a consistent Developer ID build. Drafts use the same native
+          # runtime, so an unsigned macOS lane would be a knowingly broken app.
           missing=()
           [ -n "$CSC_LINK" ] || missing+=("MACOS_CERTIFICATE")
           [ -n "$CSC_KEY_PASSWORD" ] || missing+=("MACOS_CERTIFICATE_PASSWORD")
@@ -52,23 +97,59 @@ jobs:
           [ -n "$APPLE_APP_SPECIFIC_PASSWORD" ] || missing+=("APPLE_APP_SPECIFIC_PASSWORD")
           [ -n "$APPLE_TEAM_ID" ] || missing+=("APPLE_TEAM_ID")
           if [ "${#missing[@]}" -gt 0 ]; then
-            printf '::warning::Missing macOS signing/notarization secrets (%s): macOS artifacts will be unsigned and users must use install-macos-unsigned.sh.\n' "${missing[*]}"
+            printf '::error::Missing macOS signing/notarization secrets (%s): refusing to build a macOS release whose Computer Use runtime cannot pass client attestation.\n' "${missing[*]}"
             echo "macos_signed=false" >> "$GITHUB_OUTPUT"
-            if [ "$RELEASE_DRAFT" != "true" ]; then
-              echo "::error::Refusing to publish a non-draft desktop release without macOS signing/notarization secrets."
-              exit 1
-            fi
+            exit 1
           else
             echo "macos_signed=true" >> "$GITHUB_OUTPUT"
           fi
-          # Windows signing is optional: an unsigned NSIS installer still auto-updates
-          # (electron-updater), it only triggers SmartScreen warnings. Warn, do not block,
-          # so releases can ship with an Apple Developer ID alone.
+          # Windows signing is opt-in while SignPath approval is pending: the
+          # WINDOWS_SIGNING_ENABLED repository variable turns it on for every
+          # trigger, and a manual run may override it either way (for example
+          # to trial-sign a draft before the variable is enabled). Unsigned
+          # Windows builds are the expected state, so they only get a notice.
+          case "$WINDOWS_SIGNING_MODE" in
+            unsigned)
+              echo "::notice::Windows signing disabled for this manual run; Windows artifacts will be unsigned."
+              echo "windows_signed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+            signed)
+              ;;
+            auto)
+              if [ "$WINDOWS_SIGNING_ENABLED" != "true" ]; then
+                echo "::notice::Windows signing is off (repository variable WINDOWS_SIGNING_ENABLED is not true); Windows artifacts will be unsigned."
+                echo "windows_signed=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              ;;
+            *)
+              echo "::error::Unknown windows_signing mode: ${WINDOWS_SIGNING_MODE}"
+              exit 1
+              ;;
+          esac
+          # Once signing is requested, drafts may remain unsigned while SignPath onboarding is
+          # being tested. Tags and non-draft releases require the full GitHub connector configuration.
           win_missing=()
-          [ -n "$WIN_CSC_LINK" ] || win_missing+=("WINDOWS_CERTIFICATE")
-          [ -n "$WIN_CSC_KEY_PASSWORD" ] || win_missing+=("WINDOWS_CERTIFICATE_PASSWORD")
+          [ -n "$SIGNPATH_API_TOKEN" ] || win_missing+=("SIGNPATH_API_TOKEN secret")
+          [ -n "$SIGNPATH_ORGANIZATION_ID" ] || win_missing+=("SIGNPATH_ORGANIZATION_ID variable")
+          [ -n "$SIGNPATH_PROJECT_SLUG" ] || win_missing+=("SIGNPATH_PROJECT_SLUG variable")
+          [ -n "$SIGNPATH_SIGNING_POLICY_SLUG" ] || win_missing+=("selected SignPath signing policy variable")
+          [ -n "$SIGNPATH_APPLICATION_ARTIFACT_CONFIGURATION_SLUG" ] || win_missing+=("SIGNPATH_APPLICATION_ARTIFACT_CONFIGURATION_SLUG variable")
+          [ -n "$SIGNPATH_INSTALLER_ARTIFACT_CONFIGURATION_SLUG" ] || win_missing+=("SIGNPATH_INSTALLER_ARTIFACT_CONFIGURATION_SLUG variable")
           if [ "${#win_missing[@]}" -gt 0 ]; then
-            printf '::warning::Windows signing secrets missing (%s): the Windows build will be unsigned. Auto-update still works, but users will see SmartScreen warnings.\n' "${win_missing[*]}"
+            if [ "$WINDOWS_SIGNING_MODE" = "signed" ]; then
+              printf '::error::Windows signing was requested for this manual run, but SignPath configuration is missing (%s).\n' "${win_missing[*]}"
+              exit 1
+            fi
+            printf '::warning::SignPath configuration missing (%s): the Windows build will be unsigned.\n' "${win_missing[*]}"
+            echo "windows_signed=false" >> "$GITHUB_OUTPUT"
+            if [ "$RELEASE_DRAFT" != "true" ]; then
+              echo "::error::Refusing to publish a non-draft desktop release without SignPath Windows signing."
+              exit 1
+            fi
+          else
+            echo "windows_signed=true" >> "$GITHUB_OUTPUT"
           fi
 
   build:
@@ -80,45 +161,51 @@ jobs:
         include:
           - platform: macos-latest
             target_triple: aarch64-apple-darwin
-            builder_args: --mac dmg zip --arm64
+            builder_args: --mac dmg zip --arm64 '-c.dmg.artifactName=Claude-Code-Haha-${version}-macOS-Apple-Silicon.${ext}'
             app_bundle_dir: mac-arm64
             label: macOS-ARM64
             smoke_platform: macos
             arch: arm64
           - platform: macos-latest
             target_triple: x86_64-apple-darwin
-            builder_args: --mac dmg zip --x64
+            builder_args: --mac dmg zip --x64 '-c.dmg.artifactName=Claude-Code-Haha-${version}-macOS-Intel.${ext}'
             app_bundle_dir: mac
             label: macOS-x64
             smoke_platform: macos
             arch: x64
           - platform: ubuntu-22.04
             target_triple: x86_64-unknown-linux-gnu
-            builder_args: --linux AppImage deb rpm --x64
+            builder_args: --linux AppImage deb rpm --x64 '-c.linux.artifactName=Claude-Code-Haha-${version}-Linux-x64.${ext}'
             label: Linux-x64
             smoke_platform: linux
             arch: x64
           - platform: ubuntu-22.04-arm
             target_triple: aarch64-unknown-linux-gnu
-            builder_args: --linux AppImage deb rpm --arm64
+            builder_args: --linux AppImage deb rpm --arm64 '-c.linux.artifactName=Claude-Code-Haha-${version}-Linux-arm64.${ext}'
             label: Linux-ARM64
             smoke_platform: linux
             arch: arm64
           - platform: windows-latest
             target_triple: x86_64-pc-windows-msvc
             builder_args: --win nsis --x64
+            builder_arch_arg: --x64
+            unpacked_dir: win-unpacked
             label: Windows-x64
             smoke_platform: windows
             arch: x64
           - platform: windows-latest
             target_triple: aarch64-pc-windows-msvc
             builder_args: --win nsis --arm64
+            builder_arch_arg: --arm64
+            unpacked_dir: win-arm64-unpacked
             label: Windows-ARM64
             smoke_platform: windows
             arch: arm64
 
     runs-on: ${{ matrix.platform }}
     name: Build (${{ matrix.label }})
+    env:
+      SIGNPATH_SIGNING_POLICY_SLUG: ${{ github.event_name == 'workflow_dispatch' && inputs.draft == true && vars.SIGNPATH_TEST_SIGNING_POLICY_SLUG || vars.SIGNPATH_RELEASE_SIGNING_POLICY_SLUG }}
 
     steps:
       - name: Checkout
@@ -162,22 +249,86 @@ jobs:
 
       - name: Install desktop dependencies
         working-directory: desktop
-        run: bun install
+        # The x64 Windows runner also packages ARM64; retain both native addons.
+        run: bun install --cpu="*"
 
       - name: Install adapter dependencies
         working-directory: adapters
         run: bun install
+
+      - name: Install mobile dependencies
+        working-directory: mobile
+        # `bun run build` exports the phone app (mobile/) into dist/m: it is the H5 for phones.
+        run: bun install --frozen-lockfile
 
       - name: Verify Windows legacy data recovery
         if: matrix.smoke_platform == 'windows'
         working-directory: desktop
         run: bun run test:windows-storage-recovery
 
+      - name: Import macOS signing identity for native runtimes
+        if: matrix.smoke_platform == 'macos' && needs.signing-preflight.outputs.macos_signed == 'true'
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.MACOS_CERTIFICATE }}
+          CSC_KEY_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          certificate_path="${RUNNER_TEMP}/cc-haha-signing.p12"
+          keychain_path="${RUNNER_TEMP}/cc-haha-signing.keychain-db"
+          keychain_password="$(uuidgen)"
+          printf '%s' "$CSC_LINK" | base64 --decode > "$certificate_path"
+          security create-keychain -p "$keychain_password" "$keychain_path"
+          security set-keychain-settings -lut 21600 "$keychain_path"
+          security unlock-keychain -p "$keychain_password" "$keychain_path"
+          security import "$certificate_path" \
+            -k "$keychain_path" \
+            -P "$CSC_KEY_PASSWORD" \
+            -A \
+            -t cert \
+            -f pkcs12
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s \
+            -k "$keychain_password" \
+            "$keychain_path"
+          security list-keychains -d user -s "$keychain_path"
+          identity="$(
+            security find-identity -v -p codesigning "$keychain_path" \
+              | grep -E '"Developer ID Application:' \
+              | head -1 \
+              | sed -E 's/^[^"]*"([^"]+)".*$/\1/'
+          )"
+          if [ -z "$identity" ]; then
+            echo "::error::Imported certificate does not contain a Developer ID Application identity."
+            exit 1
+          fi
+          echo "CC_HAHA_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+          echo "CC_HAHA_CI_KEYCHAIN=$keychain_path" >> "$GITHUB_ENV"
+          echo "CC_HAHA_CI_CERTIFICATE=$certificate_path" >> "$GITHUB_ENV"
+          echo "Imported native-runtime signing identity: $identity"
+
       - name: Prepare bundled ripgrep
         working-directory: desktop
         env:
           SIDECAR_TARGET_TRIPLE: ${{ matrix.target_triple }}
         run: bun run prepare:ripgrep
+
+      - name: Prepare bundled Cloudflare connector
+        working-directory: desktop
+        env:
+          SIDECAR_TARGET_TRIPLE: ${{ matrix.target_triple }}
+        run: bun run prepare:cloudflared
+
+      - name: Setup native Computer Use Rust toolchain
+        if: matrix.smoke_platform != 'macos'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target_triple }}
+
+      - name: Prepare native Computer Use dependencies
+        if: matrix.smoke_platform != 'macos'
+        run: cargo +stable fetch --locked --manifest-path native/agent-desktop/Cargo.toml --target ${{ matrix.target_triple }}
 
       - name: Build sidecars
         working-directory: desktop
@@ -199,6 +350,11 @@ jobs:
           bun run build
           bun run build:electron
 
+      - name: Rebuild node-pty for the Linux glibc floor
+        if: matrix.smoke_platform == 'linux'
+        working-directory: desktop
+        run: bash ./scripts/rebuild-node-pty-linux.sh
+
       - name: Build signed macOS Electron release artifacts
         if: matrix.smoke_platform == 'macos' && needs.signing-preflight.outputs.macos_signed == 'true'
         working-directory: desktop
@@ -206,17 +362,15 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DEBUG: 'electron-builder,electron-osx-sign,electron-notarize*'
-          # Signed macOS releases require all of these secrets. Keep this step
-          # separate from the unsigned fallback so empty secrets are never passed
-          # to electron-builder as CSC_LINK / APPLE_* env vars.
-          CSC_LINK: ${{ secrets.MACOS_CERTIFICATE }}
-          CSC_KEY_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          # Reuse the keychain prepared for native runtimes. Passing CSC_LINK
+          # would make electron-builder import the same certificate again.
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           MACOS_NOTARIZE: ${{ github.event_name != 'workflow_dispatch' || inputs.notarize_macos }}
         run: |
           set -euo pipefail
+          export CSC_KEYCHAIN="${CC_HAHA_CI_KEYCHAIN:?macOS signing keychain was not prepared}"
           echo "::group::macOS signing diagnostics"
           echo "UTC start: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
           sw_vers
@@ -384,7 +538,7 @@ jobs:
           fi
 
       - name: Build unsigned Electron release artifacts
-        if: matrix.smoke_platform != 'macos' || needs.signing-preflight.outputs.macos_signed != 'true'
+        if: matrix.smoke_platform == 'linux' || (matrix.smoke_platform == 'macos' && needs.signing-preflight.outputs.macos_signed != 'true') || (matrix.smoke_platform == 'windows' && needs.signing-preflight.outputs.windows_signed != 'true')
         working-directory: desktop
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -394,6 +548,172 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: node ./node_modules/electron-builder/out/cli/cli.js ${{ matrix.builder_args }} --publish never
 
+      # A real NSIS target is intentional here. electron-builder writes
+      # resources/app-update.yml only while packaging an updater-capable target;
+      # `--win dir` and the later `--prepackaged` pass both skip that hook.
+      - name: Build unsigned Windows bootstrap installer for SignPath
+        if: matrix.smoke_platform == 'windows' && needs.signing-preflight.outputs.windows_signed == 'true'
+        working-directory: desktop
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: node ./node_modules/electron-builder/out/cli/cli.js --win nsis ${{ matrix.builder_arch_arg }} --publish never
+
+      - name: Verify Windows updater config before SignPath
+        if: matrix.smoke_platform == 'windows' && needs.signing-preflight.outputs.windows_signed == 'true'
+        shell: pwsh
+        run: |
+          $updaterConfig = Join-Path $PWD "desktop/build-artifacts/electron/${{ matrix.unpacked_dir }}/resources/app-update.yml"
+          if (-not (Test-Path -LiteralPath $updaterConfig -PathType Leaf)) {
+            throw "electron-builder did not create the Windows updater config: $updaterConfig"
+          }
+
+      - name: Stage project-owned Windows application executables
+        if: matrix.smoke_platform == 'windows' && needs.signing-preflight.outputs.windows_signed == 'true'
+        id: stage-signpath-application
+        shell: pwsh
+        run: |
+          $unpackedDir = Join-Path $PWD "desktop/build-artifacts/electron/${{ matrix.unpacked_dir }}"
+          $stageDir = Join-Path $env:RUNNER_TEMP "signpath-application-${{ matrix.arch }}"
+          $sidecarName = "claude-sidecar-${{ matrix.target_triple }}.exe"
+          $mainExecutable = Join-Path $unpackedDir "Claude Code Haha.exe"
+          $sidecarExecutable = Join-Path $unpackedDir "resources/app.asar.unpacked/src-tauri/binaries/$sidecarName"
+          $agentDesktopExecutable = Join-Path $unpackedDir "resources/app.asar.unpacked/src-tauri/binaries/agent-desktop.exe"
+          New-Item -ItemType Directory -Path $stageDir | Out-Null
+          Copy-Item -LiteralPath $mainExecutable -Destination (Join-Path $stageDir "Claude Code Haha.exe")
+          Copy-Item -LiteralPath $sidecarExecutable -Destination (Join-Path $stageDir $sidecarName)
+          Copy-Item -LiteralPath $agentDesktopExecutable -Destination (Join-Path $stageDir "agent-desktop.exe")
+          "stage_dir=$stageDir" >> $env:GITHUB_OUTPUT
+          "unpacked_dir=$unpackedDir" >> $env:GITHUB_OUTPUT
+          "sidecar_name=$sidecarName" >> $env:GITHUB_OUTPUT
+
+      - name: Upload unsigned Windows application executables
+        if: matrix.smoke_platform == 'windows' && needs.signing-preflight.outputs.windows_signed == 'true'
+        id: upload-unsigned-signpath-application
+        uses: actions/upload-artifact@v4
+        with:
+          name: signpath-unsigned-application-${{ matrix.arch }}
+          path: ${{ steps.stage-signpath-application.outputs.stage_dir }}
+          if-no-files-found: error
+
+      - name: Sign Windows application executables with SignPath
+        if: matrix.smoke_platform == 'windows' && needs.signing-preflight.outputs.windows_signed == 'true'
+        uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ env.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_APPLICATION_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ steps.upload-unsigned-signpath-application.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: '3600'
+          output-artifact-directory: ${{ runner.temp }}/signpath-signed-application-${{ matrix.arch }}
+
+      - name: Restore and verify signed Windows application executables
+        if: matrix.smoke_platform == 'windows' && needs.signing-preflight.outputs.windows_signed == 'true'
+        shell: pwsh
+        env:
+          REQUIRE_TRUSTED_WINDOWS_SIGNATURE: ${{ github.event_name != 'workflow_dispatch' || inputs.draft == false }}
+        run: |
+          $signedDir = Join-Path $env:RUNNER_TEMP "signpath-signed-application-${{ matrix.arch }}"
+          $unpackedDir = "${{ steps.stage-signpath-application.outputs.unpacked_dir }}"
+          $sidecarName = "${{ steps.stage-signpath-application.outputs.sidecar_name }}"
+          $mainExecutable = Join-Path $unpackedDir "Claude Code Haha.exe"
+          $sidecarExecutable = Join-Path $unpackedDir "resources/app.asar.unpacked/src-tauri/binaries/$sidecarName"
+          $agentDesktopExecutable = Join-Path $unpackedDir "resources/app.asar.unpacked/src-tauri/binaries/agent-desktop.exe"
+          Copy-Item -LiteralPath (Join-Path $signedDir "Claude Code Haha.exe") -Destination $mainExecutable -Force
+          Copy-Item -LiteralPath (Join-Path $signedDir $sidecarName) -Destination $sidecarExecutable -Force
+          Copy-Item -LiteralPath (Join-Path $signedDir "agent-desktop.exe") -Destination $agentDesktopExecutable -Force
+
+          function Assert-SignPathSignature([string] $Path) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $Path
+            if ($null -eq $signature.SignerCertificate) {
+              throw "SignPath did not add an Authenticode signature to $Path"
+            }
+            if ($signature.Status -notin @('Valid', 'UnknownError')) {
+              throw "Authenticode verification failed for $Path with status $($signature.Status): $($signature.StatusMessage)"
+            }
+            if ($env:REQUIRE_TRUSTED_WINDOWS_SIGNATURE -eq 'true' -and $signature.Status -ne 'Valid') {
+              throw "A trusted production signature is required for $Path, but the status is $($signature.Status): $($signature.StatusMessage)"
+            }
+            Write-Host "Verified Authenticode signature on $Path from $($signature.SignerCertificate.Subject)"
+          }
+
+          Assert-SignPathSignature $mainExecutable
+          Assert-SignPathSignature $sidecarExecutable
+          Assert-SignPathSignature $agentDesktopExecutable
+
+      - name: Package NSIS installer from signed Windows application
+        if: matrix.smoke_platform == 'windows' && needs.signing-preflight.outputs.windows_signed == 'true'
+        working-directory: desktop
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: node ./node_modules/electron-builder/out/cli/cli.js --win nsis ${{ matrix.builder_arch_arg }} --prepackaged "build-artifacts/electron/${{ matrix.unpacked_dir }}" --publish never
+
+      - name: Stage unsigned Windows installer
+        if: matrix.smoke_platform == 'windows' && needs.signing-preflight.outputs.windows_signed == 'true'
+        id: stage-signpath-installer
+        shell: pwsh
+        run: |
+          $installerName = "Claude-Code-Haha-${{ steps.version.outputs.value }}-Windows-${{ matrix.arch }}-Setup.exe"
+          $installerPath = Join-Path $PWD "desktop/build-artifacts/electron/$installerName"
+          $stageDir = Join-Path $env:RUNNER_TEMP "signpath-installer-${{ matrix.arch }}"
+          New-Item -ItemType Directory -Path $stageDir | Out-Null
+          Copy-Item -LiteralPath $installerPath -Destination (Join-Path $stageDir $installerName)
+          "stage_dir=$stageDir" >> $env:GITHUB_OUTPUT
+          "installer_name=$installerName" >> $env:GITHUB_OUTPUT
+          "installer_path=$installerPath" >> $env:GITHUB_OUTPUT
+
+      - name: Upload unsigned Windows installer
+        if: matrix.smoke_platform == 'windows' && needs.signing-preflight.outputs.windows_signed == 'true'
+        id: upload-unsigned-signpath-installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: signpath-unsigned-installer-${{ matrix.arch }}
+          path: ${{ steps.stage-signpath-installer.outputs.stage_dir }}
+          if-no-files-found: error
+
+      - name: Sign Windows installer with SignPath
+        if: matrix.smoke_platform == 'windows' && needs.signing-preflight.outputs.windows_signed == 'true'
+        uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ env.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_INSTALLER_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ steps.upload-unsigned-signpath-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: '3600'
+          output-artifact-directory: ${{ runner.temp }}/signpath-signed-installer-${{ matrix.arch }}
+
+      - name: Restore and verify signed Windows installer
+        if: matrix.smoke_platform == 'windows' && needs.signing-preflight.outputs.windows_signed == 'true'
+        shell: pwsh
+        env:
+          REQUIRE_TRUSTED_WINDOWS_SIGNATURE: ${{ github.event_name != 'workflow_dispatch' || inputs.draft == false }}
+        run: |
+          $signedInstaller = Join-Path $env:RUNNER_TEMP "signpath-signed-installer-${{ matrix.arch }}/${{ steps.stage-signpath-installer.outputs.installer_name }}"
+          $installerPath = "${{ steps.stage-signpath-installer.outputs.installer_path }}"
+          Copy-Item -LiteralPath $signedInstaller -Destination $installerPath -Force
+          $signature = Get-AuthenticodeSignature -LiteralPath $installerPath
+          if ($null -eq $signature.SignerCertificate) {
+            throw "SignPath did not add an Authenticode signature to $installerPath"
+          }
+          if ($signature.Status -notin @('Valid', 'UnknownError')) {
+            throw "Authenticode verification failed for $installerPath with status $($signature.Status): $($signature.StatusMessage)"
+          }
+          if ($env:REQUIRE_TRUSTED_WINDOWS_SIGNATURE -eq 'true' -and $signature.Status -ne 'Valid') {
+            throw "A trusted production signature is required for $installerPath, but the status is $($signature.Status): $($signature.StatusMessage)"
+          }
+          Write-Host "Verified Authenticode signature on $installerPath from $($signature.SignerCertificate.Subject)"
+
+      - name: Refresh signed Windows blockmap and update metadata
+        if: matrix.smoke_platform == 'windows' && needs.signing-preflight.outputs.windows_signed == 'true'
+        run: bun run scripts/refresh-windows-update-metadata.ts --installer "${{ steps.stage-signpath-installer.outputs.installer_path }}" --metadata desktop/build-artifacts/electron/latest.yml
+
       - name: Verify Windows installer execution
         if: matrix.smoke_platform == 'windows' && matrix.arch == 'x64'
         timeout-minutes: 10
@@ -401,7 +721,7 @@ jobs:
         run: powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File ./scripts/windows-installer-smoke.ps1 -ArtifactsDir ./build-artifacts/electron -Arch x64
 
       - name: Verify packaged app structure
-        run: bun run test:package-smoke --platform ${{ matrix.smoke_platform }} --arch ${{ matrix.arch }} --package-kind release --artifacts-dir desktop/build-artifacts/electron
+        run: bun run test:package-smoke --platform ${{ matrix.smoke_platform }} --arch ${{ matrix.arch }} --package-kind release --artifacts-dir desktop/build-artifacts/electron ${{ matrix.smoke_platform == 'linux' && '--max-linux-glibc 2.28' || '' }}
 
       - name: Verify macOS launch policy
         if: matrix.smoke_platform == 'macos' && needs.signing-preflight.outputs.macos_signed == 'true' && (github.event_name != 'workflow_dispatch' || inputs.notarize_macos == true)
@@ -413,7 +733,7 @@ jobs:
 
       - name: Warn unsigned macOS launch policy skipped
         if: matrix.smoke_platform == 'macos' && needs.signing-preflight.outputs.macos_signed != 'true'
-        run: echo "::warning::Skipping macOS Gatekeeper package-smoke because this release is unsigned. Ship install-macos-unsigned.sh with the DMG."
+        run: echo "::warning::Skipping macOS Gatekeeper package-smoke because this build is unsigned; users would need install-macos-unsigned.sh or xattr to open it."
 
       - name: Validate matrix release asset set
         shell: bash
@@ -424,49 +744,43 @@ jobs:
           case "${{ matrix.label }}" in
             macOS-ARM64)
               expected=(
-                "Claude-Code-Haha-${APP_VERSION}-mac-arm64.dmg"
-                "Claude-Code-Haha-${APP_VERSION}-mac-arm64.dmg.blockmap"
-                "Claude-Code-Haha-${APP_VERSION}-mac-arm64.zip"
-                "Claude-Code-Haha-${APP_VERSION}-mac-arm64.zip.blockmap"
+                "Claude-Code-Haha-${APP_VERSION}-macOS-Apple-Silicon.dmg"
+                "Claude-Code-Haha-${APP_VERSION}-macOS-arm64-update.zip"
                 "latest-mac.yml"
               )
               ;;
             macOS-x64)
               expected=(
-                "Claude-Code-Haha-${APP_VERSION}-mac-x64.dmg"
-                "Claude-Code-Haha-${APP_VERSION}-mac-x64.dmg.blockmap"
-                "Claude-Code-Haha-${APP_VERSION}-mac-x64.zip"
-                "Claude-Code-Haha-${APP_VERSION}-mac-x64.zip.blockmap"
+                "Claude-Code-Haha-${APP_VERSION}-macOS-Intel.dmg"
+                "Claude-Code-Haha-${APP_VERSION}-macOS-x64-update.zip"
                 "latest-mac.yml"
               )
               ;;
             Linux-x64)
               expected=(
-                "Claude-Code-Haha-${APP_VERSION}-linux-x86_64.AppImage"
-                "Claude-Code-Haha-${APP_VERSION}-linux-amd64.deb"
-                "Claude-Code-Haha-${APP_VERSION}-linux-x86_64.rpm"
+                "Claude-Code-Haha-${APP_VERSION}-Linux-x64.AppImage"
+                "Claude-Code-Haha-${APP_VERSION}-Linux-x64.deb"
+                "Claude-Code-Haha-${APP_VERSION}-Linux-x64.rpm"
                 "latest-linux.yml"
               )
               ;;
             Linux-ARM64)
               expected=(
-                "Claude-Code-Haha-${APP_VERSION}-linux-arm64.AppImage"
-                "Claude-Code-Haha-${APP_VERSION}-linux-arm64.deb"
-                "Claude-Code-Haha-${APP_VERSION}-linux-aarch64.rpm"
+                "Claude-Code-Haha-${APP_VERSION}-Linux-arm64.AppImage"
+                "Claude-Code-Haha-${APP_VERSION}-Linux-arm64.deb"
+                "Claude-Code-Haha-${APP_VERSION}-Linux-arm64.rpm"
                 "latest-linux-arm64.yml"
               )
               ;;
             Windows-x64)
               expected=(
-                "Claude-Code-Haha-${APP_VERSION}-win-x64.exe"
-                "Claude-Code-Haha-${APP_VERSION}-win-x64.exe.blockmap"
+                "Claude-Code-Haha-${APP_VERSION}-Windows-x64-Setup.exe"
                 "latest.yml"
               )
               ;;
             Windows-ARM64)
               expected=(
-                "Claude-Code-Haha-${APP_VERSION}-win-arm64.exe"
-                "Claude-Code-Haha-${APP_VERSION}-win-arm64.exe.blockmap"
+                "Claude-Code-Haha-${APP_VERSION}-Windows-arm64-Setup.exe"
                 "latest.yml"
               )
               ;;
@@ -483,6 +797,17 @@ jobs:
           if [ "${#missing[@]}" -gt 0 ]; then
             printf '::error::Missing release assets for %s: %s\n' "${{ matrix.label }}" "${missing[*]}"
             exit 1
+          fi
+
+      - name: Remove temporary macOS signing keychain
+        if: always() && matrix.smoke_platform == 'macos' && needs.signing-preflight.outputs.macos_signed == 'true'
+        shell: bash
+        run: |
+          if [ -n "${CC_HAHA_CI_KEYCHAIN:-}" ]; then
+            security delete-keychain "$CC_HAHA_CI_KEYCHAIN" 2>/dev/null || true
+          fi
+          if [ -n "${CC_HAHA_CI_CERTIFICATE:-}" ]; then
+            rm -f "$CC_HAHA_CI_CERTIFICATE"
           fi
 
       - name: Namespace update metadata assets
@@ -512,13 +837,15 @@ jobs:
             desktop/build-artifacts/electron/*.AppImage
             desktop/build-artifacts/electron/*.deb
             desktop/build-artifacts/electron/*.rpm
-            desktop/build-artifacts/electron/*.blockmap
             desktop/build-artifacts/electron/*.yml
           if-no-files-found: error
 
   publish-release:
+    if: github.event_name == 'push' || inputs.draft == false || inputs.publish_draft_release == true
     needs: build
     runs-on: ubuntu-latest
+    outputs:
+      release_tag: v${{ steps.version.outputs.value }}
 
     steps:
       - name: Checkout
@@ -540,6 +867,15 @@ jobs:
             echo "::error::Tag ${GITHUB_REF_NAME} does not match app version ${EXPECTED_TAG}"
             exit 1
           fi
+
+      # Re-check right before uploading: another run for the same version on a
+      # different ref (outside this run's concurrency group) may have published
+      # while this one was building.
+      - name: Refuse to overwrite an existing published release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/assert-release-unpublished.sh "${{ steps.version.outputs.value }}"
 
       - name: Load release notes
         id: release_notes
@@ -578,24 +914,18 @@ jobs:
           APP_VERSION: ${{ steps.version.outputs.value }}
         run: |
           expected=(
-            "Claude-Code-Haha-${APP_VERSION}-mac-arm64.dmg"
-            "Claude-Code-Haha-${APP_VERSION}-mac-arm64.dmg.blockmap"
-            "Claude-Code-Haha-${APP_VERSION}-mac-arm64.zip"
-            "Claude-Code-Haha-${APP_VERSION}-mac-arm64.zip.blockmap"
-            "Claude-Code-Haha-${APP_VERSION}-mac-x64.dmg"
-            "Claude-Code-Haha-${APP_VERSION}-mac-x64.dmg.blockmap"
-            "Claude-Code-Haha-${APP_VERSION}-mac-x64.zip"
-            "Claude-Code-Haha-${APP_VERSION}-mac-x64.zip.blockmap"
-            "Claude-Code-Haha-${APP_VERSION}-linux-x86_64.AppImage"
-            "Claude-Code-Haha-${APP_VERSION}-linux-amd64.deb"
-            "Claude-Code-Haha-${APP_VERSION}-linux-x86_64.rpm"
-            "Claude-Code-Haha-${APP_VERSION}-linux-arm64.AppImage"
-            "Claude-Code-Haha-${APP_VERSION}-linux-arm64.deb"
-            "Claude-Code-Haha-${APP_VERSION}-linux-aarch64.rpm"
-            "Claude-Code-Haha-${APP_VERSION}-win-x64.exe"
-            "Claude-Code-Haha-${APP_VERSION}-win-x64.exe.blockmap"
-            "Claude-Code-Haha-${APP_VERSION}-win-arm64.exe"
-            "Claude-Code-Haha-${APP_VERSION}-win-arm64.exe.blockmap"
+            "Claude-Code-Haha-${APP_VERSION}-macOS-Apple-Silicon.dmg"
+            "Claude-Code-Haha-${APP_VERSION}-macOS-arm64-update.zip"
+            "Claude-Code-Haha-${APP_VERSION}-macOS-Intel.dmg"
+            "Claude-Code-Haha-${APP_VERSION}-macOS-x64-update.zip"
+            "Claude-Code-Haha-${APP_VERSION}-Linux-x64.AppImage"
+            "Claude-Code-Haha-${APP_VERSION}-Linux-x64.deb"
+            "Claude-Code-Haha-${APP_VERSION}-Linux-x64.rpm"
+            "Claude-Code-Haha-${APP_VERSION}-Linux-arm64.AppImage"
+            "Claude-Code-Haha-${APP_VERSION}-Linux-arm64.deb"
+            "Claude-Code-Haha-${APP_VERSION}-Linux-arm64.rpm"
+            "Claude-Code-Haha-${APP_VERSION}-Windows-x64-Setup.exe"
+            "Claude-Code-Haha-${APP_VERSION}-Windows-arm64-Setup.exe"
           )
 
           missing=()
@@ -639,7 +969,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.version.outputs.value }}
-          name: Claude Code Haha v${{ steps.version.outputs.value }}
+          name: cc-haha v${{ steps.version.outputs.value }}
           body: ${{ steps.release_notes.outputs.body }}
           draft: true
           prerelease: false
@@ -651,9 +981,7 @@ jobs:
             artifacts/release-assets/**/*.AppImage
             artifacts/release-assets/**/*.deb
             artifacts/release-assets/**/*.rpm
-            artifacts/release-assets/**/*.blockmap
             artifacts/update-metadata-standard/*.yml
-            desktop/scripts/install-macos-unsigned.sh
 
       - name: Publish GitHub release after complete upload
         if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.draft == false)
@@ -666,3 +994,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release view "v${{ steps.version.outputs.value }}" --json isDraft --jq 'if .isDraft then "release remains draft" else error("workflow-dispatch release was published unexpectedly") end' --repo "${{ github.repository }}"
+
+  release-mobile:
+    needs: publish-release
+    if: vars.MOBILE_RELEASE_ENABLED == 'true' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.draft == false))
+    uses: ./.github/workflows/release-mobile.yml
+    with:
+      release_tag: ${{ needs.publish-release.outputs.release_tag }}
+    secrets:
+      EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}

@@ -1,5 +1,5 @@
 import { getBaseUrl } from '../api/client'
-import { isAbsoluteLocalPath } from './handlePreviewLink'
+import { filesystemImageUrl, isAbsoluteLocalPath } from './handlePreviewLink'
 
 /**
  * Extensions that count as an inline image attachment.
@@ -16,9 +16,14 @@ export function isInlineImagePath(pathOrName: string | undefined): boolean {
   return !!pathOrName && INLINE_IMAGE_EXTENSION_RE.test(pathOrName)
 }
 
+/** Host-managed ImageGen results already render through their dedicated result card. */
+export function isManagedGeneratedImagePath(filePath: string): boolean {
+  return /(?:^|\/)cc-haha\/generated-images\//.test(filePath.replaceAll('\\', '/'))
+}
+
 /** Serves a local absolute image path through the local server. */
 export function localImageFileUrl(filePath: string): string {
-  return `${getBaseUrl()}/api/filesystem/file?path=${encodeURIComponent(filePath)}`
+  return filesystemImageUrl(getBaseUrl(), filePath)
 }
 
 type ImageSourceCandidate = {
@@ -47,4 +52,41 @@ export function attachmentImageSource(attachment: ImageSourceCandidate): string 
   }
 
   return localImageFileUrl(filePath)
+}
+
+export type AttachmentGallerySources = {
+  src: string
+  fullSrc?: string
+}
+
+/**
+ * Resolves thumbnail `src` and optional full-resolution `fullSrc` for gallery
+ * views and downloads.
+ *
+ * `fullSrc` is attached ONLY when `src` is a downscaled in-memory thumbnail of a
+ * path-only image (`previewUrl` data URL with no inline `data` snapshot). When
+ * `attachment.data` is present (or `previewUrl` is an authenticated server route
+ * projected from `data`), `src` already holds the captured snapshot pixels and
+ * must not be overridden by whatever currently lives at `attachment.path`.
+ */
+export function attachmentGallerySources(attachment: ImageSourceCandidate): AttachmentGallerySources | undefined {
+  const src = attachmentImageSource(attachment)
+  if (!src) return undefined
+
+  const hasDownscaledThumbnail = Boolean(
+    !attachment.data
+    && attachment.previewUrl
+    && /^data:image\//i.test(attachment.previewUrl),
+  )
+  const fullSrc = (
+    hasDownscaledThumbnail
+    && !attachment.isDirectory
+    && attachment.path
+    && isAbsoluteLocalPath(attachment.path)
+    && isInlineImagePath(attachment.path)
+  )
+    ? localImageFileUrl(attachment.path)
+    : undefined
+
+  return fullSrc && fullSrc !== src ? { src, fullSrc } : { src }
 }

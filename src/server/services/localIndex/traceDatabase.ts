@@ -33,6 +33,7 @@ export type TraceIndexDatabase = {
 }
 
 type OwnedStatement = {
+  finalize(): void
   get(...bindings: TraceIndexBinding[]): unknown
   all(...bindings: TraceIndexBinding[]): unknown[]
   run(...bindings: TraceIndexBinding[]): {
@@ -57,11 +58,12 @@ function configureConnection(database: Database): void {
 export function openTraceIndexDatabase(options?: {
   path?: string
   scope?: string
+  customStorage?: boolean
 }): TraceIndexDatabase {
   const databasePath = options?.path ?? getTraceIndexDatabasePath()
   prepareManagedDatabasePath({
     databasePath,
-    filename: 'trace-index-v1.sqlite',
+    filename: options?.customStorage ? 'trace-storage-index-v1.sqlite' : 'trace-index-v1.sqlite',
     scope: options?.scope ?? (options?.path ? undefined : getClaudeConfigHomeDir()),
   })
   const database = new Database(databasePath)
@@ -150,8 +152,11 @@ export function openTraceIndexDatabase(options?: {
     },
     close() {
       if (closed) return
-      database.clearQueryCache()
+      // Bun may evict a query from its internal cache while our cache still owns
+      // it. Finalize every owned statement before the strict SQLite close.
+      for (const statement of statements.values()) statement.finalize()
       statements.clear()
+      database.clearQueryCache()
       database.close(true)
       closed = true
     },

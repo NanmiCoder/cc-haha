@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '../api/client'
 import type { Locale } from '../i18n/locale'
+import terminalSettingsV1 from '../test/fixtures/terminal-settings-v1.json'
 import { browserHost } from '../lib/desktopHost/browserHost'
 
 function createDeferred<T>() {
@@ -160,6 +161,15 @@ describe('settingsStore locale defaults', () => {
   })
 })
 
+describe('settingsStore effort default', () => {
+  it('starts at low before the server value loads', async () => {
+    vi.resetModules()
+    const { useSettingsStore } = await import('./settingsStore')
+
+    expect(useSettingsStore.getState().effortLevel).toBe('low')
+  })
+})
+
 describe('settingsStore UI zoom', () => {
   beforeEach(() => {
     vi.resetModules()
@@ -225,6 +235,239 @@ describe('settingsStore Auto mode consent', () => {
 
     expect(updateUser).toHaveBeenCalledWith({ skipAutoPermissionPrompt: true })
     expect(useSettingsStore.getState().autoModeOptInAccepted).toBe(true)
+  })
+})
+
+describe('settingsStore lean mode preference', () => {
+  function installSettingsFixture(user: Record<string, unknown> = {}, updateUser = vi.fn().mockResolvedValue({ ok: true })) {
+    vi.doMock('../api/settings', () => ({
+      settingsApi: {
+        getUser: vi.fn(async () => ({ ...user })),
+        updateUser,
+        getPermissionMode: vi.fn().mockResolvedValue({ mode: 'default' }),
+      },
+    }))
+    vi.doMock('../api/models', () => ({
+      modelsApi: {
+        list: vi.fn().mockResolvedValue({ models: [] }),
+        getCurrent: vi.fn().mockResolvedValue({ model: null }),
+        getEffort: vi.fn().mockResolvedValue({ level: 'medium' }),
+      },
+    }))
+    vi.doMock('../api/h5Access', () => ({
+      h5AccessApi: { get: vi.fn().mockResolvedValue({ settings: { enabled: false } }) },
+    }))
+    return updateUser
+  }
+
+  beforeEach(() => {
+    vi.resetModules()
+    vi.clearAllMocks()
+    window.localStorage.clear()
+  })
+
+  it('migrates an old fixture to off and restores an explicitly saved choice after restart', async () => {
+    const user: Record<string, unknown> = { unknownFuturePreference: { keep: true } }
+    const updateUser = vi.fn(async (patch: Record<string, unknown>) => {
+      Object.assign(user, patch)
+      return { ok: true }
+    })
+    installSettingsFixture(user, updateUser)
+    const { useSettingsStore } = await import('./settingsStore')
+    await useSettingsStore.getState().fetchAll()
+    expect(useSettingsStore.getState().leanModeEnabled).toBe(false)
+    expect(updateUser).not.toHaveBeenCalled()
+    await useSettingsStore.getState().setLeanModeEnabled(true)
+    vi.resetModules()
+    const restarted = await import('./settingsStore')
+    await restarted.useSettingsStore.getState().fetchAll()
+    expect(restarted.useSettingsStore.getState().leanModeEnabled).toBe(true)
+    expect(user).toEqual({ unknownFuturePreference: { keep: true }, leanModeEnabled: true })
+    await restarted.useSettingsStore.getState().setLeanModeEnabled(false)
+    expect(updateUser).toHaveBeenLastCalledWith({ leanModeEnabled: false })
+  })
+  it('does not change availability when a save fails', async () => {
+    installSettingsFixture({ leanModeEnabled: true }, vi.fn().mockRejectedValue(new Error('fixture failure')))
+    const { useSettingsStore } = await import('./settingsStore')
+    await useSettingsStore.getState().fetchAll()
+    await expect(useSettingsStore.getState().setLeanModeEnabled(false)).rejects.toThrow('fixture failure')
+    expect(useSettingsStore.getState().leanModeEnabled).toBe(true)
+  })
+  it('does not let an earlier settings fetch overwrite a completed save', async () => {
+    installSettingsFixture({ leanModeEnabled: false })
+    const { settingsApi } = await import('../api/settings')
+    let finishRead!: (value: Record<string, unknown>) => void
+    vi.mocked(settingsApi.getUser).mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve }))
+    const { useSettingsStore } = await import('./settingsStore')
+    const fetch = useSettingsStore.getState().fetchAll()
+    await useSettingsStore.getState().setLeanModeEnabled(true)
+    finishRead({ leanModeEnabled: false })
+    await fetch
+    expect(useSettingsStore.getState().leanModeEnabled).toBe(true)
+  })
+  it('serializes overlapping saves and publishes only persisted choices', async () => {
+    let finishFirst!: () => void
+    const updateUser = vi.fn()
+      .mockImplementationOnce(() => new Promise<void>(resolve => { finishFirst = resolve }))
+      .mockResolvedValue({ ok: true })
+    installSettingsFixture({}, updateUser)
+    const { useSettingsStore } = await import('./settingsStore')
+    const first = useSettingsStore.getState().setLeanModeEnabled(true)
+    const second = useSettingsStore.getState().setLeanModeEnabled(false)
+    await Promise.resolve()
+    expect(updateUser).toHaveBeenCalledTimes(1)
+    expect(useSettingsStore.getState().leanModeEnabled).toBe(false)
+    finishFirst()
+    await Promise.all([first, second])
+    expect(updateUser.mock.calls).toEqual([[{ leanModeEnabled: true }], [{ leanModeEnabled: false }]])
+    expect(useSettingsStore.getState().leanModeEnabled).toBe(false)
+  })
+})
+
+describe('settingsStore automatic update preference', () => {
+  function installSettingsFixture(user: Record<string, unknown> = {}, updateUser = vi.fn().mockResolvedValue({ ok: true })) {
+    vi.doMock('../api/settings', () => ({
+      settingsApi: {
+        getUser: vi.fn(async () => ({ ...user })),
+        updateUser,
+        getPermissionMode: vi.fn().mockResolvedValue({ mode: 'default' }),
+      },
+    }))
+    vi.doMock('../api/models', () => ({
+      modelsApi: {
+        list: vi.fn().mockResolvedValue({ models: [] }),
+        getCurrent: vi.fn().mockResolvedValue({ model: null }),
+        getEffort: vi.fn().mockResolvedValue({ level: 'medium' }),
+      },
+    }))
+    vi.doMock('../api/h5Access', () => ({
+      h5AccessApi: { get: vi.fn().mockResolvedValue({ settings: { enabled: false } }) },
+    }))
+    return updateUser
+  }
+
+  beforeEach(() => {
+    vi.resetModules()
+    vi.clearAllMocks()
+    window.localStorage.clear()
+  })
+
+  it('upgrades an old settings fixture without the preference to enabled', async () => {
+    const original = { unknownFuturePreference: { keep: true }, updateProxy: { mode: 'system' } }
+    const updateUser = installSettingsFixture(original)
+    const { useSettingsStore } = await import('./settingsStore')
+
+    expect(useSettingsStore.getState().autoUpdateEnabled).toBe(true)
+    await useSettingsStore.getState().fetchAll()
+
+    expect(useSettingsStore.getState().autoUpdateEnabled).toBe(true)
+    expect(updateUser).not.toHaveBeenCalled()
+    expect(original).toEqual({ unknownFuturePreference: { keep: true }, updateProxy: { mode: 'system' } })
+  })
+
+  it('persists disabled automatic updates and restores them on the next store startup', async () => {
+    const user: Record<string, unknown> = { unknownFuturePreference: 'keep' }
+    const updateUser = vi.fn(async (patch: Record<string, unknown>) => {
+      Object.assign(user, patch)
+      return { ok: true }
+    })
+    installSettingsFixture(user, updateUser)
+    const { useSettingsStore } = await import('./settingsStore')
+    await useSettingsStore.getState().fetchAll()
+    await useSettingsStore.getState().setAutoUpdateEnabled(false)
+
+    expect(updateUser).toHaveBeenCalledWith({ autoUpdateEnabled: false })
+    expect(useSettingsStore.getState().autoUpdateEnabled).toBe(false)
+
+    vi.resetModules()
+    const restarted = await import('./settingsStore')
+    await restarted.useSettingsStore.getState().fetchAll()
+
+    expect(restarted.useSettingsStore.getState().autoUpdateEnabled).toBe(false)
+    expect(user).toEqual({ unknownFuturePreference: 'keep', autoUpdateEnabled: false })
+    await restarted.useSettingsStore.getState().setAutoUpdateEnabled(true)
+    expect(updateUser).toHaveBeenLastCalledWith({ autoUpdateEnabled: true })
+  })
+
+  it.each([true, false])('rolls back to the persisted value %s when saving fails', async previous => {
+    const failure = new Error('fixture write failed')
+    const updateUser = vi.fn().mockRejectedValue(failure)
+    installSettingsFixture({ autoUpdateEnabled: previous }, updateUser)
+    const { useSettingsStore } = await import('./settingsStore')
+    await useSettingsStore.getState().fetchAll()
+    const saving = useSettingsStore.getState().setAutoUpdateEnabled(!previous)
+
+    expect(useSettingsStore.getState().autoUpdateEnabled).toBe(!previous)
+    await expect(saving).rejects.toBe(failure)
+    expect(useSettingsStore.getState().autoUpdateEnabled).toBe(previous)
+  })
+
+  it('keeps overlapping saves ordered and does not restore a stale failed choice', async () => {
+    let rejectFirst!: (error: Error) => void
+    const updateUser = vi.fn()
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectFirst = reject }))
+      .mockResolvedValueOnce({ ok: true })
+    installSettingsFixture({}, updateUser)
+    const { useSettingsStore } = await import('./settingsStore')
+    const first = useSettingsStore.getState().setAutoUpdateEnabled(false)
+    const firstRejected = expect(first).rejects.toThrow('fixture first save failed')
+    await vi.waitFor(() => expect(updateUser).toHaveBeenCalledTimes(1))
+    const second = useSettingsStore.getState().setAutoUpdateEnabled(true)
+    rejectFirst(new Error('fixture first save failed'))
+    await firstRejected
+    await second
+
+    expect(updateUser.mock.calls).toEqual([[{ autoUpdateEnabled: false }], [{ autoUpdateEnabled: true }]])
+    expect(useSettingsStore.getState().autoUpdateEnabled).toBe(true)
+  })
+
+  it.each(['load-before-save', 'load-during-save', 'load-during-save-completes-after-save'] as const)('does not let %s restore automatic updates from a stale settings response', async timing => {
+    let finishSave!: () => void
+    let finishRead!: (settings: Record<string, unknown>) => void
+    const user: Record<string, unknown> = { autoUpdateEnabled: true }
+    const updateUser = vi.fn()
+      .mockImplementationOnce(async (patch: Record<string, unknown>) => {
+        await new Promise<void>(resolve => { finishSave = resolve })
+        Object.assign(user, patch)
+        return { ok: true }
+      })
+      .mockRejectedValueOnce(new Error('fixture later save failed'))
+    installSettingsFixture(user, updateUser)
+    const { useSettingsStore } = await import('./settingsStore')
+    const { settingsApi } = await import('../api/settings')
+    await useSettingsStore.getState().fetchAll()
+    vi.mocked(settingsApi.getUser).mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve }))
+    let loading: Promise<void>
+    let saving: Promise<void>
+    if (timing === 'load-before-save') {
+      loading = useSettingsStore.getState().fetchAll()
+      saving = useSettingsStore.getState().setAutoUpdateEnabled(false)
+      await vi.waitFor(() => expect(updateUser).toHaveBeenCalledTimes(1))
+      finishSave()
+      await saving
+      finishRead({ autoUpdateEnabled: true })
+      await loading
+    } else {
+      saving = useSettingsStore.getState().setAutoUpdateEnabled(false)
+      await vi.waitFor(() => expect(updateUser).toHaveBeenCalledTimes(1))
+      loading = useSettingsStore.getState().fetchAll()
+      if (timing === 'load-during-save-completes-after-save') {
+        finishSave()
+        await saving
+      }
+      finishRead({ autoUpdateEnabled: true })
+      await loading
+      expect(useSettingsStore.getState().autoUpdateEnabled).toBe(false)
+      if (timing === 'load-during-save') {
+        finishSave()
+        await saving
+      }
+    }
+
+    expect(useSettingsStore.getState().autoUpdateEnabled).toBe(false)
+    expect(user.autoUpdateEnabled).toBe(false)
+    await expect(useSettingsStore.getState().setAutoUpdateEnabled(true)).rejects.toThrow('fixture later save failed')
+    expect(useSettingsStore.getState().autoUpdateEnabled).toBe(false)
   })
 })
 
@@ -338,10 +581,10 @@ describe('settingsStore network persistence', () => {
     window.localStorage.clear()
   })
 
-  it('defaults old user settings to 600s system network settings', async () => {
+  it.each([undefined, 14_400_000, 43_200_000, 2_147_483_000])('loads old defaults or a long saved request timeout (%s ms)', async timeoutMs => {
     vi.doMock('../api/settings', () => ({
       settingsApi: {
-        getUser: vi.fn().mockResolvedValue({}),
+        getUser: vi.fn().mockResolvedValue(timeoutMs === undefined ? {} : { network: { aiRequestTimeoutMs: timeoutMs } }),
         updateUser: vi.fn(),
         getPermissionMode: vi.fn().mockResolvedValue({ mode: 'default' }),
         setPermissionMode: vi.fn(),
@@ -379,7 +622,7 @@ describe('settingsStore network persistence', () => {
     await useSettingsStore.getState().fetchAll()
 
     expect(useSettingsStore.getState().network).toEqual({
-      aiRequestTimeoutMs: 600_000,
+      aiRequestTimeoutMs: timeoutMs ?? 1_800_000,
       proxy: {
         mode: 'system',
         url: '',
@@ -503,7 +746,7 @@ describe('settingsStore network persistence', () => {
     })
   })
 
-  it('persists trimmed manual network proxy and clamps timeout', async () => {
+  it.each([[14_400_000, 14_400_000], [43_200_000, 43_200_000], [2_147_483_000, 2_147_483_000], [Number.MAX_SAFE_INTEGER, 2_147_483_000]])('persists long request budgets and clamps timer overflow (%s ms)', async (inputMs, expectedMs) => {
     const updateUser = vi.fn().mockResolvedValue({})
     vi.doMock('../api/settings', () => ({
       settingsApi: {
@@ -536,7 +779,7 @@ describe('settingsStore network persistence', () => {
     const { useSettingsStore } = await import('./settingsStore')
 
     await useSettingsStore.getState().setNetwork({
-      aiRequestTimeoutMs: 9_999_999,
+      aiRequestTimeoutMs: inputMs,
       proxy: {
         mode: 'manual',
         url: '  http://127.0.0.1:7890  ',
@@ -544,7 +787,7 @@ describe('settingsStore network persistence', () => {
     })
 
     expect(useSettingsStore.getState().network).toEqual({
-      aiRequestTimeoutMs: 1_800_000,
+      aiRequestTimeoutMs: expectedMs,
       proxy: {
         mode: 'manual',
         url: 'http://127.0.0.1:7890',
@@ -552,7 +795,7 @@ describe('settingsStore network persistence', () => {
     })
     expect(updateUser).toHaveBeenCalledWith({
       network: {
-        aiRequestTimeoutMs: 1_800_000,
+        aiRequestTimeoutMs: expectedMs,
         proxy: {
           mode: 'manual',
           url: 'http://127.0.0.1:7890',
@@ -1081,6 +1324,186 @@ describe('settingsStore workflow keyword persistence', () => {
   })
 })
 
+describe('settingsStore next-prompt suggestions', () => {
+  beforeEach(() => {
+    vi.resetModules()
+    vi.clearAllMocks()
+    window.localStorage.clear()
+  })
+
+  // Each suggestion costs an extra model request, so only an explicit `true`
+  // turns it on: an old settings file, or a malformed value, stays off.
+  it.each([
+    [{}, false],
+    [{ nextPromptSuggestionsEnabled: 'true' }, false],
+    [{ nextPromptSuggestionsEnabled: false }, false],
+    [{ nextPromptSuggestionsEnabled: true }, true],
+  ])('loads %j as enabled=%s', async (userSettings, expected) => {
+    vi.doMock('../api/settings', () => ({
+      settingsApi: {
+        getUser: vi.fn().mockResolvedValue(userSettings),
+        updateUser: vi.fn(),
+        getPermissionMode: vi.fn().mockResolvedValue({ mode: 'default' }),
+        setPermissionMode: vi.fn(),
+        getCliLauncherStatus: vi.fn(),
+      },
+    }))
+    vi.doMock('../api/models', () => ({
+      modelsApi: {
+        list: vi.fn().mockResolvedValue({ models: [] }),
+        getCurrent: vi.fn().mockResolvedValue({ model: null }),
+        setCurrent: vi.fn(),
+        getEffort: vi.fn().mockResolvedValue({ level: 'medium' }),
+        setEffort: vi.fn(),
+      },
+    }))
+    vi.doMock('../api/h5Access', () => ({
+      h5AccessApi: {
+        get: vi.fn().mockResolvedValue({
+          settings: {
+            enabled: false,
+            token: null,
+            tokenPreview: null,
+            allowedOrigins: [],
+            publicBaseUrl: null,
+            fixedPort: null,
+            disconnectGraceSeconds: null,
+          },
+        }),
+        enable: vi.fn(),
+        disable: vi.fn(),
+        regenerate: vi.fn(),
+        update: vi.fn(),
+      },
+    }))
+
+    const { useSettingsStore } = await import('./settingsStore')
+    await useSettingsStore.getState().fetchAll()
+
+    expect(useSettingsStore.getState().nextPromptSuggestionsEnabled).toBe(expected)
+  })
+})
+
+describe('settingsStore Agent Teams persistence', () => {
+  const updateUser = vi.fn()
+  const getUser = vi.fn()
+
+  beforeEach(() => {
+    vi.resetModules()
+    vi.clearAllMocks()
+    window.localStorage.clear()
+    updateUser.mockReset().mockResolvedValue({ ok: true })
+    getUser.mockReset().mockResolvedValue({})
+    vi.doMock('../api/settings', () => ({
+      settingsApi: {
+        getUser,
+        updateUser,
+        getPermissionMode: vi.fn().mockResolvedValue({ mode: 'default' }),
+      },
+    }))
+    vi.doMock('../api/models', () => ({
+      modelsApi: {
+        list: vi.fn().mockResolvedValue({ models: [] }),
+        getCurrent: vi.fn().mockResolvedValue({ model: null }),
+        getEffort: vi.fn().mockResolvedValue({ level: 'medium' }),
+      },
+    }))
+    vi.doMock('../api/h5Access', () => ({
+      h5AccessApi: { get: vi.fn().mockResolvedValue({ settings: {} }) },
+    }))
+    vi.doMock('../api/traces', () => ({
+      tracesApi: { getSettings: vi.fn().mockResolvedValue({ enabled: true, storageDir: '/tmp/test-traces' }) },
+    }))
+  })
+
+  it.each([
+    [{}, true],
+    [{ agentTeamsEnabled: true }, true],
+    [{ agentTeamsEnabled: false }, false],
+  ])('loads Agent Teams from user settings %j', async (settings, expected) => {
+    getUser.mockResolvedValue(settings)
+    const { useSettingsStore } = await import('./settingsStore')
+    expect(useSettingsStore.getState().agentTeamsEnabled).toBe(true)
+    await useSettingsStore.getState().fetchAll()
+    expect(useSettingsStore.getState().agentTeamsEnabled).toBe(expected)
+  })
+
+  it('persists disabling and re-enabling Agent Teams', async () => {
+    const { useSettingsStore } = await import('./settingsStore')
+    await useSettingsStore.getState().setAgentTeamsEnabled(false)
+    expect(useSettingsStore.getState().agentTeamsEnabled).toBe(false)
+    await useSettingsStore.getState().setAgentTeamsEnabled(true)
+    expect(updateUser).toHaveBeenNthCalledWith(1, { agentTeamsEnabled: false })
+    expect(updateUser).toHaveBeenNthCalledWith(2, { agentTeamsEnabled: true })
+    expect(useSettingsStore.getState().agentTeamsEnabled).toBe(true)
+  })
+
+  it.each([true, false])('rolls back an optimistic update from %s and rejects on save failure', async (previous) => {
+    const { useSettingsStore } = await import('./settingsStore')
+    useSettingsStore.setState({ agentTeamsEnabled: previous })
+    const deferred = createDeferred<{ ok: boolean }>()
+    updateUser.mockReturnValueOnce(deferred.promise)
+    const saving = useSettingsStore.getState().setAgentTeamsEnabled(!previous)
+    expect(useSettingsStore.getState().agentTeamsEnabled).toBe(!previous)
+    const failure = new Error('disk full')
+    const rejected = expect(saving).rejects.toBe(failure)
+    deferred.reject(failure)
+    await rejected
+    expect(useSettingsStore.getState().agentTeamsEnabled).toBe(previous)
+  })
+
+  it.each([
+    [{}, false],
+    [{ agentTeamsDefaultForNewSessions: 'true' }, false],
+    [{ agentTeamsDefaultForNewSessions: false }, false],
+    [{ agentTeamsDefaultForNewSessions: true }, true],
+  ])('hydrates agentTeamsDefaultForNewSessions from user settings %j as %s', async (settings, expected) => {
+    getUser.mockResolvedValue(settings)
+    const { useSettingsStore } = await import('./settingsStore')
+    expect(useSettingsStore.getState().agentTeamsDefaultForNewSessions).toBe(false)
+    await useSettingsStore.getState().fetchAll()
+    expect(useSettingsStore.getState().agentTeamsDefaultForNewSessions).toBe(expected)
+  })
+
+  it('persists toggling agentTeamsDefaultForNewSessions on and off', async () => {
+    const { useSettingsStore } = await import('./settingsStore')
+    await useSettingsStore.getState().setAgentTeamsDefaultForNewSessions(true)
+    expect(useSettingsStore.getState().agentTeamsDefaultForNewSessions).toBe(true)
+    await useSettingsStore.getState().setAgentTeamsDefaultForNewSessions(false)
+    expect(updateUser).toHaveBeenNthCalledWith(1, { agentTeamsDefaultForNewSessions: true })
+    expect(updateUser).toHaveBeenNthCalledWith(2, { agentTeamsDefaultForNewSessions: false })
+    expect(useSettingsStore.getState().agentTeamsDefaultForNewSessions).toBe(false)
+  })
+
+  it.each([false, true])('rolls back optimistic agentTeamsDefaultForNewSessions from %s on save failure', async (previous) => {
+    const { useSettingsStore } = await import('./settingsStore')
+    useSettingsStore.setState({ agentTeamsDefaultForNewSessions: previous })
+    const deferred = createDeferred<{ ok: boolean }>()
+    updateUser.mockReturnValueOnce(deferred.promise)
+    const saving = useSettingsStore.getState().setAgentTeamsDefaultForNewSessions(!previous)
+    expect(useSettingsStore.getState().agentTeamsDefaultForNewSessions).toBe(!previous)
+    const failure = new Error('disk full')
+    const rejected = expect(saving).rejects.toBe(failure)
+    deferred.reject(failure)
+    await rejected
+    expect(useSettingsStore.getState().agentTeamsDefaultForNewSessions).toBe(previous)
+  })
+
+  it('keeps a freshly saved agentTeamsDefaultForNewSessions toggle when an overlapping slow fetchAll resolves with stale data', async () => {
+    const staleUserFetch = createDeferred<Record<string, unknown>>()
+    getUser.mockReturnValueOnce(staleUserFetch.promise)
+    const { useSettingsStore } = await import('./settingsStore')
+
+    const fetching = useSettingsStore.getState().fetchAll()
+    await useSettingsStore.getState().setAgentTeamsDefaultForNewSessions(true)
+    expect(useSettingsStore.getState().agentTeamsDefaultForNewSessions).toBe(true)
+
+    staleUserFetch.resolve({ agentTeamsDefaultForNewSessions: false })
+    await fetching
+    expect(useSettingsStore.getState().agentTeamsDefaultForNewSessions).toBe(true)
+  })
+})
+
 describe('settingsStore Auto-dream persistence', () => {
   beforeEach(() => {
     vi.resetModules()
@@ -1181,7 +1604,7 @@ describe('settingsStore Auto-dream persistence', () => {
   })
 })
 
-describe('settingsStore desktop terminal shell persistence', () => {
+describe('settingsStore desktop terminal persistence', () => {
   beforeEach(() => {
     vi.resetModules()
     vi.clearAllMocks()
@@ -1191,12 +1614,7 @@ describe('settingsStore desktop terminal shell persistence', () => {
   it('hydrates desktop terminal settings from user settings and falls back to system defaults', async () => {
     vi.doMock('../api/settings', () => ({
       settingsApi: {
-        getUser: vi.fn().mockResolvedValue({
-          desktopTerminal: {
-            startupShell: 'pwsh',
-            customShellPath: 'C:\\Program Files\\PowerShell\\7\\pwsh.exe',
-          },
-        }),
+        getUser: vi.fn().mockResolvedValue(terminalSettingsV1),
         updateUser: vi.fn(),
         getPermissionMode: vi.fn().mockResolvedValue({ mode: 'default' }),
         setPermissionMode: vi.fn(),
@@ -1234,6 +1652,8 @@ describe('settingsStore desktop terminal shell persistence', () => {
     expect(useSettingsStore.getState().desktopTerminal).toEqual({
       startupShell: 'system',
       customShellPath: '',
+      fontFamily: '',
+      fontSize: 13,
     })
 
     await useSettingsStore.getState().fetchAll()
@@ -1241,7 +1661,42 @@ describe('settingsStore desktop terminal shell persistence', () => {
     expect(useSettingsStore.getState().desktopTerminal).toEqual({
       startupShell: 'pwsh',
       customShellPath: 'C:\\Program Files\\PowerShell\\7\\pwsh.exe',
+      fontFamily: '',
+      fontSize: 13,
     })
+    const { settingsApi } = await import('../api/settings')
+    expect(settingsApi.updateUser).not.toHaveBeenCalled()
+    expect(terminalSettingsV1.desktopTerminal).not.toHaveProperty('fontFamily')
+
+    vi.mocked(settingsApi.getUser).mockResolvedValue({ desktopTerminal: { fontFamily: ' Menlo ', fontSize: 18 } })
+    await useSettingsStore.getState().fetchAll()
+    expect(useSettingsStore.getState().desktopTerminal).toEqual({
+      startupShell: 'system', customShellPath: '', fontFamily: 'Menlo', fontSize: 18,
+    })
+    vi.mocked(settingsApi.getUser).mockResolvedValue({})
+    await useSettingsStore.getState().fetchAll()
+    expect(useSettingsStore.getState().desktopTerminal).toEqual({
+      startupShell: 'system', customShellPath: '', fontFamily: '', fontSize: 13,
+    })
+    expect(settingsApi.updateUser).not.toHaveBeenCalled()
+  })
+
+  it('preserves shell and font preferences across partial saves and rolls back failed typography', async () => {
+    const updateUser = vi.fn().mockResolvedValue({ ok: true })
+    vi.doMock('../api/settings', () => ({ settingsApi: { updateUser } }))
+    const { useSettingsStore } = await import('./settingsStore')
+    const save = useSettingsStore.getState().setDesktopTerminal
+    await save({ startupShell: 'cmd' })
+    await save({ fontFamily: ' MesloLGS NF ', fontSize: 18 })
+    await save({ startupShell: 'pwsh' })
+    const expected = { startupShell: 'pwsh', customShellPath: '', fontFamily: 'MesloLGS NF', fontSize: 18 }
+    expect(updateUser).toHaveBeenLastCalledWith({ desktopTerminal: expected })
+    expect(useSettingsStore.getState().desktopTerminal).toEqual(expected)
+    updateUser.mockRejectedValueOnce(new Error('disk full'))
+    await expect(save({ fontFamily: 'Hack Nerd Font Mono', fontSize: 24 })).rejects.toThrow('disk full')
+    expect(useSettingsStore.getState().desktopTerminal).toEqual(expected)
+    await save({ fontFamily: '', fontSize: 13 })
+    expect(useSettingsStore.getState().desktopTerminal).toEqual({ ...expected, fontFamily: '', fontSize: 13 })
   })
 
   it('persists desktop terminal settings explicitly', async () => {
@@ -1287,17 +1742,23 @@ describe('settingsStore desktop terminal shell persistence', () => {
     await useSettingsStore.getState().setDesktopTerminal({
       startupShell: 'custom',
       customShellPath: 'C:\\tools\\pwsh.exe',
+      fontFamily: '',
+      fontSize: 13,
     })
 
     expect(updateUser).toHaveBeenCalledWith({
       desktopTerminal: {
         startupShell: 'custom',
         customShellPath: 'C:\\tools\\pwsh.exe',
+        fontFamily: '',
+        fontSize: 13,
       },
     })
     expect(useSettingsStore.getState().desktopTerminal).toEqual({
       startupShell: 'custom',
       customShellPath: 'C:\\tools\\pwsh.exe',
+      fontFamily: '',
+      fontSize: 13,
     })
   })
 
@@ -1321,16 +1782,22 @@ describe('settingsStore desktop terminal shell persistence', () => {
     const oldRequest = useSettingsStore.getState().setDesktopTerminal({
       startupShell: 'powershell',
       customShellPath: '',
+      fontFamily: '',
+      fontSize: 13,
     })
     const oldRequestResult = oldRequest.catch((error) => error)
     const newRequest = useSettingsStore.getState().setDesktopTerminal({
       startupShell: 'pwsh',
       customShellPath: '',
+      fontFamily: '',
+      fontSize: 13,
     })
 
     expect(useSettingsStore.getState().desktopTerminal).toEqual({
       startupShell: 'pwsh',
       customShellPath: '',
+      fontFamily: '',
+      fontSize: 13,
     })
     await vi.waitFor(() => {
       expect(updateUser).toHaveBeenCalledTimes(1)
@@ -1345,11 +1812,15 @@ describe('settingsStore desktop terminal shell persistence', () => {
       desktopTerminal: {
         startupShell: 'pwsh',
         customShellPath: '',
+        fontFamily: '',
+        fontSize: 13,
       },
     })
     expect(useSettingsStore.getState().desktopTerminal).toEqual({
       startupShell: 'pwsh',
       customShellPath: '',
+      fontFamily: '',
+      fontSize: 13,
     })
   })
 
@@ -1372,10 +1843,14 @@ describe('settingsStore desktop terminal shell persistence', () => {
     const firstRequest = useSettingsStore.getState().setDesktopTerminal({
       startupShell: 'powershell',
       customShellPath: '',
+      fontFamily: '',
+      fontSize: 13,
     })
     const secondRequest = useSettingsStore.getState().setDesktopTerminal({
       startupShell: 'pwsh',
       customShellPath: '',
+      fontFamily: '',
+      fontSize: 13,
     })
 
     await firstRequest
@@ -1384,6 +1859,8 @@ describe('settingsStore desktop terminal shell persistence', () => {
     expect(useSettingsStore.getState().desktopTerminal).toEqual({
       startupShell: 'powershell',
       customShellPath: '',
+      fontFamily: '',
+      fontSize: 13,
     })
   })
 })
@@ -1495,9 +1972,9 @@ describe('settingsStore theme persistence', () => {
     expect(document.documentElement.getAttribute('data-theme')).toBe('dark')
     expect(document.documentElement.style.colorScheme).toBe('dark')
 
-    await useSettingsStore.getState().setTheme('warm-classic')
+    await useSettingsStore.getState().setTheme('white')
 
-    expect(window.localStorage.getItem('cc-haha-theme')).toBe('warm-classic')
+    expect(window.localStorage.getItem('cc-haha-theme')).toBe('white')
     expect(updateUser).not.toHaveBeenCalled()
     teardownTheme()
   })
@@ -1723,5 +2200,183 @@ describe('settingsStore H5 access behavior', () => {
     })
     expect(useSettingsStore.getState().h5AccessError).toBeNull()
     expect('h5AccessGeneratedToken' in useSettingsStore.getState()).toBe(false)
+  })
+})
+
+describe('settingsStore session retention persistence', () => {
+  beforeEach(() => {
+    vi.resetModules()
+    vi.clearAllMocks()
+    window.localStorage.clear()
+  })
+
+  function mockApis(
+    updateUser: ReturnType<typeof vi.fn>,
+    getUser: ReturnType<typeof vi.fn> = vi.fn().mockResolvedValue({}),
+  ) {
+    vi.doMock('../api/settings', () => ({
+      settingsApi: {
+        getUser,
+        updateUser,
+        getPermissionMode: vi.fn().mockResolvedValue({ mode: 'default' }),
+        setPermissionMode: vi.fn(),
+        getCliLauncherStatus: vi.fn(),
+      },
+    }))
+    vi.doMock('../api/models', () => ({
+      modelsApi: {
+        list: vi.fn().mockResolvedValue({ models: [] }),
+        getCurrent: vi.fn().mockResolvedValue({ model: null }),
+        setCurrent: vi.fn(),
+        getEffort: vi.fn().mockResolvedValue({ level: 'medium' }),
+        setEffort: vi.fn(),
+      },
+    }))
+    vi.doMock('../api/h5Access', () => ({
+      h5AccessApi: {
+        get: vi.fn().mockResolvedValue({
+          settings: {
+            enabled: false,
+            tokenPreview: null,
+            allowedOrigins: [],
+            publicBaseUrl: null,
+          },
+        }),
+        enable: vi.fn(),
+        disable: vi.fn(),
+        regenerate: vi.fn(),
+        update: vi.fn(),
+      },
+    }))
+  }
+
+  it('treats 0 as an explicit value and persists it', async () => {
+    const updateUser = vi.fn().mockResolvedValue({})
+    mockApis(updateUser)
+    const { useSettingsStore } = await import('./settingsStore')
+
+    await useSettingsStore.getState().setCleanupPeriodDays(0)
+
+    expect(useSettingsStore.getState().cleanupPeriodDays).toBe(0)
+    expect(updateUser).toHaveBeenCalledWith({ cleanupPeriodDays: 0 })
+  })
+
+  it('rolls the optimistic value back when persisting fails', async () => {
+    const updateUser = vi.fn().mockRejectedValue(new Error('offline'))
+    mockApis(updateUser)
+    const { useSettingsStore } = await import('./settingsStore')
+
+    await expect(
+      useSettingsStore.getState().setCleanupPeriodDays(90),
+    ).rejects.toThrow('offline')
+    expect(useSettingsStore.getState().cleanupPeriodDays).toBeNull()
+  })
+
+  it('rejects out-of-range values without calling the API', async () => {
+    const updateUser = vi.fn()
+    mockApis(updateUser)
+    const { useSettingsStore } = await import('./settingsStore')
+
+    await expect(useSettingsStore.getState().setCleanupPeriodDays(-1)).rejects.toThrow()
+    await expect(useSettingsStore.getState().setCleanupPeriodDays(3651)).rejects.toThrow()
+    expect(updateUser).not.toHaveBeenCalled()
+  })
+
+  it('reads the stored retention and falls back to null for invalid values', async () => {
+    const getUser = vi.fn().mockResolvedValue({ cleanupPeriodDays: 30 })
+    mockApis(vi.fn(), getUser)
+    const { useSettingsStore } = await import('./settingsStore')
+
+    await useSettingsStore.getState().fetchAll()
+    expect(useSettingsStore.getState().cleanupPeriodDays).toBe(30)
+
+    getUser.mockResolvedValue({ cleanupPeriodDays: 'thirty' })
+    await useSettingsStore.getState().fetchAll()
+    expect(useSettingsStore.getState().cleanupPeriodDays).toBeNull()
+  })
+})
+
+describe('settingsStore responseLanguage persistence', () => {
+  beforeEach(() => {
+    vi.resetModules()
+    vi.clearAllMocks()
+  })
+
+  it('sends an explicit empty string when resetting responseLanguage to default English and rolls back on failure', async () => {
+    const updateUser = vi.fn().mockResolvedValue({ ok: true })
+    vi.doMock('../api/settings', () => ({
+      settingsApi: {
+        getUser: vi.fn().mockResolvedValue({ language: 'chinese' }),
+        updateUser,
+        getPermissionMode: vi.fn().mockResolvedValue({ mode: 'default' }),
+      },
+    }))
+
+    const { useSettingsStore } = await import('./settingsStore')
+    await useSettingsStore.getState().setResponseLanguage('chinese')
+    expect(updateUser).toHaveBeenLastCalledWith({ language: 'chinese' })
+    expect(useSettingsStore.getState().responseLanguage).toBe('chinese')
+
+    await useSettingsStore.getState().setResponseLanguage('')
+    expect(updateUser).toHaveBeenLastCalledWith({ language: '' })
+    expect(useSettingsStore.getState().responseLanguage).toBe('')
+
+    updateUser.mockRejectedValueOnce(new Error('disk error'))
+    await useSettingsStore.getState().setResponseLanguage('japanese')
+    expect(useSettingsStore.getState().responseLanguage).toBe('')
+  })
+
+  it('hydrates fallback effort and responseLanguage in fetchAll while keeping proxyManagedSettingsWarning true', async () => {
+    vi.doMock('../api/settings', () => ({
+      settingsApi: {
+        getUser: vi.fn().mockResolvedValue({
+          $schema: 'https://json.schemastore.org/claude-code-settings.json',
+          env: {
+            ANTHROPIC_API_KEY: 'PROXY_MANAGED',
+            ANTHROPIC_BASE_URL: 'http://127.0.0.1:15721',
+          },
+          outputStyle: 'engineer-professional',
+          effort: 'xhigh',
+          language: 'chinese',
+          ccHahaFallbackKeys: ['language', 'effort'],
+          leanModeEnabled: false,
+          autoUpdateEnabled: true,
+          agentTeamsEnabled: true,
+          maxConcurrentSubagents: null,
+        }),
+        updateUser: vi.fn().mockResolvedValue({ ok: true }),
+        getPermissionMode: vi.fn().mockResolvedValue({ mode: 'default' }),
+        setPermissionMode: vi.fn(),
+        getCliLauncherStatus: vi.fn(),
+      },
+    }))
+    vi.doMock('../api/models', () => ({
+      modelsApi: {
+        list: vi.fn().mockResolvedValue({ models: [] }),
+        getCurrent: vi.fn().mockResolvedValue({ model: null }),
+        setCurrent: vi.fn(),
+        getEffort: vi.fn().mockResolvedValue({ level: 'xhigh' }),
+        setEffort: vi.fn(),
+      },
+    }))
+    vi.doMock('../api/h5Access', () => ({
+      h5AccessApi: {
+        get: vi.fn().mockResolvedValue({
+          settings: {
+            enabled: false,
+            tokenPreview: null,
+            allowedOrigins: [],
+            publicBaseUrl: null,
+          },
+        }),
+      },
+    }))
+
+    const { useSettingsStore } = await import('./settingsStore')
+    await useSettingsStore.getState().fetchAll()
+
+    expect(useSettingsStore.getState().effortLevel).toBe('xhigh')
+    expect(useSettingsStore.getState().responseLanguage).toBe('chinese')
+    expect(useSettingsStore.getState().proxyManagedSettingsWarning).toBe(true)
   })
 })

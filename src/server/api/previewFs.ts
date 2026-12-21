@@ -15,15 +15,22 @@ const CONTENT_TYPES: Record<string, string> = {
   json: 'application/json; charset=utf-8',
   svg: 'image/svg+xml',
   png: 'image/png',
+  apng: 'image/apng',
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
   gif: 'image/gif',
   webp: 'image/webp',
+  bmp: 'image/bmp',
+  avif: 'image/avif',
   ico: 'image/x-icon',
   woff: 'font/woff',
   woff2: 'font/woff2',
   txt: 'text/plain; charset=utf-8',
   md: 'text/plain; charset=utf-8',
+  // Reached today only by a PDF linked from a previewed HTML page — a PDF the
+  // user opens directly goes to the system viewer, which is where it belongs.
+  // Correct anyway, and the alternative (application/octet-stream) is a download.
+  pdf: 'application/pdf',
   // Video — served inline via <video> with HTTP byte-range streaming.
   mp4: 'video/mp4',
   webm: 'video/webm',
@@ -32,12 +39,20 @@ const CONTENT_TYPES: Record<string, string> = {
   // Audio.
   mp3: 'audio/mpeg',
   wav: 'audio/wav',
+  m4a: 'audio/mp4',
   ogg: 'audio/ogg',
+  flac: 'audio/flac',
+  aac: 'audio/aac',
+  opus: 'audio/ogg',
 }
 
 export function contentTypeForPath(filePath: string): string {
   const ext = path.extname(filePath).slice(1).toLowerCase()
   return CONTENT_TYPES[ext] ?? 'application/octet-stream'
+}
+
+export function previewFsSupportedExtensions(): string[] {
+  return Object.keys(CONTENT_TYPES)
 }
 
 export type ResolveWorkDir = (sessionId: string) => Promise<string | null>
@@ -143,6 +158,7 @@ export async function handlePreviewFs(
   url: URL,
   resolveWorkDir: ResolveWorkDir,
   reqHeaders?: Headers,
+  options?: { requiredCanonicalPath?: string },
 ): Promise<Response> {
   if (!url.pathname.startsWith(PREFIX)) {
     return new Response('forbidden', { status: 403 })
@@ -172,6 +188,9 @@ export async function handlePreviewFs(
     return new Response('not found', { status: 404 })
   }
   if (!isSameOrInsidePathForPlatform(canonicalTarget, canonicalRoot)) {
+    return new Response('forbidden', { status: 403 })
+  }
+  if (options?.requiredCanonicalPath && canonicalTarget !== options.requiredCanonicalPath) {
     return new Response('forbidden', { status: 403 })
   }
 

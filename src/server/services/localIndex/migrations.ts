@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite'
 
-export const LOCAL_INDEX_SCHEMA_VERSION = 4
+export const LOCAL_INDEX_SCHEMA_VERSION = 9
 export const LOCAL_INDEX_SCHEMA_UNSUPPORTED =
   'LOCAL_INDEX_SCHEMA_UNSUPPORTED' as const
 
@@ -182,11 +182,62 @@ const SCHEMA_V4 = `
 ALTER TABLE activity_sessions ADD COLUMN active_duration_ms INTEGER NOT NULL DEFAULT 0;
 `
 
+// Retain the additive v5 schema so caches written before the protocol-lock rollback still open.
+// The nullable column is inert: session reads and writes no longer use it to restrict models.
+const SCHEMA_V5 = `
+ALTER TABLE sessions ADD COLUMN session_api_format TEXT;
+`
+
+// Hide independently persisted team workers from the task sidebar without
+// removing their transcript lookup or entry locators. Older sessions remain visible.
+const SCHEMA_V6 = `
+ALTER TABLE sessions ADD COLUMN is_team_worker INTEGER NOT NULL DEFAULT 0 CHECK (is_team_worker IN (0, 1));
+`
+
+// Nullable for transcripts created before per-session Fast mode was available.
+const SCHEMA_V7 = `
+ALTER TABLE sessions ADD COLUMN openai_fast_mode INTEGER CHECK (openai_fast_mode IN (0, 1));
+`
+
+const SCHEMA_V8 = `
+ALTER TABLE sessions ADD COLUMN agent_profile TEXT NOT NULL DEFAULT 'standard' CHECK (agent_profile IN ('standard', 'lean'));
+`
+
+// Per-transcript deduplicated usage records keyed by (message.id, requestId) so cross-transcript
+// copies (such as `agent-acompact-*.jsonl` inheriting parent history) can be deduplicated before
+// daily/model aggregation. Unkeyed records (is_keyed = 0) stay aggregated per (transcript, date,
+// model) and sum without cross-transcript deduplication.
+const SCHEMA_V9 = `
+CREATE TABLE activity_usage_records (
+  transcript_path TEXT NOT NULL REFERENCES activity_sources(path) ON DELETE CASCADE,
+  usage_key TEXT NOT NULL,
+  is_keyed INTEGER NOT NULL CHECK (is_keyed IN (0, 1)),
+  date TEXT NOT NULL,
+  model TEXT NOT NULL,
+  speed TEXT,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_read_input_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0,
+  web_search_requests INTEGER NOT NULL DEFAULT 0,
+  cost_usd REAL NOT NULL DEFAULT 0,
+  PRIMARY KEY (transcript_path, is_keyed, usage_key)
+);
+
+CREATE INDEX activity_usage_records_date_idx
+  ON activity_usage_records(is_keyed, date, transcript_path);
+`
+
 const MIGRATIONS = [
   { version: 1, sql: SCHEMA_V1 },
   { version: 2, sql: SCHEMA_V2 },
   { version: 3, sql: SCHEMA_V3 },
   { version: 4, sql: SCHEMA_V4 },
+  { version: 5, sql: SCHEMA_V5 },
+  { version: 6, sql: SCHEMA_V6 },
+  { version: 7, sql: SCHEMA_V7 },
+  { version: 8, sql: SCHEMA_V8 },
+  { version: 9, sql: SCHEMA_V9 },
 ] as const
 
 export class UnsupportedLocalIndexSchemaError extends Error {

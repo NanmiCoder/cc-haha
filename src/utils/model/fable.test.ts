@@ -7,6 +7,8 @@ import { getHardcodedTeammateModelFallback } from '../swarm/teammateModel.js'
 import { getAgentModel, getAgentModelOptions } from './agent.js'
 import { isModelAlias, isModelFamilyAlias } from './aliases.js'
 import {
+  CLAUDE_FABLE_5_1_CONFIG,
+  CLAUDE_FABLE_5_2_CONFIG,
   CLAUDE_FABLE_5_CONFIG,
   CLAUDE_OPUS_4_6_CONFIG,
   CLAUDE_OPUS_4_8_CONFIG,
@@ -21,13 +23,16 @@ import {
   renderDefaultModelSetting,
 } from './model.js'
 import { getModelStrings } from './modelStrings.js'
+import { getModelOptions } from './modelOptions.js'
 import { get3PModelCapabilityOverride } from './modelSupportOverrides.js'
 
 const ENV_KEYS = [
   'ANTHROPIC_BASE_URL',
   'ANTHROPIC_API_KEY',
+  'ANTHROPIC_MODEL',
   'ANTHROPIC_DEFAULT_FABLE_MODEL',
   'ANTHROPIC_DEFAULT_FABLE_MODEL_SUPPORTED_CAPABILITIES',
+  'ANTHROPIC_DEFAULT_OPUS_MODEL',
   'CLAUDE_CODE_DISABLE_1M_CONTEXT',
   'CLAUDE_CODE_USE_BEDROCK',
   'CLAUDE_CODE_SUBAGENT_MODEL',
@@ -50,6 +55,22 @@ afterEach(() => {
 
 describe('Fable model configuration', () => {
   test('uses the official provider IDs', () => {
+    expect(CLAUDE_FABLE_5_2_CONFIG).toEqual({
+      firstParty: 'claude-fable-5-2',
+      bedrock: 'anthropic.claude-fable-5-2',
+      vertex: 'claude-fable-5-2',
+      foundry: 'claude-fable-5-2',
+      azureOpenAI: 'claude-fable-5-2',
+    })
+    expect(getModelStrings().fable52).toBe('claude-fable-5-2')
+    expect(CLAUDE_FABLE_5_1_CONFIG).toEqual({
+      firstParty: 'claude-fable-5-1',
+      bedrock: 'anthropic.claude-fable-5-1',
+      vertex: 'claude-fable-5-1',
+      foundry: 'claude-fable-5-1',
+      azureOpenAI: 'claude-fable-5-1',
+    })
+    expect(getModelStrings().fable51).toBe('claude-fable-5-1')
     expect(CLAUDE_FABLE_5_CONFIG).toEqual({
       firstParty: 'claude-fable-5',
       bedrock: 'anthropic.claude-fable-5',
@@ -80,8 +101,9 @@ describe('Fable model configuration', () => {
   })
 
   test('resolves the alias without changing unrelated model defaults', () => {
-    expect(getDefaultFableModel()).toBe(getModelStrings().fable5)
-    expect(parseUserSpecifiedModel('fable')).toBe(getModelStrings().fable5)
+    expect(getDefaultFableModel()).toBe(getModelStrings().fable52)
+    expect(parseUserSpecifiedModel('fable')).toBe(getModelStrings().fable52)
+    expect(parseUserSpecifiedModel('fable[1m]')).toBe('claude-fable-5-2[1m]')
 
     process.env.ANTHROPIC_DEFAULT_FABLE_MODEL = 'provider-owned-fable'
 
@@ -117,33 +139,120 @@ describe('Fable model configuration', () => {
     expect(getMarketingNameForModel('claude-opus-4-8')).toBe('Opus 4.8')
     expect(getMarketingNameForModel('claude-sonnet-5')).toBe('Sonnet 5')
     expect(renderDefaultModelSetting('opusplan')).toBe(
-      'Opus 4.8 in plan mode, else Sonnet 5',
+      'Opus 5.5 in plan mode, else Sonnet 5.5',
     )
   })
 
-  test('publishes current model IDs and knowledge cutoffs in environment context', async () => {
+  test('keeps Fable 5.2 identity distinct from Fable 5.1 and Fable 5', () => {
+    expect(firstPartyNameToCanonical('us.anthropic.claude-fable-5-2-v1:0')).toBe(
+      'claude-fable-5-2',
+    )
+    expect(firstPartyNameToCanonical('anthropic.claude-fable-5-2')).toBe('claude-fable-5-2')
+    expect(getPublicModelDisplayName('claude-fable-5-2')).toBe('Fable 5.2')
+    expect(getPublicModelDisplayName('claude-fable-5-2[1m]')).toBe('Fable 5.2 (1M context)')
+    expect(getMarketingNameForModel('claude-fable-5-2[1m]')).toBe(
+      'Fable 5.2 (with 1M context)',
+    )
+    expect(parseUserSpecifiedModel('claude-fable-5-2')).toBe('claude-fable-5-2')
+    expect(modelSupports1M('claude-fable-5-2')).toBe(true)
+    expect(getContextWindowForModel('claude-fable-5-2')).toBe(1_000_000)
+    expect(getContextWindowForModel('anthropic/claude-fable-5-2')).toBe(1_000_000)
+    // The older releases keep their own names.
+    expect(getPublicModelDisplayName('claude-fable-5-1')).toBe('Fable 5.1')
+    expect(getPublicModelDisplayName('claude-fable-5')).toBe('Fable 5')
+  })
+
+  test('keeps Fable 5.1 identity distinct from the Fable 5 default', () => {
+    expect(firstPartyNameToCanonical('us.anthropic.claude-fable-5-1-v1:0')).toBe(
+      'claude-fable-5-1',
+    )
+    expect(getPublicModelDisplayName('claude-fable-5-1')).toBe('Fable 5.1')
+    expect(getPublicModelDisplayName('claude-fable-5-1[1m]')).toBe('Fable 5.1 (1M context)')
+    expect(getMarketingNameForModel('claude-fable-5-1[1m]')).toBe(
+      'Fable 5.1 (with 1M context)',
+    )
+    expect(parseUserSpecifiedModel('claude-fable-5')).toBe('claude-fable-5')
+    expect(parseUserSpecifiedModel('claude-fable-5-1')).toBe('claude-fable-5-1')
+    expect(modelSupports1M('claude-fable-5-1')).toBe(true)
+    expect(getContextWindowForModel('claude-fable-5-1')).toBe(1_000_000)
+  })
+
+  test('recommends the newer Fable alias for a pinned Fable 5.1', () => {
+    process.env.ANTHROPIC_API_KEY = 'test-api-key'
+    process.env.ANTHROPIC_MODEL = 'claude-fable-5-1'
+    expect(getModelOptions()).toContainEqual({
+      value: 'claude-fable-5-1',
+      label: 'Fable 5.1',
+      description: 'Newer version available · select Fable for Fable 5.2',
+    })
+  })
+
+  test('does not recommend downgrading a pinned Fable 5.1 to a lagging Fable 5 alias', () => {
+    process.env.ANTHROPIC_API_KEY = 'test-api-key'
+    process.env.ANTHROPIC_MODEL = 'claude-fable-5-1'
+    process.env.ANTHROPIC_DEFAULT_FABLE_MODEL = 'claude-fable-5'
+    expect(getModelOptions()).toContainEqual({
+      value: 'claude-fable-5-1',
+      label: 'Fable 5.1',
+      description: 'claude-fable-5-1',
+    })
+  })
+
+  test('publishes the current model lineup in environment context', async () => {
     expect(SKILL_MODEL_VARS).toMatchObject({
-      OPUS_ID: 'claude-opus-4-8',
-      OPUS_NAME: 'Claude Opus 4.8',
-      SONNET_ID: 'claude-sonnet-5',
-      SONNET_NAME: 'Claude Sonnet 5',
+      OPUS_ID: 'claude-opus-5-5',
+      OPUS_NAME: 'Claude Opus 5.5',
+      SONNET_ID: 'claude-sonnet-5-5',
+      SONNET_NAME: 'Claude Sonnet 5.5',
+      PREV_SONNET_ID: 'claude-sonnet-5',
     })
 
-    for (const model of ['claude-fable-5', 'claude-opus-4-8', 'claude-sonnet-5']) {
+    for (const model of ['claude-fable-5-2', 'claude-fable-5', 'claude-opus-4-8', 'claude-sonnet-5', 'claude-sonnet-5-5']) {
       const info = await computeSimpleEnvInfo(model)
-      expect(info).toContain('Assistant knowledge cutoff is January 2026.')
-      expect(info).toContain("Fable 5: 'claude-fable-5'")
-      expect(info).toContain("Opus 4.8: 'claude-opus-4-8'")
-      expect(info).toContain("Sonnet 5: 'claude-sonnet-5'")
-      expect(info).toContain('same Claude Opus 4.8 model')
+      expect(info).toContain('The most recent Claude models are the Claude 5 family.')
+      expect(info).toContain("Fable 5.2: 'claude-fable-5-2'")
+      expect(info).toContain("Opus 5.5: 'claude-opus-5-5'")
+      expect(info).toContain("Sonnet 5.5: 'claude-sonnet-5-5'")
+      expect(info).toContain("Haiku 5.5: 'claude-haiku-5-5'")
+      // The fast-mode note no longer names an Opus generation that has since been superseded.
+      expect(info).toContain('Fast mode for Claude Code uses Claude Opus with faster output')
+      expect(info).not.toContain('same Claude Opus 4.8 model')
     }
   })
 
+  // Reliable knowledge cutoffs: https://platform.claude.com/docs/en/models/overview and each
+  // model's page, which match the official Claude Code model catalog.
+  test.each([
+    ['claude-fable-5-2', 'June 2026'],
+    ['claude-fable-5-1', 'June 2026'],
+    ['claude-opus-5-5', 'June 2026'],
+    ['claude-sonnet-5-5', 'June 2026'],
+    ['claude-opus-5', 'May 2026'],
+    ['claude-fable-5', 'January 2026'],
+    ['claude-opus-4-8', 'January 2026'],
+    ['claude-opus-4-7', 'January 2026'],
+    ['claude-sonnet-5', 'January 2026'],
+    ['claude-sonnet-4-6', 'August 2025'],
+    ['claude-opus-4-5', 'May 2025'],
+    ['claude-haiku-5-5', 'June 2026'],
+    ['claude-haiku-4-5', 'February 2025'],
+  ])('tells %s its knowledge cutoff is %s', async (model, cutoff) => {
+    expect(await computeSimpleEnvInfo(model)).toContain(`Assistant knowledge cutoff is ${cutoff}.`)
+    // A context-window marker does not change what the model knows.
+    expect(await computeSimpleEnvInfo(`${model}[1m]`)).toContain(`Assistant knowledge cutoff is ${cutoff}.`)
+  })
+
   test('sanitizes new model trailers and keeps teammate fallbacks provider-safe', () => {
+    expect(sanitizeModelName('claude-fable-5-2-experimental')).toBe('claude-fable-5-2')
+    expect(sanitizeModelName('claude-fable-5-1-experimental')).toBe('claude-fable-5-1')
     expect(sanitizeModelName('claude-fable-5-experimental')).toBe('claude-fable-5')
     expect(sanitizeModelName('claude-opus-4-8-experimental')).toBe('claude-opus-4-8')
     expect(sanitizeModelName('claude-sonnet-5-experimental')).toBe('claude-sonnet-5')
     expect(getHardcodedTeammateModelFallback()).toBe('claude-opus-4-8')
+
+    process.env.ANTHROPIC_DEFAULT_OPUS_MODEL = 'deepseek-flash'
+    expect(getHardcodedTeammateModelFallback()).toBe('deepseek-flash')
+    delete process.env.ANTHROPIC_DEFAULT_OPUS_MODEL
 
     process.env.CLAUDE_CODE_USE_BEDROCK = '1'
     expect(getHardcodedTeammateModelFallback()).toBe(

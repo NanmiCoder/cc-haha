@@ -6,6 +6,7 @@ import { handleProxyRequest, withStreamIdleTimeout } from '../proxy/handler.js'
 import { ProviderService } from '../services/providerService.js'
 import {
   clearTraceCaptureStateForTests,
+  drainTraceCaptureForTests,
   traceCaptureService,
 } from '../services/traceCaptureService.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
@@ -28,6 +29,7 @@ async function teardown() {
     delete process.env.CLAUDE_CONFIG_DIR
   }
   resetSettingsCache()
+  await drainTraceCaptureForTests()
   clearTraceCaptureStateForTests()
   await fs.rm(tmpDir, { recursive: true, force: true })
 }
@@ -44,6 +46,40 @@ async function waitForTraceCall(sessionId: string) {
 describe('proxy network settings', () => {
   beforeEach(setup)
   afterEach(teardown)
+
+  for (const apiFormat of ['openai_chat', 'openai_responses'] as const) {
+    for (const upstreamStatus of [503, 200, 'thrown'] as const) {
+      test(`${apiFormat} preserves policy refusal despite upstream ${upstreamStatus}`, async () => {
+        const provider = await new ProviderService().addProvider({
+          presetId: 'custom', name: 'Policy fixture', baseUrl: 'https://api.example.com',
+          apiKey: 'sk-test', apiFormat,
+          models: { main: 'test-model', haiku: 'test-model', sonnet: 'test-model', opus: 'test-model' },
+        })
+        const originalFetch = globalThis.fetch
+        const upstreamFetch = mock(async () => {
+          if (upstreamStatus === 'thrown') {
+            throw Object.assign(new Error('Request denied'), { code: 'cyber_policy' })
+          }
+          return Response.json({
+            error: { code: 'cyber_policy', message: 'Request denied' },
+          }, { status: upstreamStatus })
+        })
+        globalThis.fetch = upstreamFetch as unknown as typeof fetch
+        try {
+          const req = new Request(`http://localhost:3456/proxy/providers/${provider.id}/v1/messages`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ model: 'test-model', max_tokens: 64, messages: [{ role: 'user', content: 'hello' }] }),
+          })
+          const res = await handleProxyRequest(req, new URL(req.url))
+          expect(res.status).toBe(403)
+          expect(await res.json()).toMatchObject({ error: { type: 'permission_error', code: 'cyber_policy' } })
+          expect(upstreamFetch).toHaveBeenCalledTimes(1)
+        } finally {
+          globalThis.fetch = originalFetch
+        }
+      })
+    }
+  }
 
   test('uses configured AI request timeout for non-stream upstream requests', async () => {
     await fs.writeFile(
@@ -569,3 +605,55 @@ describe('proxy network settings', () => {
     expect(cancelReason).toBe('downstream closed')
   })
 })
+
+/**
+ * Gateways that route on a client-supplied session id make that id part of the
+ * request, and the OpenAI paths hand their outgoing headers to trace capture
+ * verbatim. A trace is meant to be shareable when reporting a bug, so the id has
+ * to be redacted alongside the credential.
+ */
+describe('gateway client headers in trace capture', () => {
+  beforeEach(setup)
+  afterEach(teardown)
+
+  test('redacts the routing session id on the OpenAI Chat path', async () => {
+    const provider = await new ProviderService().addProvider({
+      presetId: 'opencode-go',
+      name: 'OpenCode Go',
+      baseUrl: 'https://opencode.ai/zen/go/v1',
+      apiKey: 'sk-opencode-trace',
+      apiFormat: 'openai_chat',
+      models: { main: 'glm-5.3', haiku: 'glm-5.3-flash', sonnet: 'glm-5.3', opus: 'glm-5.3' },
+    })
+
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = mock(async () => Response.json({
+      id: 'chatcmpl-trace',
+      object: 'chat.completion',
+      model: 'glm-5.3',
+      choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    })) as typeof fetch
+
+    try {
+      const sessionId = 'session-opencode-trace'
+      const req = new Request(`http://localhost:3456/proxy/providers/${provider.id}/v1/messages`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-claude-code-session-id': sessionId },
+        body: JSON.stringify({ model: 'glm-5.3', max_tokens: 64, messages: [{ role: 'user', content: 'hello' }] }),
+      })
+      expect((await handleProxyRequest(req, new URL(req.url))).status).toBe(200)
+
+      const trace = await waitForTraceCall(sessionId)
+      expect(trace.calls).toHaveLength(1)
+      const headers = trace.calls[0]!.request.headers
+      expect(headers['x-opencode-session']).toBe('[redacted]')
+      expect(headers.Authorization).toBe('[redacted]')
+      // Non-sensitive headers still survive, so the trace stays useful.
+      expect(headers['Content-Type']).toBe('application/json')
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+})
+

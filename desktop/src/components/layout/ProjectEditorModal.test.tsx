@@ -1,11 +1,37 @@
 import '@testing-library/jest-dom'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useState } from 'react'
+
+const nativeDialog = vi.hoisted(() => ({
+  isDesktop: false,
+  open: vi.fn(),
+}))
+
+vi.mock('@/lib/desktopHost', () => ({
+  getDesktopHost: () => ({
+    isDesktop: nativeDialog.isDesktop,
+    capabilities: { dialogs: true },
+    dialogs: { open: nativeDialog.open },
+  }),
+}))
+
+const projectDirectoriesApi = vi.hoisted(() => ({
+  getProjectDirectories: vi.fn(),
+}))
+vi.mock('@/api/desktopUiPreferences', () => ({ desktopUiPreferencesApi: projectDirectoriesApi }))
+
+beforeEach(() => {
+  nativeDialog.isDesktop = false
+  nativeDialog.open.mockReset()
+  projectDirectoriesApi.getProjectDirectories.mockImplementation(async (workDir: string) => ({ projectKey: workDir, mainDirectory: workDir, additionalDirectories: [] }))
+})
 
 vi.mock('../../i18n', () => ({
   useTranslation: () => (key: string, params?: Record<string, string | number>) => {
     const translations: Record<string, string> = {
+      'sidebar.projectEditor.removeDirectory': 'sidebar.projectEditor.removeDirectory {path}',
+      'dirPicker.chooseProjectFolder': 'Choose project folder',
       'common.cancel': 'Cancel',
       'common.save': 'Save',
       'sidebar.projectEditor.createTitle': 'Create project',
@@ -71,6 +97,40 @@ function CreateHarness({
 afterEach(cleanup)
 
 describe('ProjectEditorModal', () => {
+  it('opens the native folder dialog directly and preserves the selected path', async () => {
+    nativeDialog.isDesktop = true
+    nativeDialog.open.mockResolvedValue('/workspace/selected  ')
+    const onSourceFolderChange = vi.fn()
+    const onSubmit = vi.fn()
+    render(<CreateHarness onSubmit={onSubmit} onSourceFolderChange={onSourceFolderChange} />)
+
+    expect(screen.queryByRole('button', { name: 'Choose source folder' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Choose project folder' }))
+    await waitFor(() => expect(onSourceFolderChange).toHaveBeenCalledWith('/workspace/selected  '))
+    expect(nativeDialog.open).toHaveBeenCalledWith({
+      directory: true,
+      multiple: false,
+      title: 'Choose project folder',
+    })
+    expect(screen.getByText('/workspace/selected')).toBeInTheDocument()
+    expect(onSubmit).not.toHaveBeenCalled()
+  })
+
+  it('leaves the source unchanged on cancellation and reports dialog failures', async () => {
+    nativeDialog.isDesktop = true
+    nativeDialog.open.mockResolvedValueOnce(null).mockRejectedValueOnce(new Error('Dialog unavailable'))
+    const onSourceFolderChange = vi.fn()
+    render(<CreateHarness onSubmit={vi.fn()} onSourceFolderChange={onSourceFolderChange} />)
+
+    const choose = screen.getByRole('button', { name: 'Choose project folder' })
+    fireEvent.click(choose)
+    await waitFor(() => expect(choose).not.toBeDisabled())
+    expect(onSourceFolderChange).not.toHaveBeenCalled()
+    fireEvent.click(choose)
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('Dialog unavailable'))
+    expect(onSourceFolderChange).not.toHaveBeenCalled()
+  })
+
   it('validates normalized names and preserves exact source and logical paths', async () => {
     const onSubmit = vi.fn()
     const onSourceFolderChange = vi.fn()
@@ -90,6 +150,7 @@ describe('ProjectEditorModal', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Choose source folder' }))
     expect(onSourceFolderChange).toHaveBeenCalledWith('/workspace/selected  ')
 
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Create project' })).not.toBeDisabled())
     fireEvent.change(name, { target: { value: 'x'.repeat(81) } })
     fireEvent.click(screen.getByRole('button', { name: 'Create project' }))
     expect(onSubmit).not.toHaveBeenCalled()
@@ -103,6 +164,7 @@ describe('ProjectEditorModal', () => {
         name: 'Client workspace',
         sourceFolder: '/workspace/selected  ',
         logicalRoot: '/workspace/logical-root  ',
+        additionalDirectories: [],
       })
     })
   })
@@ -203,6 +265,7 @@ describe('ProjectEditorModal', () => {
         name: 'Renamed client',
         sourceFolder: '/workspace/client',
         logicalRoot: '/workspace/client',
+        additionalDirectories: [],
       })
     })
   })
@@ -225,6 +288,7 @@ describe('ProjectEditorModal', () => {
     )
 
     const save = screen.getByRole('button', { name: 'Save' })
+    await waitFor(() => expect(save).not.toBeDisabled())
     fireEvent.click(save)
     fireEvent.click(save)
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1))
@@ -242,4 +306,46 @@ describe('ProjectEditorModal', () => {
     fireEvent.keyDown(document, { key: 'Escape' })
     expect(onClose).toHaveBeenCalledTimes(1)
   })
+})
+
+it('edits auxiliary directories without changing the primary folder and submits its loaded snapshot', async () => {
+  nativeDialog.isDesktop = true
+  projectDirectoriesApi.getProjectDirectories.mockResolvedValue({ projectKey: '/workspace/project', mainDirectory: '/workspace/project', additionalDirectories: ['/workspace/data'] })
+  nativeDialog.open.mockResolvedValue(['/workspace/后端 files', '/workspace/data'])
+  const onSubmit = vi.fn()
+  render(<ProjectEditorModal open mode="edit" logicalRoot="/workspace/project" initialName="Project" onClose={vi.fn()} onSubmit={onSubmit} />)
+  await screen.findByText('/workspace/data')
+  fireEvent.click(screen.getByRole('button', { name: 'sidebar.projectEditor.addDirectory' }))
+  await screen.findByText('/workspace/后端 files')
+  expect(screen.getAllByText('/workspace/data')).toHaveLength(1)
+  fireEvent.click(screen.getByRole('button', { name: 'sidebar.projectEditor.removeDirectory /workspace/data' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(onSubmit).toHaveBeenCalledWith({ name: 'Project', logicalRoot: '/workspace/project', sourceFolder: '/workspace/project', additionalDirectories: ['/workspace/后端 files'] }))
+})
+
+it('reports auxiliary directory load failures and does not submit an empty replacement', async () => {
+  projectDirectoriesApi.getProjectDirectories.mockRejectedValue(new Error('Directory access failed'))
+  const onSubmit = vi.fn()
+  render(<ProjectEditorModal open mode="edit" logicalRoot="/workspace/project" initialName="Project" onClose={vi.fn()} onSubmit={onSubmit} />)
+  expect(await screen.findByRole('alert')).toHaveTextContent('Directory access failed')
+  expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+  expect(onSubmit).not.toHaveBeenCalled()
+})
+
+
+it('previews the selected independent project without inheriting parent auxiliary folders', async () => {
+  projectDirectoriesApi.getProjectDirectories.mockImplementation(async (workDir: string, options?: { createProject?: boolean }) => ({
+    projectKey: options?.createProject ? workDir : '/workspace',
+    mainDirectory: workDir,
+    additionalDirectories: options?.createProject ? [] : ['/workspace/parent-data'],
+  }))
+  const onSubmit = vi.fn()
+  render(<ProjectEditorModal open mode="create" sourceFolder="/workspace/child" initialName="Child" onSourceFolderChange={vi.fn()} onClose={vi.fn()} onSubmit={onSubmit} />)
+  const create = screen.getByRole('button', { name: 'Create project' })
+  await waitFor(() => expect(create).not.toBeDisabled())
+  fireEvent.click(create)
+  await waitFor(() => expect(onSubmit).toHaveBeenCalledWith({
+    name: 'Child', sourceFolder: '/workspace/child', logicalRoot: '/workspace/child', additionalDirectories: [],
+  }))
+  expect(screen.queryByText('/workspace/parent-data')).not.toBeInTheDocument()
 })

@@ -7,6 +7,15 @@ import {
   createPreviewSessionPartition,
   isAllowlistedMainRendererMediaRequest,
 } from './services/previewSession'
+import {
+  buildMainRendererCsp,
+  configureMainRendererCsp,
+} from './services/serverProfiles'
+import { applyWorkspaceBrowserAttachPolicy } from './services/workspaceBrowserGuest'
+import {
+  WORKSPACE_BROWSER_INITIAL_SRC,
+  WORKSPACE_BROWSER_PARTITION,
+} from '../src/lib/workspace/browserGuestContract'
 
 const desktopRoot = existsSync(path.resolve(process.cwd(), 'electron', 'main.ts'))
   ? process.cwd()
@@ -20,14 +29,44 @@ const mainWindowSource = mainSource.slice(
   mainSource.indexOf('async function createMainWindow()'),
   mainSource.indexOf('if (!acquireSingleInstanceLock'),
 )
+// The workspace browser is the app's *second* host for arbitrary remote pages,
+// and it sits after the pet controller, so neither slice above covers it. It
+// needs its own, or the boundary it relies on could be undone silently.
+const workspaceBrowserServiceSource = mainSource.slice(
+  mainSource.indexOf('function getWorkspaceBrowserService()'),
+  mainSource.indexOf('function registerIpcHandlers('),
+)
 
 describe('Electron preview security boundary', () => {
+  it('restricts public access management to the main desktop frame', () => {
+    expect(mainSource).toContain("channel.startsWith('desktop:public-access:')")
+    expect(mainSource).toContain('senderWindow !== mainWindow || event.senderFrame !== event.sender.mainFrame')
+  })
+
   it('does not give the pet preload the desktop master access token', () => {
     const petPreloadSource = readFileSync(path.join(desktopRoot, 'electron', 'pet-preload.ts'), 'utf8')
 
     expect(petPreloadSource).toContain('runtimeGetPetAccessToken')
     expect(petPreloadSource).not.toContain('runtimeGetLocalAccessToken')
     expect(mainSource).toContain('resolvePetServerAccess')
+  })
+
+  it('isolates the usage widget preload and session from the desktop master access token', () => {
+    const widgetPreloadSource = readFileSync(
+      path.join(desktopRoot, 'electron', 'usage-widget-preload.ts'),
+      'utf8',
+    )
+    const widgetControllerSource = mainSource.slice(
+      mainSource.indexOf('function getUsageWidgetWindowController()'),
+      mainSource.indexOf('function getWorkspaceBrowserService()'),
+    )
+
+    expect(widgetPreloadSource).toContain('runtimeGetUsageWidgetAccessToken')
+    expect(widgetPreloadSource).not.toContain('runtimeGetLocalAccessToken')
+    expect(widgetControllerSource).toContain('usageWidgetPreloadPath()')
+    expect(widgetControllerSource).toContain('configurePreviewSessionPermissions')
+    expect(widgetControllerSource).toContain('resolveUsageWidgetServerAccess')
+    expect(widgetControllerSource).not.toContain('resolveMainRendererServerAccess')
   })
 
   it('uses a fresh in-memory session partition for every remote preview', () => {
@@ -47,12 +86,58 @@ describe('Electron preview security boundary', () => {
     expect(mainWindowSource).toContain('isAllowlistedMainRendererMediaRequest')
   })
 
+  it('keeps the local access token away from the workspace browser', () => {
+    // These pages load whatever the user types into an address bar. Attaching
+    // the desktop's local token to their loopback requests would hand the local
+    // API to any site they visit.
+    // Matched as a *call*, not as a word: the source deliberately names the
+    // helper in a comment explaining why it is absent, and a bare substring
+    // check would read that explanation as the thing it forbids.
+    expect(workspaceBrowserServiceSource).not.toMatch(/configureLocalServerRequestAuth\s*\(/)
+    expect(workspaceBrowserServiceSource).not.toMatch(/resolveLocalServerAccess\s*\(/)
+  })
+
+  it('isolates the workspace browser from the renderer session', () => {
+    // A shared *persistent* partition is deliberate — one browsing profile for
+    // the user — but it must never be the renderer's own session, which is
+    // where the local token is injected.
+    expect(workspaceBrowserServiceSource).toContain('WORKSPACE_BROWSER_PARTITION')
+    expect(workspaceBrowserServiceSource).not.toContain('defaultSession')
+    expect(workspaceBrowserServiceSource).toContain('configurePreviewSessionPermissions')
+  })
+
+  it('locks workspace browser sandboxing on', () => {
+    // Pages are `<webview>` guests now; their preferences are pinned by the
+    // attach policy, which the main window must install.
+    const preferences: Record<string, unknown> = { sandbox: false, contextIsolation: false, nodeIntegration: true }
+    expect(applyWorkspaceBrowserAttachPolicy(preferences, {
+      partition: WORKSPACE_BROWSER_PARTITION,
+      src: WORKSPACE_BROWSER_INITIAL_SRC,
+    }, { preload: '/preview-preload.cjs' })).toBe(true)
+    expect(preferences).toMatchObject({ sandbox: true, contextIsolation: true, nodeIntegration: false })
+    expect(mainWindowSource).toContain('installWorkspaceBrowserGuestPolicy(mainWindow.webContents')
+  })
+
+  it('lets only the main window host workspace browser pages', () => {
+    // The service keeps one parent window. Trace and pet windows load the same
+    // preload, so without this a secondary window could adopt every page and
+    // strand it as an unremovable child of the main window.
+    const createHandler = mainSource.slice(
+      mainSource.indexOf('ELECTRON_IPC_CHANNELS.workspaceBrowserCreate'),
+      mainSource.indexOf('ELECTRON_IPC_CHANNELS.workspaceBrowserNavigate'),
+    )
+    expect(createHandler).toContain('currentWindow(event) !== mainWindow')
+  })
+
   it.each([
     ['open-target icon', 'GET', 'image', 'http://127.0.0.1:49321/api/open-targets/icons/cursor'],
     ['profile avatar', 'GET', 'image', 'http://127.0.0.1:49321/api/desktop-ui/preferences/profile/avatar?v=1'],
     ['path attachment', 'GET', 'image', 'http://127.0.0.1:49321/api/filesystem/file?path=%2Ftmp%2Fimage.png'],
     ['workspace image', 'GET', 'image', 'http://127.0.0.1:49321/preview-fs/session/image.png'],
     ['workspace video range', 'GET', 'media', 'http://127.0.0.1:49321/preview-fs/session/video.mp4'],
+    ['local video range', 'GET', 'media', 'http://127.0.0.1:49321/local-file/Users/demo/video.mp4'],
+    ['workspace audio range', 'GET', 'media', 'http://127.0.0.1:49321/preview-fs/session/plane-crash.wav'],
+    ['local audio file', 'GET', 'media', 'http://127.0.0.1:49321/api/filesystem/file?path=%2Ftmp%2Fplane-crash.wav'],
   ])('allows the main renderer %s request', (_name, method, resourceType, url) => {
     expect(isAllowlistedMainRendererMediaRequest({
       method,
@@ -62,9 +147,53 @@ describe('Electron preview security boundary', () => {
     }, 42)).toBe(true)
   })
 
+  it('keeps the local access token away from the workspace browser', () => {
+    // These pages load whatever the user types into an address bar. Attaching
+    // the desktop's local token to their loopback requests would hand the local
+    // API to any site they visit.
+    // Matched as a *call*, not as a word: the source deliberately names the
+    // helper in a comment explaining why it is absent, and a bare substring
+    // check would read that explanation as the thing it forbids.
+    expect(workspaceBrowserServiceSource).not.toMatch(/configureLocalServerRequestAuth\s*\(/)
+    expect(workspaceBrowserServiceSource).not.toMatch(/resolveLocalServerAccess\s*\(/)
+  })
+
+  it('isolates the workspace browser from the renderer session', () => {
+    // A shared *persistent* partition is deliberate — one browsing profile for
+    // the user — but it must never be the renderer's own session, which is
+    // where the local token is injected.
+    expect(workspaceBrowserServiceSource).toContain('WORKSPACE_BROWSER_PARTITION')
+    expect(workspaceBrowserServiceSource).not.toContain('defaultSession')
+    expect(workspaceBrowserServiceSource).toContain('configurePreviewSessionPermissions')
+  })
+
+  it('locks workspace browser sandboxing on', () => {
+    // Pages are `<webview>` guests now; their preferences are pinned by the
+    // attach policy, which the main window must install.
+    const preferences: Record<string, unknown> = { sandbox: false, contextIsolation: false, nodeIntegration: true }
+    expect(applyWorkspaceBrowserAttachPolicy(preferences, {
+      partition: WORKSPACE_BROWSER_PARTITION,
+      src: WORKSPACE_BROWSER_INITIAL_SRC,
+    }, { preload: '/preview-preload.cjs' })).toBe(true)
+    expect(preferences).toMatchObject({ sandbox: true, contextIsolation: true, nodeIntegration: false })
+    expect(mainWindowSource).toContain('installWorkspaceBrowserGuestPolicy(mainWindow.webContents')
+  })
+
+  it('lets only the main window host workspace browser pages', () => {
+    // The service keeps one parent window. Trace and pet windows load the same
+    // preload, so without this a secondary window could adopt every page and
+    // strand it as an unremovable child of the main window.
+    const createHandler = mainSource.slice(
+      mainSource.indexOf('ELECTRON_IPC_CHANNELS.workspaceBrowserCreate'),
+      mainSource.indexOf('ELECTRON_IPC_CHANNELS.workspaceBrowserNavigate'),
+    )
+    expect(createHandler).toContain('currentWindow(event) !== mainWindow')
+  })
+
   it.each([
     ['privileged API image probe', 'GET', 'image', 'http://127.0.0.1:49321/api/sessions'],
     ['allowlisted path through fetch', 'GET', 'xhr', 'http://127.0.0.1:49321/api/open-targets/icons/cursor'],
+    ['local-file through fetch', 'GET', 'xhr', 'http://127.0.0.1:49321/local-file/Users/demo/video.mp4'],
     ['allowlisted path with mutation', 'POST', 'image', 'http://127.0.0.1:49321/api/filesystem/file?path=%2Ftmp%2Fimage.png'],
   ])('rejects the main renderer %s request', (_name, method, resourceType, url) => {
     expect(isAllowlistedMainRendererMediaRequest({
@@ -209,5 +338,126 @@ describe('Electron preview security boundary', () => {
       requestHeaders: { Accept: '*/*' },
     }, remoteCallback)
     expect(remoteCallback).toHaveBeenCalledWith({ requestHeaders: { Accept: '*/*' } })
+  })
+
+  it('restricts browser-use IPC to the main desktop frame and never exposes the bridge token to renderers', () => {
+    expect(mainSource).toContain("channel.startsWith('desktop:browser-use:')")
+    expect(mainSource).toContain('event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame')
+    // Bridge initialization must stay outside getWorkspaceBrowserService() and never attach tokens to the guest partition.
+    expect(workspaceBrowserServiceSource).not.toContain('ElectronBrowserBridge')
+    expect(workspaceBrowserServiceSource).not.toContain('getBrowserBridgeToken')
+    const preloadSource = readFileSync(path.join(desktopRoot, 'electron', 'preload.ts'), 'utf8')
+    const channelsSource = readFileSync(path.join(desktopRoot, 'electron', 'ipc', 'channels.ts'), 'utf8')
+    expect(preloadSource).not.toContain('browserBridgeToken')
+    expect(channelsSource).not.toContain('browserBridgeToken')
+    expect(channelsSource).not.toContain('BrowserBridgeToken')
+  })
+
+  it('restricts desktop:local-sync:* privileged IPC channels to the main desktop frame', () => {
+    expect(mainSource).toContain("channel.startsWith('desktop:local-sync:')")
+    expect(mainSource).toContain('Local config sync requires the main desktop frame')
+  })
+
+  it('restricts desktop:host-tunnel:* IPC channels to the main desktop frame and wires reattach + dispose', () => {
+    const channelsText = readFileSync(path.join(desktopRoot, 'electron', 'ipc', 'channels.ts'), 'utf8')
+    expect(mainSource).toContain("channel.startsWith('desktop:host-tunnel:')")
+    expect(mainSource).toContain('Host tunnel control requires the main desktop frame')
+    expect(mainSource).toContain('hostTunnelManager.reattach(')
+    expect(mainSource).toContain('await hostTunnelManager.dispose()')
+    expect(channelsText).toContain("hostTunnelStart: 'desktop:host-tunnel:start'")
+  })
+
+  it('includes wss: and media https: in desktop/index.html baseline CSP and installs dynamic exact-origin CSP in mainWindow', () => {
+    const indexHtml = readFileSync(path.join(desktopRoot, 'index.html'), 'utf8')
+    const cspMatch = indexHtml.match(/http-equiv="Content-Security-Policy"\s+content="([^"]+)"/)
+    expect(cspMatch?.[1]).toBeTruthy()
+    const metaCsp = cspMatch![1]!
+    expect(metaCsp).toContain('connect-src')
+    expect(metaCsp).toContain('wss:')
+    expect(metaCsp).toMatch(/media-src[^;]*https:/)
+    expect(mainWindowSource).toContain('configureMainRendererCsp(')
+  })
+
+  it('dynamically allows only exact LAN HTTP, Tailscale HTTP, and HTTPS/WSS remote server origins in main renderer CSP', () => {
+    const baseline = buildMainRendererCsp([])
+    expect(baseline).toContain("connect-src 'self' https: wss: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*")
+    expect(baseline).toContain("media-src 'self' data: blob: https: http://127.0.0.1:* http://localhost:*")
+    expect(baseline).not.toMatch(/connect-src[^;]*\shttp:(?:\s|;|$)/)
+    expect(baseline).not.toMatch(/connect-src[^;]*\sws:(?:\s|;|$)/)
+    expect(baseline).not.toContain('connect-src *')
+
+    let headersHandler: ((
+      details: {
+        url: string
+        resourceType: string
+        webContentsId?: number
+        responseHeaders?: Record<string, string[]>
+      },
+      callback: (response: { responseHeaders?: Record<string, string[]> }) => void,
+    ) => void) | undefined
+    const appliedHistory: string[][] = []
+    let activeUrls: string[] = [
+      'http://192.168.1.50:3456',
+      'http://100.88.12.34:3456',
+      'https://code.example.com/app',
+    ]
+
+    configureMainRendererCsp(
+      {
+        onHeadersReceived(listener) {
+          headersHandler = listener
+        },
+      },
+      {
+        resolveAllowedRemoteUrls: () => activeUrls,
+        isMainRendererDocument: (details) =>
+          details.resourceType === 'mainFrame' && details.webContentsId === 7,
+        onPolicyApplied: (origins) => appliedHistory.push(origins.httpOrigins),
+      },
+    )
+
+    const mainCallback = vi.fn()
+    headersHandler?.({
+      url: 'http://localhost:1420/',
+      resourceType: 'mainFrame',
+      webContentsId: 7,
+      responseHeaders: { 'content-security-policy': ["default-src 'none'"], 'X-Test': ['1'] },
+    }, mainCallback)
+
+    const updatedHeaders = mainCallback.mock.calls[0]?.[0]?.responseHeaders as Record<string, string[]>
+    expect(updatedHeaders['X-Test']).toEqual(['1'])
+    expect(updatedHeaders['content-security-policy']).toBeUndefined()
+    const appliedCsp = updatedHeaders['Content-Security-Policy']?.[0] ?? ''
+    // LAN HTTP + WS
+    expect(appliedCsp).toContain('http://192.168.1.50:3456')
+    expect(appliedCsp).toContain('ws://192.168.1.50:3456')
+    // Tailscale HTTP + WS
+    expect(appliedCsp).toContain('http://100.88.12.34:3456')
+    expect(appliedCsp).toContain('ws://100.88.12.34:3456')
+    // HTTPS/WSS domain (stripped subpath to exact origin)
+    expect(appliedCsp).toContain('https://code.example.com')
+    expect(appliedCsp).toContain('wss://code.example.com')
+    expect(appliedCsp).not.toContain('https://code.example.com/app')
+    // Never widens to arbitrary plaintext origins
+    expect(appliedCsp).not.toContain('http://evil.example')
+    expect(appliedCsp).not.toMatch(/connect-src[^;]*\shttp:(?:\s|;|$)/)
+    expect(appliedCsp).not.toMatch(/img-src[^;]*\shttp:(?:\s|;|$)/)
+    expect(appliedCsp).not.toMatch(/media-src[^;]*\shttp:(?:\s|;|$)/)
+    expect(appliedHistory).toEqual([[
+      'http://192.168.1.50:3456',
+      'http://100.88.12.34:3456',
+      'https://code.example.com',
+    ]])
+
+    // Non-mainFrame or other webContents responses are untouched
+    activeUrls = ['http://10.0.0.9:3456']
+    const subCallback = vi.fn()
+    headersHandler?.({
+      url: 'http://localhost:1420/assets/app.js',
+      resourceType: 'script',
+      webContentsId: 7,
+      responseHeaders: { 'X-Keep': ['yes'] },
+    }, subCallback)
+    expect(subCallback).toHaveBeenCalledWith({ responseHeaders: { 'X-Keep': ['yes'] } })
   })
 })

@@ -6,6 +6,7 @@ import { useTranslation, type TranslationKey } from '../../i18n'
 import { useChatStore } from '../../stores/chatStore'
 import { useTeamStore } from '../../stores/teamStore'
 import { useTabStore } from '../../stores/tabStore'
+import { isAntigravitySwarmPaused } from '@/lib/teamRunning'
 import type {
   TeamMember,
   TeamWorkbenchSnapshot,
@@ -14,6 +15,7 @@ import type {
 import { AgentTeamsCanvas } from './AgentTeamsCanvas'
 import { AgentTeamsCommunicationFeed } from './AgentTeamsCommunicationFeed'
 import { AgentTeamsMemberInspector } from './AgentTeamsMemberInspector'
+import { AgentTeamsRuntimeControls } from './AgentTeamsRuntimeControls'
 import {
   getMemberWorkState,
   getWorkbenchPhase,
@@ -91,16 +93,16 @@ function stateCounts(snapshot: TeamWorkbenchSnapshot) {
 function TimelineStat({ label, value, tone }: {
   label: string
   value: string | number
-  tone?: 'brand' | 'muted'
+  tone?: 'info' | 'muted'
 }) {
   return (
     <div className="min-w-[52px]">
-      <div className="text-[10px] font-semibold text-[var(--color-text-tertiary)]">{label}</div>
+      <div className="text-[11px] font-semibold text-[var(--color-text-tertiary)]">{label}</div>
       <div
         className={[
-          'whitespace-nowrap font-mono text-[14px] font-extrabold tabular-nums',
-          tone === 'brand'
-            ? 'text-[var(--color-brand)]'
+          'whitespace-nowrap font-mono text-[14px] font-medium tabular-nums',
+          tone === 'info'
+            ? 'text-[var(--color-info)]'
             : tone === 'muted'
               ? 'text-[var(--color-text-tertiary)]'
               : 'text-[var(--color-text-primary)]',
@@ -126,7 +128,8 @@ export function AgentTeamsWorkbench({ sessionId }: { sessionId: string }) {
   )
   const setHistoryIndex = useTeamStore((state) => state.setWorkbenchHistoryIndex)
   const openMemberSession = useTeamStore((state) => state.openMemberSession)
-  const leadIsStreaming = useChatStore(
+  const reconnecting = useChatStore((state) => state.sessions[sessionId]?.connectionState === 'reconnecting')
+  const liveLeadIsStreaming = useChatStore(
     (state) => (state.sessions[sessionId]?.chatState ?? 'idle') !== 'idle',
   )
   const [communicationOpen, setCommunicationOpen] = useState(false)
@@ -142,14 +145,25 @@ export function AgentTeamsWorkbench({ sessionId }: { sessionId: string }) {
   const snapshots = timeline?.snapshots ?? []
   const latestIndex = snapshots.length - 1
   const latestSnapshot = snapshots[latestIndex]
-  const followingLive = historyIndex === null && !latestSnapshot?.deletedAt
+  const archived = timeline?.source === 'archive' || timeline?.source === 'transcript'
+  const viewingCurrent = historyIndex === null && !latestSnapshot?.deletedAt && !archived
   const selectedIndex = historyIndex === null
     ? latestIndex
     : Math.max(0, Math.min(latestIndex, historyIndex))
-  const snapshot = useMemo(
-    () => snapshotWithHistoricalMembers(snapshots, selectedIndex),
-    [selectedIndex, snapshots],
-  )
+  const leadIsStreaming = viewingCurrent && !reconnecting ? liveLeadIsStreaming : undefined
+  const snapshot = useMemo(() => {
+    const frame = snapshotWithHistoricalMembers(snapshots, selectedIndex)
+    if (!frame || !viewingCurrent || !frame.stoppedWorkerIds?.length) return frame
+    const members = frame.team.members.map((member): TeamMember => frame.stoppedWorkerIds!.includes(member.agentId)
+      ? { ...member, activity: 'stopped', autoRetry: undefined }
+      : member)
+    return { ...frame, team: { ...frame.team, members } }
+  }, [selectedIndex, snapshots, viewingCurrent])
+  const latestWorkers = latestSnapshot?.team.members.filter(member => member.agentId !== latestSnapshot.team.leadAgentId)
+  const isStopped = (member: TeamMember) => member.activity === 'stopped' || latestSnapshot?.stoppedWorkerIds?.includes(member.agentId)
+  const workersStopped = latestWorkers?.some(isStopped)
+    && latestWorkers.every(member => isStopped(member) || getMemberWorkState(member) === 'exited')
+  const followingLive = viewingCurrent && !reconnecting && !workersStopped
   const previousSnapshot = useMemo(
     () => snapshotWithHistoricalMembers(snapshots, selectedIndex - 1),
     [selectedIndex, snapshots],
@@ -218,7 +232,12 @@ export function AgentTeamsWorkbench({ sessionId }: { sessionId: string }) {
     )
   }
 
-  const phase = getWorkbenchPhase(snapshot)
+  const rawPhase = getWorkbenchPhase(snapshot)
+  const phase: WorkbenchPhase =
+    (rawPhase === 'running' || rawPhase === 'forming')
+    && ((viewingCurrent && workersStopped) || isAntigravitySwarmPaused(snapshot))
+      ? 'interrupted'
+      : rawPhase
   const counts = stateCounts(snapshot)
   const startTime = timestamp(snapshot.team.createdAt) ?? timestamp(snapshots[0]?.generatedAt) ?? now
   const cursorTime = timestamp(snapshot.generatedAt) ?? startTime
@@ -319,33 +338,40 @@ export function AgentTeamsWorkbench({ sessionId }: { sessionId: string }) {
   return (
     <section
       aria-label={t('agentTeams.title')}
-      className="relative flex h-full min-h-0 w-full flex-col overflow-hidden bg-[var(--color-surface)] text-[var(--color-text-primary)]"
+      // Find-in-page scope for the message lists' controller (useTranscriptFind).
+      data-agent-teams-workbench=""
+      className="relative flex h-full min-h-0 min-w-0 w-full flex-col overflow-hidden bg-[var(--color-surface)] text-[var(--color-text-primary)]"
     >
-      <header className="shrink-0 overflow-x-auto border-b border-[var(--color-border)] bg-[var(--color-surface-container-lowest)]">
-        <div className="flex min-w-[1180px] items-center gap-5 px-[18px] py-2.5">
-          <div className="min-w-[260px]">
-            <div className="text-[10px] font-bold uppercase tracking-[0.12em] text-[var(--color-text-tertiary)]">
-              Agent Teams · {t('agentTeams.sharedTaskList')}
+      {/* A narrow pane wraps the controls onto a row of their own instead of
+          scrolling the header sideways; the team block and counters stay on
+          the first row. Nothing in a control wraps, only hint text truncates. */}
+      <header className="shrink-0 border-b border-[var(--color-border)] bg-[var(--color-surface-container-lowest)]">
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-2.5 px-[18px] py-2.5">
+          <div className="min-w-0 max-w-full">
+            <div className="text-[11px] font-semibold text-[var(--color-text-tertiary)]">
+              {t('agentTeams.name')} · {t('agentTeams.sharedTaskList')}
             </div>
-            <div className="mt-0.5 flex min-w-0 items-center gap-2">
+            <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-2">
               <span
-                className="max-w-[300px] truncate font-mono text-[16px] font-extrabold"
+                className="min-w-0 max-w-full truncate text-[15px] font-semibold"
                 title={snapshot.team.name}
               >
-                {snapshot.team.name}
+                {snapshot.team.name.startsWith('agy-swarm-') && snapshot.team.description
+                  ? snapshot.team.description
+                  : snapshot.team.name}
               </span>
-              <span className="shrink-0 rounded-full border border-[var(--color-primary-fixed-dim)] bg-[var(--color-brand-soft)] px-2 py-0.5 text-[10px] font-bold text-[var(--color-on-brand-soft)]">
+              <span className="shrink-0 rounded-[var(--radius-sm)] bg-[var(--color-surface-container)] px-2 py-0.5 text-[11px] font-medium text-[var(--color-text-secondary)]">
                 {t('agentTeams.experimental')}
               </span>
             </div>
           </div>
 
-          <div className="flex shrink-0 items-center gap-[18px] border-x border-[var(--color-border)] px-[18px]">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-[18px] gap-y-2 border-l border-[var(--color-border)] pl-[18px]">
             <div className="min-w-[74px]">
-              <div className="text-[10px] font-semibold text-[var(--color-text-tertiary)]">
+              <div className="text-[11px] font-semibold text-[var(--color-text-tertiary)]">
                 {t('agentTeams.stats.phase')}
               </div>
-              <div className="whitespace-nowrap text-[14px] font-extrabold">
+              <div className="whitespace-nowrap text-[14px] font-semibold">
                 {phaseLabel(phase, t)}
               </div>
             </div>
@@ -353,23 +379,25 @@ export function AgentTeamsWorkbench({ sessionId }: { sessionId: string }) {
               label={t('agentTeams.stats.completed')}
               value={`${counts.completed}/${snapshot.tasks.length}`}
             />
-            <TimelineStat label={t('agentTeams.stats.running')} value={counts.running} tone="brand" />
+            <TimelineStat label={t('agentTeams.stats.running')} value={counts.running} tone="info" />
             <TimelineStat label={t('agentTeams.stats.available')} value={counts.open} />
             <TimelineStat label={t('agentTeams.stats.blocked')} value={counts.blocked} tone="muted" />
           </div>
 
-          {followingLive ? (
-            <div data-testid="agent-teams-live-controls" className="flex min-w-0 flex-1 items-center gap-3.5">
-              <div className="flex shrink-0 items-center gap-2 rounded-full border border-[var(--color-primary-fixed-dim)] bg-[var(--color-brand-soft)] px-3 py-[7px]">
-                <span className="agent-teams-live-dot h-2 w-2 rounded-full bg-[var(--color-brand)]" aria-hidden="true" />
-                <span className="whitespace-nowrap text-[12.5px] font-extrabold text-[var(--color-on-brand-soft)]">
-                  {t('agentTeams.live.following')}
-                </span>
-              </div>
-              <span className="min-w-0 flex-1 truncate text-[11.5px] text-[var(--color-text-secondary)]">
-                {liveHint}
+          {viewingCurrent ? (
+            <div data-testid={followingLive ? 'agent-teams-live-controls' : 'agent-teams-current-controls'} className="flex min-w-0 flex-[1_1_480px] items-center gap-3.5">
+              {followingLive && (
+                <div className="flex shrink-0 items-center gap-1.5 rounded-[var(--radius-control)] bg-[var(--color-info-container)] px-2.5 py-1">
+                  <span className="agent-teams-live-dot h-1.5 w-1.5 rounded-full bg-[var(--color-info)]" aria-hidden="true" />
+                  <span className="whitespace-nowrap text-xs font-medium text-[var(--color-on-info-container)]">
+                    {t('agentTeams.live.following')}
+                  </span>
+                </div>
+              )}
+              <span className="min-w-0 flex-1 truncate text-xs text-[var(--color-text-secondary)]">
+                {reconnecting ? t('status.reconnecting') : followingLive ? liveHint : null}
               </span>
-              <Button variant="secondary" size="sm" onClick={enterReplay}>
+              <Button variant="secondary" size="sm" className="shrink-0 whitespace-nowrap" onClick={enterReplay}>
                 {t('agentTeams.reviewHistory')}
               </Button>
               <div className="shrink-0 border-l border-[var(--color-border)] pl-3.5">
@@ -380,12 +408,12 @@ export function AgentTeamsWorkbench({ sessionId }: { sessionId: string }) {
               </div>
             </div>
           ) : (
-            <div data-testid="agent-teams-replay-controls" className="flex min-w-0 flex-1 items-center gap-3.5">
+            <div data-testid="agent-teams-replay-controls" className="flex min-w-0 flex-[1_1_560px] flex-wrap items-center gap-x-3.5 gap-y-2">
               <Button
-                variant="accent"
+                variant="primary"
                 size="base"
-                className="w-[86px]"
-                icon={playing ? <Pause size={13} aria-hidden="true" /> : <Play size={13} aria-hidden="true" />}
+                className="w-[86px] shrink-0 whitespace-nowrap"
+                icon={playing ? <Pause size={13} strokeWidth={1.75} aria-hidden="true" /> : <Play size={13} strokeWidth={1.75} aria-hidden="true" />}
                 onClick={togglePlayback}
               >
                 {playing
@@ -397,7 +425,7 @@ export function AgentTeamsWorkbench({ sessionId }: { sessionId: string }) {
               <div
                 role="group"
                 aria-label={t('agentTeams.replay.speed')}
-                className="flex shrink-0 overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-outline)]"
+                className="v6c-track flex shrink-0 items-center gap-0.5 rounded-[var(--radius-control)] p-[3px]"
               >
                 {REPLAY_SPEEDS.map((speed) => {
                   const selected = replaySpeed === speed
@@ -408,10 +436,10 @@ export function AgentTeamsWorkbench({ sessionId }: { sessionId: string }) {
                       aria-pressed={selected}
                       onClick={() => setReplaySpeed(speed)}
                       className={[
-                        'h-7 border-r border-[var(--color-border)] px-2.5 font-mono text-[11px] font-bold outline-none transition-colors last:border-r-0 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]',
+                        'v6c-pressable h-6 shrink-0 whitespace-nowrap rounded-[var(--radius-sm)] px-2 font-mono text-[11px] font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]',
                         selected
-                          ? 'bg-[var(--color-brand)] text-[var(--color-on-primary)]'
-                          : 'bg-[var(--color-surface-container-lowest)] text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)]',
+                          ? 'v6c-raised text-[var(--color-text-primary)]'
+                          : 'text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]',
                       ].join(' ')}
                     >
                       {speed}×
@@ -419,10 +447,10 @@ export function AgentTeamsWorkbench({ sessionId }: { sessionId: string }) {
                   )
                 })}
               </div>
-              <div className="min-w-[200px] flex-1">
-                <div className="mb-1 flex justify-between text-[10px] font-semibold text-[var(--color-text-tertiary)]">
-                  <span>{t('agentTeams.replay.timeline')}</span>
-                  <span className="font-mono tabular-nums">
+              <div className="min-w-[180px] flex-1">
+                <div className="mb-1 flex justify-between gap-2 text-[11px] font-semibold text-[var(--color-text-tertiary)]">
+                  <span className="min-w-0 truncate">{t('agentTeams.replay.timeline')}</span>
+                  <span className="shrink-0 whitespace-nowrap font-mono tabular-nums">
                     {formatDuration(cursorTime - startTime)} / {formatDuration(totalElapsed)}
                   </span>
                 </div>
@@ -444,7 +472,7 @@ export function AgentTeamsWorkbench({ sessionId }: { sessionId: string }) {
                   <span
                     aria-hidden="true"
                     data-testid="agent-teams-replay-thumb"
-                    className="absolute top-1 h-3 w-3 -translate-x-1/2 rounded-full border-[3px] border-[var(--color-brand)] bg-[var(--color-surface-container-lowest)] shadow-[var(--shadow-card)]"
+                    className="absolute top-1 h-3 w-3 -translate-x-1/2 rounded-full border-[3px] border-[var(--color-brand)] bg-[var(--color-surface-container-lowest)] shadow-[var(--shadow-raised)]"
                     style={{ left: `${timelinePosition}%` }}
                   />
                   <input
@@ -468,14 +496,15 @@ export function AgentTeamsWorkbench({ sessionId }: { sessionId: string }) {
                   />
                 </div>
               </div>
-              {!latestSnapshot?.deletedAt ? (
+              {!latestSnapshot?.deletedAt && !archived ? (
                 <Button
                   variant="secondary"
                   size="sm"
-                  icon={<Radio size={12} aria-hidden="true" />}
+                  className="shrink-0 whitespace-nowrap"
+                  icon={<Radio size={12} strokeWidth={1.75} aria-hidden="true" />}
                   onClick={returnToLive}
                 >
-                  {t('agentTeams.backToLive')}
+                  {reconnecting || workersStopped ? t('chat.jumpToLatest') : t('agentTeams.backToLive')}
                 </Button>
               ) : null}
               <div className="shrink-0 border-l border-[var(--color-border)] pl-3.5">
@@ -485,6 +514,8 @@ export function AgentTeamsWorkbench({ sessionId }: { sessionId: string }) {
           )}
         </div>
       </header>
+
+      <AgentTeamsRuntimeControls team={snapshot.team} readOnly={!viewingCurrent} />
 
       <div className="relative flex min-h-0 flex-1">
         <div
@@ -518,6 +549,7 @@ export function AgentTeamsWorkbench({ sessionId }: { sessionId: string }) {
                 member={selectedMember}
                 isLead={selectedMemberIsLead}
                 leadIsStreaming={leadIsStreaming}
+                now={followingLive ? now : undefined}
                 onBack={() => setSelectedMemberId(null)}
                 onClose={closeCommunication}
                 onOpenExecution={openSelectedExecution}
@@ -531,7 +563,7 @@ export function AgentTeamsWorkbench({ sessionId }: { sessionId: string }) {
                 />
                 <div className="absolute right-3 top-2.5 z-[var(--z-raised)]">
                   <IconButton
-                    icon={<ChevronRight aria-hidden="true" />}
+                    icon={<ChevronRight strokeWidth={1.75} aria-hidden="true" />}
                     label={t('agentTeams.communication.close')}
                     size="sm"
                     tone="muted"
@@ -550,20 +582,20 @@ export function AgentTeamsWorkbench({ sessionId }: { sessionId: string }) {
             onClick={() => setCommunicationOpen(true)}
             className="flex h-full w-14 shrink-0 flex-col items-center gap-3 border-l border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] py-3 outline-none transition-colors hover:bg-[var(--color-surface-container-low)] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]"
           >
-            <span className="flex h-[30px] w-[30px] items-center justify-center rounded-[var(--radius-md)] border border-[var(--color-outline)] text-[var(--color-text-secondary)]">
-              <ChevronLeft size={14} strokeWidth={2.4} aria-hidden="true" />
+            <span className="v6c-raised flex h-[30px] w-[30px] items-center justify-center rounded-[var(--radius-control)] border border-[var(--color-border)] text-[var(--color-text-secondary)]">
+              <ChevronLeft size={14} strokeWidth={1.75} aria-hidden="true" />
             </span>
-            <span className="text-[11px] font-extrabold tracking-[0.28em] text-[var(--color-text-secondary)] [writing-mode:vertical-rl]">
+            <span className="text-[11px] font-semibold text-[var(--color-text-secondary)] [writing-mode:vertical-rl]">
               {t('agentTeams.communication.title')}
             </span>
-            <span className="rounded-full bg-[var(--color-brand)] px-1.5 py-0.5 font-mono text-[10px] font-extrabold text-[var(--color-on-primary)]">
+            <span className="rounded-[var(--radius-sm)] bg-[var(--color-surface-container)] px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-[var(--color-text-secondary)]">
               {snapshot.messages.length}
             </span>
             <span
               className={[
                 'h-2 w-2 rounded-full',
                 activeMessageId
-                  ? 'agent-teams-live-dot bg-[var(--color-brand)]'
+                  ? 'agent-teams-live-dot bg-[var(--color-info)]'
                   : 'bg-[var(--color-outline)]',
               ].join(' ')}
               aria-hidden="true"
@@ -606,18 +638,18 @@ function TaskDetailPanel({
     <aside
       data-testid="agent-teams-task-detail"
       data-task-id={task.id}
-      className="agent-teams-drawer absolute bottom-4 z-[var(--z-drawer)] w-[360px] rounded-[var(--radius-lg)] border border-[var(--color-outline)] bg-[var(--color-surface-container-lowest)] p-4 shadow-[var(--shadow-overlay)]"
+      className="agent-teams-drawer dropdown-glass absolute bottom-4 z-[var(--z-drawer)] w-[360px] rounded-[var(--radius-xl)] p-4"
       style={{ right: communicationOpen ? 416 : 72 }}
     >
       <div className="flex items-start gap-3">
         <div className="min-w-0 flex-1">
-          <div className="font-mono text-[10px] font-extrabold text-[var(--color-text-tertiary)]">
+          <div className="font-mono text-[11px] font-medium text-[var(--color-text-tertiary)]">
             #{task.id}
           </div>
-          <h3 className="mt-1 text-[13px] font-extrabold leading-snug">{task.subject}</h3>
+          <h3 className="mt-1 text-[13px] font-semibold leading-snug">{task.subject}</h3>
         </div>
         <IconButton
-          icon={<X aria-hidden="true" />}
+          icon={<X strokeWidth={1.75} aria-hidden="true" />}
           label={t('agentTeams.task.closeDetail')}
           size="sm"
           tone="muted"
@@ -629,7 +661,7 @@ function TaskDetailPanel({
           {task.description}
         </p>
       ) : null}
-      <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 border-t border-[var(--color-border)] pt-3 text-[10.5px] text-[var(--color-text-secondary)]">
+      <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 border-t border-[var(--color-border)] pt-3 text-[11px] text-[var(--color-text-secondary)]">
         <span>{t('agentTeams.task.ownerLabel')}: {ownerMember?.name ?? owner?.identity ?? '—'}</span>
         <span>{t('agentTeams.task.dependsOn')}: {task.blockedBy.map((id) => `#${id}`).join(', ') || '—'}</span>
         <span>{t('agentTeams.task.unblocks')}: {task.blocks.map((id) => `#${id}`).join(', ') || '—'}</span>

@@ -1,4 +1,4 @@
-import { api } from './client'
+import { api, type ApiRequestOptions } from './client'
 import type { MessageEntry } from '../types/session'
 import type { AgentTaskNotification } from '../types/chat'
 
@@ -24,15 +24,28 @@ export type SubagentRunResponse = {
   outputFile?: string
   usage?: SubagentRunUsage
   messages: MessageEntry[]
-  /** Full Activity projection; conversation messages may be truncated. */
+  /**
+   * Full Activity projection, sent only when `truncated` is true — otherwise
+   * `messages` already is that projection, and the server does not ship the
+   * same array twice. Callers fall back to `messages`.
+   */
   activityMessages?: MessageEntry[]
   /** Structured terminal events hidden from the visible transcript. */
   taskNotifications?: AgentTaskNotification[]
   /** Terminal events with the same fragment-scoped ids as activityMessages. */
   activityTaskNotifications?: AgentTaskNotification[]
   truncated: boolean
+  historyComplete?: boolean
+  activityComplete?: boolean
   updatedAt?: string
   source: SubagentRunSource
+  /** The model that served the run's newest answer. Absent until it answers. */
+  model?: string
+  /**
+   * Effort level the run launched with. `null` means the model's own default;
+   * absent when the run predates recording it.
+   */
+  effort?: string | null
   /**
    * Whether a follow-up can still reach this agent. Only named teammates and
    * in-flight background agents have an inbox — a one-shot subagent answers
@@ -68,17 +81,15 @@ export function readAgentIdRef(ref: string): string {
 }
 
 export const subagentsApi = {
-  getRunByAgent(sessionId: string, agentId: string) {
-    return api.get<SubagentRunResponse>(
-      `/api/sessions/${encodeURIComponent(sessionId)}/subagents/by-agent/${encodeURIComponent(agentId)}`,
-    )
+  getRunByAgent(sessionId: string, agentId: string, options?: ApiRequestOptions) {
+    const path = `/api/sessions/${encodeURIComponent(sessionId)}/subagents/by-agent/${encodeURIComponent(agentId)}`
+    return options ? api.get<SubagentRunResponse>(path, options) : api.get<SubagentRunResponse>(path)
   },
 
-  getRunByTool(sessionId: string, toolUseId: string, taskId?: string) {
+  getRunByTool(sessionId: string, toolUseId: string, taskId?: string, options?: ApiRequestOptions) {
     const query = taskId ? `?taskId=${encodeURIComponent(taskId)}` : ''
-    return api.get<SubagentRunResponse>(
-      `/api/sessions/${encodeURIComponent(sessionId)}/subagents/by-tool/${encodeURIComponent(toolUseId)}${query}`,
-    )
+    const path = `/api/sessions/${encodeURIComponent(sessionId)}/subagents/by-tool/${encodeURIComponent(toolUseId)}${query}`
+    return options ? api.get<SubagentRunResponse>(path, options) : api.get<SubagentRunResponse>(path)
   },
 
   sendMessage(sessionId: string, toolUseId: string, content: string, taskId?: string) {

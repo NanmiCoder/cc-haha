@@ -71,6 +71,10 @@ The renderer must not import Electron directly, and must not assemble arbitrary 
 
 The server can bind a LAN-reachable address for H5, but the desktop renderer always talks to the loopback control address. H5, remote access, and pet windows each pass their own token and capability limits. A running local server does not make every caller trusted.
 
+The health check polls `/health` with a 30-second total timeout. A timeout no longer kills the sidecar: the process stays owned by `startingServer`, so the next `getServerUrl()` call (a user retry, or the renderer's recovery request) keeps probing **the same** process instead of spawning a new one. A slow start caused by a local index rebuild or a busy event loop can therefore finish; each timeout would otherwise reset that progress. Only two things end it: quitting or stopping the app (`stopAll` / `stopAllAndWait`), or the child exiting on its own, in which case the next retry spawns a fresh process. A sidecar that never becomes healthy is re-probed on every retry until the app quits.
+
+Timeout messages distinguish two states: a port that never started listening (`never started listening on <host>:<port>`, usually still initializing the index) and a port that is listening but does not answer `/health` (`is listening on <host>:<port> but did not answer`, event loop blocked by long work). Both append the last probe error, and neither contains the `Recent server logs:` marker, so they render as the message body of the startup-failure dialog.
+
 ### Sidecar entry point
 
 `desktop/sidecars/claude-sidecar.ts` is the single entry point:
@@ -78,7 +82,7 @@ The server can bind a LAN-reachable address for H5, but the desktop renderer alw
 ```text
 claude-sidecar server   --app-root <path> --host <host> --port <port>
 claude-sidecar cli      --app-root <path> [CLI arguments]
-claude-sidecar adapters --app-root <path> --telegram|--feishu|--wechat|--dingtalk|--whatsapp
+claude-sidecar adapters --app-root <path> --telegram|--feishu|--wechat|--dingtalk|--whatsapp|--wecom|--qq|--slack
 ```
 
 The sidecar sets `CLAUDE_APP_ROOT`, `CALLER_DIR`, and the launch arguments before importing any business module, because the top-level modules of the server, CLI, and adapters read those values at import time.
@@ -201,5 +205,7 @@ bun run build:sidecars
 bun run build
 bun run build:electron
 ```
+
+After Vite, `bun run build` runs `build:h5-mobile`, which exports `mobile/` as the H5 for phone browsers (`dist/m`); install the `mobile/` dependencies (Node 22) first. `dist/m/assets/node_modules/**` is listed again in electron-builder's `files`, which would otherwise exclude it.
 
 `electron:package` runs electron-builder on top of that. Verifying a packaged artifact only proves the asset and installer structure is correct. User flows that touch windows, permissions, terminals, preview, updates, or Computer Use still need a real desktop smoke test.

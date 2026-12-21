@@ -3,10 +3,16 @@ import {
   OPENAI_CODEX_MODEL_CATALOG,
   OPENAI_DEFAULT_HAIKU_MODEL,
   OPENAI_DEFAULT_MAIN_MODEL,
+  OPENAI_DEFAULT_OPUS_MODEL,
   OPENAI_DEFAULT_SONNET_MODEL,
   getOpenAICodexContextWindowForModel,
+  type OpenAIModelCatalogEntry,
 } from '../../services/openaiAuth/models.js'
-import { MODEL_CONTEXT_WINDOWS_ENV_KEY } from '../../utils/model/modelContextWindows.js'
+import {
+  MODEL_CONTEXT_WINDOW_MAX,
+  MODEL_CONTEXT_WINDOW_MIN,
+  MODEL_CONTEXT_WINDOWS_ENV_KEY,
+} from '../../utils/model/modelContextWindows.js'
 import {
   IMAGE_GENERATION_MODEL_ENV_KEY,
   IMAGE_GENERATION_PROVIDER_ID_ENV_KEY,
@@ -34,7 +40,7 @@ const openAIModels: SavedProvider['models'] = {
   main: OPENAI_DEFAULT_MAIN_MODEL,
   haiku: OPENAI_DEFAULT_HAIKU_MODEL,
   sonnet: OPENAI_DEFAULT_SONNET_MODEL,
-  opus: OPENAI_DEFAULT_MAIN_MODEL,
+  opus: OPENAI_DEFAULT_OPUS_MODEL,
 }
 
 const modelContextWindows = Object.fromEntries(
@@ -60,8 +66,25 @@ export const OPENAI_OFFICIAL_PROVIDER: SavedProvider = {
   modelContextWindows,
 }
 
-export function buildOpenAIOfficialRuntimeEnv(): Record<string, string> {
-  const modelContextWindows = OPENAI_OFFICIAL_PROVIDER.modelContextWindows ?? {}
+/**
+ * Use the account's default windows when available. Saved overrides take precedence.
+ */
+export function buildOpenAIOfficialRuntimeEnv(
+  models: SavedProvider['models'] = OPENAI_OFFICIAL_PROVIDER.models,
+  windowOverrides?: Record<string, number>,
+  catalog: readonly OpenAIModelCatalogEntry[] = [],
+): Record<string, string> {
+  const catalogWindows = Object.fromEntries(catalog.flatMap(({ value, contextWindow }) =>
+    contextWindow !== undefined && Number.isInteger(contextWindow) &&
+    contextWindow >= MODEL_CONTEXT_WINDOW_MIN && contextWindow <= MODEL_CONTEXT_WINDOW_MAX
+      ? [[value, contextWindow] as const]
+      : [],
+  ))
+  const modelContextWindows = {
+    ...OPENAI_OFFICIAL_PROVIDER.modelContextWindows,
+    ...catalogWindows,
+    ...windowOverrides,
+  }
   return {
     [OPENAI_OAUTH_PROVIDER_ENV_KEY]: '1',
     [OPENAI_CODEX_OAUTH_FILE_ENV_KEY]: getHahaOpenAIOAuthFilePath(),
@@ -71,9 +94,10 @@ export function buildOpenAIOfficialRuntimeEnv(): Record<string, string> {
     ...(Object.keys(modelContextWindows).length > 0 && {
       [MODEL_CONTEXT_WINDOWS_ENV_KEY]: JSON.stringify(modelContextWindows),
     }),
-    ANTHROPIC_MODEL: OPENAI_OFFICIAL_PROVIDER.models.main,
-    ANTHROPIC_DEFAULT_HAIKU_MODEL: OPENAI_OFFICIAL_PROVIDER.models.haiku,
-    ANTHROPIC_DEFAULT_SONNET_MODEL: OPENAI_OFFICIAL_PROVIDER.models.sonnet,
-    ANTHROPIC_DEFAULT_OPUS_MODEL: OPENAI_OFFICIAL_PROVIDER.models.opus,
+    ANTHROPIC_MODEL: models.main,
+    ...(models.fable && { ANTHROPIC_DEFAULT_FABLE_MODEL: models.fable }),
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: models.haiku,
+    ANTHROPIC_DEFAULT_SONNET_MODEL: models.sonnet,
+    ANTHROPIC_DEFAULT_OPUS_MODEL: models.opus,
   }
 }

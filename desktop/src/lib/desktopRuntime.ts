@@ -7,9 +7,22 @@ import {
   setBaseUrl,
 } from '../api/client'
 import { getDesktopHost } from './desktopHost'
+import { isPublicAccessRuntime } from './publicAccessRuntime'
 
 export const H5_SERVER_URL_STORAGE_KEY = 'cc-haha-h5-server-url'
 export const H5_TOKEN_STORAGE_KEY = 'cc-haha-h5-token'
+
+const LOCAL_HEALTHCHECK_MAX_ATTEMPTS = 30
+const LOCAL_HEALTHCHECK_RETRY_DELAY_MS = 250
+const LOCAL_HEALTHCHECK_ATTEMPT_TIMEOUT_MS = 5_000
+const REMOTE_HEALTHCHECK_MAX_ATTEMPTS = 3
+const REMOTE_HEALTHCHECK_RETRY_DELAY_MS = 500
+const REMOTE_HEALTHCHECK_ATTEMPT_TIMEOUT_MS = 5_000
+const REMOTE_HEALTHCHECK_TOTAL_TIMEOUT_MS = 8_000
+
+export type InitializeDesktopServerUrlOptions = {
+  signal?: AbortSignal
+}
 
 type H5ConnectionFailureReason =
   | 'missing-token'
@@ -129,23 +142,17 @@ export async function saveAndVerifyH5Connection(serverUrl: string, token: string
 
   setBaseUrl(normalizedServerUrl)
   setAuthToken(normalizedToken)
-  rememberStoredH5ServerUrl(normalizedServerUrl)
+  if (!readStoredH5Connection().token) rememberStoredH5ServerUrl(normalizedServerUrl)
 
   try {
     await waitForHealth(normalizedServerUrl)
     await verifyH5Access()
   } catch (error) {
-    clearStoredH5Token()
+    forgetRejectedH5Token(error, normalizedServerUrl, normalizedToken)
     throw normalizeBrowserH5Error(error, normalizedServerUrl)
   }
 
-  if (typeof window !== 'undefined') {
-    try {
-      window.localStorage.setItem(H5_TOKEN_STORAGE_KEY, normalizedToken)
-    } catch {
-      // Ignore storage failures after a successful verification.
-    }
-  }
+  rememberVerifiedH5Connection(normalizedServerUrl, normalizedToken)
 
   return normalizedServerUrl
 }
@@ -154,12 +161,13 @@ export function isH5ConnectionRequiredError(error: unknown): error is H5Connecti
   return error instanceof H5ConnectionRequiredError
 }
 
-export async function initializeDesktopServerUrl() {
+export async function initializeDesktopServerUrl(options?: InitializeDesktopServerUrlOptions) {
+  const signal = options?.signal
   const fallbackUrl = getDefaultBaseUrl()
   const host = getDetectedDesktopHost()
 
   if (!host.isDesktop) {
-    return initializeBrowserServerUrl(fallbackUrl)
+    return initializeBrowserServerUrl(fallbackUrl, signal)
   }
 
   try {
@@ -172,12 +180,18 @@ export async function initializeDesktopServerUrl() {
         return null
       }),
     ])
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason)
+    }
     setBaseUrl(serverUrl)
     setAuthToken(localAccessToken)
-    await waitForHealth(serverUrl)
+    await waitForHealth(serverUrl, signal)
     markDesktopServerReady()
     return serverUrl
   } catch (error) {
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason)
+    }
     const message =
       error instanceof Error ? error.message : `desktop server startup failed: ${String(error)}`
     console.error('[desktop] Failed to initialize desktop server URL', error)
@@ -185,7 +199,17 @@ export async function initializeDesktopServerUrl() {
   }
 }
 
-async function initializeBrowserServerUrl(fallbackUrl: string) {
+async function initializeBrowserServerUrl(fallbackUrl: string, signal?: AbortSignal) {
+  if (isPublicAccessRuntime()) {
+    const origin = window.location.origin
+    setBaseUrl(origin)
+    setAuthToken(null)
+    await waitForHealth(origin, signal)
+    // RemoteAccessGate has already authenticated the host-only device cookie.
+    // Do not read legacy localStorage or query-string connection credentials.
+    markDesktopServerReady()
+    return origin
+  }
   const query = typeof window !== 'undefined'
     ? new URLSearchParams(window.location.search)
     : null
@@ -206,14 +230,17 @@ async function initializeBrowserServerUrl(fallbackUrl: string) {
     requestedUrl === sameOriginUrl
   // A bearer token belongs to exactly one H5 server. A query-selected server
   // must never inherit credentials paired with a different authority.
-  const token = queryToken ?? (stored.serverUrl === requestedUrl ? stored.token : null)
+  let token = (stored.serverUrl === requestedUrl ? stored.token : null) ?? queryToken
   const browserH5Runtime = requiresH5AuthForServerUrl(requestedUrl)
 
   setBaseUrl(requestedUrl)
   setAuthToken(browserH5Runtime ? token : null)
   try {
-    await waitForHealth(requestedUrl)
+    await waitForHealth(requestedUrl, signal)
   } catch (error) {
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason)
+    }
     if (shouldFallbackFromLoopbackDevOrigin({
       error,
       requestedUrl,
@@ -222,14 +249,14 @@ async function initializeBrowserServerUrl(fallbackUrl: string) {
     })) {
       setBaseUrl(fallbackUrl)
       setAuthToken(null)
-      await waitForHealth(fallbackUrl)
+      await waitForHealth(fallbackUrl, signal)
       await ensureBrowserApiAccessibleWithoutH5(fallbackUrl)
       markDesktopServerReady()
       return fallbackUrl
     }
 
     if (browserH5Runtime) {
-      clearStoredH5Token()
+      setAuthToken(null)
       throw normalizeBrowserH5Error(error, requestedUrl)
     }
     throw error
@@ -245,7 +272,7 @@ async function initializeBrowserServerUrl(fallbackUrl: string) {
     // Keep the existing recovery UX for a first-time connection, but never
     // replace a paired server while withholding its token from a new one.
     if (!stored.token) rememberStoredH5ServerUrl(requestedUrl)
-    clearStoredH5Token()
+    setAuthToken(null)
     throw new H5ConnectionRequiredError(
       'Enter your H5 token to continue.',
       requestedUrl,
@@ -254,33 +281,94 @@ async function initializeBrowserServerUrl(fallbackUrl: string) {
   }
 
   try {
-    await verifyH5Access()
+    try {
+      await verifyH5Access()
+    } catch (error) {
+      // Prefer the browser's working pairing over a stale camera QR. A fresh
+      // QR can replace a revoked token, but network failures never erase it.
+      if (!queryToken || queryToken === token || normalizeBrowserH5Error(error, requestedUrl).reason !== 'invalid-token') throw error
+      forgetRejectedH5Token(error, requestedUrl, token)
+      token = queryToken
+      setAuthToken(token)
+      await verifyH5Access()
+    }
   } catch (error) {
-    clearStoredH5Token()
+    forgetRejectedH5Token(error, requestedUrl, token)
     throw normalizeBrowserH5Error(error, requestedUrl)
   }
 
-  rememberStoredH5ServerUrl(requestedUrl)
-
-  if (queryToken && typeof window !== 'undefined') {
-    try {
-      window.localStorage.setItem(H5_TOKEN_STORAGE_KEY, queryToken)
-    } catch {
-      // Ignore storage failures after successful verification.
-    }
+  rememberVerifiedH5Connection(requestedUrl, token)
+  if (typeof window !== 'undefined') {
+    const url = new URL(window.location.href)
+    url.searchParams.delete('h5Token')
+    url.searchParams.delete('token')
+    window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash)
   }
 
   markDesktopServerReady()
   return requestedUrl
 }
 
-async function waitForHealth(serverUrl: string) {
-  let lastError: unknown
+function createAbortError(reason?: unknown): Error {
+  if (reason instanceof Error) return reason
+  return new DOMException('The operation was aborted', 'AbortError')
+}
 
-  for (let attempt = 0; attempt < 30; attempt++) {
+function sleepWithSignal(delayMs: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal.reason))
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(createAbortError(signal?.reason))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, delayMs)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+async function waitForHealth(serverUrl: string, signal?: AbortSignal) {
+  let lastError: unknown
+  const remote = !isLoopbackServerUrl(serverUrl)
+  const maxAttempts = remote ? REMOTE_HEALTHCHECK_MAX_ATTEMPTS : LOCAL_HEALTHCHECK_MAX_ATTEMPTS
+  const retryDelayMs = remote ? REMOTE_HEALTHCHECK_RETRY_DELAY_MS : LOCAL_HEALTHCHECK_RETRY_DELAY_MS
+  const defaultAttemptTimeoutMs = remote
+    ? REMOTE_HEALTHCHECK_ATTEMPT_TIMEOUT_MS
+    : LOCAL_HEALTHCHECK_ATTEMPT_TIMEOUT_MS
+  const startedAt = Date.now()
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason)
+    }
+
+    const remainingBudgetMs = remote
+      ? REMOTE_HEALTHCHECK_TOTAL_TIMEOUT_MS - (Date.now() - startedAt)
+      : defaultAttemptTimeoutMs
+    if (remote && attempt > 0 && remainingBudgetMs <= 0) {
+      break
+    }
+
+    const attemptTimeoutMs = remote
+      ? Math.max(1, Math.min(defaultAttemptTimeoutMs, remainingBudgetMs))
+      : defaultAttemptTimeoutMs
+    const attemptController = new AbortController()
+    let attemptTimedOut = false
+    const onCallerAbort = () => attemptController.abort(signal?.reason)
+    signal?.addEventListener('abort', onCallerAbort, { once: true })
+    const attemptTimer = setTimeout(() => {
+      attemptTimedOut = true
+      attemptController.abort()
+    }, attemptTimeoutMs)
+
     try {
       const response = await fetch(`${serverUrl}/health`, {
         cache: 'no-store',
+        signal: attemptController.signal,
       })
       if (response.ok) {
         const contentType = response.headers.get('content-type') ?? ''
@@ -298,10 +386,34 @@ async function waitForHealth(serverUrl: string) {
         lastError = new Error(`healthcheck returned ${response.status}`)
       }
     } catch (error) {
-      lastError = error
+      if (signal?.aborted) {
+        throw createAbortError(signal.reason)
+      }
+      if (attemptTimedOut) {
+        lastError = new Error(
+          `Timed out connecting to ${serverUrl} after ${Math.max(1, Math.round(attemptTimeoutMs / 1000))}s`,
+        )
+        // A remote server that silently drops packets until timeout (e.g. a
+        // powered-off LAN host) will do the same on subsequent attempts; stop
+        // immediately so recovery UI appears promptly.
+        if (remote) {
+          break
+        }
+      } else {
+        lastError = error
+      }
+    } finally {
+      clearTimeout(attemptTimer)
+      signal?.removeEventListener('abort', onCallerAbort)
     }
 
-    await new Promise((resolve) => setTimeout(resolve, 250))
+    if (attempt + 1 >= maxAttempts) {
+      break
+    }
+    if (remote && Date.now() - startedAt + retryDelayMs >= REMOTE_HEALTHCHECK_TOTAL_TIMEOUT_MS) {
+      break
+    }
+    await sleepWithSignal(retryDelayMs, signal)
   }
 
   throw new Error(
@@ -476,4 +588,28 @@ function clearStoredH5Token() {
   }
 
   setAuthToken(null)
+}
+
+/** Only an explicit rejection of the saved credential may forget a pairing. */
+function forgetRejectedH5Token(error: unknown, serverUrl: string, token: string) {
+  const stored = readStoredH5Connection()
+  if (normalizeBrowserH5Error(error, serverUrl).reason === 'invalid-token' &&
+    stored.serverUrl === serverUrl && stored.token === token) {
+    clearStoredH5Token()
+  } else {
+    setAuthToken(null)
+  }
+}
+
+function rememberVerifiedH5Connection(serverUrl: string, token: string) {
+  if (typeof window === 'undefined') return
+  try {
+    // Retain the old storage shape. If a write fails mid-switch, never leave
+    // another server's token paired with the newly written URL.
+    if (readStoredH5Connection().serverUrl !== serverUrl) window.localStorage.removeItem(H5_TOKEN_STORAGE_KEY)
+    window.localStorage.setItem(H5_SERVER_URL_STORAGE_KEY, serverUrl)
+    window.localStorage.setItem(H5_TOKEN_STORAGE_KEY, token)
+  } catch {
+    // Storage restrictions do not prevent the current authenticated connection.
+  }
 }

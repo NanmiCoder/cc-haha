@@ -9,6 +9,7 @@ import type {
 } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import { AFK_MODE_BETA_HEADER } from 'src/constants/betas.js'
 import { BUSINESS_ERROR_CODES } from 'src/constants/businessErrors.js'
+import { inspectProviderUsageError, isProviderUsageLimitText } from 'src/shared/providerUsageLimit.js'
 import type { SDKAssistantMessageError } from 'src/entrypoints/agentSdkTypes.js'
 import type {
   AssistantMessage,
@@ -30,7 +31,10 @@ import {
   isNonCustomOpusModel,
 } from 'src/utils/model/model.js'
 import { getModelStrings } from 'src/utils/model/modelStrings.js'
-import { getAPIProvider } from 'src/utils/model/providers.js'
+import {
+  getAPIProvider,
+  hasAnthropicCompatibleThirdPartyConfig,
+} from 'src/utils/model/providers.js'
 import { getIsNonInteractiveSession } from '../../bootstrap/state.js'
 import {
   API_PDF_MAX_PAGES,
@@ -50,8 +54,62 @@ import {
   type OverageDisabledReason,
 } from '../claudeAiLimits.js'
 import { shouldProcessRateLimits } from '../rateLimitMocking.js' // Used for /mock-limits command
-import { extractConnectionErrorDetails, formatAPIError } from './errorUtils.js'
+import { extractConnectionErrorDetails, formatAPIError, sanitizeRetryDiagnosticText } from './errorUtils.js'
+import {
+  formatStreamEndedEarlyMessage,
+  StreamEndedEarlyError,
+} from './streamFallback.js'
 import { StreamWatchdogTimeoutError } from './streamWatchdog.js'
+import {
+  isImageInputRefusalMessage,
+  isUnsupportedImageInputErrorMessage,
+} from './unsupportedImageInput.js'
+
+export { isUnsupportedImageInputErrorMessage }
+
+// Presentation only: classifiers, retries and diagnostic metadata keep the
+// original SDK error. Decode envelopes structurally so escaped quotes/newlines
+// survive, and only suppress HTML documents (not markup mentioned in prose).
+function getAPIErrorDetail(error: APIError): string {
+  const raw = error.message ?? ''
+  const prefix = error.status === undefined ? '' : `${error.status} `
+  const stripped = prefix && raw.startsWith(prefix) ? raw.slice(prefix.length) : raw
+  let body: unknown = error.error
+  if ((body === undefined || body === null) && /^\s*(?:\{|\[|")/.test(stripped)) {
+    try {
+      body = JSON.parse(stripped)
+    } catch {
+      // A malformed envelope is still useful as plain-text diagnostic output.
+    }
+  }
+  let detail = stripped
+  if (body !== undefined && body !== null) {
+    let current: unknown = body
+    detail = 'Request failed'
+    for (let depth = 0; depth < 5; depth++) {
+      if (typeof current === 'string') {
+        detail = current
+        break
+      }
+      if (!current || typeof current !== 'object' || Array.isArray(current)) break
+      const record = current as Record<string, unknown>
+      if (typeof record.message === 'string') {
+        detail = record.message
+        break
+      }
+      current = record.error
+    }
+  }
+  if (/^\s*(?:<!doctype\s+html\b|<html\b|<head\b|<body\b)/i.test(detail)) {
+    return 'Received an HTML error response from the server.'
+  }
+  return detail.trimEnd()
+}
+
+function formatAPIErrorForDisplay(error: APIError): string {
+  const detail = getAPIErrorDetail(error)
+  return error.status === undefined ? detail : `${error.status}${detail ? ` ${detail}` : ''}`
+}
 
 export const API_ERROR_MESSAGE_PREFIX = 'API Error'
 
@@ -73,16 +131,62 @@ export const PROMPT_TOO_LONG_ERROR_MESSAGE = 'Prompt is too long'
  */
 const CONTEXT_OVERFLOW_PATTERNS: RegExp[] = [
   /prompt is too long/i,
-  /input is too long for requested model/i,
+  /input is too long for (?:the )?(?:requested|selected) model/i,
   /context_length_exceeded/i,
+  /model_context_window_exceeded/i,
   /maximum context length/i,
   /exceeds? the context window/i,
-  /context window exceeded/i,
+  /context window exceed(?:ed|s)/i,
   /supports only \d+\s*k?\s*(?:tokens?\s+of\s+)?context/i,
+  // Relays mostly forward the provider's own wording, and no code is shared
+  // across providers, so each one is listed by what it actually says.
+  /exceeded model token limit/i, // Moonshot Kimi
+  /range of input length should be/i, // Qwen / DashScope
+  /prompt (?:too long|exceeds max length|超长)/i, // Zhipu GLM 1261, Ollama
+  /OutofContextError|exceed max message tokens/i, // Volcengine Ark
+  /input token count.*exceeds the maximum/i, // Gemini
+  /input token count is \d+ but model only supports up to/i, // Gemini
+  /longer than the maximum model length/i, // vLLM
+  /maximum prompt length is \d+/i, // xAI
+  /exceeds the available context size/i, // llama.cpp
+  /`inputs` tokens \+ `max_new_tokens` must be <= \d+/i, // TGI
+  /requested input length \d+ exceeds maximum input length/i,
+  /exceeds (?:the )?maximum allowed input length/i,
+  /number of input tokens exceeds maximum length/i,
+  /tokens in request more than max tokens allowed/i,
+  /too large for the model'?s configured input limit/i,
+  /is longer than the model'?s context length/i,
+  /greater than the context length/i,
+  /context length is only \d+ tokens/i,
+  /prompt has [\d,]+ tokens?, but the configured context size is/i,
 ]
 
+// Wordings that share a phrase with an overflow but that compaction cannot
+// fix: the input already fits (an oversized max_tokens) or nothing is too long
+// (a token-rate limit).
+const NOT_CONTEXT_OVERFLOW_PATTERNS: RegExp[] = [
+  /'?max_tokens'? or '?max_completion_tokens'? is too large/i,
+  /max[_ ]tokens must be (?:less than|at most)/i,
+  /rate[ _-]?limit/i,
+  /too many requests/i,
+]
+
+// Python relays serialize JSON with ensure_ascii, so a Chinese error message
+// reaches us as `\u8d85\u957f` rather than the characters themselves — and
+// with its backslash escaped again for every JSON layer it was nested in (the
+// local proxy's envelope, the SDK's stringified body).
+function decodeJsonUnicodeEscapes(text: string): string {
+  return text.replace(/\\+u([0-9a-fA-F]{4})/g, (_, hex: string) =>
+    String.fromCharCode(Number.parseInt(hex, 16)),
+  )
+}
+
 export function isContextOverflowErrorText(text: string): boolean {
-  return CONTEXT_OVERFLOW_PATTERNS.some(pattern => pattern.test(text))
+  const decoded = decodeJsonUnicodeEscapes(text)
+  return (
+    CONTEXT_OVERFLOW_PATTERNS.some(pattern => pattern.test(decoded)) &&
+    !NOT_CONTEXT_OVERFLOW_PATTERNS.some(pattern => pattern.test(decoded))
+  )
 }
 
 export function isPromptTooLongMessage(msg: AssistantMessage): boolean {
@@ -100,23 +204,68 @@ export function isPromptTooLongMessage(msg: AssistantMessage): boolean {
   )
 }
 
+// Where each provider's wording states the request size and the limit, as
+// capture-group indexes. `actual` is absent when only the limit is stated.
+const TOKEN_COUNT_FORMATS: Array<{
+  pattern: RegExp
+  actual?: number
+  limit: number
+}> = [
+  // Anthropic: "prompt is too long: 210000 tokens > 200000 maximum"
+  { pattern: /prompt is too long[^0-9]*(\d+)\s*tokens?\s*>\s*(\d+)/i, actual: 1, limit: 2 },
+  // OpenAI, DeepSeek, OpenRouter, vLLM
+  {
+    pattern: /maximum context length is\s+(\d+)\s+tokens?\.\s*(?:however,\s*)?(?:you requested(?: about)?|your messages resulted in|your prompt contains)\s+(\d+)\s+(?:input\s+)?tokens?\b/i,
+    actual: 2,
+    limit: 1,
+  },
+  // Moonshot Kimi
+  { pattern: /exceeded model token limit:\s*(\d+)\s*\(requested:\s*(\d+)\)/i, actual: 2, limit: 1 },
+  // Gemini
+  { pattern: /input token count \((\d+)\) exceeds the maximum number of tokens allowed \((\d+)\)/i, actual: 1, limit: 2 },
+  { pattern: /input token count is (\d+) but model only supports up to (\d+)/i, actual: 1, limit: 2 },
+  // vLLM
+  { pattern: /prompt \(length (\d+)\) is longer than the maximum model length of (\d+)/i, actual: 1, limit: 2 },
+  // xAI
+  { pattern: /maximum prompt length is (\d+) but the request contains (\d+) tokens/i, actual: 2, limit: 1 },
+  // Mistral
+  { pattern: /prompt contains (\d+) tokens.*?too large for model with (\d+) maximum context length/i, actual: 1, limit: 2 },
+  // Qwen / DashScope states only the limit.
+  { pattern: /range of input length should be \[\s*\d+\s*,\s*(\d+)\s*\]/i, limit: 1 },
+]
+
+function parseTokenCount(value: string | undefined): number | undefined {
+  const count = Number(value)
+  return Number.isSafeInteger(count) && count > 0 ? count : undefined
+}
+
 /**
  * Parse actual/limit token counts from a raw prompt-too-long API error
- * message like "prompt is too long: 137500 tokens > 135000 maximum".
- * The raw string may be wrapped in SDK prefixes or JSON envelopes, or
- * have different casing (Vertex), so this is intentionally lenient.
+ * message. Requested tokens include the completion allowance where the
+ * provider counts it, so compaction also leaves room for the response. The
+ * raw string may be wrapped in SDK prefixes or JSON envelopes, or have
+ * different casing (Vertex), so this is intentionally lenient. A wording that
+ * states only the limit yields the limit alone.
  */
 export function parsePromptTooLongTokenCounts(rawMessage: string): {
   actualTokens: number | undefined
   limitTokens: number | undefined
 } {
-  const match = rawMessage.match(
-    /prompt is too long[^0-9]*(\d+)\s*tokens?\s*>\s*(\d+)/i,
-  )
-  return {
-    actualTokens: match ? parseInt(match[1]!, 10) : undefined,
-    limitTokens: match ? parseInt(match[2]!, 10) : undefined,
+  for (const format of TOKEN_COUNT_FORMATS) {
+    const match = rawMessage.match(format.pattern)
+    if (!match) continue
+    const limitTokens = parseTokenCount(match[format.limit])
+    const actualTokens = format.actual === undefined
+      ? undefined
+      : parseTokenCount(match[format.actual])
+    const valid = limitTokens !== undefined &&
+      (format.actual === undefined || actualTokens !== undefined)
+    return {
+      actualTokens: valid ? actualTokens : undefined,
+      limitTokens: valid ? limitTokens : undefined,
+    }
   }
+  return { actualTokens: undefined, limitTokens: undefined }
 }
 
 /**
@@ -176,6 +325,30 @@ export function isMediaSizeErrorMessage(msg: AssistantMessage): boolean {
   )
 }
 export const CREDIT_BALANCE_TOO_LOW_ERROR_MESSAGE = 'Credit balance is too low'
+
+/**
+ * A 401/403 whose message says the provider's usage limit, quota or balance is
+ * exhausted. The credential works; reporting it as "Failed to authenticate" or
+ * sending the user to /login points at the wrong fix (e.g. Kimi Code #1208).
+ */
+export function isProviderUsageLimitAuthError(error: unknown): error is APIError {
+  return (
+    error instanceof APIError &&
+    (error.status === 401 || error.status === 403) &&
+    !inspectProviderUsageError(error.error ?? error.message).invalidCredential &&
+    isProviderUsageLimitText(error.message)
+  )
+}
+
+/** A durable plan/balance limit, not a short request or token rate limit. */
+export function isProviderUsageLimitError(error: unknown): error is APIError {
+  if (isProviderUsageLimitAuthError(error)) return true
+  if (!(error instanceof APIError) || error.status !== 429) return false
+
+  const result = inspectProviderUsageError(error.error ?? error.message)
+  return result.usageLimit && !result.invalidCredential
+}
+
 export const INVALID_API_KEY_ERROR_MESSAGE = 'Not logged in · Please run /login'
 export const INVALID_API_KEY_ERROR_MESSAGE_EXTERNAL =
   'Invalid API key · Fix external API key'
@@ -217,11 +390,100 @@ export function getImageUnsupportedErrorMessage(): string {
     ? 'This model does not support images. Continue with text, or switch to a vision-capable model and send the image again.'
     : 'This model does not support images. Double press esc to go back, switch to a vision-capable model, or continue with text.'
 }
-export function getRequestTooLargeErrorMessage(): string {
-  const limits = `max ${formatFileSize(PDF_TARGET_RAW_SIZE)}`
-  return getIsNonInteractiveSession()
-    ? `Request too large (${limits}). Try with a smaller file.`
-    : `Request too large (${limits}). Double press esc to go back and try with a smaller file.`
+// A 413 body can be a whole HTML page; keep enough to identify the server
+// (e.g. "nginx/1.18.0") without bloating the transcript.
+const REQUEST_TOO_LARGE_DETAIL_CHARS = 500
+
+/**
+ * Rough size of a request that was rejected as too large. Only measured on the
+ * 413 error path, never while sending. Base64 media dominates real payloads, so
+ * image/document data is counted by string length instead of re-serialized.
+ * `mediaBytes` is what replacing images and documents with placeholders removes.
+ */
+export type RequestPayloadSize = { totalBytes: number; mediaBytes: number }
+
+function measureContent(content: unknown): RequestPayloadSize {
+  if (typeof content === 'string') {
+    return { totalBytes: Buffer.byteLength(content), mediaBytes: 0 }
+  }
+  if (!Array.isArray(content)) {
+    return { totalBytes: 0, mediaBytes: 0 }
+  }
+  let totalBytes = 0
+  let mediaBytes = 0
+  for (const block of content) {
+    const size = measureBlock(block)
+    totalBytes += size.totalBytes
+    mediaBytes += size.mediaBytes
+  }
+  return { totalBytes, mediaBytes }
+}
+
+function measureBlock(block: unknown): RequestPayloadSize {
+  if (typeof block === 'string') return measureContent(block)
+  if (!block || typeof block !== 'object') {
+    return { totalBytes: 0, mediaBytes: 0 }
+  }
+  const { type, text, source, content } = block as {
+    type?: unknown
+    text?: unknown
+    source?: { data?: unknown; url?: unknown }
+    content?: unknown
+  }
+  if (type === 'image' || type === 'document') {
+    const bytes =
+      typeof source?.data === 'string'
+        ? source.data.length
+        : typeof source?.url === 'string'
+          ? source.url.length
+          : 0
+    return { totalBytes: bytes, mediaBytes: bytes }
+  }
+  if (type === 'text' && typeof text === 'string') return measureContent(text)
+  if (type === 'tool_result') return measureContent(content)
+  return { totalBytes: Buffer.byteLength(JSON.stringify(block)), mediaBytes: 0 }
+}
+
+/**
+ * Returns undefined instead of throwing: this runs while classifying an API
+ * failure, where a second failure would hide the first.
+ */
+export function measureRequestPayload(
+  messages: readonly (UserMessage | AssistantMessage)[],
+): RequestPayloadSize | undefined {
+  try {
+    let totalBytes = 0
+    let mediaBytes = 0
+    for (const message of messages) {
+      const size = measureContent(message.message.content)
+      totalBytes += size.totalBytes
+      mediaBytes += size.mediaBytes
+    }
+    return { totalBytes, mediaBytes }
+  } catch {
+    return undefined
+  }
+}
+
+export function getRequestTooLargeErrorMessage(
+  size?: RequestPayloadSize,
+): string {
+  const interactive = !getIsNonInteractiveSession()
+  const rejected =
+    'Request too large: your provider or relay rejected it (HTTP 413).'
+  const nextStep = interactive
+    ? 'run /compact or double press esc to go back past the large content'
+    : 'compact the conversation or start a new session'
+  const sentenceNextStep = nextStep.charAt(0).toUpperCase() + nextStep.slice(1)
+
+  if (!size) {
+    return `${rejected} The size limit is set by that endpoint. ${sentenceNextStep}.`
+  }
+  const total = formatFileSize(size.totalBytes)
+  if (size.mediaBytes === 0) {
+    return `${rejected} This conversation is about ${total} and none of it is images or documents. ${sentenceNextStep}; a relay can enforce a lower request size limit than its upstream provider.`
+  }
+  return `${rejected} This conversation is about ${total}, of which ${formatFileSize(size.mediaBytes)} is images or documents. Earlier images and documents are replaced with placeholders in the next request; if it still fails, ${nextStep}.`
 }
 export const OAUTH_ORG_NOT_ALLOWED_ERROR_MESSAGE =
   'Your account does not have access to Claude Code. Please run /login.'
@@ -451,54 +713,14 @@ export function extractUnknownErrorFormat(value: unknown): string | undefined {
   return undefined
 }
 
-export function isUnsupportedImageInputErrorMessage(message: string): boolean {
-  const raw = message.toLowerCase()
-  if (!raw.includes('image')) return false
-  if (isOpenAIImageUrlTextOnlySchemaError(raw)) {
-    return true
-  }
-  return (
-    raw.includes('not support') ||
-    raw.includes('not supported') ||
-    raw.includes('unsupported') ||
-    raw.includes('vision') ||
-    raw.includes('multimodal') ||
-    raw.includes('multi-modal') ||
-    raw.includes('modality')
-  )
-}
-
-function isOpenAIImageUrlTextOnlySchemaError(raw: string): boolean {
-  if (!raw.includes('image_url')) return false
-  if (
-    raw.includes('not allowed') ||
-    raw.includes('not permitted') ||
-    raw.includes('disallowed') ||
-    raw.includes('forbidden')
-  ) {
-    return true
-  }
-  if (!raw.includes('text')) return false
-  return (
-    raw.includes('expected') ||
-    raw.includes('input should be') ||
-    raw.includes('not one of') ||
-    raw.includes('permitted') ||
-    raw.includes('received') ||
-    raw.includes('unknown variant') ||
-    raw.includes('invalid value') ||
-    raw.includes('invalid type') ||
-    raw.includes('valid enumeration') ||
-    raw.includes('only text')
-  )
-}
-
 export function getAssistantMessageFromError(
   error: unknown,
   model: string,
   options?: {
     messages?: Message[]
     messagesForAPI?: (UserMessage | AssistantMessage)[]
+    /** Mid-stream re-sends already spent on this failure. */
+    streamRetries?: number
   },
 ): AssistantMessage {
   // Check for SDK timeout errors
@@ -526,10 +748,14 @@ export function getAssistantMessageFromError(
   // Custom/Anthropic-compatible providers often reject image blocks with
   // provider-specific wording when the selected model is text-only. Convert it
   // to a known synthetic error so normalizeMessagesForAPI can strip the image
-  // from later turns instead of poisoning the whole session.
+  // from later turns instead of poisoning the whole session. Only an explicit
+  // refusal qualifies: a 400/422 that merely landed on a request carrying
+  // images (a malformed history block, a bad image, a schema error) surfaces
+  // in the provider's own words, so a vision model never gets told it cannot
+  // see images.
   if (
     error instanceof Error &&
-    isUnsupportedImageInputErrorMessage(error.message) &&
+    isImageInputRefusalMessage(error.message) &&
     (!(error instanceof APIError) || error.status === 400 || error.status === 422)
   ) {
     return createAssistantAPIErrorMessage({
@@ -537,6 +763,7 @@ export function getAssistantMessageFromError(
       error: 'invalid_request',
       errorDetails: error.message,
       businessErrorCode: BUSINESS_ERROR_CODES.IMAGE_UNSUPPORTED,
+      sourceModel: model,
     })
   }
 
@@ -548,6 +775,13 @@ export function getAssistantMessageFromError(
     return createAssistantAPIErrorMessage({
       content: CUSTOM_OFF_SWITCH_MESSAGE,
       error: 'rate_limit',
+    })
+  }
+
+  if (error instanceof APIError && error.status === 429 && isProviderUsageLimitError(error)) {
+    return createAssistantAPIErrorMessage({
+      error: 'billing_error',
+      content: `${API_ERROR_MESSAGE_PREFIX}: ${formatAPIErrorForDisplay(error)} · Check the provider's billing or wait for the quota to reset, or switch to another provider.`,
     })
   }
 
@@ -635,11 +869,7 @@ export function getAssistantMessageFromError(
         error: 'rate_limit',
       })
     }
-    // SDK's APIError.makeMessage prepends "429 " and JSON-stringifies the body
-    // when there's no top-level .message — extract the inner error.message.
-    const stripped = error.message.replace(/^429\s+/, '')
-    const innerMessage = stripped.match(/"message"\s*:\s*"([^"]*)"/)?.[1]
-    const detail = innerMessage || stripped
+    const detail = getAPIErrorDetail(error)
     return createAssistantAPIErrorMessage({
       content: `${API_ERROR_MESSAGE_PREFIX}: Request rejected (429) · ${detail || 'this may be a temporary capacity issue — check status.anthropic.com'}`,
       error: 'rate_limit',
@@ -647,10 +877,15 @@ export function getAssistantMessageFromError(
   }
 
   // Handle context-overflow errors (Vertex returns 413, direct API returns
-  // 400, some third-party gateways wrap them in a 401 with their own wording).
-  // This must stay ahead of the generic 401 handler below so a wrapped
-  // overflow isn't misreported as an authentication failure.
-  if (error instanceof Error && isContextOverflowErrorText(error.message)) {
+  // 400, some third-party gateways wrap them in a 401 or a 5xx with their own
+  // wording). This must stay ahead of the generic 401 handler below so a
+  // wrapped overflow isn't misreported as an authentication failure. A 429 is
+  // a rate limit whatever it says, and compacting would not lift it.
+  if (
+    error instanceof Error &&
+    !(error instanceof APIError && error.status === 429) &&
+    isContextOverflowErrorText(error.message)
+  ) {
     // Content stays generic (UI matches on exact string). The raw error with
     // token counts goes into errorDetails — reactive compact's retry loop
     // parses the gap from there via getPromptTooLongTokenGap.
@@ -749,12 +984,20 @@ export function getAssistantMessageFromError(
     })
   }
 
-  // Check for request too large errors (413 status)
-  // This typically happens when a large PDF + conversation context exceeds the 32MB API limit
+  // 413 comes from whatever sits in front of the model: the API itself (32MB
+  // request limit) or a relay/gateway with its own, usually smaller, limit.
+  // Which one and what limit is unknown here, so report what was sent and keep
+  // the upstream's own words rather than claiming a number. No sourceModel on
+  // purpose: a byte limit belongs to the provider or relay, not to one model
+  // (normalizeMessagesForAPI relies on that to keep stripping after a switch).
   if (error instanceof APIError && error.status === 413) {
+    const size = options?.messagesForAPI
+      ? measureRequestPayload(options.messagesForAPI)
+      : undefined
     return createAssistantAPIErrorMessage({
-      content: getRequestTooLargeErrorMessage(),
+      content: getRequestTooLargeErrorMessage(size),
       error: 'invalid_request',
+      errorDetails: `request_too_large: ${(error.message ?? '').slice(0, REQUEST_TOO_LARGE_DETAIL_CHARS)}`,
       businessErrorCode: BUSINESS_ERROR_CODES.REQUEST_TOO_LARGE,
     })
   }
@@ -906,6 +1149,15 @@ export function getAssistantMessageFromError(
     }
   }
 
+  // A provider may mention the key in an exhausted-plan error; it is still a
+  // billing problem, not a reason to replace the key or initiate login.
+  if (isProviderUsageLimitAuthError(error)) {
+    return createAssistantAPIErrorMessage({
+      error: 'billing_error',
+      content: `${API_ERROR_MESSAGE_PREFIX}: ${formatAPIErrorForDisplay(error)}`,
+    })
+  }
+
   if (
     error instanceof Error &&
     error.message.toLowerCase().includes('x-api-key')
@@ -973,8 +1225,8 @@ export function getAssistantMessageFromError(
     return createAssistantAPIErrorMessage({
       error: 'authentication_failed',
       content: getIsNonInteractiveSession()
-        ? `Failed to authenticate. ${API_ERROR_MESSAGE_PREFIX}: ${error.message}`
-        : `Please run /login · ${API_ERROR_MESSAGE_PREFIX}: ${error.message}`,
+        ? `Failed to authenticate. ${API_ERROR_MESSAGE_PREFIX}: ${formatAPIErrorForDisplay(error)}`
+        : `Please run /login · ${API_ERROR_MESSAGE_PREFIX}: ${formatAPIErrorForDisplay(error)}`,
     })
   }
 
@@ -1017,6 +1269,21 @@ export function getAssistantMessageFromError(
     })
   }
 
+  // The provider closed a 200 stream before finishing the reply. Name the
+  // upstream as the cause so it is not mistaken for a context-limit rejection.
+  if (error instanceof StreamEndedEarlyError) {
+    return createAssistantAPIErrorMessage({
+      content: `${API_ERROR_MESSAGE_PREFIX}: ${formatStreamEndedEarlyMessage(error, options?.streamRetries)}`,
+      error: 'unknown',
+      errorDetails: JSON.stringify({
+        reason: error.reason,
+        retries: options?.streamRetries ?? 0,
+        ...error.evidence,
+      }),
+      businessErrorCode: BUSINESS_ERROR_CODES.UPSTREAM_STREAM_INTERRUPTED,
+    })
+  }
+
   // Connection errors (non-timeout) — use formatAPIError for detailed messages
   if (error instanceof APIConnectionError) {
     return createAssistantAPIErrorMessage({
@@ -1027,7 +1294,7 @@ export function getAssistantMessageFromError(
 
   if (error instanceof Error) {
     return createAssistantAPIErrorMessage({
-      content: `${API_ERROR_MESSAGE_PREFIX}: ${error.message}`,
+      content: `${API_ERROR_MESSAGE_PREFIX}: ${error instanceof APIError ? formatAPIErrorForDisplay(error) : error.message}`,
       error: 'unknown',
     })
   }
@@ -1096,6 +1363,8 @@ export function classifyAPIError(error: unknown): string {
   ) {
     return 'capacity_off_switch'
   }
+
+  if (isProviderUsageLimitError(error)) return 'provider_usage_limit'
 
   // Rate limiting
   if (error instanceof APIError && error.status === 429) {
@@ -1264,9 +1533,34 @@ export function classifyAPIError(error: unknown): string {
   return 'unknown'
 }
 
+export function getRetryableAPIErrorDiagnostics(error: APIError): {
+  error_message?: string
+  request_id?: string
+} {
+  const details = [getAPIErrorDetail(error)]
+  let cause: unknown = error.cause
+  const seen = new Set<unknown>([error])
+  for (let depth = 0; cause instanceof Error && depth < 5 && !seen.has(cause); depth++) {
+    seen.add(cause)
+    const code = 'code' in cause && typeof cause.code === 'string' ? cause.code : ''
+    const detail = [code, cause.message].filter(Boolean).join(': ')
+    if (detail && !details.includes(detail)) details.push(detail)
+    cause = cause.cause
+  }
+  // Keep an unterminated quoted value from consuming the next cause's delimiter.
+  const message = details.filter(Boolean).map(sanitizeRetryDiagnosticText).join(' · ').slice(0, 2000)
+  const requestId = error.requestID
+  return {
+    ...(message ? { error_message: message } : {}),
+    ...(typeof requestId === 'string' && /^[a-zA-Z0-9_.:-]{1,200}$/.test(requestId)
+      ? { request_id: sanitizeRetryDiagnosticText(requestId) } : {}),
+  }
+}
+
 export function categorizeRetryableAPIError(
   error: APIError,
 ): SDKAssistantMessageError {
+  if (error instanceof APIConnectionError) return 'connection_error'
   if (
     error.status === 529 ||
     error.message?.includes('"type":"overloaded_error"')
@@ -1294,6 +1588,15 @@ export function getErrorMessageIfRefusal(
   }
 
   logEvent('tengu_refusal_api_response', {})
+
+  // Compatible providers also emit `refusal`. The stop reason does not tell
+  // us which policy caused it, or make Anthropic model ids valid there.
+  if (hasAnthropicCompatibleThirdPartyConfig()) {
+    return createAssistantAPIErrorMessage({
+      content: `${API_ERROR_MESSAGE_PREFIX}: The selected model (${model}) refused this request. Try rephrasing the request or choosing another model from your configured provider.`,
+      error: 'invalid_request',
+    })
+  }
 
   const baseMessage = getIsNonInteractiveSession()
     ? `${API_ERROR_MESSAGE_PREFIX}: Claude Code is unable to respond to this request, which appears to violate our Usage Policy (https://www.anthropic.com/legal/aup). Try rephrasing the request or attempting a different approach.`

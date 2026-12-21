@@ -7,6 +7,7 @@
  * @see scripts/generate-sdk-types.ts for type generation
  */
 
+import { scheduledTaskMetadataSchema } from '../../utils/scheduledTaskMessage.js'
 import { z } from 'zod/v4'
 import { HooksSchema } from '../../schemas/hooks.js'
 import { lazySchema } from '../../utils/lazySchema.js'
@@ -313,6 +314,23 @@ export const PermissionDecisionClassificationSchema = lazySchema(() =>
     ),
 )
 
+const PermissionContentBlockSchema = lazySchema(() =>
+  z.union([
+    z.object({
+      type: z.literal('text'),
+      text: z.string(),
+    }),
+    z.object({
+      type: z.literal('image'),
+      source: z.object({
+        type: z.literal('base64'),
+        media_type: z.enum(['image/jpeg', 'image/png', 'image/gif', 'image/webp']),
+        data: z.string(),
+      }),
+    }),
+  ]),
+)
+
 export const PermissionResultSchema = lazySchema(() =>
   z.union([
     z.object({
@@ -320,6 +338,7 @@ export const PermissionResultSchema = lazySchema(() =>
       // Optional - may not be provided if hook sets permission without input modification
       updatedInput: z.record(z.string(), z.unknown()).optional(),
       updatedPermissions: z.array(PermissionUpdateSchema()).optional(),
+      contentBlocks: z.array(PermissionContentBlockSchema()).optional(),
       toolUseID: z.string().optional(),
       decisionClassification:
         PermissionDecisionClassificationSchema().optional(),
@@ -328,6 +347,7 @@ export const PermissionResultSchema = lazySchema(() =>
       behavior: z.literal('deny'),
       message: z.string(),
       interrupt: z.boolean().optional(),
+      contentBlocks: z.array(PermissionContentBlockSchema()).optional(),
       toolUseID: z.string().optional(),
       decisionClassification:
         PermissionDecisionClassificationSchema().optional(),
@@ -1289,6 +1309,7 @@ export const NonNullableUsagePlaceholder = lazySchema(() => z.unknown())
 
 export const SDKAssistantMessageErrorSchema = lazySchema(() =>
   z.enum([
+    'connection_error',
     'authentication_failed',
     'billing_error',
     'rate_limit',
@@ -1311,6 +1332,13 @@ const SDKUserMessageContentSchema = lazySchema(() =>
     parent_tool_use_id: z.string().nullable(),
     isSynthetic: z.boolean().optional(),
     tool_use_result: z.unknown().optional(),
+    durationMs: z
+      .number()
+      .nonnegative()
+      .optional()
+      .describe(
+        'Actual execution duration in milliseconds for a single-block tool_result message, excluding streaming and serial queue wait.',
+      ),
     priority: z.enum(['now', 'next', 'later']).optional(),
     timestamp: z
       .string()
@@ -1333,6 +1361,7 @@ export const SDKUserMessageReplaySchema = lazySchema(() =>
     uuid: UUIDPlaceholder(),
     session_id: z.string(),
     isReplay: z.literal(true),
+    scheduledTask: scheduledTaskMetadataSchema.optional(),
   }),
 )
 
@@ -1384,6 +1413,9 @@ export const SDKAssistantMessageSchema = lazySchema(() =>
     message: APIAssistantMessagePlaceholder(),
     parent_tool_use_id: z.string().nullable(),
     error: SDKAssistantMessageErrorSchema().optional(),
+    // Stable code for synthetic errors (see constants/businessErrors.ts) so
+    // hosts can localize them instead of showing the English CLI text.
+    businessErrorCode: z.string().optional(),
     uuid: UUIDPlaceholder(),
     session_id: z.string(),
   }),
@@ -1506,7 +1538,21 @@ export const SDKSystemMessageSchema = lazySchema(() =>
     ),
     model: z.string(),
     permissionMode: PermissionModeSchema(),
-    slash_commands: z.array(z.string()),
+    // Widened, not replaced: a bare name stays valid, so every existing client
+    // keeps working. The object form carries the description the desktop slash
+    // menu renders — without it that menu shows command names with blank
+    // descriptions, since the desktop reads this list rather than the CLI's own
+    // typeahead source.
+    slash_commands: z.array(
+      z.union([
+        z.string(),
+        z.object({
+          name: z.string(),
+          description: z.string().optional(),
+          argumentHint: z.string().optional(),
+        }),
+      ]),
+    ),
     output_style: z.string(),
     skills: z.array(z.string()),
     plugins: z.array(
@@ -1613,6 +1659,8 @@ export const SDKAPIRetryMessageSchema = lazySchema(() =>
       retry_delay_ms: z.number(),
       error_status: z.number().nullable(),
       error: SDKAssistantMessageErrorSchema(),
+      error_message: z.string().optional(),
+      request_id: z.string().optional(),
       uuid: UUIDPlaceholder(),
       session_id: z.string(),
     })
@@ -1848,6 +1896,18 @@ export const SDKElicitationCompleteMessageSchema = lazySchema(() =>
 )
 
 /** @internal */
+export const SDKPromptSuggestionActivityMessageSchema = lazySchema(() =>
+  z.object({
+    type: z.literal('system'),
+    subtype: z.literal('prompt_suggestion_activity'),
+    generation_id: z.string().min(1).max(128),
+    active: z.boolean(),
+    uuid: UUIDPlaceholder(),
+    session_id: z.string(),
+  }),
+)
+
+/** @internal */
 export const SDKPromptSuggestionMessageSchema = lazySchema(() =>
   z
     .object({
@@ -1934,6 +1994,7 @@ export const SDKMessageSchema = lazySchema(() =>
     SDKRateLimitEventSchema(),
     SDKElicitationCompleteMessageSchema(),
     SDKPromptSuggestionMessageSchema(),
+    SDKPromptSuggestionActivityMessageSchema(),
   ]),
 )
 

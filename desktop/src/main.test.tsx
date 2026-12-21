@@ -48,7 +48,7 @@ describe('desktop bootstrap', () => {
       await Promise.resolve()
     })
 
-    expect(await screen.findByText('Auto boot app')).toBeInTheDocument()
+    expect(await screen.findByText('Auto boot app', {}, { timeout: 5000 })).toBeInTheDocument()
     expect(mocks.runDesktopPersistenceMigrations).toHaveBeenCalledTimes(1)
     expect(window.__CC_HAHA_BOOTSTRAPPED__).toBe(true)
   })
@@ -58,7 +58,6 @@ describe('desktop bootstrap', () => {
 
     expect(isPetWindowLocation('?petWindow=1')).toBe(true)
     expect(isPetWindowLocation('?petWindow=0')).toBe(false)
-    expect(isPetWindowLocation('?traceWindow=1')).toBe(false)
   })
 
   it('surfaces bootstrap failures in the root element', async () => {

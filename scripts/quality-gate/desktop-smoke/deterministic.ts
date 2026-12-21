@@ -2,6 +2,7 @@ import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileS
 import { mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { runDesktopUiTeamPlanSmoke, TEAM_SMOKE_MODEL, TEAM_SMOKE_PROVIDER } from './team-plan'
 import { buildMockToolPrompt } from '../agent-flow/scenarios'
 import { applyUserStateGuard, createQualityGateSandbox } from '../sandbox'
 import type { LaneResult } from '../types'
@@ -46,6 +47,22 @@ const SMOKE_MODEL_ID = 'desktop-ui-smoke-model'
 export const DESKTOP_UI_SMOKE_LOCALE = 'en'
 export const DESKTOP_UI_SMOKE_ALLOW_SELECTOR = 'button[aria-label^="Allow: "]'
 
+/**
+ * The tab of a session stopped on a decision only the user can make.
+ * `data-attention` is set on the tab by TabBar; the strip is the only place it
+ * appears, so the selector is anchored there.
+ */
+export const DESKTOP_UI_SMOKE_ATTENTION_TAB = '[data-testid="tab-bar"] [data-attention="true"]'
+
+/**
+ * True while that tab carries the warning mark and has *not* also been given the
+ * running dot. A session parked on a permission card is "running" by chatState
+ * too, and the running dot said the one thing that is not true of it.
+ */
+export const DESKTOP_UI_SMOKE_ATTENTION_PROBE =
+  `(() => { const tab = document.querySelector('${DESKTOP_UI_SMOKE_ATTENTION_TAB}'); ` +
+  `return !!tab && !!tab.querySelector('[role="img"]') && !tab.querySelector('[aria-label="Session running"]') })()`
+
 export function buildDesktopUiSmokeBootstrap(sessionId: string) {
   return [
     `localStorage.setItem('cc-haha-locale', ${JSON.stringify(DESKTOP_UI_SMOKE_LOCALE)})`,
@@ -89,8 +106,11 @@ export function seedDesktopUiSmokeProvider(configDir: string) {
         sonnet: SMOKE_MODEL_ID,
         opus: SMOKE_MODEL_ID,
       },
+    }, {
+      id: TEAM_SMOKE_PROVIDER, presetId: 'custom', name: 'Economy UI Smoke (isolated)', apiKey: 'fake-economy-key', baseUrl: 'http://127.0.0.1:2', apiFormat: 'anthropic',
+      models: { main: TEAM_SMOKE_MODEL, haiku: TEAM_SMOKE_MODEL, sonnet: TEAM_SMOKE_MODEL, opus: TEAM_SMOKE_MODEL },
     }],
-    providerOrder: ['claude-official', 'openai-official', 'grok-official', SMOKE_PROVIDER_ID],
+    providerOrder: ['claude-official', 'openai-official', 'grok-official', SMOKE_PROVIDER_ID, TEAM_SMOKE_PROVIDER],
   }, null, 2) + '\n')
 }
 
@@ -177,6 +197,7 @@ export async function executeDeterministicDesktopSmoke(
     envOverrides: {
       CLAUDE_CLI_PATH: resolve(rootDir, MOCK_CLI),
       CC_HAHA_DISABLE_TERMINAL_SHELL_ENV: '1',
+      MOCK_SDK_TEAM_WORKER_AUDIT: join(workRoot, 'team-worker-audit.jsonl'),
     },
   })
   seedDesktopUiSmokeProvider(sandbox.configDir)
@@ -257,7 +278,13 @@ export async function executeDeterministicDesktopSmoke(
       throw new Error('the tool wrote the fixture file before the permission dialog was answered')
     }
     await browserStep(['screenshot', join(artifactDir, 'permission-dialog.png')], { allowFailure: true })
+    // While the dialog is open the session's tab has to say the session is
+    // waiting on the person, not running, and has to stop saying it once the
+    // request is answered. A marker derived from anything but the open request
+    // gets one of those two wrong.
+    await browserStep(['wait', '--fn', DESKTOP_UI_SMOKE_ATTENTION_PROBE], { timeoutMs: 15_000 })
     await browserStep(['click', DESKTOP_UI_SMOKE_ALLOW_SELECTOR], { timeoutMs: 20_000 })
+    await browserStep(['wait', '--fn', `!document.querySelector('${DESKTOP_UI_SMOKE_ATTENTION_TAB}')`], { timeoutMs: 20_000 })
 
     await pollUntil(
       async () => existsSync(target) && readFileSync(target, 'utf8') === TARGET_CONTENT,
@@ -272,6 +299,8 @@ export async function executeDeterministicDesktopSmoke(
       throw new Error(`the UI never rendered the tool call for ${TARGET_FILE}`)
     }
     await browserStep(['screenshot', join(artifactDir, 'final.png')], { allowFailure: true })
+
+    await runDesktopUiTeamPlanSmoke({ configDir: sandbox.configDir, sessionId: session.sessionId, projectDir, baseUrl, artifactDir, auditPath: join(workRoot, 'team-worker-audit.jsonl'), browserStep })
 
     return applyUserStateGuard({
       id: resultId,

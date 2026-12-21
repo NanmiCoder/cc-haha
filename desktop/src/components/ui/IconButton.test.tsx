@@ -47,11 +47,9 @@ describe('IconButton', () => {
     expect(container.firstElementChild?.className).toContain('focus-visible:ring-2')
   })
 
-  it('renders a string icon as a material symbol hidden from assistive tech', () => {
-    const { container } = render(<IconButton icon="settings" label="Settings" />)
-    const glyph = container.querySelector('.material-symbols-outlined')
-    expect(glyph).toHaveTextContent('settings')
-    expect(glyph).toHaveAttribute('aria-hidden', 'true')
+  it('renders the icon element it is given and names the button from label', () => {
+    render(<IconButton icon={<svg data-testid="glyph" aria-hidden="true" />} label="Settings" />)
+    expect(screen.getByRole('button', { name: 'Settings' })).toContainElement(screen.getByTestId('glyph'))
   })
 
   it('shows a spinner and disables itself while loading', () => {
@@ -108,6 +106,15 @@ describe('IconButton', () => {
     expect(screen.getByRole('button', { name: 'Refresh' })).not.toHaveAttribute('aria-pressed')
   })
 
+  it('marks a pressed sidebar toggle with the theme accent, not the hover fill', () => {
+    const { container } = render(<IconButton icon={<span />} label="Tasks" tone="muted" surface="sidebar" pressed />)
+    const className = container.firstElementChild!.className
+    expect(className).toContain('bg-[var(--color-brand-soft)]')
+    expect(className).toContain('text-[var(--color-brand)]')
+    expect(className).not.toContain('bg-[var(--color-sidebar-item-hover)]')
+    expect(className).not.toContain('text-[var(--color-text-tertiary)]')
+  })
+
   it('drops the tone hover while pressed so two fills cannot compete', () => {
     const { container } = render(<IconButton icon={<span />} label="Filter" pressed />)
     const className = container.firstElementChild!.className
@@ -123,10 +130,7 @@ describe('IconButton', () => {
   })
 
   it('draws the terminal surface from the terminal palette, not the page one', () => {
-    // The terminal panel is one warm-ink block under every palette. The page
-    // tokens are inverted against it: --color-text-tertiary is a dark grey and
-    // --color-surface-hover a light cream, so a `muted` button on the default
-    // surface renders as an invisible glyph that flashes a pale square.
+    // Keep terminal controls on the same palette as xterm, including hover.
     const { container } = render(
       <IconButton icon={<span />} label="Clear" tone="muted" surface="terminal" />,
     )
@@ -134,6 +138,22 @@ describe('IconButton', () => {
     expect(className).toContain('text-[var(--color-terminal-muted)]')
     expect(className).toContain('hover:bg-[var(--color-terminal-selection)]')
     expect(className).toContain('hover:text-[var(--color-terminal-fg)]')
+    expect(className).not.toContain('text-[var(--color-text-tertiary)]')
+    expect(className).not.toContain('hover:bg-[var(--color-surface-hover)]')
+  })
+
+  it('draws the media surface from the media palette, not the page one', () => {
+    // Media remains dark even when the terminal follows a light theme. The page
+    // tokens are inverted against it: --color-text-tertiary is a dark grey and
+    // --color-surface-hover a light cream, so a `muted` button on the default
+    // surface renders as an invisible glyph that flashes a pale square.
+    const { container } = render(
+      <IconButton icon={<span />} label="Clear" tone="muted" surface="media" />,
+    )
+    const className = container.firstElementChild!.className
+    expect(className).toContain('text-[var(--color-media-muted)]')
+    expect(className).toContain('hover:bg-[var(--color-media-selection)]')
+    expect(className).toContain('hover:text-[var(--color-media-fg)]')
     expect(className).not.toContain('text-[var(--color-text-tertiary)]')
     expect(className).not.toContain('hover:bg-[var(--color-surface-hover)]')
   })
@@ -185,13 +205,31 @@ describe('IconButton', () => {
     // badge pinned to user-supplied image content.
     const { container } = render(<IconButton icon={<span />} label="Remove" tone="danger" solid />)
     const className = container.firstElementChild!.className
+    expect(className).toContain('control-bevel-cta')
     expect(className).toContain('bg-[var(--color-error)]')
     expect(className).toContain('text-[var(--color-on-error)]')
+  })
+
+  it('applies surface bevel to filled and bordered icon buttons', () => {
+    const { container: filled } = render(<IconButton icon={<span />} label="Filled" filled />)
+    const { container: bordered } = render(<IconButton icon={<span />} label="Bordered" bordered />)
+    expect(filled.firstElementChild?.className).toContain('control-bevel')
+    expect(bordered.firstElementChild?.className).toContain('control-bevel')
   })
 
   it('solid suppresses the tone hover so two fills cannot compete', () => {
     const { container } = render(<IconButton icon={<span />} label="Remove" tone="danger" solid />)
     expect(container.firstElementChild?.className).not.toContain('hover:bg-[var(--color-error-soft)]')
+  })
+
+  it('soft rests on a neutral disc with no border, and owns the only hover fill', () => {
+    // `filled` is a bordered card face; the recording bar's cancel and stop sit
+    // beside a waveform and need a ground without becoming separate objects.
+    const { container } = render(<IconButton icon={<span />} label="Cancel" tone="default" soft filled />)
+    const classes = container.firstElementChild!.className.split(/\s+/)
+    expect(classes).toContain('bg-[var(--color-btn-soft-bg)]')
+    expect(classes.filter((c) => c.startsWith('hover:bg-'))).toEqual(['hover:bg-[var(--color-btn-soft-hover)]'])
+    expect(classes.some((c) => c === 'border' || c.startsWith('border-'))).toBe(false)
   })
 
   it('emits exactly one disabled opacity', () => {

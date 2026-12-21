@@ -9,10 +9,11 @@ import {
 } from '../auth.js'
 import { getModelStrings } from './modelStrings.js'
 import {
-  COST_TIER_10_50,
-  COST_TIER_3_15,
+  COST_FABLE_52,
+  COST_TIER_2_10,
   COST_HAIKU_35,
   COST_HAIKU_45,
+  COST_HAIKU_55,
   formatModelPricing,
 } from '../modelCost.js'
 import { getSettings_DEPRECATED } from '../settings/settings.js'
@@ -122,7 +123,7 @@ export function getDefaultOptionForUser(fastMode = false): ModelOption {
       ? ''
       : currentModel.includes('Opus')
         ? getOpus46PricingSuffix(fastMode)
-        : ` · ${formatModelPricing(COST_TIER_3_15)}`
+        : ` · ${formatModelPricing(COST_TIER_2_10)}`
   return {
     value: null,
     label: 'Default (recommended)',
@@ -174,19 +175,19 @@ function getFable5Option(): ModelOption | undefined {
   return {
     value: 'fable',
     label: 'Fable',
-    description: `Fable 5 · Highest capability for long-running tasks · ${formatModelPricing(COST_TIER_10_50)}`,
+    description: `Fable 5.2 · Highest capability for long-running tasks · ${formatModelPricing(COST_FABLE_52)}`,
     descriptionForModel:
-      'Fable 5 - highest capability for hard, long-running tasks',
+      'Fable 5.2 - highest capability for hard, long-running tasks',
   }
 }
 
 function getSonnet46Option(): ModelOption {
   const is3P = shouldUseThirdPartyAnthropicOptions()
-  const modelName = is3P ? 'Sonnet 4.6' : 'Sonnet 5'
+  const modelName = is3P ? 'Sonnet 4.6' : 'Sonnet 5.5'
   return {
     value: is3P ? getModelStrings().sonnet46 : 'sonnet',
     label: 'Sonnet',
-    description: `${modelName} · Best for everyday tasks${is3P ? '' : ` · ${formatModelPricing(COST_TIER_3_15)}`}`,
+    description: `${modelName} · Best for everyday tasks${is3P ? '' : ` · ${formatModelPricing(COST_TIER_2_10)}`}`,
     descriptionForModel:
       `${modelName} - best for everyday tasks. Generally recommended for most coding tasks`,
   }
@@ -223,18 +224,18 @@ function getOpus46Option(fastMode = false): ModelOption {
   return {
     value: is3P ? getModelStrings().opus46 : 'opus',
     label: 'Opus',
-    description: `${is3P ? 'Opus 4.7' : 'Opus 4.8'} · Most capable for complex work${getOpus46PricingSuffix(fastMode)}`,
-    descriptionForModel: `${is3P ? 'Opus 4.7' : 'Opus 4.8'} - most capable for complex work`,
+    description: `${is3P ? 'Opus 4.7' : 'Opus 5.5'} · Most capable for complex work${getOpus46PricingSuffix(fastMode)}`,
+    descriptionForModel: `${is3P ? 'Opus 4.7' : 'Opus 5.5'} - most capable for complex work`,
   }
 }
 
 export function getSonnet46_1MOption(): ModelOption {
   const is3P = shouldUseThirdPartyAnthropicOptions()
-  const modelName = is3P ? 'Sonnet 4.6' : 'Sonnet 5'
+  const modelName = is3P ? 'Sonnet 4.6' : 'Sonnet 5.5'
   return {
     value: is3P ? getModelStrings().sonnet46 + '[1m]' : 'sonnet[1m]',
     label: 'Sonnet (1M context)',
-    description: `${modelName} for long sessions${is3P ? '' : ` · ${formatModelPricing(COST_TIER_3_15)}`}`,
+    description: `${modelName} for long sessions${is3P ? '' : ` · ${formatModelPricing(COST_TIER_2_10)}`}`,
     descriptionForModel:
       `${modelName} with 1M context window - for long sessions with large codebases`,
   }
@@ -242,7 +243,7 @@ export function getSonnet46_1MOption(): ModelOption {
 
 export function getOpus46_1MOption(fastMode = false): ModelOption {
   const is3P = shouldUseThirdPartyAnthropicOptions()
-  const modelName = is3P ? 'Opus 4.7' : 'Opus 4.8'
+  const modelName = is3P ? 'Opus 4.7' : 'Opus 5.5'
   return {
     value: is3P ? getModelStrings().opus46 + '[1m]' : 'opus[1m]',
     label: 'Opus (1M context)',
@@ -279,6 +280,17 @@ function getHaiku45Option(): ModelOption {
   }
 }
 
+function getHaiku55Option(): ModelOption {
+  const is3P = shouldUseThirdPartyAnthropicOptions()
+  return {
+    value: 'haiku',
+    label: 'Haiku',
+    description: `Haiku 5.5 · Fastest for quick answers${is3P ? '' : ` · ${formatModelPricing(COST_HAIKU_55)}`}`,
+    descriptionForModel:
+      'Haiku 5.5 - fastest for quick answers. Lower cost but less capable than Sonnet 5.5.',
+  }
+}
+
 function getHaiku35Option(): ModelOption {
   const is3P = shouldUseThirdPartyAnthropicOptions()
   return {
@@ -293,6 +305,7 @@ function getHaiku35Option(): ModelOption {
 function getHaikuOption(): ModelOption {
   // Return correct Haiku option based on provider
   const haikuModel = getDefaultHaikuModel()
+  if (haikuModel === getModelStrings().haiku55) return getHaiku55Option()
   return haikuModel === getModelStrings().haiku45
     ? getHaiku45Option()
     : getHaiku35Option()
@@ -302,7 +315,7 @@ function getMaxOpusOption(fastMode = false): ModelOption {
   return {
     value: 'opus',
     label: 'Opus',
-    description: `Opus 4.8 · Most capable for complex work${fastMode ? getOpus46PricingSuffix(true) : ''}`,
+    description: `Opus 5.5 · Most capable for complex work${fastMode ? getOpus46PricingSuffix(true) : ''}`,
   }
 }
 
@@ -312,7 +325,7 @@ export function getMaxSonnet46_1MOption(): ModelOption {
   return {
     value: 'sonnet[1m]',
     label: 'Sonnet (1M context)',
-    description: `Sonnet 5 with 1M context${billingInfo}${is3P ? '' : ` · ${formatModelPricing(COST_TIER_3_15)}`}`,
+    description: `Sonnet 5.5 with 1M context${billingInfo}${is3P ? '' : ` · ${formatModelPricing(COST_TIER_2_10)}`}`,
   }
 }
 
@@ -321,7 +334,7 @@ export function getMaxOpus46_1MOption(fastMode = false): ModelOption {
   return {
     value: 'opus[1m]',
     label: 'Opus (1M context)',
-    description: `Opus 4.8 with 1M context${billingInfo}${getOpus46PricingSuffix(fastMode)}`,
+    description: `Opus 5.5 with 1M context${billingInfo}${getOpus46PricingSuffix(fastMode)}`,
   }
 }
 
@@ -330,16 +343,16 @@ function getMergedOpus1MOption(fastMode = false): ModelOption {
   return {
     value: is3P ? getModelStrings().opus46 + '[1m]' : 'opus[1m]',
     label: 'Opus (1M context)',
-    description: `${is3P ? 'Opus 4.7' : 'Opus 4.8'} with 1M context · Most capable for complex work${!is3P && fastMode ? getOpus46PricingSuffix(fastMode) : ''}`,
+    description: `${is3P ? 'Opus 4.7' : 'Opus 5.5'} with 1M context · Most capable for complex work${!is3P && fastMode ? getOpus46PricingSuffix(fastMode) : ''}`,
     descriptionForModel:
-      `${is3P ? 'Opus 4.7' : 'Opus 4.8'} with 1M context - most capable for complex work`,
+      `${is3P ? 'Opus 4.7' : 'Opus 5.5'} with 1M context - most capable for complex work`,
   }
 }
 
 const MaxSonnet46Option: ModelOption = {
   value: 'sonnet',
   label: 'Sonnet',
-  description: 'Sonnet 5 · Best for everyday tasks',
+  description: 'Sonnet 5.5 · Best for everyday tasks',
 }
 
 const MaxHaiku45Option: ModelOption = {
@@ -476,8 +489,8 @@ function getModelOptionsBase(fastMode = false): ModelOption[] {
     return standardOptions
   }
 
-  // PAYG 1P API: Default (Opus 4.8) + Fable + Sonnet + Haiku.
-  // Opus 4.8 and Sonnet 5 already have native 1M context windows.
+  // PAYG 1P API: Default (Opus 5.5) + Fable + Sonnet + Haiku.
+  // Opus 5.x and Sonnet 5.x already have native 1M context windows.
   if (!shouldUseThirdPartyAnthropicOptions()) {
     const payg1POptions = [getDefaultOptionForUser(fastMode)]
     pushUniqueOption(payg1POptions, getFable5Option())
@@ -539,7 +552,16 @@ function getModelFamilyInfo(
 
   // Fable family
   if (canonical.includes('claude-fable-5')) {
-    const currentName = getMarketingNameForModel(getDefaultFableModel())
+    const defaultModel = getDefaultFableModel()
+    // The alias can lag a newly selectable release; a different version is not
+    // necessarily an upgrade for a user who has already pinned Fable 5.1.
+    if (
+      canonical === 'claude-fable-5-1' &&
+      getCanonicalName(defaultModel) === 'claude-fable-5'
+    ) {
+      return null
+    }
+    const currentName = getMarketingNameForModel(defaultModel)
     if (currentName) {
       return { alias: 'Fable', currentVersionName: currentName }
     }
@@ -560,8 +582,13 @@ function getModelFamilyInfo(
     }
   }
 
-  // Opus family
-  if (canonical.includes('claude-opus-4')) {
+  // Opus family. A pinned Opus 5 only has a newer alias target where the alias has moved
+  // on to Opus 5.5; third-party defaults lag on Opus 4.7, which is not an upgrade.
+  if (
+    canonical.includes('claude-opus-4') ||
+    (canonical === 'claude-opus-5' &&
+      getCanonicalName(getDefaultOpusModel()) === 'claude-opus-5-5')
+  ) {
     const currentName = getMarketingNameForModel(getDefaultOpusModel())
     if (currentName) {
       return { alias: 'Opus', currentVersionName: currentName }
@@ -635,10 +662,13 @@ export function getModelOptions(fastMode = false): ModelOption[] {
     })
   }
 
-  // Append additional model options fetched during bootstrap
-  for (const opt of getGlobalConfig().additionalModelOptionsCache ?? []) {
-    if (!options.some(existing => existing.value === opt.value)) {
-      options.push(opt)
+  // Append additional model options fetched during bootstrap (skip when an
+  // Anthropic-compatible third-party provider such as Magpie is active).
+  if (!shouldUseThirdPartyAnthropicOptions()) {
+    for (const opt of getGlobalConfig().additionalModelOptionsCache ?? []) {
+      if (!options.some(existing => existing.value === opt.value)) {
+        options.push(opt)
+      }
     }
   }
 

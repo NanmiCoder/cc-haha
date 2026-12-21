@@ -32,6 +32,8 @@ const SLASH_CMD_DESCRIPTION_KEYS: Record<string, TranslationKey> = {
   config: 'slashCmd.config.description',
   login: 'slashCmd.login.description',
   logout: 'slashCmd.logout.description',
+  btw: 'sideQuestion.commandDescription',
+  fast: 'slashCmd.fast.description',
   model: 'slashCmd.model.description',
   permissions: 'slashCmd.permissions.description',
   'terminal-setup': 'slashCmd.terminal-setup.description',
@@ -63,14 +65,49 @@ export const SLASH_COMMAND_ALIASES = [
   { name: 'settings', target: 'config' },
 ] as const
 
-const DESKTOP_RESERVED_SLASH_COMMAND_NAMES = new Set(
-  [
-    ...PANEL_SLASH_COMMANDS.map(command => command.name),
-    ...SETTINGS_SLASH_COMMANDS.map(command => command.name),
-    ...SLASH_COMMAND_ALIASES.map(command => command.name),
-    'model',
-  ].map(name => name.toLowerCase()),
-)
+/** A short, predictable entry point; typing searches the complete registry. */
+export const FREQUENT_SLASH_COMMAND_NAMES = [
+  'compact', 'context', 'status', 'init', 'review', 'model',
+] as const
+
+const DESKTOP_SLASH_COMMAND_NAMES: readonly string[] = [
+  ...PANEL_SLASH_COMMANDS.map(command => command.name),
+  ...SETTINGS_SLASH_COMMANDS.map(command => command.name),
+  ...SLASH_COMMAND_ALIASES.map(command => command.name),
+  'fast',
+  'model',
+]
+
+/** Commands the desktop reserves for itself; new workflows must not claim them. */
+const DESKTOP_RESERVED_SLASH_COMMAND_NAMES = new Set(DESKTOP_SLASH_COMMAND_NAMES.map(name => name.toLowerCase()))
+
+/**
+ * What a desktop team member's conversation leaves out of its slash menu. A
+ * member runs in its own CLI, and a command typed there goes to that CLI as is.
+ * The server refuses to clear a member or swap its model from inside its CLI
+ * (the composer's model picker changes the model through the team runtime).
+ * The rest are things this desktop does itself, against the chat on screen: a
+ * side chat (`btw`), a goal it tracks for that chat, a local panel, a Settings
+ * page — none of which would reach the member.
+ */
+const TEAM_MEMBER_EXCLUDED_SLASH_COMMAND_NAMES = new Set([
+  'clear', 'reset', 'new', 'model',
+  'btw', 'goal',
+  ...DESKTOP_SLASH_COMMAND_NAMES,
+].map(name => name.toLowerCase()))
+
+export function isTeamMemberSlashCommand(name: string): boolean {
+  const command = name.trim().toLowerCase().split(/\s+/)[0] ?? ''
+  return !TEAM_MEMBER_EXCLUDED_SLASH_COMMAND_NAMES.has(command)
+}
+
+/** Commands the server refuses to run in a member's CLI (see memberCommand.ts). */
+const TEAM_MEMBER_REFUSED_COMMAND = /^\/(clear|reset|new|model|fast)(?:\s|$)/i
+
+/** Typed input the member's CLI would never get to run; the composer says why instead of sending it. */
+export function isRefusedTeamMemberCommand(text: string): boolean {
+  return TEAM_MEMBER_REFUSED_COMMAND.test(text.trim())
+}
 
 export type SlashCommandNameConflict = 'reserved' | 'existing'
 
@@ -87,7 +124,17 @@ export function getSlashCommandNameConflict(
     : null
 }
 
-/** Static fallback with English descriptions (for non-React contexts) */
+/**
+ * Static fallback with English descriptions (for non-React contexts).
+ *
+ * Only commands this desktop can actually run belong here. The list is merged
+ * into the slash menu for sessions whose CLI has not reported its own commands
+ * yet, and every entry either resolves locally (see `resolveSlashUiAction`),
+ * is handled by the desktop server (`clear`), or runs in the headless CLI.
+ * Interactive-TUI-only commands (`vim`, `terminal-setup`, `permissions`),
+ * internal commands (`commit`, `pr`, `bug`) and sign-in commands are deliberately
+ * absent: the headless CLI answers them with "Unknown skill" instead of doing anything.
+ */
 export const FALLBACK_SLASH_COMMANDS: SlashCommandOption[] = [
   { name: 'agent', description: 'Run a prompt with a selected Agent', argumentHint: '<agent> <prompt>' },
   { name: 'mcp', description: 'Open available MCP tools for the current chat context' },
@@ -101,20 +148,14 @@ export const FALLBACK_SLASH_COMMANDS: SlashCommandOption[] = [
   { name: 'memory', description: 'Open project memory files in Settings' },
   { name: 'doctor', description: 'Open Doctor in Diagnostics' },
   { name: 'compact', description: 'Compact conversation context' },
-  { name: 'clear', description: 'Clear conversation history' },
+  { name: 'clear', description: 'Clear conversation history and free up context' },
   { name: 'goal', description: 'Set a completion goal', argumentHint: '[<condition> | clear]' },
   { name: 'review', description: 'Review code changes' },
-  { name: 'commit', description: 'Create a git commit' },
-  { name: 'pr', description: 'Create a pull request' },
+  { name: 'btw', description: 'Ask a side question without interrupting this task', argumentHint: '[question]' },
   { name: 'init', description: 'Initialize project CLAUDE.md' },
-  { name: 'bug', description: 'Report a bug' },
   { name: 'config', description: 'Open configuration' },
-  { name: 'login', description: 'Switch Anthropic accounts' },
-  { name: 'logout', description: 'Sign out of current account' },
+  { name: 'fast', description: 'Toggle fast mode for supported Claude models', argumentHint: '[on|off]' },
   { name: 'model', description: 'Switch AI model' },
-  { name: 'permissions', description: 'View or manage tool permissions' },
-  { name: 'terminal-setup', description: 'Set up terminal integration' },
-  { name: 'vim', description: 'Toggle vim editing mode' },
 ]
 
 /** Build localized fallback commands using the current locale.
@@ -151,6 +192,7 @@ export function getLocalizedFallbackCommands(t: (key: TranslationKey) => string)
 export type SlashCommandGroups = {
   system: SlashCommandOption[]
   skills: SlashCommandOption[]
+  plugins?: SlashCommandOption[]
   ordered: SlashCommandOption[]
 }
 
@@ -159,9 +201,12 @@ export function groupSlashCommands(
 ): SlashCommandGroups {
   const system: SlashCommandOption[] = []
   const skills: SlashCommandOption[] = []
+  const plugins: SlashCommandOption[] = []
 
   for (const command of commands) {
-    if (command.kind === 'skill') {
+    if (command.kind === 'plugin') {
+      plugins.push(command)
+    } else if (command.kind === 'skill') {
       skills.push(command)
     } else {
       system.push(command)
@@ -171,7 +216,8 @@ export function groupSlashCommands(
   return {
     system,
     skills,
-    ordered: [...system, ...skills],
+    plugins,
+    ordered: [...system, ...skills, ...plugins],
   }
 }
 
@@ -233,8 +279,22 @@ export type SlashUiAction =
   | {
       type: 'model'
     }
+  | {
+      type: 'fast'
+      mode: 'toggle' | 'on' | 'off' | 'invalid'
+    }
 
 export function resolveSlashUiAction(value: string): SlashUiAction | null {
+  const trimmed = value.trim()
+  const fastMatch = /^fast(?:\s+(.*))?$/i.exec(trimmed)
+  if (fastMatch) {
+    const arg = (fastMatch[1] ?? '').trim().toLowerCase()
+    if (arg === '') return { type: 'fast', mode: 'toggle' }
+    if (arg === 'on') return { type: 'fast', mode: 'on' }
+    if (arg === 'off') return { type: 'fast', mode: 'off' }
+    return { type: 'fast', mode: 'invalid' }
+  }
+
   const normalizedValue = SLASH_COMMAND_ALIASES.find((alias) => alias.name === value)?.target ?? value
   const panelCommand = PANEL_SLASH_COMMANDS.find((command) => command.name === normalizedValue)
   if (panelCommand) {
@@ -271,10 +331,14 @@ export function mergeSlashCommands(
     // description so users see translated text instead of the CLI's English.
     const useLocalDescription =
       BUILT_IN_COMMAND_NAMES.has(command.name) && Boolean(localized?.description)
+    const rawDescription =
+      typeof command.description === 'string' ? command.description.trim() : ''
     const description = useLocalDescription
       ? localized!.description
-      : command.description?.trim() || localized?.description || ''
-    const argumentHint = command.argumentHint?.trim() || localized?.argumentHint
+      : rawDescription || localized?.description || ''
+    const rawArgumentHint =
+      typeof command.argumentHint === 'string' ? command.argumentHint.trim() : ''
+    const argumentHint = rawArgumentHint || localized?.argumentHint
     merged.set(command.name, {
       name: command.name,
       description,
@@ -285,6 +349,7 @@ export function mergeSlashCommands(
       ...(command.source || localized?.source
         ? { source: command.source ?? localized?.source }
         : {}),
+      ...(command.leanCompatible === false ? { leanCompatible: false } : {}),
     })
   }
 
@@ -299,8 +364,10 @@ export function mergeSlashCommands(
 
 function getSlashCommandMatchRank(command: SlashCommandOption, filter: string): number {
   const name = command.name.toLowerCase()
-  const description = command.description.toLowerCase()
-  const argumentHint = command.argumentHint?.toLowerCase() ?? ''
+  const description =
+    typeof command.description === 'string' ? command.description.toLowerCase() : ''
+  const argumentHint =
+    typeof command.argumentHint === 'string' ? command.argumentHint.toLowerCase() : ''
   const nameParts = name.split(/[:/._-]+/).filter(Boolean)
 
   if (name === filter) return 0
@@ -315,17 +382,32 @@ function getSlashCommandMatchRank(command: SlashCommandOption, filter: string): 
 export function filterSlashCommands(
   commands: ReadonlyArray<SlashCommandOption>,
   filter: string,
+  options?: { showAllWhenEmpty?: boolean },
 ): SlashCommandOption[] {
-  const normalized = filter.toLowerCase()
-  if (!normalized.trim()) return [...commands]
+  const normalized = filter.trim().toLowerCase()
+  if (!normalized.trim()) {
+    if (options?.showAllWhenEmpty) {
+      return [...commands]
+    }
+    return [
+      ...FREQUENT_SLASH_COMMAND_NAMES.flatMap(name => commands.filter(command =>
+        command.name.trim().toLowerCase() === name && (!command.kind || command.kind === 'command'),
+      )),
+      ...commands.filter(command => command.kind === 'skill'),
+      ...commands.filter(command => command.kind === 'plugin'),
+    ]
+  }
 
-  return commands
-    .map((command, index) => ({
-      command,
-      index,
-      rank: getSlashCommandMatchRank(command, normalized),
-    }))
-    .filter((item) => Number.isFinite(item.rank))
+  const matches = commands.map((command, index) => ({
+    command,
+    index,
+    rank: getSlashCommandMatchRank(command, normalized),
+  })).filter(item => Number.isFinite(item.rank))
+  // Broad descriptions are useful as a fallback, but must not crowd out a
+  // command the user is naming — especially after grouping by command kind.
+  const hasNameMatch = matches.some(item => item.rank < 4)
+  return matches
+    .filter(item => !hasNameMatch || item.rank < 4)
     .sort((a, b) => a.rank - b.rank || a.index - b.index)
     .map((item) => item.command)
 }
@@ -406,4 +488,9 @@ export function insertSlashTrigger(
     value: `${before}${token}${after}`,
     cursorPos: before.length + token.length,
   }
+}
+
+export function parseSideQuestionCommand(input: string): string | null {
+  const match = /^\/btw(?:\s+([\s\S]*))?$/i.exec(input.trim())
+  return match ? (match[1] ?? '').trim() : null
 }
