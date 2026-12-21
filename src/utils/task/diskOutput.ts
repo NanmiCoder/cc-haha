@@ -24,6 +24,12 @@ import { getProjectTempDir } from '../permissions/filesystem.js'
 // pointing to arbitrary files, causing Claude Code on the host to write to those files.
 // O_NOFOLLOW is not available on Windows, but the sandbox attack vector is Unix-only.
 const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0
+const O_NONBLOCK = fsConstants.O_NONBLOCK ?? 0
+
+// Identity of the file created by initTaskOutput before the sandboxed command
+// starts. A command that replaces its own .output (hardlink to a host file,
+// FIFO) is detected by comparing dev/ino on every reopen.
+const capturedOutputIdentities = new Map<string, { dev: number; ino: number }>()
 
 const DEFAULT_MAX_READ_BYTES = 8 * 1024 * 1024 // 8MB
 
@@ -131,9 +137,11 @@ export class DiskTaskOutput {
   #capped = false
   #flushPromise: Promise<void> | null = null
   #flushResolve: (() => void) | null = null
+  #expectedIdentity: { dev: number; ino: number } | undefined
 
   constructor(taskId: string, maxBytes = MAX_TASK_OUTPUT_BYTES) {
     this.#path = getOwnedTaskOutputPath(taskId)
+    this.#expectedIdentity = capturedOutputIdentities.get(taskId)
     const limit = maxBytes === MAX_TASK_OUTPUT_BYTES ? MAX_TASK_OUTPUT_BYTES_DISPLAY : `${maxBytes} bytes`
     this.#marker = Buffer.from(`\n[output truncated: ${limit} disk cap reached]\n`).subarray(0, maxBytes)
     this.#remaining = maxBytes - this.#marker.length
@@ -182,15 +190,30 @@ export class DiskTaskOutput {
       try {
         if (!this.#fileHandle) {
           await ensureOutputDir()
-          this.#fileHandle = await open(
+          const handle = await open(
             this.#path,
             process.platform === 'win32'
               ? 'a'
               : fsConstants.O_WRONLY |
                   fsConstants.O_APPEND |
                   fsConstants.O_CREAT |
-                  O_NOFOLLOW,
+                  O_NOFOLLOW |
+                  O_NONBLOCK,
           )
+          // The sandboxed command can see and replace its .output while it runs.
+          // Refuse anything that is not the regular file created before spawn
+          // (a FIFO would block the fs thread; a hardlink would write elsewhere).
+          try {
+            const stats = await handle.stat()
+            const expected = this.#expectedIdentity
+            if (!stats.isFile() || (expected && (stats.dev !== expected.dev || stats.ino !== expected.ino))) {
+              throw new Error('Task output path was replaced by another file')
+            }
+          } catch (error) {
+            await handle.close().catch(() => {})
+            throw error
+          }
+          this.#fileHandle = handle
         }
         while (true) {
           await this.#writeAllChunks()
@@ -278,6 +301,7 @@ export async function _clearOutputsForTest(): Promise<void> {
   }
   outputs.clear()
   outputPathRedirects.clear()
+  capturedOutputIdentities.clear()
 }
 
 function getOrCreateOutput(taskId: string): DiskTaskOutput {
@@ -441,6 +465,7 @@ export async function cleanupTaskOutput(taskId: string): Promise<void> {
   // Drop the redirect before unlinking so a redirected task can never route
   // this delete at the agent transcript it was pointing to.
   outputPathRedirects.delete(taskId)
+  capturedOutputIdentities.delete(taskId)
 
   try {
     await unlink(getOwnedTaskOutputPath(taskId))
@@ -474,6 +499,8 @@ export function initTaskOutput(taskId: string): Promise<string> {
               fsConstants.O_EXCL |
               O_NOFOLLOW,
       )
+      const stats = await fh.stat()
+      capturedOutputIdentities.set(taskId, { dev: stats.dev, ino: stats.ino })
       await fh.close()
       return outputPath
     })(),

@@ -199,6 +199,21 @@ describe('DiskTaskOutput', () => {
     await output.flush()
     expect(readFileSync(getTaskOutputPath(id))).toEqual(bytes)
   })
+
+  test('refuses to write after the output file is replaced', async () => {
+    const id = 'replaced-output'
+    const outputPath = await initTaskOutput(id)
+    try {
+      rmSync(outputPath)
+      writeFileSync(outputPath, 'attacker')
+      const output = new DiskTaskOutput(id, 128)
+      output.append('secret')
+      await output.flush()
+      expect(readFileSync(outputPath, 'utf8')).toBe('attacker')
+    } finally {
+      await cleanupTaskOutput(id)
+    }
+  })
 })
 
 describe('appendTaskOutput', () => {
