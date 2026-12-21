@@ -3463,7 +3463,12 @@ describe('ProviderService', () => {
             }
             const body = await req.json() as { stream?: boolean }
             if (body.stream) {
-              return new Response('event: message_stop\ndata: {"type":"message_stop"}\n\n', {
+              // A real stream carries content; the first-token probe passes on it.
+              return new Response([
+                'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"model-main"}}\n\n',
+                'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n',
+                'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+              ].join(''), {
                 headers: { 'Content-Type': 'text/event-stream' },
               })
             }
@@ -3744,7 +3749,7 @@ describe('ProviderService', () => {
       }
     })
 
-    test('requests non-stream OpenAI Chat responses during provider tests', async () => {
+    test('streams OpenAI Chat provider tests and still accepts a JSON reply', async () => {
       const originalFetch = globalThis.fetch
       const calls: Array<{ body: Record<string, unknown> }> = []
       globalThis.fetch = mock(async (_url: string | URL | Request, init?: RequestInit) => {
@@ -3774,7 +3779,8 @@ describe('ProviderService', () => {
 
         expect(result.connectivity.success).toBe(true)
         expect(result.proxy?.success).toBe(true)
-        expect(calls.map((call) => call.body.stream)).toEqual([false, false])
+        // Probes stream for the first token; a gateway that answers JSON anyway passes too.
+        expect(calls.map((call) => call.body.stream)).toEqual([true, true])
       } finally {
         globalThis.fetch = originalFetch
       }
@@ -3900,7 +3906,7 @@ describe('ProviderService', () => {
       }
     })
 
-    test.each([180_000, 14_400_000, 21_600_000])('should use the configured network timeout for provider tests (%i ms)', async timeoutMs => {
+    test.each([180_000, 14_400_000, 21_600_000])('should cap provider tests at 25s regardless of the configured network timeout (%i ms)', async timeoutMs => {
       await fs.writeFile(
         path.join(tmpDir, 'settings.json'),
         JSON.stringify({
@@ -3939,7 +3945,7 @@ describe('ProviderService', () => {
           apiFormat: 'anthropic',
         })
 
-        expect(timeoutCalls).toEqual([timeoutMs])
+        expect(timeoutCalls).toEqual([25_000])
       } finally {
         AbortSignal.timeout = originalTimeout
         globalThis.fetch = originalFetch

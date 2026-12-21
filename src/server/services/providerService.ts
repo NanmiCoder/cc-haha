@@ -39,6 +39,8 @@ import { resolveRequestCompatibility } from '../proxy/transform/requestCompatibi
 import { hoistToolResultMediaForCompatibility, shouldHoistNestedToolResultMedia } from '../proxy/transform/anthropicMediaHoist.js'
 import { openaiChatToAnthropic } from '../proxy/transform/openaiChatToAnthropic.js'
 import { openaiResponsesToAnthropic } from '../proxy/transform/openaiResponsesToAnthropic.js'
+import { openaiChatStreamToAnthropic } from '../proxy/streaming/openaiChatStreamToAnthropic.js'
+import { openaiResponsesStreamToAnthropic } from '../proxy/streaming/openaiResponsesStreamToAnthropic.js'
 import type { AnthropicRequest } from '../proxy/transform/types.js'
 import {
   OPENAI_OFFICIAL_PROVIDER,
@@ -1236,7 +1238,16 @@ export class ProviderService {
     return { connectivity: step1, proxy: step2 }
   }
 
-  /** Step 1: Direct upstream call to verify connectivity, auth, and model. */
+  /**
+   * Step 1: Direct upstream call to verify connectivity, auth, and model.
+   *
+   * Formats with an SSE endpoint are probed streaming and pass at the first
+   * content delta (time to first token); the connection is then dropped. A
+   * non-streamed probe waited for the whole reply, which a reasoning model or a
+   * relay that forces thinking takes a long time to finish. A 200 alone is not
+   * enough: relays often answer 200 and `message_start`, then report "no
+   * channel" inside the stream.
+   */
   private async testConnectivity(
     base: string,
     apiKey: string,
@@ -1248,8 +1259,10 @@ export class ProviderService {
     upstreamHeaders: Record<string, string> = {},
   ): Promise<ProviderTestStepResult> {
     const start = Date.now()
+    const timeout = AbortSignal.timeout(CONNECTIVITY_PROBE_TIMEOUT_MS)
+    const done = new AbortController()
     try {
-      const { url, headers, body, serializedBody } = await buildDirectTestRequest(
+      const { url, headers, body, serializedBody, stream } = await buildDirectTestRequest(
         base,
         apiKey,
         modelId,
@@ -1263,12 +1276,26 @@ export class ProviderService {
         method: 'POST',
         headers,
         body: serializedBody ?? JSON.stringify(body),
-        signal: AbortSignal.timeout(networkSettings.aiRequestTimeoutMs),
+        signal: AbortSignal.any([timeout, done.signal]),
         ...proxyOptions,
       })
 
+      // Error responses, and gateways that ignore `stream: true`, answer with a JSON body.
+      let resBody: Record<string, unknown> | null
+      if (response.ok && stream) {
+        const probeBody = await splitProbeBody(response)
+        if ('stream' in probeBody) {
+          const first = await readFirstStreamContent(probeBody.stream, stream)
+          const latencyMs = Date.now() - start
+          return first.ok
+            ? { success: true, latencyMs, modelUsed: first.model || modelId, httpStatus: response.status }
+            : { success: false, latencyMs, error: first.error, modelUsed: modelId, httpStatus: response.status }
+        }
+        resBody = parseProbeJson(probeBody.text) as Record<string, unknown> | null
+      } else {
+        resBody = await response.json().catch(() => null) as Record<string, unknown> | null
+      }
       const latencyMs = Date.now() - start
-      const resBody = await response.json().catch(() => null) as Record<string, unknown> | null
 
       if (!response.ok) {
         let error = `HTTP ${response.status}`
@@ -1289,10 +1316,13 @@ export class ProviderService {
       return { success: true, latencyMs, modelUsed: valid.model || modelId, httpStatus: response.status }
     } catch (err: unknown) {
       const latencyMs = Date.now() - start
-      if (err instanceof DOMException && err.name === 'TimeoutError') {
-        return { success: false, latencyMs, error: `Request timed out (${Math.round(networkSettings.aiRequestTimeoutMs / 1000)}s)`, modelUsed: modelId }
+      if (timeout.aborted || isTimeoutError(err)) {
+        return { success: false, latencyMs, error: `Request timed out (${CONNECTIVITY_PROBE_TIMEOUT_MS / 1000}s)`, modelUsed: modelId }
       }
       return { success: false, latencyMs, error: err instanceof Error ? err.message : String(err), modelUsed: modelId }
+    } finally {
+      // The probe has what it needs; do not let the upstream keep generating.
+      done.abort()
     }
   }
 
@@ -1309,11 +1339,16 @@ export class ProviderService {
     hoistNestedMedia = true,
   ): Promise<ProviderTestStepResult> {
     const start = Date.now()
+    const timeout = AbortSignal.timeout(CONNECTIVITY_PROBE_TIMEOUT_MS)
+    const done = new AbortController()
+    // Same first-token rule as step 1 for the formats the proxy streams itself.
+    const streamKind = probeStreamKind(format)
     try {
       // Build an Anthropic Messages API request (same shape as what CLI sends)
       const anthropicReq: AnthropicRequest = {
         model: modelId,
         max_tokens: 64,
+        ...(streamKind ? { stream: true } : {}),
         messages: [{ role: 'user', content: 'Say "ok" and nothing else.' }],
       }
 
@@ -1399,7 +1434,7 @@ export class ProviderService {
         method: 'POST',
         headers,
         body: rawBody ?? JSON.stringify(payload),
-        signal: AbortSignal.timeout(networkSettings.aiRequestTimeoutMs),
+        signal: AbortSignal.any([timeout, done.signal]),
         ...proxyOptions,
       })
       const response = await post(transformedBody, serializedBody)
@@ -1411,8 +1446,25 @@ export class ProviderService {
           error: `Upstream HTTP ${response.status}: ${errText.slice(0, 200)}` }
       }
 
+      const probeBody = streamKind ? await splitProbeBody(response) : null
+      if (probeBody && 'stream' in probeBody) {
+        // Through the same stream converter the proxy uses, then judged on the
+        // Anthropic events it emits, so a broken stream transform fails here too.
+        const anthropicStream = format === 'openai_chat' || format === 'azure_openai'
+          ? openaiChatStreamToAnthropic(probeBody.stream, modelId)
+          : format === 'openai_responses'
+            ? openaiResponsesStreamToAnthropic(probeBody.stream, modelId)
+            : probeBody.stream
+        const first = await readFirstStreamContent(anthropicStream, 'anthropic')
+        const latencyMs = Date.now() - start
+        return first.ok
+          ? { success: true, latencyMs, modelUsed: first.model || modelId, httpStatus: response.status }
+          : { success: false, latencyMs, modelUsed: modelId, httpStatus: response.status, error: first.error }
+      }
+
       // Transform response back to Anthropic format
-      const responseBody = await response.json()
+      // A JSON body that fails to parse throws here, as `response.json()` did.
+      const responseBody = probeBody ? JSON.parse(probeBody.text) : await response.json()
       const anthropicRes = format === 'openai_chat' || format === 'azure_openai'
         ? openaiChatToAnthropic(responseBody, modelId)
         : format === 'openai_responses'
@@ -1438,15 +1490,225 @@ export class ProviderService {
       return { success: true, latencyMs, modelUsed: anthropicRes.model || modelId, httpStatus: response.status }
     } catch (err: unknown) {
       const latencyMs = Date.now() - start
-      if (err instanceof DOMException && err.name === 'TimeoutError') {
-        return { success: false, latencyMs, error: `Proxy pipeline timed out (${Math.round(networkSettings.aiRequestTimeoutMs / 1000)}s)`, modelUsed: modelId }
+      if (timeout.aborted || isTimeoutError(err)) {
+        return { success: false, latencyMs, error: `Proxy pipeline timed out (${CONNECTIVITY_PROBE_TIMEOUT_MS / 1000}s)`, modelUsed: modelId }
       }
       return { success: false, latencyMs, error: err instanceof Error ? err.message : String(err), modelUsed: modelId }
+    } finally {
+      done.abort()
     }
   }
 }
 
 // ─── Helpers ───────────────────────────────────────────────
+
+/**
+ * A connectivity probe needs a first token, not a whole turn. So it does not get
+ * networkSettings' aiRequestTimeoutMs (the "wait for the first token" budget of a
+ * real request, default 30 minutes) but 25s, which bounds the time to the first
+ * content delta on streaming formats and the whole reply on the others. Applies
+ * to each step of a test on its own.
+ */
+const CONNECTIVITY_PROBE_TIMEOUT_MS = 25_000
+
+/** The SSE dialect a probe reads. */
+type ProbeStreamKind = 'anthropic' | 'openai_chat' | 'openai_responses'
+
+type FirstStreamContent = { ok: true; model?: string } | { ok: false; error: string }
+
+type ProbeStreamStep = { model?: string; error?: string; content?: boolean }
+
+/**
+ * Formats probed streaming. Gemini, Vertex and Bedrock stream too, but through
+ * other framings (`alt=sse`, AWS event-stream); they keep the non-streamed probe.
+ */
+function probeStreamKind(format: ModelApiFormat): ProbeStreamKind | null {
+  if (format === 'anthropic') return 'anthropic'
+  if (format === 'openai_chat' || format === 'azure_openai') return 'openai_chat'
+  if (format === 'openai_responses') return 'openai_responses'
+  return null
+}
+
+function isTimeoutError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === 'TimeoutError'
+}
+
+function isJsonResponse(response: Response): boolean {
+  return (response.headers.get('content-type') ?? '').toLowerCase().includes('json')
+}
+
+function parseProbeJson(text: string): unknown {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Tell a JSON reply from an SSE stream by the body itself: a gateway that ignores
+ * `stream: true` may still label its JSON `text/plain`, and SSE never starts with
+ * `{` or `[`. The bytes read to decide are replayed, so the stream loses nothing.
+ */
+async function splitProbeBody(response: Response): Promise<{ text: string } | { stream: ReadableStream<Uint8Array> }> {
+  if (!response.body || isJsonResponse(response)) return { text: await response.text() }
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  const seen: Uint8Array[] = []
+  let head = ''
+  while (!head.trim()) {
+    const { done, value } = await reader.read()
+    if (done) break
+    seen.push(value)
+    head += decoder.decode(value, { stream: true })
+  }
+  const replay = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of seen) controller.enqueue(chunk)
+    },
+    async pull(controller) {
+      const { done, value } = await reader.read()
+      if (done) controller.close()
+      else controller.enqueue(value)
+    },
+    cancel(reason) {
+      return reader.cancel(reason)
+    },
+  })
+  return /^\s*[{[]/.test(head) ? { text: await new Response(replay).text() } : { stream: replay }
+}
+
+function probeRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null
+}
+
+function probeText(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+function probeErrorMessage(value: unknown, fallback: string): string {
+  return probeText(probeRecord(value)?.message) ?? probeText(value) ?? fallback
+}
+
+/**
+ * What one SSE event says about the probe: the model it names, an error the
+ * upstream reported in-stream, or whether it carries the first real content.
+ * A role-only or empty delta, or an empty block start, is not content.
+ */
+function inspectProbeStreamEvent(
+  kind: ProbeStreamKind,
+  eventName: string,
+  event: Record<string, unknown>,
+): ProbeStreamStep {
+  if (kind === 'anthropic') {
+    const type = probeText(event.type) ?? eventName
+    if (type === 'error' || (!probeText(event.type) && event.error)) {
+      return { error: probeErrorMessage(event.error, 'Upstream reported an error in the stream') }
+    }
+    if (type === 'message_start') return { model: probeText(probeRecord(event.message)?.model) }
+    if (type === 'content_block_start') {
+      const block = probeRecord(event.content_block)
+      return { content: Boolean(probeText(block?.text) ?? probeText(block?.thinking)) || block?.type === 'tool_use' }
+    }
+    if (type === 'content_block_delta') {
+      const delta = probeRecord(event.delta)
+      return { content: Boolean(probeText(delta?.text) ?? probeText(delta?.thinking) ?? probeText(delta?.partial_json)) }
+    }
+    return {}
+  }
+  if (kind === 'openai_chat') {
+    if (event.error) return { error: probeErrorMessage(event.error, 'Upstream reported an error in the stream') }
+    const choices = Array.isArray(event.choices) ? event.choices : []
+    const content = choices.some((choice) => {
+      const entry = probeRecord(choice)
+      const delta = probeRecord(entry?.delta) ?? probeRecord(entry?.message)
+      const toolCalls = delta?.tool_calls
+      return Boolean(probeText(delta?.content) ?? probeText(delta?.reasoning_content) ?? probeText(delta?.reasoning))
+        || (Array.isArray(toolCalls) && toolCalls.length > 0)
+    })
+    return { model: probeText(event.model), content }
+  }
+  const type = probeText(event.type) ?? eventName
+  if (type === 'error') {
+    return { error: probeText(event.message) ?? probeErrorMessage(event.error, 'Upstream reported an error in the stream') }
+  }
+  if (type === 'response.failed') {
+    return { error: probeErrorMessage(probeRecord(event.response)?.error, 'Upstream response failed') }
+  }
+  if (type === 'response.created' || type === 'response.in_progress') {
+    return { model: probeText(probeRecord(event.response)?.model) }
+  }
+  if (type.endsWith('.delta')) return { content: Boolean(probeText(event.delta)) }
+  return {}
+}
+
+/**
+ * Read an SSE stream only until the first content delta or an in-stream error,
+ * then cancel it. The caller aborts the request as well, so the upstream stops
+ * generating instead of finishing a reply nobody reads.
+ */
+async function readFirstStreamContent(
+  stream: ReadableStream<Uint8Array>,
+  kind: ProbeStreamKind,
+): Promise<FirstStreamContent> {
+  const reader = stream.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let eventName = ''
+  let dataLines: string[] = []
+  let model: string | undefined
+  let ended = false
+
+  const dispatch = (): FirstStreamContent | undefined => {
+    const data = dataLines.join('\n')
+    const name = eventName
+    dataLines = []
+    eventName = ''
+    if (!data) return undefined
+    if (data.trim() === '[DONE]') {
+      ended = true
+      return undefined
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(data)
+    } catch {
+      return undefined
+    }
+    const event = probeRecord(parsed)
+    if (!event) return undefined
+    const step = inspectProbeStreamEvent(kind, name, event)
+    if (step.model) model = step.model
+    if (step.error) return { ok: false, error: step.error }
+    if (step.content) return { ok: true, model }
+    return undefined
+  }
+
+  try {
+    while (!ended) {
+      const { done, value } = await reader.read()
+      buffer += done ? decoder.decode() : decoder.decode(value, { stream: true })
+      const lines = buffer.split(/\r?\n/)
+      buffer = done ? '' : lines.pop() ?? ''
+      if (done) lines.push('')
+      for (const line of lines) {
+        if (line === '') {
+          const verdict = dispatch()
+          if (verdict) return verdict
+          if (ended) break
+        } else if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim()
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).replace(/^ /, ''))
+        }
+      }
+      if (done) break
+    }
+    return { ok: false, error: 'Stream ended before any content: the upstream accepted the request but sent no output' }
+  } finally {
+    reader.cancel().catch(() => {})
+  }
+}
 
 /**
  * A connectivity probe is not part of a conversation, but gateways that bind the
@@ -1466,7 +1728,7 @@ async function buildDirectTestRequest(
   authStrategy: ProviderAuthStrategy,
   requestCompatibility?: RequestCompatibility,
   upstreamHeaders: Record<string, string> = {},
-): Promise<{ url: string; headers: Record<string, string>; body: Record<string, unknown>; serializedBody?: string }> {
+): Promise<{ url: string; headers: Record<string, string>; body: Record<string, unknown>; serializedBody?: string; stream?: ProbeStreamKind }> {
   const prompt = 'Say "ok" and nothing else.'
   const outputBudget = format !== 'anthropic'
     ? resolveRequestCompatibility({ model: modelId, max_tokens: 16, messages: [] }, {
@@ -1493,7 +1755,8 @@ async function buildDirectTestRequest(
         ...baseHeaders,
         ...buildOpenaiAuthHeaders({ url, apiKey, authStrategy, forceAzure }),
       },
-      body: { model: modelId, ...budgetParams, stream: false, messages: [{ role: 'user', content: prompt }] },
+      body: { model: modelId, ...budgetParams, stream: true, messages: [{ role: 'user', content: prompt }] },
+      stream: 'openai_chat',
     }
   }
   if (format === 'openai_responses') {
@@ -1504,7 +1767,8 @@ async function buildDirectTestRequest(
         ...baseHeaders,
         ...buildOpenaiAuthHeaders({ url, apiKey, authStrategy }),
       },
-      body: { model: modelId, ...budgetParams, input: [{ type: 'message', role: 'user', content: prompt }] },
+      body: { model: modelId, ...budgetParams, stream: true, input: [{ type: 'message', role: 'user', content: prompt }] },
+      stream: 'openai_responses',
     }
   }
   if (format === 'google_vertex' && isVertexAnthropicTarget(base, modelId)) {
@@ -1569,7 +1833,8 @@ async function buildDirectTestRequest(
       'anthropic-version': '2023-06-01',
       ...buildAnthropicAuthHeaders(apiKey, authStrategy),
     },
-    body: { model: modelId, max_tokens: 16, messages: [{ role: 'user', content: prompt }] },
+    body: { model: modelId, max_tokens: 16, stream: true, messages: [{ role: 'user', content: prompt }] },
+    stream: 'anthropic',
   }
 }
 
