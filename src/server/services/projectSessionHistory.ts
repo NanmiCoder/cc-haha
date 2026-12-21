@@ -289,7 +289,9 @@ export class ProjectSessionHistory {
       }
       if (key !== this.source.revision()) continue
       rows.sort((a, b) => Date.parse(b.modifiedAt) - Date.parse(a.modifiedAt) || a.id.localeCompare(b.id) || a.transcriptPath.localeCompare(b.transcriptPath))
-      this.catalog = { key, expiresAt: this.source.now() + 5000, rows }
+      // A building index can commit its first row before its revision changes.
+      // Let the next sidebar poll see it rather than caching an empty launch.
+      this.catalog = rows.length ? { key, expiresAt: this.source.now() + 5000, rows } : null
       return rows
     }
     throw new ApiError(409, 'Project history changed during loading; retry from the first page', 'PROJECT_HISTORY_CHANGED')

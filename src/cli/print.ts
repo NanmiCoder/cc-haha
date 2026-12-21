@@ -412,7 +412,7 @@ import {
   resolveTeammatePermissionRequests,
   takeLeadMailboxTurn,
 } from '../utils/swarm/printLeaderPermissionBridge.js'
-import { removeTeammateFromTeamFile, readTeamFile, getTeamFilePath, unregisterTeamForSessionCleanup } from '../utils/swarm/teamHelpers.js'
+import { removeTeammateFromTeamFile, readTeamFile, getTeamFilePath, getRegisteredTeamLifecycle, unregisterTeamForSessionCleanup } from '../utils/swarm/teamHelpers.js'
 import { clearLeaderTeamName, setLeaderTeamName } from '../utils/tasks.js'
 import { clearTeammateColors } from '../utils/swarm/teammateLayoutManager.js'
 import { buildTeamRuntimeSnapshot, confirmTeamRuntimeResume, teamRuntimeSnapshotHoldsMail } from '../utils/swarm/teamRuntimeSnapshot.js'
@@ -3584,9 +3584,14 @@ function runHeadlessStreaming(
           // The host ended this team and removed its directories (the user
           // cancelled or ended it). Let go of it as TeamDelete would, or the
           // lead could never form another team in this session.
-          const endedTeam = message.request.team_name
-          if (getAppState().teamContext?.teamName === endedTeam) {
-            unregisterTeamForSessionCleanup(endedTeam)
+          const { team_name: endedTeam, created_at: endedAt } = message.request
+          const context = getAppState().teamContext
+          const registered = getRegisteredTeamLifecycle(endedTeam)
+          const attachedAt = context?.createdAt ?? registered?.identity.createdAt
+          if (context?.teamName === endedTeam && (endedAt !== undefined && attachedAt !== undefined
+            ? endedAt === attachedAt
+            : !readTeamFile(endedTeam))) {
+            if (registered?.identity.createdAt === attachedAt) unregisterTeamForSessionCleanup(endedTeam, registered)
             clearTeammateColors()
             clearLeaderTeamName()
             Object.assign(leadMailboxPoll, createLeadMailboxPollState(), { revision: leadMailboxPoll.revision + 1 })

@@ -323,6 +323,7 @@ export type AppState = DeepImmutable<{
   teamContext?: {
     teamName: string
     teamFilePath: string
+    createdAt?: number
     leadAgentId: string
     // Self-identity for swarm members (separate processes in tmux panes)
     // Note: This is different from toolUseContext.agentId which is for in-process subagents

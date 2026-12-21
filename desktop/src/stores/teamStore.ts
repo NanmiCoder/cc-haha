@@ -24,6 +24,7 @@ import {
   mapHistoryMessagesToUiMessages,
   mergeReconstructedRunActivity,
   reconstructRunActivityFromTranscript,
+  type PerSessionState,
 } from './chatStore'
 import { useTabStore } from './tabStore'
 import { releaseWorkspaceSession } from '../lib/workspace/releaseSession'
@@ -58,12 +59,15 @@ const memberTranscriptCursors = new Map<string, {
   afterOrdinal: number
 }>()
 const memberTranscriptEntries = new Map<string, MessageEntry[]>()
+// A live tool update can replace a durable row while keeping its id.
+const memberDurableTranscriptRows = new WeakSet<UIMessage>()
 const memberTranscriptNotifications = new Map<string, AgentTaskNotification[]>()
 const memberRefreshGenerations = new Map<string, number>()
 const memberRefreshRequests = new Map<string, {
   storeGeneration: number
   lifecycleGeneration: number
   incarnationKey: string
+  direction?: 'older'
   token: object
   promise: Promise<void>
 }>()
@@ -620,16 +624,33 @@ function appendWorkbenchSnapshot(
   timeline: TeamWorkbenchTimeline | undefined,
   snapshot: TeamWorkbenchSnapshot,
 ): TeamWorkbenchTimeline {
-  const previous = timeline?.snapshots.at(-1)
-  if (previous?.version === snapshot.version) {
-    return { ...timeline!, source: 'live', loading: false, error: null }
+  const history = timeline?.snapshots ?? []
+  const previous = history.at(-1)
+  if (timeline && previous?.version === snapshot.version) {
+    const { stoppedWorkerIds } = snapshot
+    const changed = !sameStringArray(previous.stoppedWorkerIds ?? [], stoppedWorkerIds ?? [])
+    return {
+      ...timeline,
+      snapshots: changed
+        ? [...history.slice(0, -1), { ...previous, stoppedWorkerIds }]
+        : history,
+      source: 'live',
+      loading: false,
+      error: null,
+    }
   }
+
   const deduped = shareSnapshotPayloadReferences(snapshot, previous)
-  const snapshots = boundWorkbenchSnapshots([...(timeline?.snapshots ?? []), deduped])
+  const snapshots = [...history, deduped]
+  // Stopped workers are live process state, not part of the replay frame.
+  if (previous?.stoppedWorkerIds) {
+    const { stoppedWorkerIds: _, ...frame } = previous
+    snapshots[snapshots.length - 2] = frame
+  }
   return {
     teamName: snapshot.team.name,
     source: 'live',
-    snapshots,
+    snapshots: boundWorkbenchSnapshots(snapshots),
     loading: false,
     error: null,
   }
@@ -744,6 +765,7 @@ function pendingMessagesWithoutTranscriptEcho(
 export function mergeMemberTranscriptMessages(
   existingMessages: UIMessage[],
   transcriptMessages: UIMessage[],
+  older = false,
 ): UIMessage[] {
   const existingDurableIds = new Set(
     existingMessages.filter(message => !isPendingMemberMessage(message)).map(message => message.id),
@@ -754,8 +776,9 @@ export function mergeMemberTranscriptMessages(
     seenIds.add(message.id)
     return true
   })
-  const pendingMessages = pendingMessagesWithoutTranscriptEcho(
-    existingMessages.filter(isPendingMemberMessage),
+  const pending = existingMessages.filter(isPendingMemberMessage)
+  const pendingMessages = older ? pending : pendingMessagesWithoutTranscriptEcho(
+    pending,
     // Replaying a full transcript must not spend an already seen echo again
     // on a later identical send (or on the second of two queued sends).
     durableMessages.filter(message => !existingDurableIds.has(message.id)),
@@ -911,16 +934,15 @@ function removeAwaitingMemberReply(sessionId: string, reply: AwaitingMemberReply
 function mergeTranscriptEntries(
   existingEntries: MessageEntry[],
   incomingEntries: MessageEntry[],
+  prepend = false,
 ): MessageEntry[] {
   const seenIds = new Set(existingEntries.map(entry => entry.id))
-  return [
-    ...existingEntries,
-    ...incomingEntries.filter((entry) => {
-      if (seenIds.has(entry.id)) return false
-      seenIds.add(entry.id)
-      return true
-    }),
-  ]
+  const unseen = incomingEntries.filter((entry) => {
+    if (seenIds.has(entry.id)) return false
+    seenIds.add(entry.id)
+    return true
+  })
+  return prepend ? [...unseen, ...existingEntries] : [...existingEntries, ...unseen]
 }
 
 function mergeTranscriptNotifications(
@@ -1130,6 +1152,8 @@ function syncMemberSessionMessages(
   requestedMutationEpoch?: number,
   requestedTaskUpdatedAt?: Map<string, number>,
   requestedStreamRevision?: number,
+  historyUpdate?: Pick<PerSessionState, 'historyPage' | 'historyWindowed' | 'historyPageLoading' | 'historyError'>,
+  transcriptReset = false,
 ) {
   const isTerminal = member.status === 'completed' || Boolean(snapshot?.deletedAt)
   const failure = member.status === 'error' ? member.lastError ?? null : undefined
@@ -1175,6 +1199,9 @@ function syncMemberSessionMessages(
       : ''
     const mutationEpochChanged = requestedMutationEpoch !== undefined &&
       (nextState.historyMutationEpoch ?? 0) !== requestedMutationEpoch
+    const mergeLiveRows = messages !== nextState.messages && (
+      preserveLiveConversation || (transcriptReset && mutationEpochChanged)
+    )
     const taskFreshnessChanged = existing && Object.values(
       existing.backgroundAgentTasks ?? {},
     ).some((task) => {
@@ -1219,8 +1246,11 @@ function syncMemberSessionMessages(
         ...state.sessions,
         [sessionId]: {
           ...nextState,
-          messages: preserveLiveConversation
-            ? mergeDurableMemberTranscriptWithLive(messages, nextState.messages)
+          ...historyUpdate,
+          messages: mergeLiveRows
+            ? mergeDurableMemberTranscriptWithLive(messages, nextState.messages.filter(message => (
+                !memberDurableTranscriptRows.has(message) && !isPendingMemberMessage(message)
+              )))
             : messages,
           ...(activity ? {
             agentTaskNotifications: mergedActivity!.agentTaskNotifications,
@@ -1328,7 +1358,7 @@ type TeamStore = {
   setWorkbenchHistoryIndex: (sessionId: string, index: number | null) => void
   getTeamByMemberSessionId: (sessionId: string) => TeamDetail | null
   getMemberBySessionId: (sessionId: string) => TeamMember | null
-  refreshMemberSession: (sessionId: string) => Promise<void>
+  refreshMemberSession: (sessionId: string, direction?: 'older') => Promise<void>
   ensureMemberSession: (sessionId: string) => Promise<void>
   openMemberFromActivity: (
     leadSessionId: string,
@@ -1703,7 +1733,7 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
     return team.members.find((member) => memberSessionIdForTeam(team, member) === sessionId) ?? null
   },
 
-  refreshMemberSession: (sessionId) => {
+  refreshMemberSession: (sessionId, direction) => {
     const team = get().getTeamByMemberSessionId(sessionId)
     const member = get().getMemberBySessionId(sessionId)
     if (!team || !member) return Promise.resolve()
@@ -1711,7 +1741,32 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
     const storeGeneration = teamStoreGeneration
     const lifecycleGeneration = teamLifecycleGenerations.get(team.name) ?? 0
     const incarnationKey = memberIncarnationKey(team, member)
+    const inFlight = memberRefreshRequests.get(sessionId)
+    if (
+      inFlight?.storeGeneration === storeGeneration &&
+      inFlight.lifecycleGeneration === lifecycleGeneration &&
+      inFlight.incarnationKey === incarnationKey
+    ) {
+      if (direction === 'older' && inFlight.direction !== 'older') {
+        const pendingGeneration = memberRefreshGenerations.get(sessionId)
+        return inFlight.promise.then(() => {
+          if (teamStoreGeneration === storeGeneration && memberRefreshGenerations.get(sessionId) === pendingGeneration) {
+            return get().refreshMemberSession(sessionId, direction)
+          }
+        })
+      }
+      return inFlight.promise
+    }
     const requestedSession = useChatStore.getState().sessions[sessionId]
+    const previousCursor = memberTranscriptCursors.get(sessionId)
+    const cursorMatchesMember = previousCursor?.teamName === team.name &&
+      previousCursor.agentId === member.agentId &&
+      previousCursor.incarnationId === teamIdentityKey(team)
+    const before = direction === 'older' && cursorMatchesMember ? requestedSession?.historyPage?.nextCursor : undefined
+    if (direction === 'older' && !before) return Promise.resolve()
+
+    const generation = (memberRefreshGenerations.get(sessionId) ?? 0) + 1
+    memberRefreshGenerations.set(sessionId, generation)
     const requestedMutationEpoch = requestedSession?.historyMutationEpoch ?? 0
     const requestedStreamRevision = requestedSession?.agentStreamRevision ?? 0
     const requestedTaskUpdatedAt = new Map<string, number>()
@@ -1719,21 +1774,6 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
       requestedTaskUpdatedAt.set(task.taskId, task.updatedAt)
       if (task.toolUseId) requestedTaskUpdatedAt.set(task.toolUseId, task.updatedAt)
     }
-    const inFlight = memberRefreshRequests.get(sessionId)
-    if (
-      inFlight?.storeGeneration === storeGeneration &&
-      inFlight.lifecycleGeneration === lifecycleGeneration &&
-      inFlight.incarnationKey === incarnationKey
-    ) {
-      return inFlight.promise
-    }
-    const generation = (memberRefreshGenerations.get(sessionId) ?? 0) + 1
-    memberRefreshGenerations.set(sessionId, generation)
-    const previousCursor = memberTranscriptCursors.get(sessionId)
-    const cursorMatchesMember = previousCursor?.teamName === team.name &&
-      previousCursor.agentId === member.agentId &&
-      previousCursor.incarnationId === teamIdentityKey(team)
-
     const operation = (async () => {
       try {
         const response = await teamsApi.getMemberTranscript(
@@ -1741,6 +1781,7 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
           member.agentId,
           {
             ...(cursorMatchesMember ? previousCursor : {}),
+            ...(before ? { before } : {}),
             ...(team.leadSessionId ? { leadSessionId: team.leadSessionId } : {}),
             ...(team.incarnationId ? { incarnationId: team.incarnationId } : {}),
           },
@@ -1776,14 +1817,16 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
         const hasIncrementalMetadata = typeof response.signature === 'string' &&
           typeof response.cursor === 'string' &&
           response.afterOrdinal !== undefined
-        const existingEntries = memberTranscriptEntries.get(sessionId) ?? []
-        const existingNotifications = memberTranscriptNotifications.get(sessionId) ?? []
-        const mergedEntries = cursorMatchesMember && !response.reset && hasIncrementalMetadata
-          ? mergeTranscriptEntries(existingEntries, asEntries)
-          : mergeTranscriptEntries([], asEntries)
-        const mergedNotifications = cursorMatchesMember && !response.reset && hasIncrementalMetadata
-          ? mergeTranscriptNotifications(existingNotifications, response.taskNotifications ?? [])
-          : mergeTranscriptNotifications([], response.taskNotifications ?? [])
+        const canMerge = cursorMatchesMember && !response.reset && hasIncrementalMetadata
+        const older = Boolean(before && canMerge)
+        const historyPage = response.historyPage ?? (canMerge ? requestedSession?.historyPage : undefined)
+        const existingEntries = canMerge ? memberTranscriptEntries.get(sessionId) ?? [] : []
+        const existingNotifications = canMerge ? memberTranscriptNotifications.get(sessionId) ?? [] : []
+        const incomingNotifications = response.taskNotifications ?? []
+        const mergedEntries = mergeTranscriptEntries(existingEntries, asEntries, older)
+        const mergedNotifications = older
+          ? mergeTranscriptNotifications(incomingNotifications, existingNotifications)
+          : mergeTranscriptNotifications(existingNotifications, incomingNotifications)
         memberTranscriptEntries.set(sessionId, mergedEntries)
         memberTranscriptNotifications.set(sessionId, mergedNotifications)
         const incomingOwnerAgentIds = response.ownerAgentIds ?? []
@@ -1817,11 +1860,12 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
           mergedEntries,
           { includeTeammateMessages: true },
         )
+        for (const message of transcriptMessages) memberDurableTranscriptRows.add(message)
         const currentMutationEpoch = useChatStore.getState().sessions[sessionId]
           ?.historyMutationEpoch ?? 0
-        const mergedMessages = currentMutationEpoch !== requestedMutationEpoch
+        const mergedMessages = !response.reset && !older && currentMutationEpoch !== requestedMutationEpoch
           ? mergeMemberTranscriptDelta(existingMessages, transcriptMessages)
-          : mergeMemberTranscriptMessages(existingMessages, transcriptMessages)
+          : mergeMemberTranscriptMessages(existingMessages, transcriptMessages, older)
         const activity = reconstructRunActivityFromTranscript(mergedEntries, mergedNotifications)
         if (hasIncrementalMetadata) {
           memberTranscriptCursors.set(sessionId, {
@@ -1848,8 +1892,14 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
           requestedMutationEpoch,
           requestedTaskUpdatedAt,
           requestedStreamRevision,
+          historyPage || requestedSession?.historyPage ? {
+            historyPage,
+            historyWindowed: Boolean(historyPage?.nextCursor),
+            ...(before || !canMerge ? { historyPageLoading: false, historyError: null } : {}),
+          } : undefined,
+          response.reset,
         )
-      } catch {
+      } catch (error) {
         const currentTeam = get().getTeamByMemberSessionId(sessionId)
         const currentMember = get().getMemberBySessionId(sessionId)
         if (
@@ -1874,6 +1924,10 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
           undefined,
           undefined,
           requestedStreamRevision,
+          before ? {
+            historyPageLoading: false,
+            historyError: error instanceof Error ? error.message : String(error),
+          } : undefined,
         )
       }
     })()
@@ -1887,9 +1941,18 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
       storeGeneration,
       lifecycleGeneration,
       incarnationKey,
+      direction,
       token,
       promise: request,
     })
+    if (before) {
+      useChatStore.getState().applyBoundedUpdate(state => ({
+        sessions: {
+          ...state.sessions,
+          [sessionId]: { ...state.sessions[sessionId]!, historyPageLoading: true, historyError: null },
+        },
+      }))
+    }
     return request
   },
 
@@ -2681,6 +2744,7 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
           ...latest,
           version: `${latest.version}:deleted`,
           generatedAt: deletedAt,
+          stoppedWorkerIds: undefined,
           deletedAt,
           team: {
             ...latest.team,

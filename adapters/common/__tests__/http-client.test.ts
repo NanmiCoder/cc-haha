@@ -182,7 +182,9 @@ describe('AdapterHttpClient', () => {
         project: { projectName: 'allowed' },
       })
       await expect(client.matchProject('secret')).resolves.toEqual({})
-      await expect(client.matchProject(outsideDir)).resolves.toEqual({})
+      // An absolute path that exists but sits outside the boundary is a scope
+      // refusal, not "not found" — callers must be able to say why (#IM-SCOPE).
+      await expect(client.matchProject(outsideDir)).resolves.toEqual({ outOfScope: fs.realpathSync(outsideDir) })
     } finally {
       fs.rmSync(rootDir, { recursive: true, force: true })
       fs.rmSync(outsideDir, { recursive: true, force: true })
@@ -221,10 +223,41 @@ describe('AdapterHttpClient', () => {
 
       expect(result.project).toBeUndefined()
       expect(result.ambiguous).toBeUndefined()
+      // The path is real; the boundary is the reason. Callers turn this into
+      // the scope hint instead of the misleading "not found".
+      expect(result.outOfScope).toBe(fs.realpathSync(projectDir))
       expect((globalThis.fetch as any).mock.calls).toHaveLength(0)
     } finally {
       fs.rmSync(rootDir, { recursive: true, force: true })
       fs.rmSync(projectDir, { recursive: true, force: true })
+    }
+  })
+
+  it('listRecentProjectsWithScope reports how many projects the boundary dropped', async () => {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'im-root-'))
+    const allowedDir = fs.mkdtempSync(path.join(rootDir, 'allowed-'))
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'im-out-'))
+    try {
+      client = new AdapterHttpClient('ws://127.0.0.1:3456', { allowedProjectRoots: [rootDir] })
+      globalThis.fetch = mock(() =>
+        Promise.resolve(Response.json({
+          projects: [
+            { projectName: 'allowed', realPath: allowedDir, sessionCount: 1 },
+            { projectName: 'secret-a', realPath: outsideDir, sessionCount: 2 },
+            { projectName: 'missing-root', realPath: path.join(outsideDir, 'ghost'), sessionCount: 0 },
+          ],
+        }))
+      ) as any
+
+      await expect(client.listRecentProjectsWithScope()).resolves.toEqual({
+        projects: [expect.objectContaining({ projectName: 'allowed' })],
+        outOfScopeCount: 2,
+      })
+      // The plain list keeps its shape for callers that do not need the count.
+      await expect(client.listRecentProjects()).resolves.toHaveLength(1)
+    } finally {
+      fs.rmSync(rootDir, { recursive: true, force: true })
+      fs.rmSync(outsideDir, { recursive: true, force: true })
     }
   })
 
