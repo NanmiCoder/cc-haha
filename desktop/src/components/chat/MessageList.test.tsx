@@ -38,12 +38,18 @@ import { useSettingsStore } from '../../stores/settingsStore'
 import { initializeChatAppearance, useChatAppearanceStore } from '../../stores/chatAppearanceStore'
 import { CHAT_APPEARANCE_STORAGE_KEY } from '../../lib/chatAppearance'
 import {
+  DEFAULT_ACTIVITY_DISPLAY_MODE,
+  useActivityDisplayModeStore,
+} from '../../stores/activityDisplayModeStore'
+import {
   DEFAULT_SELECTION_MENU_PLACEMENT,
   useSelectionMenuPlacementStore,
 } from '../../stores/selectionMenuPlacementStore'
+import { useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useSideChatStore } from '../../stores/sideChatStore'
 import { useTabStore } from '../../stores/tabStore'
+import { useActivityPanelStore } from '../../stores/activityPanelStore'
 import { useTrajectoryViewStore } from '../../stores/trajectoryViewStore'
 import { useUIStore } from '../../stores/uiStore'
 import { useTeamStore } from '../../stores/teamStore'
@@ -341,6 +347,7 @@ describe('MessageList nested tool calls', () => {
     useChatStore.setState({ sessions: { [ACTIVE_TAB]: makeSessionState() } })
     useTeamStore.getState().clearTeam()
     useSelectionMenuPlacementStore.setState({ placement: DEFAULT_SELECTION_MENU_PLACEMENT })
+    useActivityDisplayModeStore.setState({ mode: DEFAULT_ACTIVITY_DISPLAY_MODE })
     useWorkspaceChatContextStore.setState(useWorkspaceChatContextStore.getInitialState(), true)
     // The workspace panel store is a shared singleton; reset it so preview tabs opened by
     // one test (clicking a change-card row) don't dedupe/leak into the next test.
@@ -403,6 +410,52 @@ describe('MessageList nested tool calls', () => {
     expect(useChatStore.getState().sessions[ACTIVE_TAB]?.messages.map((message) => message.id)).toEqual(['old', 'live'])
   })
 
+
+  it('loads earlier team member messages without losing a concurrent tail update', async () => {
+    const member = { agentId: 'worker@history-team', name: 'worker', role: 'worker', status: 'idle' as const }
+    const team = { name: 'history-team', leadSessionId: 'history-lead', members: [member] }
+    const id = `team-member:${member.agentId}`
+    useTeamStore.setState({ memberTeamBySession: { [id]: team } })
+    const row = (messageId: string, content: string) => ({
+      id: messageId, type: 'assistant', content, timestamp: '2026-01-01T00:00:00Z',
+    })
+    const page = { nextCursor: 'before-1', hasMore: true, historyComplete: false, sourceVersion: 'v1', scannedBytes: 1024, omittedOversizedEntries: 0 }
+    let finishPoll!: () => void
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('Unexpected fetch'))
+      .mockResolvedValueOnce(Response.json({ messages: [row('initial', 'Recent member message')], signature: 'v1', cursor: 'tail-1', afterOrdinal: -1, historyPage: page }))
+      .mockImplementationOnce(() => new Promise(resolve => {
+        finishPoll = () => resolve(Response.json({ messages: [row('new', 'New member reply')], signature: 'v2', cursor: 'tail-2', afterOrdinal: -1 }))
+      }))
+      .mockResolvedValueOnce(Response.json({ messages: [row('old', 'Earlier member message')], signature: 'v2', cursor: 'tail-2', afterOrdinal: -1, historyPage: { ...page, nextCursor: 'before-2' } }))
+      .mockResolvedValueOnce(Response.json({ messages: [], signature: 'v2', cursor: 'tail-2', afterOrdinal: -1 }))
+
+    const { refreshMemberSession } = useTeamStore.getState()
+    await refreshMemberSession(id)
+    render(<MessageList sessionId={id} />)
+    expect(screen.getByText('Recent member message')).toBeTruthy()
+    const poll = refreshMemberSession(id)
+    fireEvent.click(screen.getByRole('button', { name: 'Load earlier messages' }))
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    await act(async () => { finishPoll(); await poll })
+    expect(await screen.findByText('Earlier member message')).toBeTruthy()
+    expect(useChatStore.getState().sessions[id]?.messages.map(message => message.id)).toEqual(['old', 'initial', 'new'])
+
+    await act(async () => { await refreshMemberSession(id) })
+    const path = '/api/teams/history-team/members/worker%40history-team/transcript'
+    const incremental = { incremental: 'true', leadSessionId: team.leadSessionId }
+    const latest = { ...incremental, signature: 'v2', cursor: 'tail-2', afterOrdinal: '-1' }
+    expect(fetchMock.mock.calls.map(([input, init]) => {
+      const url = new URL(String(input))
+      return [init?.method, url.pathname, Object.fromEntries(url.searchParams)]
+    })).toEqual([
+      ['GET', path, incremental],
+      ['GET', path, { ...incremental, signature: 'v1', cursor: 'tail-1', afterOrdinal: '-1' }],
+      ['GET', path, { ...latest, before: 'before-1' }],
+      ['GET', path, latest],
+    ])
+    expect(useChatStore.getState().sessions[id]?.historyPage?.nextCursor).toBe('before-2')
+  })
 
   it('does not render internal recovery state as a history banner', () => {
     useChatStore.setState({ sessions: { [ACTIVE_TAB]: makeSessionState({ historyWindowed: true, historyRecoveryStatus: 'incomplete' }) } })
@@ -1788,6 +1841,57 @@ describe('MessageList nested tool calls', () => {
         toolUseId: 'second-tool',
       },
     })
+  })
+
+  it('resolves root subagent AskUserQuestion cards from scoped tool_result originalToolUseId', () => {
+    const messages: UIMessage[] = [
+      {
+        id: 'agent-call',
+        type: 'tool_use',
+        toolName: 'Agent',
+        toolUseId: 'agent-1',
+        input: { prompt: 'Check options' },
+        timestamp: 1,
+      },
+      {
+        id: 'subagent-ask',
+        type: 'tool_use',
+        toolName: 'AskUserQuestion',
+        toolUseId: 'sub-ask-1',
+        input: {
+          questions: [{ question: 'Which target?', options: [{ label: 'Staging' }, { label: 'Prod' }] }],
+        },
+        timestamp: 2,
+      },
+      {
+        id: 'subagent-ask-result',
+        type: 'tool_result',
+        toolUseId: 'agent-1/sub-ask-1',
+        originalToolUseId: 'sub-ask-1',
+        parentToolUseId: 'agent-1',
+        content: {
+          questions: [{ question: 'Which target?', options: [{ label: 'Staging' }, { label: 'Prod' }] }],
+          answers: { 'Which target?': 'Staging' },
+        },
+        isError: false,
+        timestamp: 3,
+      },
+      {
+        id: 'later-user',
+        type: 'user_text',
+        content: 'Follow up',
+        timestamp: 4,
+      },
+    ]
+
+    const { toolResultMap, supersededAskUserQuestionIds } = buildRenderModel(messages, null)
+
+    expect(toolResultMap.get('sub-ask-1')).toMatchObject({
+      type: 'tool_result',
+      originalToolUseId: 'sub-ask-1',
+      content: { answers: { 'Which target?': 'Staging' } },
+    })
+    expect(supersededAskUserQuestionIds.has('sub-ask-1')).toBe(false)
   })
 
   it('renders goal events as visible status cards', () => {
@@ -3835,7 +3939,7 @@ describe('MessageList nested tool calls', () => {
     expect(within(dialog).queryByText(/\{"results"/)).toBeNull()
   })
 
-  it('renders copy controls for user messages and scopes assistant copy to a single reply', async () => {
+  it('renders copy controls for user messages and copies the whole turn reply', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     Object.assign(navigator, {
       clipboard: {
@@ -3882,13 +3986,12 @@ describe('MessageList nested tool calls', () => {
 
     fireEvent.click(replyCopies[0]!)
 
+    // A turn's prose is split into segments by the tool runs between them, and
+    // the reader copying "the reply" wants the whole answer — not just the
+    // paragraph that happened to land after the last tool call.
     await waitFor(() => {
-      expect(writeText).toHaveBeenCalledWith('再看 desktop 前后端边界。')
+      expect(writeText).toHaveBeenCalledWith('先看 CLI 和服务端入口。\n\n再看 desktop 前后端边界。')
     })
-    // Still that reply alone, never the turn's replies glued together.
-    expect(writeText).not.toHaveBeenCalledWith(
-      '先看 CLI 和服务端入口。\n再看 desktop 前后端边界。'
-    )
   })
 
   it('leaves a mid-turn reply with no action bar to reserve space for', () => {
@@ -4031,6 +4134,58 @@ describe('MessageList nested tool calls', () => {
     } })
     expect(useWorkspaceChatContextStore.getState().referencesBySession[ACTIVE_TAB] ?? []).toEqual([])
     expect(window.getSelection()?.toString()).toBe('')
+  })
+
+  it('offers Ask in side chat for selected text in Antigravity ACP sessions', async () => {
+    useSessionStore.setState({
+      sessions: [{
+        id: ACTIVE_TAB,
+        title: 'Antigravity session',
+        createdAt: '2026-11-27T00:00:00.000Z',
+        modifiedAt: '2026-11-27T00:00:00.000Z',
+        messageCount: 1,
+        projectPath: '/repo',
+        projectRoot: '/repo',
+        workDir: '/repo',
+        workDirExists: true,
+        runtimeProviderId: 'antigravity-acp',
+        runtimeModelId: 'gemini-4-neon',
+      }],
+    })
+    useSessionRuntimeStore.getState().setSelection(ACTIVE_TAB, {
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-4-neon',
+      effortLevel: 'high',
+    })
+    try {
+      useChatStore.setState({
+        sessions: {
+          [ACTIVE_TAB]: makeSessionState({
+            messages: [{
+              id: 'agy-assistant-side',
+              type: 'assistant_text',
+              content: 'Explain this Antigravity selection.',
+              timestamp: 1,
+            }],
+          }),
+        },
+      })
+      render(<MessageList />)
+      await selectMessageText(screen.getByText('Explain this Antigravity selection.'), 'Antigravity selection')
+      fireEvent.click(screen.getByRole('button', { name: 'Ask in side chat' }))
+      expect(openSideChat).toHaveBeenCalledWith(ACTIVE_TAB, {
+        reference: {
+          kind: 'chat-selection',
+          path: 'chat://assistant/agy-assistant-side',
+          name: 'Assistant message',
+          quote: 'Antigravity selection',
+          sourceRole: 'assistant',
+          messageId: 'agy-assistant-side',
+        },
+      })
+    } finally {
+      useSessionRuntimeStore.getState().clearSelection(ACTIVE_TAB)
+    }
   })
 
   it('adds selected user message text to the composer context', async () => {
@@ -7036,6 +7191,67 @@ describe('MessageList nested tool calls', () => {
       type: 'success',
       message: 'Created forked conversation "Branched session".',
     })
+  })
+
+  it('offers and triggers transcript branching for completed Antigravity messages', async () => {
+    const branchSession = vi.fn().mockResolvedValue({
+      sessionId: 'branched-agy-session-1',
+      title: 'Branched Antigravity',
+      workDir: '/tmp/source-project',
+    })
+    const connectToSession = vi.fn()
+    useSessionStore.setState({
+      sessions: [{
+        id: ACTIVE_TAB,
+        title: 'Antigravity session',
+        createdAt: '2026-05-19T00:00:00.000Z',
+        modifiedAt: '2026-05-19T00:00:00.000Z',
+        messageCount: 2,
+        projectPath: '/tmp/source-project',
+        projectRoot: '/tmp/source-project',
+        workDir: '/tmp/source-project',
+        workDirExists: true,
+        runtimeProviderId: 'antigravity-acp',
+        runtimeModelId: 'gemini-3.8-pro',
+      }],
+      branchSession: branchSession as never,
+    })
+    useChatStore.setState({
+      connectToSession: connectToSession as never,
+      sessions: {
+        [ACTIVE_TAB]: makeSessionState({
+          messages: [
+            {
+              id: 'agy-user-1',
+              transcriptMessageId: 'transcript-agy-user-1',
+              type: 'user_text',
+              content: 'First Antigravity turn',
+              timestamp: 1,
+            },
+            {
+              id: 'agy-assistant-1',
+              transcriptMessageId: 'transcript-agy-assistant-1',
+              type: 'assistant_text',
+              content: 'First Antigravity reply',
+              timestamp: 2,
+            },
+          ],
+        }),
+      },
+    })
+
+    render(<MessageList />)
+
+    const branchButtons = screen.getAllByRole('button', { name: 'Fork a new conversation' })
+    expect(branchButtons).toHaveLength(2)
+
+    fireEvent.click(branchButtons[1]!)
+
+    await waitFor(() => {
+      expect(branchSession).toHaveBeenCalledWith(ACTIVE_TAB, 'transcript-agy-assistant-1')
+    })
+    expect(connectToSession).toHaveBeenCalledWith('branched-agy-session-1')
+    expect(useTabStore.getState().activeTabId).toBe('branched-agy-session-1')
   })
 
   it('hides branch actions while the current session is still running', () => {
@@ -11509,5 +11725,213 @@ describe('MessageList edit and resend', () => {
       { type: 'image', name: 'shot.png', mimeType: 'image/png', data: 'data:image/png;base64,AAAA' },
     ])
     expect(options).toMatchObject({ displayContent: 'How do I stop it?' })
+  })
+
+  it('shows read-only per-turn file change cards for Antigravity ACP sessions without undo or conversation-rewind buttons', async () => {
+    useSessionStore.setState({
+      sessions: [{
+        id: ACTIVE_TAB,
+        title: 'Antigravity Session',
+        messageCount: 6,
+        createdAt: '',
+        modifiedAt: '',
+        projectPath: '/repo',
+        workDir: '/repo',
+        workDirExists: true,
+        runtimeProviderId: 'antigravity-acp',
+        runtimeModelId: 'gemini-3.8-pro',
+      }],
+    })
+    setup([
+      { id: 'user-1', type: 'user_text', content: 'Turn 1 edit', transcriptMessageId: 'user-1', timestamp: 1 },
+      { id: 'assistant-1', type: 'assistant_text', content: 'Edited app.ts', timestamp: 2 },
+      { id: 'user-2', type: 'user_text', content: 'Turn 2 question', transcriptMessageId: 'user-2', timestamp: 3 },
+      { id: 'assistant-2', type: 'assistant_text', content: 'Answered without edits', timestamp: 4 },
+      { id: 'user-3', type: 'user_text', content: 'Turn 3 edit', transcriptMessageId: 'user-3', timestamp: 5 },
+      { id: 'assistant-3', type: 'assistant_text', content: 'Created helper.ts', timestamp: 6 },
+    ], [
+      checkpoint('user-1', 0, 3, {
+        code: { available: true, filesChanged: ['/repo/src/app.ts'], insertions: 4, deletions: 1 },
+        workDir: '/repo',
+        restoreAvailable: false,
+      }),
+      checkpoint('user-2', 1, 3, {
+        code: { available: false, filesChanged: [], insertions: 0, deletions: 0 },
+        workDir: '/repo',
+        restoreAvailable: false,
+      }),
+      checkpoint('user-3', 2, 3, {
+        code: { available: true, filesChanged: ['/repo/src/helper.ts', '/repo/src/types.ts'], insertions: 12, deletions: 0 },
+        workDir: '/repo',
+        restoreAvailable: false,
+      }),
+    ])
+
+    render(<MessageList />)
+
+    await waitFor(() => expect(sessionsApi.getTurnCheckpoints).toHaveBeenCalledWith(ACTIVE_TAB, expect.anything()))
+    expect(await screen.findByText('1 files changed')).toBeTruthy()
+    expect(await screen.findByText('2 files changed')).toBeTruthy()
+    expect(screen.getByText('+4')).toBeTruthy()
+    expect(screen.getByText('-1')).toBeTruthy()
+    expect(screen.getByText('+12')).toBeTruthy()
+
+    // Read-only: no Undo button on change cards, no standalone Rewind conversation button on Turn 2, no Edit & resend.
+    expect(screen.queryByRole('button', { name: /Undo current turn/i })).toBeNull()
+    expect(screen.queryByRole('button', { name: /Rewind to before this turn/i })).toBeNull()
+    expect(screen.queryByRole('button', { name: /Roll back conversation/i })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Edit and resend' })).toBeNull()
+  })
+
+  it('expands live activity steps and active thinking immediately when switching to detailed mode in MessageList', () => {
+    useChatStore.setState({
+      sessions: {
+        [ACTIVE_TAB]: makeSessionState({
+          chatState: 'tool_executing',
+          activeThinkingId: 'think-live-1',
+          messages: [
+            { id: 'user-1', type: 'user_text', content: 'Audit the settings', timestamp: 1_000 },
+            {
+              id: 'use-read-1',
+              type: 'tool_use',
+              toolUseId: 'tu-read-1',
+              toolName: 'Read',
+              input: { file_path: '/repo/desktop/src/pages/settings/ChatAppearanceSettings.tsx', offset: 1, limit: 60 },
+              timestamp: 1_200,
+            },
+            {
+              id: 'res-read-1',
+              type: 'tool_result',
+              toolUseId: 'tu-read-1',
+              content: 'line 1\nline 2',
+              isError: false,
+              timestamp: 1_400,
+            },
+            {
+              id: 'think-live-1',
+              type: 'thinking',
+              content: 'Reviewed settings structure.\nNow checking how ActivityGroup renders live steps.',
+              timestamp: 1_600,
+            },
+          ],
+        }),
+      },
+    })
+
+    const { container } = render(<MessageList />)
+
+    // Compact default: folded to a single quiet line.
+    const group = screen.getByTestId('activity-group')
+    expect(group.getAttribute('data-expanded')).toBe('false')
+    expect(container.querySelector('[data-thinking-content="expanded"]')).toBeNull()
+
+    // Switching to detailed mode immediately unfolds the live timeline, active thinking, and detailed targets.
+    act(() => {
+      useActivityDisplayModeStore.getState().setMode('detailed')
+    })
+
+    expect(screen.getByTestId('activity-group').getAttribute('data-expanded')).toBe('true')
+    expect(container.querySelector('[data-activity-step-progress]')?.textContent).toContain('1/2 steps')
+    expect(container.querySelector('[data-thinking-content="expanded"]')).not.toBeNull()
+    expect(screen.getByText('settings/ChatAppearanceSettings.tsx:1-60')).toBeTruthy()
+
+    // Switching back to compact restores the folded single-line summary.
+    act(() => {
+      useActivityDisplayModeStore.getState().setMode('compact')
+    })
+
+    expect(screen.getByTestId('activity-group').getAttribute('data-expanded')).toBe('false')
+    expect(container.querySelector('[data-thinking-content="expanded"]')).toBeNull()
+  })
+
+  it('separates SubAgents from Background Tasks and hides the inline SubAgent indicator when Activity is open', () => {
+    useActivityPanelStore.getState().close(ACTIVE_TAB)
+    useChatStore.setState({
+      sessions: {
+        [ACTIVE_TAB]: makeSessionState({
+          chatState: 'idle',
+          messages: [
+            { id: 'user-1', type: 'user_text', content: 'Implement plan A', timestamp: 1_000 },
+          ],
+          backgroundAgentTasks: {
+            'agent-1': {
+              taskId: 'agent-1',
+              toolUseId: 'tu-agent-1',
+              taskType: 'local_agent',
+              status: 'running',
+              description: 'CC-Haha Codebase Researcher',
+              startedAt: 1_100,
+              updatedAt: 1_200,
+            },
+          },
+        }),
+      },
+    })
+
+    const { rerender } = render(<MessageList />)
+
+    // Activity panel is closed: show the dedicated SubAgent indicator, never "Background Tasks".
+    expect(screen.queryByTestId('background-tasks-indicator')).toBeNull()
+    expect(screen.getByTestId('running-subagents-indicator')).toBeTruthy()
+
+    // Activity panel opens on the right: SubAgent is already tracked there, so hide the inline duplicate.
+    act(() => {
+      useActivityPanelStore.getState().open(ACTIVE_TAB)
+    })
+    expect(screen.queryByTestId('running-subagents-indicator')).toBeNull()
+    expect(screen.queryByTestId('session-running-indicators')).toBeNull()
+
+    // Right workspace opens (`compact={true}`): Activity rail is unavailable, so restore the SubAgent indicator.
+    rerender(<MessageList compact />)
+    expect(screen.getByTestId('running-subagents-indicator')).toBeTruthy()
+    expect(screen.queryByTestId('background-tasks-indicator')).toBeNull()
+
+    // Add a real shell background task: both indicators coexist with separate semantics.
+    act(() => {
+      useActivityPanelStore.getState().close(ACTIVE_TAB)
+      useChatStore.setState({
+        sessions: {
+          [ACTIVE_TAB]: makeSessionState({
+            chatState: 'idle',
+            messages: [
+              { id: 'user-1', type: 'user_text', content: 'Implement plan A', timestamp: 1_000 },
+            ],
+            backgroundAgentTasks: {
+              'agent-1': {
+                taskId: 'agent-1',
+                toolUseId: 'tu-agent-1',
+                taskType: 'local_agent',
+                status: 'running',
+                description: 'CC-Haha Codebase Researcher',
+                startedAt: 1_100,
+                updatedAt: 1_200,
+              },
+              'shell-1': {
+                taskId: 'shell-1',
+                toolUseId: 'tu-bash-1',
+                taskType: 'local_bash',
+                status: 'running',
+                description: 'Watch GitHub CI',
+                startedAt: 1_300,
+                updatedAt: 1_400,
+              },
+            },
+          }),
+        },
+      })
+    })
+    rerender(<MessageList />)
+    expect(screen.getByTestId('background-tasks-indicator')).toBeTruthy()
+    expect(screen.getByTestId('running-subagents-indicator')).toBeTruthy()
+
+    // Reopening Activity hides only the SubAgent duplicate, keeping the shell background task shortcut.
+    act(() => {
+      useActivityPanelStore.getState().open(ACTIVE_TAB)
+    })
+    expect(screen.getByTestId('background-tasks-indicator')).toBeTruthy()
+    expect(screen.queryByTestId('running-subagents-indicator')).toBeNull()
+    act(() => {
+      useActivityPanelStore.getState().close(ACTIVE_TAB)
+    })
   })
 })

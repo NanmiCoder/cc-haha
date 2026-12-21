@@ -62,10 +62,27 @@ test('ChatComposer wires prompt optimization button, mid-turn support, cancel, r
     props.draft = '/review'
     assert.equal(button(render(), '优化提示词'), undefined)
 
-    // Hidden on new-task screen without a sessionId.
+    // Hidden on new-task screen without a sessionId or draft context.
     props.draft = '帮我重构登录流程'
     props.sessionId = undefined
     assert.equal(button(render(), '优化提示词'), undefined)
+
+    // Visible on new-task draft screen when workDir / runtime context is available, and uses draft copy.
+    props.workDir = '/repo/app'
+    props.runtime = { providerId: null, modelId: 'claude-sonnet' }
+    let draftNodes = render()
+    assert.deepEqual(optimizeOptions.draftContext, {
+      workDir: '/repo/app',
+      providerId: null,
+      modelId: 'claude-sonnet',
+    })
+    assert.ok(button(draftNodes, '优化提示词'))
+    promptOptimize = { ...promptOptimize, phase: 'optimizing', optimizing: true }
+    draftNodes = render()
+    assert.ok(draftNodes.some(node => node.type === 'Text' && node.props.children === '正在优化提示词…'))
+    promptOptimize = { ...promptOptimize, phase: 'idle', optimizing: false }
+    props.workDir = undefined
+    props.runtime = undefined
 
     // Visible on a session with optimizable text, including mid-turn (busy).
     props.sessionId = 'fixture-chat'

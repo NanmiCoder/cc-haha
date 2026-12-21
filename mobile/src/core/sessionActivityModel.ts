@@ -4,6 +4,7 @@ import { liveFor } from './subagentLive'
 import type { ClientMessage, SubagentLive, SubagentStep } from './types'
 import {
   buildWorkflowActivityRuns,
+  isConfirmedRunningReconstructed,
   loadSessionWorkflowRunsSafe,
   type ReconstructedWorkflowRun,
   type WorkflowActivityRun,
@@ -665,7 +666,7 @@ export class ActivityStore {
       !this.#data.loaded ||
       this.#config.workflowActive === true ||
       this.#data.background.some((task) => isWorkflow(task) && task.status === 'running') ||
-      this.#data.workflowRuns.some((run) => run.status === 'running')
+      this.#data.workflowRuns.some(isConfirmedRunningReconstructed)
     this.#forceTeam = false
     try {
       const result = await this.deps.fetch(controller.signal, {
@@ -732,7 +733,7 @@ export class ActivityStore {
       workflowActive:
         config.workflowActive === true ||
         data.background.some((task) => isWorkflow(task) && task.status === 'running') ||
-        data.workflowRuns.some((run) => run.status === 'running'),
+        data.workflowRuns.some(isConfirmedRunningReconstructed),
     })
     if (delay === null) return
     this.#poll = this.#timers.set(() => {

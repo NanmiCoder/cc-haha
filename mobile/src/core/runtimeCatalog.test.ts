@@ -8,6 +8,7 @@ import {
   ANTIGRAVITY_LOGIN_GUIDANCE,
   ANTIGRAVITY_PROVIDER_ID,
   OFFICIAL_RUNTIME_SOURCES,
+  antigravityAccountLabel,
   antigravityModels,
   antigravityNeedsDiscovery,
   antigravitySourceDetail,
@@ -708,5 +709,78 @@ describe('Antigravity ACP runtime catalog integration', () => {
     ])
     expect(seenTimeout).toBe(ANTIGRAVITY_DISCOVER_TIMEOUT_MS)
     expect(ANTIGRAVITY_DISCOVER_TIMEOUT_MS).toBeGreaterThan(15_000)
+  })
+
+  test('parses Antigravity account info, formats account labels only when ready, and appends ?force=1 on manual refresh', async () => {
+    const parsed = parseAntigravityStatus({
+      status: 'ready',
+      version: '1.6.0',
+      tier: { id: 'pro', name: 'Pro' },
+      account: {
+        email: '  dev@example.com  ',
+        name: 'Dev User',
+        authMethod: 'oauth',
+        fingerprint: 'ab12cd',
+      },
+      models: [],
+    })
+    expect(parsed?.account).toEqual({
+      email: 'dev@example.com',
+      name: 'Dev User',
+      authMethod: 'oauth',
+      fingerprint: 'ab12cd',
+    })
+    expect(antigravityAccountLabel(parsed)).toBe('dev@example.com')
+    expect(antigravitySourceDetail(parsed)).toBe('dev@example.com · Pro · v1.6.0')
+
+    // Fallback precedence: name -> ADC -> #fingerprint -> null
+    expect(
+      antigravityAccountLabel({
+        id: ANTIGRAVITY_PROVIDER_ID,
+        kind: 'acp',
+        status: 'ready',
+        models: [],
+        account: { name: 'Alice', authMethod: 'adc', fingerprint: '1234' },
+      })
+    ).toBe('Alice')
+    expect(
+      antigravityAccountLabel({
+        id: ANTIGRAVITY_PROVIDER_ID,
+        kind: 'acp',
+        status: 'ready',
+        models: [],
+        account: { authMethod: 'adc', fingerprint: '1234' },
+      })
+    ).toBe('ADC')
+    expect(
+      antigravityAccountLabel({
+        id: ANTIGRAVITY_PROVIDER_ID,
+        kind: 'acp',
+        status: 'ready',
+        models: [],
+        account: { fingerprint: '9f8e7d' },
+      })
+    ).toBe('#9f8e7d')
+    expect(
+      antigravityAccountLabel({
+        id: ANTIGRAVITY_PROVIDER_ID,
+        kind: 'acp',
+        status: 'login_required',
+        models: [],
+        account: { email: 'stale@example.com' },
+      })
+    ).toBeNull()
+
+    const fixture = clientFixture({
+      antigravity: { ...readyAntigravity, account: { email: 'dev@example.com' } },
+    })
+    await discoverAntigravity(fixture.client, signal())
+    expect(fixture.requests.at(-1)).toBe(`/api/providers/${ANTIGRAVITY_PROVIDER_ID}/discover`)
+
+    const forced = await discoverAntigravity(fixture.client, signal(), { force: true })
+    expect(fixture.requests.at(-1)).toBe(
+      `/api/providers/${ANTIGRAVITY_PROVIDER_ID}/discover?force=1`
+    )
+    expect(forced?.account?.email).toBe('dev@example.com')
   })
 })

@@ -73,6 +73,100 @@ describe('workspace browser guests', () => {
     expect(register).toHaveBeenCalledTimes(1)
   })
 
+  it('reuses an in-flight guest across synchronous ensure calls before its attach microtask runs', async () => {
+    registry.setWorkspaceBrowserGuestLayer(layer)
+    const firstRegister = vi.fn(async (_id: number) => {})
+    const secondRegister = vi.fn(async (_id: number) => {})
+
+    // Second caller (e.g. newly mounted WorkspaceBrowserTab effect) arrives
+    // before `waitForLayer().then(...)` appends the first slot to `layer`.
+    const first = registry.ensureWorkspaceBrowserGuest('tab-a', firstRegister)
+    const second = registry.ensureWorkspaceBrowserGuest('tab-a', secondRegister)
+    expect(second).toBe(first)
+
+    await settle()
+    expect(webviews()).toHaveLength(1)
+
+    const id = attach(webviews()[0]!)
+    await expect(Promise.all([first, second])).resolves.toEqual([undefined, undefined])
+    expect(firstRegister).toHaveBeenCalledTimes(1)
+    expect(firstRegister).toHaveBeenCalledWith(id)
+    expect(secondRegister).not.toHaveBeenCalled()
+    expect(registry.isWorkspaceBrowserGuestRegistered('tab-a')).toBe(true)
+  })
+
+  it('reuses an in-flight guest across concurrent ensure calls before the layer mounts', async () => {
+    const firstRegister = vi.fn(async (_id: number) => {})
+    const secondRegister = vi.fn(async (_id: number) => {})
+
+    const first = registry.ensureWorkspaceBrowserGuest('tab-a', firstRegister)
+    const second = registry.ensureWorkspaceBrowserGuest('tab-a', secondRegister)
+    expect(second).toBe(first)
+
+    await settle()
+    expect(webviews()).toHaveLength(0)
+
+    registry.setWorkspaceBrowserGuestLayer(layer)
+    await settle()
+    expect(webviews()).toHaveLength(1)
+
+    const id = attach(webviews()[0]!)
+    await expect(Promise.all([first, second])).resolves.toEqual([undefined, undefined])
+    expect(firstRegister).toHaveBeenCalledTimes(1)
+    expect(firstRegister).toHaveBeenCalledWith(id)
+    expect(secondRegister).not.toHaveBeenCalled()
+    expect(registry.isWorkspaceBrowserGuestRegistered('tab-a')).toBe(true)
+  })
+
+  it('rejects a pending guest if explicitly disposed before it mounts', async () => {
+    registry.setWorkspaceBrowserGuestLayer(layer)
+    const register = vi.fn(async (_id: number) => {})
+    const ready = registry.ensureWorkspaceBrowserGuest('tab-a', register)
+
+    registry.disposeWorkspaceBrowserGuest('tab-a')
+
+    await expect(ready).rejects.toThrow('Browser page was closed before it attached')
+    expect(webviews()).toHaveLength(0)
+    expect(register).not.toHaveBeenCalled()
+  })
+
+  it('rejects a late dom-ready if the guest was disposed after mounting', async () => {
+    registry.setWorkspaceBrowserGuestLayer(layer)
+    const register = vi.fn(async (_id: number) => {})
+    const ready = registry.ensureWorkspaceBrowserGuest('tab-a', register)
+    await settle()
+    const [webview] = webviews()
+    expect(webview).toBeDefined()
+
+    registry.disposeWorkspaceBrowserGuest('tab-a')
+    attach(webview!)
+
+    await expect(ready).rejects.toThrow('Browser page was closed before it attached')
+    expect(register).not.toHaveBeenCalled()
+  })
+
+  it('attaches a queued guest to the replacement layer if the layer swaps before its attach microtask runs', async () => {
+    registry.setWorkspaceBrowserGuestLayer(layer)
+    const register = vi.fn(async (_id: number) => {})
+    const ready = registry.ensureWorkspaceBrowserGuest('tab-a', register)
+
+    layer.remove()
+    const next = document.createElement('div')
+    document.body.appendChild(next)
+    registry.setWorkspaceBrowserGuestLayer(next)
+
+    await settle()
+    expect(layer.querySelectorAll('webview')).toHaveLength(0)
+    const rebuilt = Array.from(next.querySelectorAll<HTMLElement>('webview'))
+    expect(rebuilt).toHaveLength(1)
+
+    const id = attach(rebuilt[0]!)
+    await ready
+    expect(register).toHaveBeenCalledTimes(1)
+    expect(register).toHaveBeenCalledWith(id)
+    expect(registry.isWorkspaceBrowserGuestRegistered('tab-a')).toBe(true)
+  })
+
   it('reads the guest id only once the page is ready, and only the first time', async () => {
     registry.setWorkspaceBrowserGuestLayer(layer)
     const register = vi.fn(async (_id: number) => {})
@@ -253,6 +347,34 @@ describe('workspace browser guests', () => {
     expect(registry.isWorkspaceBrowserGuestRegistered('tab-a')).toBe(true)
   })
 
+  it('rebuilds a page detached with an old layer even if dom-ready had not fired yet', async () => {
+    vi.useFakeTimers()
+    registry.setWorkspaceBrowserGuestLayer(layer)
+    const first = registry.ensureWorkspaceBrowserGuest('tab-a', async () => {})
+    first.catch(() => {})
+    await settle()
+    const stale = webviews()[0]!
+    expect(stale.isConnected).toBe(true)
+
+    layer.remove()
+    const next = document.createElement('div')
+    document.body.appendChild(next)
+    registry.setWorkspaceBrowserGuestLayer(next)
+
+    const register = vi.fn(async (_id: number) => {})
+    const rebuiltPromise = registry.ensureWorkspaceBrowserGuest('tab-a', register)
+    await settle()
+    const rebuilt = Array.from(next.querySelectorAll<HTMLElement>('webview'))
+    expect(rebuilt).toHaveLength(1)
+    expect(rebuilt[0]).not.toBe(stale)
+
+    const id = attach(rebuilt[0]!)
+    await rebuiltPromise
+    expect(register).toHaveBeenCalledTimes(1)
+    expect(register).toHaveBeenCalledWith(id)
+    expect(registry.isWorkspaceBrowserGuestRegistered('tab-a')).toBe(true)
+  })
+
   it('keeps an app pointer gesture from being taken by a page it crosses', async () => {
     registry.setWorkspaceBrowserGuestLayer(layer)
     const stage = document.createElement('div')
@@ -301,10 +423,20 @@ describe('workspace browser guests', () => {
     const release = registry.placeWorkspaceBrowserGuest('tab-agent', stage, true)
     registry.setWorkspaceBrowserAgentActive('tab-agent', true)
 
-    // Switching away to a code file tab releases placement; slot must stay non-zero while hidden.
+    // Switching away to a code file tab releases placement; slot must stay non-zero
+    // and background-compositing (`visibility: visible; opacity: 0; inert`) so CDP
+    // screencast and screenshots keep producing frames without showing on screen.
     release()
-    expect(slot.style.visibility).toBe('hidden')
+    expect(slot.style.visibility).toBe('visible')
+    expect(slot.style.opacity).toBe('0')
+    expect(slot.style.zIndex).toBe('-1')
     expect(slot.style.pointerEvents).toBe('none')
+    expect(slot.dataset.shown).toBe('false')
+    expect(slot.dataset.backgroundComposite).toBe('true')
+    expect(slot.getAttribute('aria-hidden')).toBe('true')
+    expect(slot.hasAttribute('inert')).toBe(true)
+    expect(slot.style.left).toBe('0px')
+    expect(slot.style.top).toBe('0px')
     expect(slot.style.width).toBe('640px')
     expect(slot.style.height).toBe('480px')
 
@@ -314,11 +446,69 @@ describe('workspace browser guests', () => {
     expect(slot.style.width).toBe('640px')
     expect(slot.style.height).toBe('480px')
     expect(slot.dataset.shown).toBe('false')
+    expect(slot.dataset.backgroundComposite).toBe('true')
 
     // Pointer events starting inside the in-slot overlay must not trigger app-drag gesture suppression.
     rect(stage, { left: 100, top: 50, width: 640, height: 480 })
     registry.placeWorkspaceBrowserGuest('tab-agent', stage, true)
+    expect(slot.style.opacity).toBe('')
+    expect(slot.style.zIndex).toBe('')
+    expect(slot.dataset.shown).toBe('true')
+    expect(slot.dataset.backgroundComposite).toBeUndefined()
+    expect(slot.hasAttribute('aria-hidden')).toBe(false)
+    expect(slot.hasAttribute('inert')).toBe(false)
     overlayHost!.dispatchEvent(new Event('pointerdown', { bubbles: true }))
     expect(slot.style.pointerEvents).toBe('auto')
+
+    // Ending agent control while hidden suspends background compositing back to visibility:hidden.
+    const releaseAgain = registry.placeWorkspaceBrowserGuest('tab-agent', stage, false)
+    registry.setWorkspaceBrowserAgentActive('tab-agent', false)
+    expect(slot.style.visibility).toBe('hidden')
+    expect(slot.style.opacity).toBe('')
+    expect(slot.dataset.backgroundComposite).toBeUndefined()
+    releaseAgain()
+  })
+
+  it('keeps a hidden workspace guest compositing while PiP streaming is active and suspends on detach', async () => {
+    registry.setWorkspaceBrowserGuestLayer(layer)
+    const ready = registry.ensureWorkspaceBrowserGuest('tab-pip', async () => {})
+    await settle()
+    const webview = webviews()[0]!
+    attach(webview)
+    await ready
+
+    const slot = webview.parentElement!
+    // Initially created hidden at 0x0.
+    expect(slot.style.visibility).toBe('hidden')
+
+    // PiP streaming attaches while workspace panel stays closed -> 1280x800 background compositing.
+    registry.setWorkspaceBrowserPipActive('tab-pip', true)
+    expect(slot.style.visibility).toBe('visible')
+    expect(slot.style.opacity).toBe('0')
+    expect(slot.style.zIndex).toBe('-1')
+    expect(slot.style.isolation).toBe('isolate')
+    expect(slot.style.pointerEvents).toBe('none')
+    expect(slot.style.width).toBe('1280px')
+    expect(slot.style.height).toBe('800px')
+    expect(slot.dataset.backgroundComposite).toBe('true')
+
+    // App-wide pointer gestures must NOT touch hidden/background-composited slot styles.
+    const visibilitySetter = vi.spyOn(slot.style, 'visibility', 'set')
+    const opacitySetter = vi.spyOn(slot.style, 'opacity', 'set')
+    const zIndexSetter = vi.spyOn(slot.style, 'zIndex', 'set')
+    document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }))
+    window.dispatchEvent(new Event('pointerup'))
+    expect(visibilitySetter).not.toHaveBeenCalled()
+    expect(opacitySetter).not.toHaveBeenCalled()
+    expect(zIndexSetter).not.toHaveBeenCalled()
+    visibilitySetter.mockRestore()
+    opacitySetter.mockRestore()
+    zIndexSetter.mockRestore()
+
+    // PiP detaches -> reverts to visibility:hidden so Chromium suspends compositing.
+    registry.setWorkspaceBrowserPipActive('tab-pip', false)
+    expect(slot.style.visibility).toBe('hidden')
+    expect(slot.style.opacity).toBe('')
+    expect(slot.dataset.backgroundComposite).toBeUndefined()
   })
 })

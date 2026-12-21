@@ -99,42 +99,30 @@ cc-haha 是一个**桌面端 Claude Code 工作台**：多会话与全局搜索�
   <tbody>
     <tr>
       <td align="center" valign="middle">
-        <a href="https://aruhub.com/sign-up?aff=Z54g">
-          <img src="docs/images/sponsors/aruhub-logo.png" width="180" alt="AruHub">
+        <a href="https://modelgo.ai/?utm_source=cc-haha&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=cc-haha&amp;ad_group_id=readme">
+          <picture>
+            <source media="(prefers-color-scheme: dark)" srcset="docs/images/sponsors/modelgo-logo-white.svg">
+            <source media="(prefers-color-scheme: light)" srcset="docs/images/sponsors/modelgo-logo-black.svg">
+            <img src="docs/images/sponsors/modelgo-logo-black.svg" width="180" alt="ModelGo">
+          </picture>
         </a>
       </td>
       <td valign="middle">
-        感谢 <a href="https://aruhub.com/sign-up?aff=Z54g">AruHub</a> 对本项目的赞助！AruHub 专注为开发者提供长期稳定的主力 API 上游服务。面向 Codex / Claude Code 等高频 AI Coding 场景，提供 GPT 企业分组官方接口、Claude 稳定企业分组，适合长时间持续调用；同时覆盖 GPT、Claude 等主流模型。Image 2 / 2.5 全天稳定供应，低至 0.04 元/张。按量付费，支持企业大用量、开发票及退款。通过 <a href="https://aruhub.com/sign-up?aff=Z54g">专属链接</a>注册即送 1 美元全模型通用额度，不限制模型使用。
+        感谢 <a href="https://modelgo.ai/?utm_source=cc-haha&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=cc-haha&amp;ad_group_id=readme">ModelGo</a> 对本项目的赞助！ModelGo 是面向开发者、团队和企业的一站式 AI 模型聚合平台，提供 Claude、GPT、Gemini、DeepSeek 等热门模型和图片、语音、视频最新多模态模型。兼容 OpenAI 和 Anthropic 协议，服务可用性 99.99%，并提供 7×24 小时技术支持。调用费用逐笔可查，提供可视化看板，支持预算与消费上限管理。<a href="https://modelgo.ai/?utm_source=cc-haha&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=cc-haha&amp;ad_group_id=readme">注册</a>即享 6 折 DeepSeek V4.1 Flash，首次充值最高可享 25 美元奖励。
       </td>
     </tr>
     <tr>
       <td align="center" valign="middle">
-        <a href="https://moeapi.cloud/register?utm_source=github&amp;utm_campaign=cchaha">
-          <img src="docs/images/sponsors/moeapi-logo.png" width="180" alt="Moe API">
+        <a href="https://codeduo.ai/?utm_source=github&amp;utm_medium=sponsor&amp;utm_campaign=cc_haha_202612&amp;utm_content=readme">
+          <picture>
+            <source media="(prefers-color-scheme: dark)" srcset="docs/images/sponsors/codeduo-logo-white.png">
+            <source media="(prefers-color-scheme: light)" srcset="docs/images/sponsors/codeduo-logo-black.png">
+            <img src="docs/images/sponsors/codeduo-logo-black.png" width="180" alt="Code Duo">
+          </picture>
         </a>
       </td>
       <td valign="middle">
-        感谢 <a href="https://moeapi.cloud/register?utm_source=github&amp;utm_campaign=cchaha">Moe API</a> 对本项目的赞助！Moe API 是面向开发者与团队的统一大模型 API 平台，一个 Key 即可接入 GPT、Claude、Gemini、Grok、DeepSeek、Kimi、GLM、Qwen 等 120+ 模型，原生兼容 OpenAI（Chat / Responses）、Anthropic Messages 与 Gemini 协议，可直接用于 cc-haha、Claude Code、Codex 等工具。价格按 1 元 = 1 美元额度计费，Codex 自营号池倍率低至 0.1x，Gemini 自营 0.25x、Grok 0.2x、Claude Code 第三方号池 0.35x、DeepSeek / GLM / Kimi 0.5x 起，并支持 GPT Image、Gemini 生图。支持支付宝、微信扫码充值，余额实时到账；可按需开具发票，余额支持退款，团队采购与报销都方便。全球 CDN 线路，API 请求与响应正文不在平台持久化保存。
-      </td>
-    </tr>
-    <tr>
-      <td align="center" valign="middle">
-        <a href="https://www.kk-vibe.top/r/j8d6we">
-          <img src="docs/images/sponsors/kkvibe-logo.png" width="180" alt="kk-vibe">
-        </a>
-      </td>
-      <td valign="middle">
-        感谢 <a href="https://www.kk-vibe.top/r/j8d6we">kk-vibe</a> 对本项目的赞助！kk-vibe 覆盖 GPT、Claude、Gemini、DeepSeek 等主流模型，24 小时「鹈鹕骑车」实测，渠道状态随时可查。内置无限画布，支持 GPT、Nano Banana 生图，兼顾编程开发与视觉创作。模型表现看得见 · 无限画布自由创作。
-      </td>
-    </tr>
-    <tr>
-      <td align="center" valign="middle">
-        <a href="https://www.dynadot.com/zh/black-friday-sale?utm_source=github&amp;utm_medium=display&amp;utm_campaign=Promo&amp;drefid=5638">
-          <img src="docs/images/sponsors/dynadot-logo.png" width="180" alt="Dynadot">
-        </a>
-      </td>
-      <td valign="middle">
-        Dynadot 是 ICANN 认证域名注册商，域名保有量全球前五，首屈一指的国际域名交易平台，提供优质的以域名为中心的域名注册，域名交易，域名管理，以及企业邮箱及建站服务。为所有用户提供多种域名优惠，并支持免费提交域名抢注需求。Dynadot 黑五活动（<a href="https://www.dynadot.com/zh/black-friday-sale?utm_source=github&amp;utm_medium=display&amp;utm_campaign=Promo&amp;drefid=5638">Dynadot 黑五活动</a>）正式上线！探索我们的官方优惠页面，个位数价格注册域名，五折购入建站工具与专业版邮箱。
+        感谢 <a href="https://codeduo.ai/?utm_source=github&amp;utm_medium=sponsor&amp;utm_campaign=cc_haha_202612&amp;utm_content=readme">Code Duo</a> 对本项目的赞助！Code Duo 是面向开发者和团队的 AI 模型接入平台，一个账户即可调用 Claude、GPT、Gemini、Grok、DeepSeek、Kimi 等主流模型，支持 CC Switch 一键导入。价格低至官方 1.2 折，按项目建密钥、设额度，每次调用的用量和费用逐条可查。添加客服即可领取 5 额度体验金，随意测试模型真实度。支持对公开票，欢迎企业合作。
       </td>
     </tr>
     <tr>
@@ -249,7 +237,6 @@ cc-haha 是一个**桌面端 Claude Code 工作台**：多会话与全局搜索�
 - [Electron](https://github.com/electron/electron)：跨端桌面应用能力与工程实践。
 - [agent-desktop](https://github.com/vercel-labs/agent-desktop)（Vercel Labs）：Windows / Linux Computer Use 参考并直接复用其原生实现。固定版本 **1.0.2**，commit [`9eb9b296192fcb70bda25e918cd6dd66abfa3d0d`](https://github.com/vercel-labs/agent-desktop/tree/9eb9b296192fcb70bda25e918cd6dd66abfa3d0d)；保留 [Apache-2.0 许可](native/agent-desktop/LICENSE)、[来源与文件摘要](native/agent-desktop/UPSTREAM.json)及[本地改动说明](native/agent-desktop/PATCHES.md)。
 - [cc-switch](https://github.com/farion1231/cc-switch)：模型供应商配置能力参考。
-- [t3code](https://github.com/pingdotgg/t3code)：桌面端 UI 质感与交互设计参考。
 - [LINUX DO](https://linux.do/)：新的理想型开发者社区。
 - [AtomGit](https://atomgit.com/NanmiCoder/cc-haha)：为本项目提供国内代码托管。
 

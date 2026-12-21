@@ -2,7 +2,7 @@ import { api } from './client'
 import type { ModelInfo, EffortLevel } from '../types/settings'
 
 type ModelsResponse = { models: ModelInfo[]; provider: { id: string; name: string } | null }
-type ModelCatalogResponse = { models: ModelInfo[] }
+type ModelCatalogResponse = { models: ModelInfo[]; fallback?: boolean }
 type CurrentModelResponse = { model: ModelInfo }
 type EffortResponse = { level: EffortLevel; available: EffortLevel[] }
 

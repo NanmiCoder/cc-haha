@@ -23,6 +23,8 @@ import {
 } from '../core/composerReferences'
 import { BringSheet, type MaterialKind } from './compose/BringSheet'
 import { Glyph } from './compose/glyphs'
+import { browserUsePillLabel } from '../core/browserUse'
+import type { BrowserUse } from '../core/useBrowserUse'
 import type { ComputerUse } from '../core/useComputerUse'
 import { isComputerUseReference, withComputerUseReference } from '../core/computerUse'
 import {
@@ -50,17 +52,22 @@ export function useBottomInset() {
 
 /** 键盘弹起时输入框贴着键盘，不再留 Home 指示条的空隙。 */
 function useKeyboardVisible() {
-  const [visible, setVisible] = useState(false)
+  const [visible, setVisible] = useState(() =>
+    Platform.OS === 'ios' && typeof Keyboard.isVisible === 'function' ? Keyboard.isVisible() : false
+  )
   useEffect(() => {
     if (Platform.OS === 'web') return subscribeWebKeyboard(setVisible)
-    const show = Keyboard.addListener(
-      Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow',
-      () => setVisible(true)
-    )
-    const hide = Keyboard.addListener(
-      Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide',
-      () => setVisible(false)
-    )
+    if (Platform.OS === 'ios') {
+      const subs = [
+        Keyboard.addListener('keyboardWillShow', () => setVisible(true)),
+        Keyboard.addListener('keyboardDidShow', () => setVisible(true)),
+        Keyboard.addListener('keyboardWillHide', () => setVisible(false)),
+        Keyboard.addListener('keyboardDidHide', () => setVisible(false)),
+      ]
+      return () => subs.forEach((sub) => sub.remove())
+    }
+    const show = Keyboard.addListener('keyboardDidShow', () => setVisible(true))
+    const hide = Keyboard.addListener('keyboardDidHide', () => setVisible(false))
     return () => {
       show.remove()
       hide.remove()
@@ -218,10 +225,15 @@ function CandidateCard({
             const reference = candidate.reference
             const active =
               !!reference && references.some((value) => value.kind === reference.kind && value.id === reference.id)
-            const token = `${reference ? '@' : '/'}${reference?.displayName || candidate.name}`
+            const refLabel = reference
+              ? reference.kind === 'session'
+                ? reference.label
+                : reference.displayName || reference.name
+              : candidate.name
+            const token = `${reference ? '@' : '/'}${refLabel}`
             return (
               <Pressable
-                key={`${candidate.kind}:${candidate.name}`}
+                key={reference ? `${reference.kind}:${reference.id}` : `${candidate.kind}:${candidate.name}`}
                 accessibilityRole="button"
                 accessibilityLabel={`使用 ${token}，${candidate.description}，${candidateTypeLabel(candidate)}`}
                 accessibilityState={{ selected: active }}
@@ -323,6 +335,9 @@ export function ChatComposer({
   onAttachments,
   team,
   onTeam,
+  browser,
+  browserUse = false,
+  onBrowserUse,
   computer,
   lean,
   empty,
@@ -352,6 +367,9 @@ export function ChatComposer({
   onAttachments(value: ComposerAttachment[]): void
   team: boolean
   onTeam?(value: boolean): void
+  browser?: BrowserUse
+  browserUse?: boolean
+  onBrowserUse?(value: boolean): void
   /** Computer authorization; the current message's selection lives in references. */
   computer: ComputerUse
   lean: boolean
@@ -403,7 +421,25 @@ export function ChatComposer({
   const unrendered = useRef<string | null>(null)
   const sendWhenRendered = useRef(false)
   const sent = useRef<string | null>(null)
+  // On iOS Fabric, BaseTextInputShadowNode::layout updates state after Yoga's
+  // measureContent pass. When JS clears or shortens a multiline draft (send,
+  // prompt optimize, /model), the field clears visually while keeping the old
+  // multiline height until a later layout pass dirties Yoga. Nudge maxHeight by
+  // 0.5pt on the next commit to force Yoga to re-measure the updated state.
+  const prevDraft = useRef(draft)
+  const lastTypedDraft = useRef<string | null>(null)
+  const [iosRemeasure, setIosRemeasure] = useState(0)
+  useEffect(() => {
+    const shrunkFromJs =
+      Platform.OS === 'ios' &&
+      draft.length < prevDraft.current.length &&
+      draft !== lastTypedDraft.current
+    prevDraft.current = draft
+    lastTypedDraft.current = null
+    if (shrunkFromJs) setIosRemeasure((n) => n + 1)
+  }, [draft])
   const [candidates, setCandidates] = useState<ComposerCandidate[]>([])
+  const [sessionCandidates, setSessionCandidates] = useState<ComposerCandidate[]>([])
   const [catalogError, setCatalogError] = useState('')
   const [loading, setLoading] = useState(false)
   const [picking, setPicking] = useState<MaterialKind | null>(null)
@@ -423,9 +459,13 @@ export function ChatComposer({
     onSubmit: onSend,
     focus: () => requestAnimationFrame(() => input.current?.focus()),
   })
+  const hasDraftOptimizeContext = Boolean(workDir || runtime?.modelId || runtime?.providerId)
   const promptOptimize = usePromptOptimize({
     client,
     sessionId,
+    draftContext: !sessionId
+      ? { workDir, providerId: runtime?.providerId ?? null, modelId: runtime?.modelId }
+      : undefined,
     contextKey: `${client?.host.id ?? ''}:${sessionId ?? 'new'}`,
     draft,
     blocked: disabled || !!picking || voice.live,
@@ -440,7 +480,7 @@ export function ChatComposer({
   })
   const canOptimizePrompt =
     Boolean(client) &&
-    Boolean(sessionId) &&
+    (Boolean(sessionId) || hasDraftOptimizeContext) &&
     !disabled &&
     !picking &&
     !voice.live &&
@@ -453,8 +493,16 @@ export function ChatComposer({
   const isAntigravity = isAntigravityProvider(providerId)
   const hasRuntime = !!runtime
   const trigger = composerTrigger(draft, selection.start, selection.end)
-  const showCandidates = !voice.live && !bringOpen && !disabled && !!trigger && (!isAntigravity || trigger.kind === '/')
-  const needsCatalog = bringOpen || showCandidates
+  const canQuerySessions = Boolean(
+    client && typeof client.listCollaborationSessions === 'function' && !lean
+  )
+  const showCandidates =
+    !voice.live &&
+    !bringOpen &&
+    !disabled &&
+    !!trigger &&
+    (!isAntigravity || trigger.kind === '/' || canQuerySessions)
+  const needsCatalog = bringOpen || (showCandidates && (!isAntigravity || trigger?.kind === '/'))
   useEffect(() => {
     if (!client || !needsCatalog) return
     const controller = new AbortController()
@@ -482,7 +530,56 @@ export function ChatComposer({
     return () => controller.abort()
   }, [client, sessionId, workDir, providerId, hasRuntime, lean, needsCatalog])
 
-  const hasContent = !!draft.trim() || attachments.length > 0 || references.length > 0
+  const sessionQuery = showCandidates && trigger?.kind === '@' ? trigger.query : null
+  useEffect(() => {
+    if (!canQuerySessions || sessionQuery === null) return
+    const controller = new AbortController()
+    const timer = setTimeout(() => {
+      if (controller.signal.aborted) return
+      client!
+        .listCollaborationSessions(sessionQuery.trim(), { signal: controller.signal })
+        .then((response) => {
+          if (controller.signal.aborted) return
+          const rows = Array.isArray(response?.sessions) ? response.sessions : []
+          setSessionCandidates(
+            rows
+              .filter((entry) => entry.sessionId !== sessionId)
+              .slice(0, 12)
+              .map((entry) => {
+                const label = entry.title?.trim() || `会话 ${entry.sessionId.slice(0, 8)}`
+                const project = entry.cwd
+                  .replace(/\\/g, '/')
+                  .replace(/\/+$/, '')
+                  .split('/')
+                  .filter(Boolean)
+                  .at(-1)
+                return {
+                  name: label,
+                  description: project ?? entry.sessionId.slice(0, 8),
+                  reference: {
+                    kind: 'session' as const,
+                    id: entry.sessionId,
+                    label,
+                    ...(project ? { project } : {}),
+                  },
+                }
+              })
+          )
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setSessionCandidates([])
+        })
+    }, 150)
+    return () => {
+      clearTimeout(timer)
+      controller.abort()
+    }
+  }, [canQuerySessions, client, sessionId, sessionQuery])
+
+  const hasContent =
+    !!draft.trim() ||
+    attachments.length > 0 ||
+    references.some((reference) => reference.kind !== 'session')
   const slot = sendSlot({
     hasContent,
     busy,
@@ -561,7 +658,8 @@ export function ChatComposer({
   }
 
   const teamActive = team && Boolean(onTeam)
-  const chips = attachments.length > 0 || references.length > 0 || teamActive
+  const browserActive = browserUse && Boolean(onBrowserUse) && Boolean(browser)
+  const chips = attachments.length > 0 || references.length > 0 || teamActive || browserActive
   return (
     <View
       onLayout={(event) => onHeight?.(event.nativeEvent.layout.height)}
@@ -586,7 +684,14 @@ export function ChatComposer({
       ) : null}
       {showCandidates ? (
         <CandidateCard
-          candidates={filterComposerCandidates(candidates, trigger)}
+          candidates={
+            trigger?.kind === '@'
+              ? [
+                  ...filterComposerCandidates(candidates, trigger),
+                  ...(canQuerySessions && sessionQuery !== null ? sessionCandidates : []),
+                ]
+              : filterComposerCandidates(candidates, trigger)
+          }
           loading={loading}
           error={catalogError}
           references={references}
@@ -623,23 +728,51 @@ export function ChatComposer({
                 }}
               />
             ))}
-            {references.map((reference) => (
-              <Pill
-                key={`${reference.kind}:${reference.id}`}
-                label={isComputerUseReference(reference) ? '操作电脑' : `@${reference.displayName || reference.name}`}
-                accessibilityLabel={isComputerUseReference(reference) ? '移除 操作电脑' : `移除技能 ${reference.displayName || reference.name}`}
-                onPress={() =>
-                  onReferences(references.filter((value) => value.kind !== reference.kind || value.id !== reference.id))
-                }
-                icon={isComputerUseReference(reference) ? <Glyph name="monitor" size={14} color={colors.brandInk} strokeWidth={2} /> : undefined}
-              />
-            ))}
+            {references.map((reference) => {
+              const isSession = reference.kind === 'session'
+              const isComputer = !isSession && isComputerUseReference(reference)
+              const label = isSession
+                ? `@${reference.label}`
+                : isComputer
+                  ? '操作电脑'
+                  : `@${reference.displayName || reference.name}`
+              const accessibilityLabel = isSession
+                ? `移除引用会话 ${reference.label}`
+                : isComputer
+                  ? '移除 操作电脑'
+                  : `移除技能 ${reference.displayName || reference.name}`
+              return (
+                <Pill
+                  key={`${reference.kind}:${reference.id}`}
+                  label={label}
+                  accessibilityLabel={accessibilityLabel}
+                  onPress={() =>
+                    onReferences(references.filter((value) => value.kind !== reference.kind || value.id !== reference.id))
+                  }
+                  icon={
+                    isSession ? (
+                      <Icon name="clock" size={14} color={colors.brandInk} strokeWidth={2} />
+                    ) : isComputer ? (
+                      <Glyph name="monitor" size={14} color={colors.brandInk} strokeWidth={2} />
+                    ) : undefined
+                  }
+                />
+              )
+            })}
             {teamActive && onTeam ? (
               <Pill
                 label="团队"
                 accessibilityLabel="关闭这条消息的 Agent 团队"
                 onPress={() => onTeam(false)}
                 icon={<Icon name="users" size={14} color={colors.brandInk} strokeWidth={2} />}
+              />
+            ) : null}
+            {browserActive && onBrowserUse && browser ? (
+              <Pill
+                label={browserUsePillLabel(browser.preferredTarget)}
+                accessibilityLabel="关闭这条消息的操作浏览器"
+                onPress={() => onBrowserUse(false)}
+                icon={<Icon name="globe" size={14} color={colors.brandInk} strokeWidth={2} />}
               />
             ) : null}
           </ScrollView>
@@ -658,6 +791,7 @@ export function ChatComposer({
               value === reported
                 ? Math.min(value.length, Math.max(0, selection.end + value.length - draft.length))
                 : value.length
+            lastTypedDraft.current = value
             unrendered.current = value
             onDraft(value)
             setSelection({ start: cursor, end: cursor })
@@ -685,7 +819,7 @@ export function ChatComposer({
             // takes its place; completion restores this same editable field.
             display: voice.live ? 'none' : 'flex',
             minHeight: 44,
-            maxHeight: 136,
+            maxHeight: Platform.OS === 'ios' && (iosRemeasure & 1) ? 136.5 : 136,
             paddingHorizontal: 10,
             paddingTop: 10,
             paddingBottom: 10,
@@ -695,7 +829,13 @@ export function ChatComposer({
           }}
         />
         <VoiceFeedback voice={voice} blocked={disabled} onError={onError} />
-        {!voice.live ? <PromptOptimizeFeedback optimize={promptOptimize} blocked={disabled || !!picking} /> : null}
+        {!voice.live ? (
+          <PromptOptimizeFeedback
+            optimize={promptOptimize}
+            blocked={disabled || !!picking}
+            hasContext={Boolean(sessionId)}
+          />
+        ) : null}
         {voice.live ? <VoiceRecordingBar voice={voice} canSend={voiceCanSend} /> : <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>
           <Pressable
             accessibilityRole="button"
@@ -724,7 +864,7 @@ export function ChatComposer({
               void voice.start()
             }}
           />
-          {sessionId ? (
+          {sessionId || hasDraftOptimizeContext ? (
             <PromptOptimizeButton optimize={promptOptimize} canOptimize={canOptimizePrompt} />
           ) : null}
           <Pressable
@@ -760,6 +900,7 @@ export function ChatComposer({
         visible={bringOpen}
         onClose={() => setBringOpen(false)}
         client={client}
+        currentSessionId={sessionId}
         workDir={workDir}
         lean={lean}
         antigravity={isAntigravity}
@@ -772,6 +913,9 @@ export function ChatComposer({
         onPick={(kind) => void pick(kind)}
         team={teamActive}
         onTeam={onTeam}
+        browser={browser}
+        browserUse={browserActive}
+        onBrowserUse={onBrowserUse}
         computer={computer}
         onComputerSelected={(value) => {
           const current = referenceState.current

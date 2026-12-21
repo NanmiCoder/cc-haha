@@ -13,7 +13,7 @@ import { isAntigravitySwarmTeamName } from '@/lib/teamRunning'
 import { useChatStore } from '@/stores/chatStore'
 import { useProviderStore } from '@/stores/providerStore'
 import { useTeamStore, memberSessionId } from '@/stores/teamStore'
-import { EMPTY_TEAM_RUNTIME_CONTROL, teamRuntimeControlKey, teamRuntimeScope, useTeamRuntimeControlStore } from '@/stores/teamRuntimeControlStore'
+import { editableTeamRuntimeMembers, EMPTY_TEAM_RUNTIME_CONTROL, teamRuntimeControlKey, teamRuntimeScope, useTeamRuntimeControlStore } from '@/stores/teamRuntimeControlStore'
 import type { RuntimeSelection } from '@/types/runtime'
 import type { ReasoningEffortLevel } from '@/types/settings'
 import type { TeamDetail, TeamMember } from '@/types/team'
@@ -87,16 +87,17 @@ export function AgentTeamsRuntimeControls({ team, readOnly = false }: { team: Te
 
   const isAntigravitySwarm = isAntigravitySwarmTeamName(teamName)
   const status = entry.pauseRequested ? 'pausing' : entry.operation === 'resume' ? 'resuming' : control.status
-  const editableMembers = isAntigravitySwarm ? [] : control.members.flatMap(identity => {
+  const editableMembers = isAntigravitySwarm ? [] : editableTeamRuntimeMembers(control).flatMap(identity => {
     const member = team.members.find(candidate => candidate.agentId === identity.agentId && candidate.sessionId === identity.sessionId)
     return member && member.agentId !== team.leadAgentId && runtimeOf(member) ? [member] : []
   })
-  const canEdit = !isAntigravitySwarm && control.status === 'paused' && !entry.busy && !entry.pauseRequested && !entry.error
+  const canEdit = editableMembers.length > 0 && !entry.busy && !entry.pauseRequested && !entry.error
   const canResume = (control.status === 'paused' || control.status === 'partial') && !entry.busy && !entry.pauseRequested && !entry.error
   const canPause = !entry.pauseRequested && status !== 'pausing' && status !== 'paused'
   const errors = [...new Set([
     entry.error, control.error,
-    ...control.members.map(member => member.error ? `${member.name}: ${member.error}` : null),
+    ...control.members.map(member => member.status === 'unavailable' ? t('agentTeams.runtime.memberUnavailable', { name: member.name })
+      : member.error ? `${member.name}: ${member.error}` : null),
   ].filter((message): message is string => Boolean(message)))]
   const changedMembers = editableMembers.filter(member => drafts[member.agentId] && !sameRuntime(runtimeOf(member), drafts[member.agentId]!))
   const batchMember = editableMembers.find(member => selected.includes(member.agentId))
@@ -155,7 +156,7 @@ export function AgentTeamsRuntimeControls({ team, readOnly = false }: { team: Te
       <Badge tone={STATE_TONES[status]} size="sm"><span role="status">{t(STATE_LABELS[status])}</span></Badge>
       <span className="min-w-0 flex-1 text-xs text-[var(--color-text-secondary)]">{t('agentTeams.runtime.eligible', { count: control.resumeEligibleCount })}</span>
       {!isAntigravitySwarm && (
-        <Button size="sm" variant="secondary" disabled={!canEdit || editableMembers.length === 0} icon={<SlidersHorizontal size={13} strokeWidth={1.75} aria-hidden="true" />} onClick={openEditor}>{t('agentTeams.runtime.edit')}</Button>
+        <Button size="sm" variant="secondary" disabled={!canEdit} icon={<SlidersHorizontal size={13} strokeWidth={1.75} aria-hidden="true" />} onClick={openEditor}>{t('agentTeams.runtime.edit')}</Button>
       )}
       <Button size="sm" variant="secondary" disabled={!canPause} icon={<Pause size={13} strokeWidth={1.75} aria-hidden="true" />} onClick={() => {
         useTeamRuntimeControlStore.getState().markPauseRequested(scope)

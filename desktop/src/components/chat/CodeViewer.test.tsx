@@ -1,7 +1,22 @@
-import { fireEvent, render, screen } from '@testing-library/react'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createHighlighter } from 'shiki'
+import type { RegexEngine } from 'shiki'
 import { CodeViewer } from './CodeViewer'
 import { useSettingsStore } from '../../stores/settingsStore'
+
+const runtimeProbe = vi.hoisted(() => ({
+  render: vi.fn(),
+  javascriptEngine: vi.fn(() => { throw new Error('不能在 renderer 使用可能回溯阻塞的 JavaScript 高亮引擎') }),
+}))
+
+vi.mock('react-shiki', () => ({
+  ShikiHighlighter: (props: { children: string; engine: RegexEngine }) => {
+    runtimeProbe.render(props)
+    return <div data-testid="shiki-container"><code>{props.children}</code></div>
+  },
+  createJavaScriptRegexEngine: runtimeProbe.javascriptEngine,
+}))
 
 describe('CodeViewer', () => {
   beforeEach(() => {
@@ -103,5 +118,34 @@ describe('CodeViewer', () => {
     const area = container.querySelector(".code-viewer-area")
     expect(area?.className).not.toContain("max-h-")
     expect(area?.getAttribute("data-unbounded-height")).toBe("true")
+  })
+
+  it('uses a non-JavaScript engine for streamed nested Go structs without blocking highlighting', async () => {
+    // 旧测试只走 Prism；这里穿透 test 模式，实际执行浏览器分支选出的引擎。
+    const code = 'struct{ xxxxxxxxx[]struct{xxxxx'
+    vi.stubEnv('MODE', 'development')
+    runtimeProbe.render.mockClear()
+    runtimeProbe.javascriptEngine.mockClear()
+    const view = render(<CodeViewer code={code} language="go" showLineNumbers />)
+    try {
+      await waitFor(() => expect(runtimeProbe.render).toHaveBeenCalled())
+      expect(runtimeProbe.javascriptEngine).not.toHaveBeenCalled()
+      const { engine } = runtimeProbe.render.mock.lastCall![0] as { engine: RegexEngine }
+      const highlighter = await createHighlighter({ themes: ['github-dark'], langs: ['go'], engine })
+      try {
+        for (const input of [code, `${code} } }`, 'type Row struct { Values []string }']) {
+          const tokens = highlighter.codeToTokens(input, { lang: 'go', theme: 'github-dark' })
+          expect(tokens.tokens.flat().map(token => token.content).join('')).toBe(input)
+        }
+      } finally {
+        highlighter.dispose()
+      }
+      expect(view.container.querySelector('[data-highlight-engine="prism"]')).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: 'Enable word wrap' }))
+      expect(screen.getByRole('button', { name: 'Disable word wrap' }).getAttribute('aria-pressed')).toBe('true')
+    } finally {
+      view.unmount()
+      vi.unstubAllEnvs()
+    }
   })
 })

@@ -139,6 +139,45 @@ describe('PermissionDialog Antigravity & Subagent extensions', () => {
     })
   })
 
+  it('renders scoped allowAlwaysLabel on the always-allow button when provided by ACP', () => {
+    const permission: PendingPermission = {
+      requestId: 'req-scoped',
+      toolName: 'Edit',
+      toolUseId: 'tool-scoped',
+      antigravityToolName: 'edit_file',
+      supportsAllowAlways: true,
+      allowAlwaysLabel: 'Always allow edits in /repo/shared',
+      input: {
+        file_path: '/repo/shared/config.ts',
+        old_string: 'a',
+        new_string: 'b',
+      },
+    }
+    seedPending(permission)
+
+    render(
+      <PermissionDialog
+        sessionId={SESSION}
+        requestId={permission.requestId}
+        toolName={permission.toolName}
+        input={permission.input}
+        antigravityToolName={permission.antigravityToolName}
+        supportsAllowAlways={permission.supportsAllowAlways}
+        allowAlwaysLabel={permission.allowAlwaysLabel}
+      />,
+    )
+
+    const scopedBtn = screen.getByRole('button', { name: /^Always allow edits in \/repo\/shared/ })
+    expect(scopedBtn).toHaveAttribute('title', 'Always allow edits in /repo/shared')
+    fireEvent.click(scopedBtn)
+    expect(sendMock).toHaveBeenCalledWith(SESSION, {
+      type: 'permission_response',
+      requestId: 'req-scoped',
+      allowed: true,
+      rule: 'always',
+    })
+  })
+
   it('keeps the subagent badge visible on resolved permission rows', () => {
     seedPending(null)
 
@@ -294,5 +333,89 @@ describe('PermissionDialog Antigravity & Subagent extensions', () => {
 
     expect(screen.getAllByText('Check git status')).toHaveLength(1)
     expect(screen.getByText('git status --short')).toBeInTheDocument()
+  })
+
+  it('dynamically toggles edge-fade and applies wrap-anywhere on Bash command and raw input previews (#2084)', () => {
+    const bashPermission: PendingPermission = {
+      requestId: 'req-bash-fade',
+      toolName: 'Bash',
+      toolUseId: 'tool-bash-fade',
+      input: {
+        command: "gh release view -R upx/upx --jq '{tag:.tagName,windows:[.assets[].name]}'",
+      },
+    }
+    seedPending(bashPermission)
+
+    const { container, rerender } = render(
+      <PermissionDialog
+        sessionId={SESSION}
+        requestId={bashPermission.requestId}
+        toolName={bashPermission.toolName}
+        input={bashPermission.input}
+      />,
+    )
+
+    const cmdScroll = container.querySelector<HTMLElement>('.scroll-edge-fade')!
+    const cmdPre = cmdScroll.querySelector('pre')!
+    expect(cmdScroll).toHaveAttribute('data-fade-top', 'false')
+    expect(cmdScroll).toHaveAttribute('data-fade-bottom', 'false')
+    expect(cmdScroll.className).toContain('min-w-0')
+    expect(cmdPre.className).toContain('wrap-anywhere')
+    expect(cmdPre.className).not.toContain('[overflow-wrap:anywhere]')
+
+    let cmdScrollTop = 0
+    Object.defineProperty(cmdScroll, 'clientHeight', { configurable: true, get: () => 240 })
+    Object.defineProperty(cmdScroll, 'scrollHeight', { configurable: true, get: () => 520 })
+    Object.defineProperty(cmdScroll, 'scrollTop', {
+      configurable: true,
+      get: () => cmdScrollTop,
+      set: (value: number) => { cmdScrollTop = value },
+    })
+    fireEvent.scroll(cmdScroll)
+    expect(cmdScroll).toHaveAttribute('data-fade-top', 'false')
+    expect(cmdScroll).toHaveAttribute('data-fade-bottom', 'true')
+    cmdScrollTop = 280
+    fireEvent.scroll(cmdScroll)
+    expect(cmdScroll).toHaveAttribute('data-fade-top', 'true')
+    expect(cmdScroll).toHaveAttribute('data-fade-bottom', 'false')
+
+    // Raw JSON input preview (for tools without a specialized preview).
+    const rawPermission: PendingPermission = {
+      requestId: 'req-raw-fade',
+      toolName: 'CustomTool',
+      toolUseId: 'tool-raw-fade',
+      input: { payload: 'https://example.com/' + 'a'.repeat(120) },
+    }
+    act(() => {
+      seedPending(rawPermission)
+    })
+    rerender(
+      <PermissionDialog
+        sessionId={SESSION}
+        requestId={rawPermission.requestId}
+        toolName={rawPermission.toolName}
+        input={rawPermission.input}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show full input' }))
+    const rawPre = container.querySelector<HTMLElement>('pre.scroll-edge-fade')!
+    expect(rawPre).toHaveAttribute('data-fade-top', 'false')
+    expect(rawPre).toHaveAttribute('data-fade-bottom', 'false')
+    expect(rawPre.className).toContain('wrap-anywhere')
+    expect(rawPre.className).toContain('min-w-0')
+
+    let rawScrollTop = 0
+    Object.defineProperty(rawPre, 'clientHeight', { configurable: true, get: () => 220 })
+    Object.defineProperty(rawPre, 'scrollHeight', { configurable: true, get: () => 600 })
+    Object.defineProperty(rawPre, 'scrollTop', {
+      configurable: true,
+      get: () => rawScrollTop,
+      set: (value: number) => { rawScrollTop = value },
+    })
+    rawScrollTop = 100
+    fireEvent.scroll(rawPre)
+    expect(rawPre).toHaveAttribute('data-fade-top', 'true')
+    expect(rawPre).toHaveAttribute('data-fade-bottom', 'true')
   })
 })

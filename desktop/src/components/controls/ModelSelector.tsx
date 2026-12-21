@@ -1,7 +1,7 @@
 import { MODEL_SLOTS, type ModelSlot } from '@/lib/providerModelContext'
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { forwardRef, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { ArrowRight, Check, ChevronDown, Zap } from 'lucide-react'
+import { ArrowRight, Check, ChevronDown, Network, Zap } from 'lucide-react'
 import {
   COMPOSER_MENU_ITEM,
   COMPOSER_MENU_ITEM_ACTIVE,
@@ -14,12 +14,16 @@ import {
   ANTIGRAVITY_ACP_DEFAULT_MODEL_ID,
   ANTIGRAVITY_ACP_LOGIN_COMMAND,
   ANTIGRAVITY_ACP_PROVIDER_ID,
+  isAntigravityOrchestratorModelId,
+  parseAntigravityOrchestratorVariantLabel,
 } from '../../constants/antigravityAcp'
 import {
+  CLAUDE_OFFICIAL_PROVIDER_ID,
   OPENAI_OFFICIAL_MODELS,
   OPENAI_OFFICIAL_PROVIDER_ID,
 } from '../../constants/openaiOfficialProvider'
-import { writeAntigravityLastSelection } from '../../lib/antigravityPreferences'
+import { readAntigravityLastSelection, writeAntigravityLastSelection } from '../../lib/antigravityPreferences'
+import { isSideChatSession } from '../../lib/sideChatSessions'
 import { useTranslation } from '../../i18n'
 import { useChatStore } from '../../stores/chatStore'
 import { useProviderStore } from '../../stores/providerStore'
@@ -29,9 +33,10 @@ import { useSettingsStore } from '../../stores/settingsStore'
 import type { AntigravityStatus, MagpieModel, ModelMapping, SavedProvider } from '../../types/provider'
 import type { RuntimeSelection } from '../../types/runtime'
 import type { ModelInfo, ReasoningEffortLevel } from '../../types/settings'
-import { useDismissable } from '@/hooks/useDismissable'
+import { useDismissable, type DismissReason } from '@/hooks/useDismissable'
 import { useMobileViewport } from '../../hooks/useMobileViewport'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
+import { isTouchH5Document } from '../../lib/touchH5'
 import {
   getProviderModelCapabilityOverride,
   normalizeRuntimeSelection,
@@ -109,13 +114,24 @@ type Props = {
   leadingChoices?: ModelProviderChoice[]
   /** List only saved API providers, leaving out account sign-ins. */
   savedProvidersOnly?: boolean
+  /** Include Antigravity ACP models alongside other providers when unlocked (e.g. Theme DIY Studio). */
+  includeAntigravity?: boolean
+  /** Allow switching freely between Antigravity ACP and standard CC-Haha providers. */
+  allowCrossEngineSwitch?: boolean
   disabled?: boolean
   compact?: boolean
   fluid?: boolean
+  /** Restores focus after a model is chosen and the dropdown closes. */
+  onSelectComplete?: () => void
 }
 
 export type ModelSelectorHandle = {
   open: () => void
+}
+
+type ModelChoice = {
+  providerId: string | null
+  model: ModelInfo
 }
 
 type DropdownPosition = {
@@ -131,6 +147,7 @@ const DROPDOWN_GAP = 8
 const VIEWPORT_MARGIN = 16
 const DROPDOWN_MAX_HEIGHT = 420
 const DROPDOWN_MIN_HEIGHT = 180
+const PROVIDER_RETRY_DELAYS_MS = [1_000, 2_000, 4_000]
 function officialChoices(
   providerId: string | null,
   models: ModelInfo[],
@@ -162,12 +179,15 @@ function deepSeekAccountChoice(
   labels: Record<ModelSlot, string>,
   availableModels: ModelInfo[],
   savedModels: ModelMapping,
+  officialCatalog?: ModelInfo[],
 ): ModelProviderChoice {
   const provider = buildDeepSeekAccountProvider(savedModels)
   const isActive = activeId === DEEPSEEK_ACCOUNT_PROVIDER_ID
-  const catalog = isActive && availableModels.length > 0
-    ? availableModels
-    : DEEPSEEK_ACCOUNT_CATALOG_MODELS
+  const catalog = officialCatalog?.length
+    ? officialCatalog
+    : isActive && availableModels.length > 0
+      ? availableModels
+      : DEEPSEEK_ACCOUNT_CATALOG_MODELS
   const namesByBaseId = new Map(catalog.map((model) => [baseModelId(model.id), model.name]))
   const models = buildProviderModels(provider, labels).map((model) => ({
     ...model,
@@ -264,10 +284,37 @@ function buildProviderModelRow(
   }
 }
 
+function resolveClaudeOfficialModels(
+  activeId: string | null,
+  availableModels: ModelInfo[],
+  officialCatalogs: Partial<Record<string, ModelInfo[]>>,
+): ModelInfo[] {
+  const liveModels = officialCatalogs[CLAUDE_OFFICIAL_PROVIDER_ID]?.length
+    ? officialCatalogs[CLAUDE_OFFICIAL_PROVIDER_ID]!
+    : activeId === null && availableModels.length > 0
+      ? availableModels
+      : []
+  return liveModels.length > 0 ? mergeOfficialModels(liveModels) : OFFICIAL_MODELS
+}
+
+function resolveOfficialCatalogModels(
+  providerId: string,
+  activeId: string | null,
+  availableModels: ModelInfo[],
+  officialCatalogs: Partial<Record<string, ModelInfo[]>>,
+  fallback: ModelInfo[],
+): ModelInfo[] {
+  if (officialCatalogs[providerId]?.length) return officialCatalogs[providerId]!
+  return activeId === providerId && availableModels.length > 0
+    ? availableModels
+    : fallback
+}
+
 function buildProviderChoices(
   providers: SavedProvider[],
   activeId: string | null,
   availableModels: ModelInfo[],
+  officialCatalogs: Partial<Record<string, ModelInfo[]>>,
   officialName: string,
   openAIOfficialName: string,
   grokOfficialName: string,
@@ -281,15 +328,21 @@ function buildProviderChoices(
   magpieCatalog: readonly MagpieModel[] | null = null,
   describeMagpieModel: (model: MagpieModel) => string = (model) => model.displayName,
 ): ModelProviderChoice[] {
-  const claudeOfficialModels = activeId === null && availableModels.length > 0
-    ? mergeOfficialModels(availableModels)
-    : OFFICIAL_MODELS
-  const openAIOfficialModels = activeId === OPENAI_OFFICIAL_PROVIDER_ID && availableModels.length > 0
-    ? availableModels
-    : OPENAI_OFFICIAL_MODELS
-  const grokOfficialModels = activeId === GROK_OFFICIAL_PROVIDER_ID && availableModels.length > 0
-    ? availableModels
-    : GROK_OFFICIAL_MODELS
+  const claudeOfficialModels = resolveClaudeOfficialModels(activeId, availableModels, officialCatalogs)
+  const openAIOfficialModels = resolveOfficialCatalogModels(
+    OPENAI_OFFICIAL_PROVIDER_ID,
+    activeId,
+    availableModels,
+    officialCatalogs,
+    OPENAI_OFFICIAL_MODELS,
+  )
+  const grokOfficialModels = resolveOfficialCatalogModels(
+    GROK_OFFICIAL_PROVIDER_ID,
+    activeId,
+    availableModels,
+    officialCatalogs,
+    GROK_OFFICIAL_MODELS,
+  )
 
   const choices: ModelProviderChoice[] = []
 
@@ -313,7 +366,14 @@ function buildProviderChoices(
     ))
   }
   if (deepSeekAccountLoggedIn) {
-    choices.push(deepSeekAccountChoice(activeId, deepSeekAccountName, labels, availableModels, deepSeekAccountModels))
+    choices.push(deepSeekAccountChoice(
+      activeId,
+      deepSeekAccountName,
+      labels,
+      availableModels,
+      deepSeekAccountModels,
+      officialCatalogs[DEEPSEEK_ACCOUNT_PROVIDER_ID],
+    ))
   }
 
   for (const provider of providers) {
@@ -390,9 +450,12 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   onEffortChange,
   leadingChoices,
   savedProvidersOnly = false,
+  includeAntigravity = false,
+  allowCrossEngineSwitch = false,
   disabled = false,
   compact = false,
   fluid = false,
+  onSelectComplete,
 }: Props = {}, selectorRef) {
   const t = useTranslation()
   const isMobileBrowser = useMobileViewport() && !isDesktopRuntime()
@@ -409,11 +472,14 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     providers,
     activeId,
     deepSeekAccountModels,
+    officialCatalogs,
     antigravity,
+    antigravityEnabled,
     antigravityDiscovering,
     hasLoadedProviders,
     isLoading: providersLoading,
     fetchProviders,
+    fetchOfficialCatalog,
     discoverAntigravity,
   } = useProviderStore()
   const claudeOAuthStatus = useHahaOAuthStore((s) => s.status)
@@ -430,12 +496,29 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   const [open, setOpen] = useState(false)
   const [effortOpen, setEffortOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
+  const [activeModelKey, setActiveModelKey] = useState<string | null>(null)
   const [dropdownPosition, setDropdownPosition] = useState<DropdownPosition | null>(null)
+  const [providerRetryTick, setProviderRetryTick] = useState(0)
+  const [providerRetryScheduled, setProviderRetryScheduled] = useState(false)
+  const [providerLoadError, setProviderLoadError] = useState(false)
+  const [oauthStatusCheckSettled, setOauthStatusCheckSettled] = useState(false)
   const ref = useRef<HTMLDivElement>(null)
+  const triggerButtonRef = useRef<HTMLButtonElement>(null)
+  const searchInputRef = useRef<HTMLInputElement>(null)
+  const openerRef = useRef<HTMLElement | null>(null)
   const effortButtonRef = useRef<HTMLButtonElement>(null)
   const dropdownRef = useRef<HTMLDivElement>(null)
+  const selectionFrameRef = useRef<number | null>(null)
+  const modelListId = useId()
+  const mountedRef = useRef(true)
   const requestedProvidersRef = useRef(false)
+  const inFlightProvidersRef = useRef<Promise<void> | null>(null)
+  const providerRetryAttemptRef = useRef(0)
+  const providerRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const requestedOAuthStatusRef = useRef(false)
+  const inFlightOAuthCheckRef = useRef<Promise<void> | null>(null)
+  const requestedOfficialCatalogsRef = useRef<Set<string>>(new Set())
+  const lastOrchestratorModelIdRef = useRef<string | null>(null)
 
   const EFFORT_OPTIONS: { value: ReasoningEffortLevel; label: string }[] = [
     { value: 'low', label: t('settings.general.effort.low') },
@@ -458,37 +541,175 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     (runtimeKey !== undefined || onRuntimeSelectionChange !== undefined)
   const canEditRuntimeEffort = runtimeKey !== undefined || effortEditable
 
-  useEffect(() => {
-    if (
-      runtimeChoices !== undefined ||
-      !isRuntimeScoped ||
-      hasLoadedProviders ||
-      providersLoading ||
-      requestedProvidersRef.current
-    ) return
-    requestedProvidersRef.current = true
-    void fetchProviders()
-  }, [fetchProviders, hasLoadedProviders, isRuntimeScoped, providersLoading, runtimeChoices])
+  const clearProviderRetryTimer = useCallback(() => {
+    if (providerRetryTimerRef.current !== null) {
+      clearTimeout(providerRetryTimerRef.current)
+      providerRetryTimerRef.current = null
+    }
+  }, [])
 
   useEffect(() => {
-    if (runtimeChoices !== undefined || savedProvidersOnly || !isRuntimeScoped || !open || requestedOAuthStatusRef.current) return
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      clearProviderRetryTimer()
+    }
+  }, [clearProviderRetryTimer])
+
+  const fetchAllOAuthStatuses = useCallback((): Promise<void> => {
+    if (inFlightOAuthCheckRef.current) return inFlightOAuthCheckRef.current
     requestedOAuthStatusRef.current = true
-    void fetchClaudeOAuthStatus()
-    void fetchOpenAIOAuthStatus()
-    void fetchGrokOAuthStatus()
-    void fetchDeepSeekOAuthStatus()
+    const request = Promise.allSettled([
+      fetchClaudeOAuthStatus(),
+      fetchOpenAIOAuthStatus(),
+      fetchGrokOAuthStatus(),
+      fetchDeepSeekOAuthStatus(),
+    ]).then(() => {
+      if (inFlightOAuthCheckRef.current === request) {
+        inFlightOAuthCheckRef.current = null
+      }
+      if (mountedRef.current) {
+        setOauthStatusCheckSettled(true)
+      }
+    })
+    inFlightOAuthCheckRef.current = request
+    return request
   }, [
     fetchClaudeOAuthStatus,
     fetchDeepSeekOAuthStatus,
     fetchGrokOAuthStatus,
     fetchOpenAIOAuthStatus,
-    isRuntimeScoped,
-    runtimeChoices,
-    savedProvidersOnly,
-    open,
   ])
 
-  const closeSelector = useCallback(() => setOpen(false), [])
+  useEffect(() => {
+    if (hasLoadedProviders) {
+      providerRetryAttemptRef.current = 0
+      setProviderRetryScheduled(false)
+      setProviderLoadError(false)
+      clearProviderRetryTimer()
+      return
+    }
+    if (
+      runtimeChoices !== undefined ||
+      !isRuntimeScoped ||
+      providersLoading ||
+      requestedProvidersRef.current ||
+      providerRetryTimerRef.current !== null ||
+      providerRetryAttemptRef.current > PROVIDER_RETRY_DELAYS_MS.length
+    ) return
+
+    requestedProvidersRef.current = true
+    setProviderRetryScheduled(false)
+    setProviderLoadError(false)
+    let threw = false
+    const trackedRequest = Promise.resolve(fetchProviders())
+      .catch(() => {
+        threw = true
+      })
+      .finally(() => {
+        if (inFlightProvidersRef.current === trackedRequest) {
+          inFlightProvidersRef.current = null
+        }
+      })
+    inFlightProvidersRef.current = trackedRequest
+
+    void trackedRequest.then(() => {
+      if (!mountedRef.current) return
+      const latest = useProviderStore.getState()
+      if (latest.hasLoadedProviders) {
+        providerRetryAttemptRef.current = 0
+        setProviderLoadError(false)
+        return
+      }
+      const failed = threw || latest.error !== null
+      if (!failed) return
+
+      requestedProvidersRef.current = false
+      setProviderLoadError(true)
+      const delayMs = PROVIDER_RETRY_DELAYS_MS[providerRetryAttemptRef.current]
+      providerRetryAttemptRef.current += 1
+      if (delayMs === undefined) return
+
+      setProviderRetryScheduled(true)
+      providerRetryTimerRef.current = setTimeout(() => {
+        providerRetryTimerRef.current = null
+        if (!mountedRef.current) return
+        setProviderRetryScheduled(false)
+        setProviderRetryTick((tick) => tick + 1)
+      }, delayMs)
+    })
+  }, [clearProviderRetryTimer, fetchProviders, hasLoadedProviders, isRuntimeScoped, providerRetryTick, providersLoading, runtimeChoices])
+
+  useEffect(() => {
+    if (!open) {
+      requestedOfficialCatalogsRef.current.clear()
+      return
+    }
+    if (runtimeChoices !== undefined || savedProvidersOnly || !isRuntimeScoped) return
+
+    const targets: Array<{ providerId: string; loggedIn: boolean }> = [
+      {
+        providerId: CLAUDE_OFFICIAL_PROVIDER_ID,
+        loggedIn: claudeOAuthStatus?.loggedIn === true,
+      },
+      {
+        providerId: OPENAI_OFFICIAL_PROVIDER_ID,
+        loggedIn: openAIOAuthStatus?.loggedIn === true,
+      },
+      {
+        providerId: GROK_OFFICIAL_PROVIDER_ID,
+        loggedIn: grokOAuthStatus?.loggedIn === true,
+      },
+      {
+        providerId: DEEPSEEK_ACCOUNT_PROVIDER_ID,
+        loggedIn: deepSeekOAuthStatus?.loggedIn === true,
+      },
+    ]
+
+    // Startup `/api/models` is stale-while-revalidate and may have populated
+    // `availableModels` with the bundled fallback before the server's live
+    // catalog finished loading, so fetch the live catalog for the active
+    // official provider too until `officialCatalogs` has a verified listing.
+    for (const target of targets) {
+      if (!target.loggedIn) continue
+      if (officialCatalogs[target.providerId]?.length) continue
+      if (requestedOfficialCatalogsRef.current.has(target.providerId)) continue
+      requestedOfficialCatalogsRef.current.add(target.providerId)
+      void fetchOfficialCatalog(target.providerId).catch(() => {})
+    }
+  }, [
+    claudeOAuthStatus?.loggedIn,
+    deepSeekOAuthStatus?.loggedIn,
+    fetchOfficialCatalog,
+    grokOAuthStatus?.loggedIn,
+    isRuntimeScoped,
+    officialCatalogs,
+    open,
+    openAIOAuthStatus?.loggedIn,
+    runtimeChoices,
+    savedProvidersOnly,
+  ])
+
+  const restoreFocusAfterDismiss = useCallback(() => {
+    if (isMobileBrowser || isTouchH5Document()) return
+    const opener = openerRef.current
+    if (opener && opener !== document.body && opener.isConnected) {
+      opener.focus({ preventScroll: true })
+      return
+    }
+    triggerButtonRef.current?.focus({ preventScroll: true })
+  }, [isMobileBrowser])
+
+  const closeSelector = useCallback((reason?: DismissReason) => {
+    if (selectionFrameRef.current !== null) {
+      cancelAnimationFrame(selectionFrameRef.current)
+      selectionFrameRef.current = null
+    }
+    setOpen(false)
+    if (reason === 'escape') {
+      restoreFocusAfterDismiss()
+    }
+  }, [restoreFocusAfterDismiss])
 
   // `ref` is the trigger row; `dropdownRef` is the portalled panel (or the
   // mobile sheet). `stopEscapePropagation` keeps one Escape from closing both
@@ -543,6 +764,20 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   }, [open, searchQuery])
 
   useEffect(() => {
+    if (!open) setActiveModelKey(null)
+  }, [open])
+
+  useEffect(() => () => {
+    if (selectionFrameRef.current !== null) cancelAnimationFrame(selectionFrameRef.current)
+  }, [])
+
+  useEffect(() => {
+    if (!open || !activeModelKey) return
+    const option = document.getElementById(activeModelKey)
+    option?.scrollIntoView?.({ block: 'nearest' })
+  }, [activeModelKey, open])
+
+  useEffect(() => {
     if (!open) return
     window.addEventListener('resize', updateDropdownPosition)
     window.addEventListener('scroll', updateDropdownPosition, true)
@@ -573,7 +808,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   ].filter(Boolean).join(' · '), [t])
 
   const isAntigravityLocked = lockedProviderId === ANTIGRAVITY_ACP_PROVIDER_ID ||
-    (runtimeKey !== undefined && runtimeKey !== DRAFT_RUNTIME_SELECTION_KEY && runtimeSelection?.providerId === ANTIGRAVITY_ACP_PROVIDER_ID)
+    (!includeAntigravity && !allowCrossEngineSwitch && runtimeKey !== undefined && runtimeKey !== DRAFT_RUNTIME_SELECTION_KEY && runtimeSelection?.providerId === ANTIGRAVITY_ACP_PROVIDER_ID)
   // Side chats lock both provider and effort. Antigravity locks only the engine
   // so users can freely change Antigravity models and Thinking Level mid-session.
   const effortLocked = lockedProviderId !== undefined && !isAntigravityLocked
@@ -588,33 +823,48 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     [antigravity, antigravityDiscovering, t],
   )
 
+  const shouldIncludeAntigravity = Boolean(
+    includeAntigravity &&
+    runtimeChoices === undefined &&
+    !savedProvidersOnly &&
+    antigravity &&
+    antigravity.status !== 'not_installed' &&
+    antigravityEnabled,
+  )
+
   const providerChoices = useMemo(
     () => {
       if (isAntigravityLocked && runtimeChoices === undefined) {
         return [...(leadingChoices ?? []), antigravityChoice]
       }
-      return [...(leadingChoices ?? []), ...(runtimeChoices ?? buildProviderChoices(
-        savedProvidersOnly
-          ? providers.filter((provider) => (provider.runtimeKind ?? 'anthropic_compatible') === 'anthropic_compatible')
-          : providers,
-        activeId,
-        availableModels,
-        t('settings.providers.officialName'),
-        t('settings.providers.openaiOfficialName'),
-        t('settings.providers.grokOfficialName'),
-        t('settings.providers.deepseekAccountName'),
-        deepSeekAccountModels,
-        roleLabels,
-        claudeOAuthStatus?.loggedIn === true && !savedProvidersOnly,
-        openAIOAuthStatus?.loggedIn === true && !savedProvidersOnly,
-        grokOAuthStatus?.loggedIn === true && !savedProvidersOnly,
-        deepSeekOAuthStatus?.loggedIn === true && !savedProvidersOnly,
-        magpieCatalog,
-        describeMagpieModel,
-      ))]
+      return [
+        ...(leadingChoices ?? []),
+        ...(shouldIncludeAntigravity ? [antigravityChoice] : []),
+        ...(runtimeChoices ?? buildProviderChoices(
+          savedProvidersOnly
+            ? providers.filter((provider) => (provider.runtimeKind ?? 'anthropic_compatible') === 'anthropic_compatible')
+            : providers,
+          activeId,
+          availableModels,
+          officialCatalogs,
+          t('settings.providers.officialName'),
+          t('settings.providers.openaiOfficialName'),
+          t('settings.providers.grokOfficialName'),
+          t('settings.providers.deepseekAccountName'),
+          deepSeekAccountModels,
+          roleLabels,
+          claudeOAuthStatus?.loggedIn === true && !savedProvidersOnly,
+          openAIOAuthStatus?.loggedIn === true && !savedProvidersOnly,
+          grokOAuthStatus?.loggedIn === true && !savedProvidersOnly,
+          deepSeekOAuthStatus?.loggedIn === true && !savedProvidersOnly,
+          magpieCatalog,
+          describeMagpieModel,
+        )),
+      ]
     },
     [
       isAntigravityLocked,
+      shouldIncludeAntigravity,
       antigravityChoice,
       magpieCatalog,
       describeMagpieModel,
@@ -623,6 +873,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       runtimeChoices,
       activeId,
       availableModels,
+      officialCatalogs,
       providers,
       deepSeekAccountModels,
       roleLabels,
@@ -654,6 +905,41 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       : selectableModels,
     [normalizedSearchQuery, selectableModels],
   )
+
+  const modelChoices = useMemo<Array<ModelChoice & { optionId: string }>>(() => {
+    if (!isRuntimeScoped) {
+      return filteredAvailableModels.map((model) => ({
+        providerId: null,
+        model,
+        optionId: `${modelListId}-${model.id}`,
+      }))
+    }
+    return filteredProviderChoices.flatMap((choice) => {
+      const isAntigravityChoice = choice.providerId === ANTIGRAVITY_ACP_PROVIDER_ID
+      const choiceOrchestratorModels = isAntigravityChoice
+        ? choice.models.filter((model) => isAntigravityOrchestratorModelId(model.id))
+        : []
+      const collapseOrchestrators = choiceOrchestratorModels.length > 1
+      let emittedOrchestratorGroup = false
+
+      return choice.models.flatMap((model) => {
+        if (collapseOrchestrators && isAntigravityOrchestratorModelId(model.id)) {
+          if (emittedOrchestratorGroup) return []
+          emittedOrchestratorGroup = true
+          return [{
+            providerId: choice.providerId,
+            model,
+            optionId: `${modelListId}-${ANTIGRAVITY_ACP_PROVIDER_ID}-orchestrator`,
+          }]
+        }
+        return [{
+          providerId: choice.providerId,
+          model,
+          optionId: `${modelListId}-${choice.providerId ?? 'official'}-${model.id}`,
+        }]
+      })
+    })
+  }, [filteredAvailableModels, filteredProviderChoices, isRuntimeScoped, modelListId])
 
   const selectedModel = isControlled
     ? selectableModels.find((model) => model.id === value) || null
@@ -691,13 +977,13 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       ?? (activeRuntimeSelection.providerId === ANTIGRAVITY_ACP_PROVIDER_ID
         ? antigravityChoice
         : activeRuntimeSelection.providerId === null
-        ? officialChoices(null, mergeOfficialModels(activeId === null ? availableModels : []), activeId === null, t('settings.providers.officialName'))
+        ? officialChoices(null, resolveClaudeOfficialModels(activeId, availableModels, officialCatalogs), activeId === null, t('settings.providers.officialName'))
         : activeRuntimeSelection.providerId === OPENAI_OFFICIAL_PROVIDER_ID
-          ? officialChoices(OPENAI_OFFICIAL_PROVIDER_ID, activeId === OPENAI_OFFICIAL_PROVIDER_ID && availableModels.length ? availableModels : OPENAI_OFFICIAL_MODELS, activeId === OPENAI_OFFICIAL_PROVIDER_ID, t('settings.providers.openaiOfficialName'))
+          ? officialChoices(OPENAI_OFFICIAL_PROVIDER_ID, resolveOfficialCatalogModels(OPENAI_OFFICIAL_PROVIDER_ID, activeId, availableModels, officialCatalogs, OPENAI_OFFICIAL_MODELS), activeId === OPENAI_OFFICIAL_PROVIDER_ID, t('settings.providers.openaiOfficialName'))
           : activeRuntimeSelection.providerId === GROK_OFFICIAL_PROVIDER_ID
-            ? officialChoices(GROK_OFFICIAL_PROVIDER_ID, activeId === GROK_OFFICIAL_PROVIDER_ID && availableModels.length ? availableModels : GROK_OFFICIAL_MODELS, activeId === GROK_OFFICIAL_PROVIDER_ID, t('settings.providers.grokOfficialName'))
+            ? officialChoices(GROK_OFFICIAL_PROVIDER_ID, resolveOfficialCatalogModels(GROK_OFFICIAL_PROVIDER_ID, activeId, availableModels, officialCatalogs, GROK_OFFICIAL_MODELS), activeId === GROK_OFFICIAL_PROVIDER_ID, t('settings.providers.grokOfficialName'))
             : activeRuntimeSelection.providerId === DEEPSEEK_ACCOUNT_PROVIDER_ID
-              ? deepSeekAccountChoice(activeId, t('settings.providers.deepseekAccountName'), roleLabels, availableModels, deepSeekAccountModels)
+              ? deepSeekAccountChoice(activeId, t('settings.providers.deepseekAccountName'), roleLabels, availableModels, deepSeekAccountModels, officialCatalogs[DEEPSEEK_ACCOUNT_PROVIDER_ID])
               : null)
     : null
 
@@ -710,15 +996,22 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
           ? selectedProviderChoice?.models.find((model) => baseModelId(model.id) === baseModelId(activeRuntimeSelection.modelId))
           : undefined)
         ?? (activeRuntimeSelection.providerId === ANTIGRAVITY_ACP_PROVIDER_ID
-          ? {
-              name: activeRuntimeSelection.modelId === ANTIGRAVITY_ACP_DEFAULT_MODEL_ID
-                ? t('settings.providers.antigravity.defaultModel')
-                : activeRuntimeSelection.modelId,
-              description: '',
-              context: '',
-              supportedReasoningEfforts: [...ANTIGRAVITY_ACP_DEFAULT_EFFORTS],
-              defaultReasoningEffort: antigravity?.currentEffortLevel ?? 'medium',
-            }
+          ? isAntigravityOrchestratorModelId(activeRuntimeSelection.modelId)
+            ? {
+                name: `${t('model.antigravityOrchestrator')} (${parseAntigravityOrchestratorVariantLabel({ id: activeRuntimeSelection.modelId })})`,
+                description: '',
+                context: '',
+                supportedReasoningEfforts: [],
+              }
+            : {
+                name: activeRuntimeSelection.modelId === ANTIGRAVITY_ACP_DEFAULT_MODEL_ID
+                  ? t('settings.providers.antigravity.defaultModel')
+                  : activeRuntimeSelection.modelId,
+                description: '',
+                context: '',
+                supportedReasoningEfforts: [...ANTIGRAVITY_ACP_DEFAULT_EFFORTS],
+                defaultReasoningEffort: antigravity?.currentEffortLevel ?? 'medium',
+              }
           : {
               name: activeRuntimeSelection.modelId,
               description: '',
@@ -736,14 +1029,47 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     (selectedRuntimeProvider.apiFormat ?? 'anthropic') === 'anthropic' &&
     !isOpenAIReasoningModel(selectedRuntimeModel?.id ?? '')
 
-  const needsProviderConfiguration = isRuntimeScoped && !activeRuntimeSelection && providerChoices.length === 0
-  const buttonModelLabel = isRuntimeScoped
-    ? selectedRuntimeModel?.name
-      ?? (needsProviderConfiguration ? t('model.configureProvider') : t('model.selectModel'))
-    : selectedModel?.name ?? t('model.selectModel')
-  const buttonProviderLabel = isRuntimeScoped
-    ? selectedProviderChoice?.providerName ?? null
-    : null
+  const antigravityOrchestratorModels = useMemo(() => {
+    const sourceModels = selectedProviderChoice?.providerId === ANTIGRAVITY_ACP_PROVIDER_ID
+      ? selectedProviderChoice.models
+      : antigravityChoice.models
+    return sourceModels.filter((model) => isAntigravityOrchestratorModelId(model.id))
+  }, [antigravityChoice.models, selectedProviderChoice])
+
+  const isSelectedAntigravityOrchestrator = Boolean(
+    activeRuntimeSelection?.providerId === ANTIGRAVITY_ACP_PROVIDER_ID &&
+    isAntigravityOrchestratorModelId(activeRuntimeSelection.modelId),
+  )
+
+  useEffect(() => {
+    if (isSelectedAntigravityOrchestrator && activeRuntimeSelection?.modelId) {
+      lastOrchestratorModelIdRef.current = activeRuntimeSelection.modelId
+    }
+  }, [activeRuntimeSelection?.modelId, isSelectedAntigravityOrchestrator])
+
+  const resolvePreferredOrchestratorModel = useCallback((candidates: ModelInfo[]): ModelInfo | undefined => {
+    if (candidates.length === 0) return undefined
+    if (isSelectedAntigravityOrchestrator && activeRuntimeSelection) {
+      const current = candidates.find((model) => model.id === activeRuntimeSelection.modelId)
+      if (current) return current
+    }
+    const rememberedId = lastOrchestratorModelIdRef.current
+    if (rememberedId) {
+      const remembered = candidates.find((model) => model.id === rememberedId)
+      if (remembered) return remembered
+    }
+    if (antigravity?.currentModelId) {
+      const serverCurrent = candidates.find((model) => model.id === antigravity.currentModelId)
+      if (serverCurrent) return serverCurrent
+    }
+    const savedId = readAntigravityLastSelection()?.modelId
+    if (savedId) {
+      const saved = candidates.find((model) => model.id === savedId)
+      if (saved) return saved
+    }
+    return candidates[0]
+  }, [activeRuntimeSelection, antigravity?.currentModelId, isSelectedAntigravityOrchestrator])
+
   const supportedRuntimeEfforts = selectedRuntimeModel?.supportedReasoningEfforts
   const requestedRuntimeEffort = activeRuntimeSelection?.effortLevel ?? effortLevel
   const selectedRuntimeEffort = selectedRuntimeModel && !runtimeEffortSuppressedByProvider
@@ -765,6 +1091,98 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     ? EFFORT_OPTIONS.filter((option) => option.value !== 'xhigh')
     : EFFORT_OPTIONS.filter((option) => supportedRuntimeEfforts.includes(option.value))
   const showEffortPill = canEditRuntimeEffort && !!selectedRuntimeEffort && runtimeEffortOptions.length > 0
+  const showOrchestratorPresetPill = Boolean(
+    canEditRuntimeEffort &&
+    !effortLocked &&
+    !showEffortPill &&
+    isSelectedAntigravityOrchestrator &&
+    antigravityOrchestratorModels.length > 1,
+  )
+  const selectedOrchestratorVariantLabel = isSelectedAntigravityOrchestrator && selectedRuntimeModel
+    ? parseAntigravityOrchestratorVariantLabel(selectedRuntimeModel)
+    : undefined
+  const orchestratorPresetLabels = useMemo(
+    () => Object.fromEntries(
+      antigravityOrchestratorModels.map((model) => [model.id, parseAntigravityOrchestratorVariantLabel(model)]),
+    ) as Record<string, string>,
+    [antigravityOrchestratorModels],
+  )
+  const showSecondaryPill = showEffortPill || showOrchestratorPresetPill
+
+  const allOAuthStatusesKnown =
+    savedProvidersOnly ||
+    (
+      claudeOAuthStatus !== null &&
+      openAIOAuthStatus !== null &&
+      grokOAuthStatus !== null &&
+      deepSeekOAuthStatus !== null
+    )
+  const shouldFetchOAuthForColdStart = Boolean(
+    hasLoadedProviders &&
+    !providersLoading &&
+    providers.length === 0 &&
+    !activeRuntimeSelection &&
+    !isAntigravityLocked &&
+    !allOAuthStatusesKnown,
+  )
+
+  useEffect(() => {
+    if (
+      runtimeChoices !== undefined ||
+      savedProvidersOnly ||
+      !isRuntimeScoped ||
+      requestedOAuthStatusRef.current
+    ) return
+    if (!open && !shouldFetchOAuthForColdStart) return
+    void fetchAllOAuthStatuses()
+  }, [
+    fetchAllOAuthStatuses,
+    isRuntimeScoped,
+    open,
+    runtimeChoices,
+    savedProvidersOnly,
+    shouldFetchOAuthForColdStart,
+  ])
+
+  const oauthCheckReady = allOAuthStatusesKnown || oauthStatusCheckSettled
+  const providerChecksComplete =
+    runtimeChoices !== undefined ||
+    (hasLoadedProviders && !providersLoading && oauthCheckReady)
+  const isCheckingProviders =
+    isRuntimeScoped &&
+    runtimeChoices === undefined &&
+    !activeRuntimeSelection &&
+    (
+      providersLoading ||
+      providerRetryScheduled ||
+      (!hasLoadedProviders && !providerLoadError) ||
+      (
+        hasLoadedProviders &&
+        providerChoices.length === 0 &&
+        !isAntigravityLocked &&
+        !oauthCheckReady
+      )
+    )
+  const needsProviderConfiguration =
+    isRuntimeScoped &&
+    !activeRuntimeSelection &&
+    providerChoices.length === 0 &&
+    providerChecksComplete
+  const buttonModelLabel = isRuntimeScoped
+    ? showOrchestratorPresetPill
+      ? t('model.antigravityOrchestrator')
+      : selectedRuntimeModel?.name
+        ?? (
+          isCheckingProviders
+            ? t('common.loading')
+            : needsProviderConfiguration
+              ? t('model.configureProvider')
+              : t('model.selectModel')
+        )
+    : selectedModel?.name ?? t('model.selectModel')
+  const buttonProviderLabel = isRuntimeScoped
+    ? selectedProviderChoice?.providerName ?? null
+    : null
   const showOpenAIFastMode = activeRuntimeSelection?.providerId === OPENAI_OFFICIAL_PROVIDER_ID && lockedProviderId === undefined
   const isClaudeOfficialSelection = activeRuntimeSelection?.providerId === null
   const isAnthropicSavedProvider =
@@ -793,9 +1211,25 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
 
   const openSelector = useCallback(() => {
     if (disabled) return
+    if (selectionFrameRef.current !== null) {
+      cancelAnimationFrame(selectionFrameRef.current)
+      selectionFrameRef.current = null
+    }
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
     setEffortOpen(false)
-    if (isAntigravityLocked) {
-      const currentAntigravity = useProviderStore.getState().antigravity
+
+    const isAntigravityAvailableForSelector = (
+      state: ReturnType<typeof useProviderStore.getState>,
+    ) => Boolean(
+      (isAntigravityLocked || (includeAntigravity && !savedProvidersOnly)) &&
+      state.antigravity &&
+      state.antigravity.status !== 'not_installed' &&
+      state.antigravityEnabled,
+    )
+    const triggerAntigravityDiscoveryIfNeeded = (
+      state: ReturnType<typeof useProviderStore.getState>,
+    ) => {
+      const currentAntigravity = state.antigravity
       const needsDiscovery =
         !currentAntigravity ||
         currentAntigravity.status === 'unchecked' ||
@@ -804,10 +1238,20 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       if (needsDiscovery) {
         void discoverAntigravity().catch(() => {})
       }
-      setOpen(true)
-      return
     }
-    // Magpie's catalog changes in Magpie; read it again (the server caches it briefly).
+
+    if (isAntigravityLocked || shouldIncludeAntigravity) {
+      triggerAntigravityDiscoveryIfNeeded(useProviderStore.getState())
+      if (isAntigravityLocked) {
+        setOpen(true)
+        return
+      }
+    }
+    // Re-sync external provider changes (e.g. Magpie Connect/Disconnect) and
+    // refresh Magpie's catalog (the server caches it briefly).
+    if (useProviderStore.getState().hasLoadedProviders) {
+      void useProviderStore.getState().syncExternalChanges?.()
+    }
     if (useProviderStore.getState().providers.some(isMagpieProvider)) {
       void useMagpieStore.getState().refresh()
     }
@@ -827,32 +1271,51 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       setOpen(true)
       return
     }
-    if (statuses.some((status) => status?.loggedIn === true)) {
+    if (!savedProvidersOnly && statuses.some((status) => status?.loggedIn === true)) {
       setOpen(true)
       return
     }
-    if (providerState.hasLoadedProviders && statuses.every((status) => status !== null)) {
+    if (providerState.hasLoadedProviders && (savedProvidersOnly || statuses.every((status) => status !== null))) {
       navigateToProviderSettings()
       return
     }
 
     void (async () => {
+      clearProviderRetryTimer()
+      setProviderRetryScheduled(false)
       const latestProviderState = useProviderStore.getState()
       if (!latestProviderState.hasLoadedProviders) {
-        await latestProviderState.fetchProviders()
+        await (inFlightProvidersRef.current ?? Promise.resolve(latestProviderState.fetchProviders()).catch(() => {}))
       }
-      if (useProviderStore.getState().providers.length > 0) {
+      if (!mountedRef.current) return
+      const refreshedProviderState = useProviderStore.getState()
+      if (refreshedProviderState.providers.length > 0) {
         setOpen(true)
         return
       }
+      if (isAntigravityAvailableForSelector(refreshedProviderState)) {
+        triggerAntigravityDiscoveryIfNeeded(refreshedProviderState)
+        setOpen(true)
+        return
+      }
+      if (savedProvidersOnly) {
+        navigateToProviderSettings()
+        return
+      }
 
-      requestedOAuthStatusRef.current = true
-      await Promise.all([
-        fetchClaudeOAuthStatus(),
-        fetchOpenAIOAuthStatus(),
-        fetchGrokOAuthStatus(),
-        fetchDeepSeekOAuthStatus(),
-      ])
+      const currentStatuses = [
+        useHahaOAuthStore.getState().status,
+        useHahaOpenAIOAuthStore.getState().status,
+        useHahaGrokOAuthStore.getState().status,
+        useHahaDeepSeekOAuthStore.getState().status,
+      ]
+      if (
+        !currentStatuses.some((status) => status?.loggedIn === true) &&
+        currentStatuses.some((status) => status === null)
+      ) {
+        await fetchAllOAuthStatuses()
+      }
+      if (!mountedRef.current) return
       const hasOfficialLogin = [
         useHahaOAuthStore.getState().status,
         useHahaOpenAIOAuthStore.getState().status,
@@ -866,24 +1329,25 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       }
     })()
   }, [
+    clearProviderRetryTimer,
     disabled,
     discoverAntigravity,
-    fetchClaudeOAuthStatus,
-    fetchDeepSeekOAuthStatus,
-    fetchGrokOAuthStatus,
-    fetchOpenAIOAuthStatus,
+    fetchAllOAuthStatuses,
+    includeAntigravity,
     isAntigravityLocked,
+    shouldIncludeAntigravity,
     isRuntimeScoped,
     navigateToProviderSettings,
     providerChoices.length,
     runtimeChoices,
+    savedProvidersOnly,
   ])
 
   useImperativeHandle(selectorRef, () => ({
     open: openSelector,
   }), [openSelector])
 
-  const handleRuntimeSelect = (selection: RuntimeSelection, options?: { closeDropdown?: boolean }) => {
+  const handleRuntimeSelect = (selection: RuntimeSelection) => {
     if (lockedProviderId !== undefined && selection.providerId !== lockedProviderId) return
     const provider = providers.find((entry) => entry.id === selection.providerId)
     const isLeadingChoice = !!leadingChoices?.some((choice) => choice.providerId === selection.providerId)
@@ -893,7 +1357,10 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       provider ? getBundledPresetReasoningProviderKind(provider.presetId) : undefined,
     )
     if (effortLocked) normalizedSelection.effortLevel = activeRuntimeSelection?.effortLevel
-    if (normalizedSelection.providerId === ANTIGRAVITY_ACP_PROVIDER_ID) {
+    if (normalizedSelection.providerId === ANTIGRAVITY_ACP_PROVIDER_ID && isAntigravityOrchestratorModelId(normalizedSelection.modelId)) {
+      lastOrchestratorModelIdRef.current = normalizedSelection.modelId
+    }
+    if (normalizedSelection.providerId === ANTIGRAVITY_ACP_PROVIDER_ID && !(runtimeKey && isSideChatSession(runtimeKey))) {
       writeAntigravityLastSelection({
         modelId: normalizedSelection.modelId,
         ...(normalizedSelection.effortLevel ? { effortLevel: normalizedSelection.effortLevel } : {}),
@@ -906,12 +1373,24 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
         useChatStore.getState().setSessionRuntime(runtimeKey, normalizedSelection)
       }
     }
-    if (options?.closeDropdown !== false) {
-      setOpen(false)
+  }
+
+  const completeModelSelection = () => {
+    setOpen(false)
+    if (selectionFrameRef.current !== null) cancelAnimationFrame(selectionFrameRef.current)
+    if (onSelectComplete) {
+      selectionFrameRef.current = requestAnimationFrame(() => {
+        selectionFrameRef.current = null
+        onSelectComplete()
+      })
+      return
+    }
+    if (!isMobileBrowser && !isTouchH5Document()) {
+      triggerButtonRef.current?.focus({ preventScroll: true })
     }
   }
 
-  const handleRuntimeEffortSelect = (level: ReasoningEffortLevel, options?: { closeDropdown?: boolean }) => {
+  const handleRuntimeEffortSelect = (level: ReasoningEffortLevel) => {
     if (!activeRuntimeSelection || effortLocked) return
     if (onEffortChange) {
       onEffortChange(level)
@@ -920,12 +1399,20 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     handleRuntimeSelect({
       ...activeRuntimeSelection,
       effortLevel: level,
-    }, options)
+    })
   }
 
-  const handleOpenAIFastModeChange = (enabled: boolean, options?: { closeDropdown?: boolean }) => {
+  const handleOrchestratorPresetSelect = (modelId: string) => {
+    if (!activeRuntimeSelection || effortLocked || activeRuntimeSelection.modelId === modelId) return
+    handleRuntimeSelect({
+      providerId: ANTIGRAVITY_ACP_PROVIDER_ID,
+      modelId,
+    })
+  }
+
+  const handleOpenAIFastModeChange = (enabled: boolean) => {
     if (!activeRuntimeSelection || !showOpenAIFastMode) return
-    handleRuntimeSelect({ ...activeRuntimeSelection, openAIFastMode: enabled }, options)
+    handleRuntimeSelect({ ...activeRuntimeSelection, openAIFastMode: enabled })
   }
 
   const handleClaudeFastModeChange = (enabled: boolean) => {
@@ -938,23 +1425,54 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   const hasMatchingModels = isRuntimeScoped
     ? filteredProviderChoices.length > 0
     : filteredAvailableModels.length > 0
+  const activeModelChoice = modelChoices.find((choice) => choice.optionId === activeModelKey)
+  const activeModelOptionId = activeModelChoice?.optionId
+  const clickActiveModelOption = () => {
+    if (activeModelOptionId) document.getElementById(activeModelOptionId)?.click()
+  }
+  const navigateModels = (direction: 'up' | 'down') => {
+    if (modelChoices.length === 0) return
+    setActiveModelKey((current) => {
+      const index = modelChoices.findIndex((choice) => choice.optionId === current)
+      const next = index < 0
+        ? direction === 'down' ? 0 : modelChoices.length - 1
+        : (index + (direction === 'down' ? 1 : -1) + modelChoices.length) % modelChoices.length
+      return modelChoices[next]!.optionId
+    })
+  }
   const searchField = (
     <SearchField
+      ref={searchInputRef}
       value={searchQuery}
-      onChange={setSearchQuery}
+      onChange={(query) => {
+        setSearchQuery(query)
+        setActiveModelKey(null)
+      }}
+      onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+        if (event.key === 'Enter' && activeModelChoice) {
+          event.preventDefault()
+          clickActiveModelOption()
+        }
+      }}
       label={t('model.searchPlaceholder')}
       placeholder={t('model.searchPlaceholder')}
       clearLabel={t('model.clearSearch')}
+      onClear={() => setActiveModelKey(null)}
       size={isMobileBrowser ? 'xl' : 'md'}
-      autoFocus={!isMobileBrowser}
+      autoFocus={!isTouchH5Document()}
+      onNavigate={navigateModels}
+      controlsId={modelListId}
+      activeDescendantId={activeModelOptionId}
       trailing={!isMobileBrowser ? <Kbd size="xs" appearance="subtle">Esc</Kbd> : undefined}
     />
   )
 
-  const antigravityLoadingModels = isAntigravityLocked &&
+  const showAntigravityStatus = isAntigravityLocked || shouldIncludeAntigravity
+  const antigravityLoadingModels = showAntigravityStatus &&
     antigravityChoice.models.length === 0 &&
     (antigravityDiscovering || antigravity?.status === 'unchecked')
-  const antigravityNotice = isAntigravityLocked && !antigravityLoadingModels && antigravity && antigravity.status !== 'ready' && antigravity.status !== 'unchecked'
+  const antigravityNotice = showAntigravityStatus && !antigravityLoadingModels && antigravity && antigravity.status !== 'ready' && antigravity.status !== 'unchecked'
     ? t(`settings.providers.antigravity.status.${antigravity.status}`, { command: ANTIGRAVITY_ACP_LOGIN_COMMAND })
     : null
   const hasVisibleModels = isRuntimeScoped
@@ -1004,6 +1522,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
           </div>
         )}
 
+        <div id={modelListId} role="listbox" aria-label={t('model.configuration')}>
         {isRuntimeScoped ? (
           hasVisibleModels ? (
           <div className="space-y-1">
@@ -1013,8 +1532,8 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
                 : undefined
               const choiceBrandProviderId = choice.providerId === null ? 'claude-official' : choice.providerId
               return (
-              <div key={choice.providerId ?? 'official'}>
-                <div className={`flex items-center justify-between gap-2 ${COMPOSER_MENU_SECTION}`}>
+              <div key={choice.providerId ?? 'official'} role="group" aria-label={choice.providerName}>
+                <div aria-hidden="true" className={`flex items-center justify-between gap-2 ${COMPOSER_MENU_SECTION}`}>
                   <span className="flex min-w-0 items-center gap-1.5">
                     <ModelBrandIcon
                       providerId={choiceBrandProviderId}
@@ -1035,109 +1554,200 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
                 </div>
 
                 <div className="space-y-px">
-                  {choice.models.map((model) => {
-                    const isSelected =
-                      activeRuntimeSelection?.providerId === choice.providerId &&
-                      activeRuntimeSelection.modelId === model.id
-                    return (
-                      <button
-                        key={`${choice.providerId ?? 'official'}:${model.id}`}
-                        type="button"
-                        onClick={() => {
-                          const supportedEfforts = model.supportedReasoningEfforts
-                          const explicitEffort = activeRuntimeSelection?.effortLevel
-                          const selectedProvider = providers.find(
-                            (provider) => provider.id === choice.providerId,
-                          )
-                          const isAntigravityChoice = choice.providerId === ANTIGRAVITY_ACP_PROVIDER_ID
-                          const normalizedProviderEffort = !isAntigravityChoice &&
-                            explicitEffort &&
-                            isModelReasoningEffort(explicitEffort)
-                            ? normalizeModelReasoningEffort(
-                                model.id,
-                                explicitEffort,
-                                selectedProvider?.apiFormat,
-                                selectedProvider
-                                  ? getProviderModelCapabilityOverride(selectedProvider, model.id)
-                                  : undefined,
-                                selectedProvider
-                                  ? getBundledPresetReasoningProviderKind(selectedProvider.presetId)
-                                  : undefined,
-                              )
-                            : undefined
-                          const supportedProviderEffort = normalizedProviderEffort && (
-                            supportedEfforts === undefined ||
-                            supportedEfforts.includes(normalizedProviderEffort)
-                          )
-                            ? normalizedProviderEffort
-                            : undefined
-                          const nextEffort = supportedEfforts === undefined
-                            ? explicitEffort ?? effortLevel
-                            : supportedEfforts.length
-                              ? supportedProviderEffort
-                                ?? (explicitEffort && supportedEfforts.includes(explicitEffort)
-                                ? explicitEffort
-                                : isAntigravityChoice
-                                  ? model.defaultReasoningEffort ?? supportedEfforts[0]
-                                  : supportedEfforts.includes(effortLevel)
-                                    ? effortLevel
-                                    : model.defaultReasoningEffort ?? supportedEfforts[0])
-                              : undefined
-                          const wasClaudeFastSupported = claudeFastModeSupported
-                          const nextProviderIsAnthropicEligible =
-                            choice.providerId === null ||
-                            (selectedProvider !== undefined &&
-                              (selectedProvider.apiFormat ?? 'anthropic') === 'anthropic' &&
-                              selectedProvider.disableExperimentalBetas !== true)
-                          const nextClaudeFastSupported =
-                            nextProviderIsAnthropicEligible && isClaudeFastModeSupportedModel(model.id)
-                          if (fastMode && wasClaudeFastSupported && !nextClaudeFastSupported) {
-                            useUIStore.getState().addToast({
-                              type: 'info',
-                              message: t('model.claudeFastModeAutoDegraded', { model: model.name }),
-                            })
-                          }
-                          handleRuntimeSelect({
-                            providerId: choice.providerId,
-                            modelId: model.id,
-                            ...(nextEffort ? { effortLevel: nextEffort } : {}),
-                            ...(choice.providerId === OPENAI_OFFICIAL_PROVIDER_ID &&
-                              activeRuntimeSelection?.providerId === OPENAI_OFFICIAL_PROVIDER_ID &&
-                              activeRuntimeSelection.openAIFastMode !== undefined
-                              ? { openAIFastMode: activeRuntimeSelection.openAIFastMode }
-                              : {}),
-                          })
-                        }}
-                        aria-current={isSelected || undefined}
-                        className={`${COMPOSER_MENU_ITEM} ${isMobileBrowser ? 'min-h-[56px] py-3' : ''} ${isSelected ? COMPOSER_MENU_ITEM_ACTIVE : ''}`}
-                      >
-                        <ModelBrandIcon
-                          modelId={model.id}
-                          providerId={choiceBrandProviderId}
-                          presetId={choiceProvider?.presetId}
-                          providerName={choice.providerName}
-                          size={14}
-                          className={isSelected ? 'text-[var(--color-brand)]' : 'text-[var(--color-text-tertiary)]'}
-                        />
-                        <div className="grid min-w-0 flex-1 gap-px">
-                          {/* Model ids are identifiers, so they sit in the
-                              mono face alongside paths and token counts. */}
-                          <div className="truncate font-mono text-[13px] text-[var(--color-text-primary)]">
-                            {model.name}
-                          </div>
-                          {model.description && (
-                            <div className="truncate pr-[6px] text-xs text-[var(--color-text-tertiary)]">
-                              {model.description}
-                            </div>
-                          )}
-                        </div>
+                  {(() => {
+                    const isAntigravityChoice = choice.providerId === ANTIGRAVITY_ACP_PROVIDER_ID
+                    const choiceOrchestratorModels = isAntigravityChoice
+                      ? choice.models.filter((model) => isAntigravityOrchestratorModelId(model.id))
+                      : []
+                    const collapseOrchestrators = choiceOrchestratorModels.length > 1
+                    let renderedOrchestratorGroup = false
 
-                        {isSelected && (
-                          <Check aria-hidden="true" size={14} strokeWidth={1.75} className="flex-shrink-0 text-[var(--color-brand)]" />
-                        )}
-                      </button>
-                    )
-                  })}
+                    return choice.models.map((model) => {
+                      const isOrchestratorModel = isAntigravityChoice && isAntigravityOrchestratorModelId(model.id)
+                      if (collapseOrchestrators && isOrchestratorModel) {
+                        if (renderedOrchestratorGroup) return null
+                        renderedOrchestratorGroup = true
+                        const targetOrchestrator = resolvePreferredOrchestratorModel(choiceOrchestratorModels) ?? choiceOrchestratorModels[0]!
+                        const isOrchestratorSelected =
+                          activeRuntimeSelection?.providerId === ANTIGRAVITY_ACP_PROVIDER_ID &&
+                          choiceOrchestratorModels.some((entry) => entry.id === activeRuntimeSelection.modelId)
+                        const orchestratorOptionId = `${modelListId}-${ANTIGRAVITY_ACP_PROVIDER_ID}-orchestrator`
+                        const isOrchestratorActive = activeModelOptionId === orchestratorOptionId
+                        const orchestratorRowHighlightClass = isOrchestratorActive
+                          ? `${COMPOSER_MENU_ITEM_ACTIVE} ring-1 ring-inset ring-[var(--color-border-focus)]`
+                          : isOrchestratorSelected
+                            ? activeModelChoice
+                              ? 'bg-[var(--color-surface-hover)]'
+                              : COMPOSER_MENU_ITEM_ACTIVE
+                            : ''
+                        const activeVariantLabel = parseAntigravityOrchestratorVariantLabel(targetOrchestrator)
+
+                        return (
+                          <button
+                            key={`${choice.providerId}:orchestrator`}
+                            id={orchestratorOptionId}
+                            type="button"
+                            role="option"
+                            aria-selected={isOrchestratorSelected}
+                            data-testid="antigravity-orchestrator-option"
+                            onClick={() => {
+                              handleRuntimeSelect({
+                                providerId: choice.providerId,
+                                modelId: targetOrchestrator.id,
+                              })
+                              completeModelSelection()
+                            }}
+                            aria-current={isOrchestratorSelected || undefined}
+                            className={`${COMPOSER_MENU_ITEM} ${isMobileBrowser ? 'min-h-[56px] py-3' : ''} ${orchestratorRowHighlightClass}`}
+                          >
+                            <Network
+                              aria-hidden="true"
+                              size={14}
+                              strokeWidth={1.75}
+                              className={`shrink-0 ${isOrchestratorSelected ? 'text-[var(--color-brand)]' : 'text-[var(--color-text-tertiary)]'}`}
+                            />
+                            <div className="grid min-w-0 flex-1 gap-px">
+                              <div className="truncate font-mono text-[13px] text-[var(--color-text-primary)]">
+                                {t('model.antigravityOrchestrator')}
+                              </div>
+                              <div className="truncate pr-[6px] text-xs text-[var(--color-text-tertiary)]">
+                                {t('model.antigravityOrchestratorDescription')}
+                              </div>
+                            </div>
+                            <span className="shrink-0 text-[11px] font-medium text-[var(--color-text-tertiary)]">
+                              {activeVariantLabel}
+                            </span>
+                            {isOrchestratorSelected && (
+                              <Check aria-hidden="true" size={14} strokeWidth={1.75} className="flex-shrink-0 text-[var(--color-brand)]" />
+                            )}
+                          </button>
+                        )
+                      }
+
+                      const isSelected =
+                        activeRuntimeSelection?.providerId === choice.providerId &&
+                        activeRuntimeSelection.modelId === model.id
+                      const optionId = `${modelListId}-${choice.providerId ?? 'official'}-${model.id}`
+                      const isActive = activeModelOptionId === optionId
+                      const rowHighlightClass = isActive
+                        ? `${COMPOSER_MENU_ITEM_ACTIVE} ring-1 ring-inset ring-[var(--color-border-focus)]`
+                        : isSelected
+                          ? activeModelChoice
+                            ? 'bg-[var(--color-surface-hover)]'
+                            : COMPOSER_MENU_ITEM_ACTIVE
+                          : ''
+                      return (
+                        <button
+                          key={`${choice.providerId ?? 'official'}:${model.id}`}
+                          id={optionId}
+                          type="button"
+                          role="option"
+                          aria-selected={isSelected}
+                          onClick={() => {
+                            const supportedEfforts = model.supportedReasoningEfforts
+                            const explicitEffort = activeRuntimeSelection?.effortLevel
+                            const selectedProvider = providers.find(
+                              (provider) => provider.id === choice.providerId,
+                            )
+                            const normalizedProviderEffort = !isAntigravityChoice &&
+                              explicitEffort &&
+                              isModelReasoningEffort(explicitEffort)
+                              ? normalizeModelReasoningEffort(
+                                  model.id,
+                                  explicitEffort,
+                                  selectedProvider?.apiFormat,
+                                  selectedProvider
+                                    ? getProviderModelCapabilityOverride(selectedProvider, model.id)
+                                    : undefined,
+                                  selectedProvider
+                                    ? getBundledPresetReasoningProviderKind(selectedProvider.presetId)
+                                    : undefined,
+                                )
+                              : undefined
+                            const supportedProviderEffort = normalizedProviderEffort && (
+                              supportedEfforts === undefined ||
+                              supportedEfforts.includes(normalizedProviderEffort)
+                            )
+                              ? normalizedProviderEffort
+                              : undefined
+                            const nextEffort = supportedEfforts === undefined
+                              ? explicitEffort ?? effortLevel
+                              : supportedEfforts.length
+                                ? supportedProviderEffort
+                                  ?? (explicitEffort && supportedEfforts.includes(explicitEffort)
+                                  ? explicitEffort
+                                  : isAntigravityChoice
+                                    ? model.defaultReasoningEffort ?? supportedEfforts[0]
+                                    : supportedEfforts.includes(effortLevel)
+                                      ? effortLevel
+                                      : model.defaultReasoningEffort ?? supportedEfforts[0])
+                                : undefined
+                            const wasClaudeFastSupported = claudeFastModeSupported
+                            const nextProviderIsAnthropicEligible =
+                              choice.providerId === null ||
+                              (selectedProvider !== undefined &&
+                                (selectedProvider.apiFormat ?? 'anthropic') === 'anthropic' &&
+                                selectedProvider.disableExperimentalBetas !== true)
+                            const nextClaudeFastSupported =
+                              nextProviderIsAnthropicEligible && isClaudeFastModeSupportedModel(model.id)
+                            if (fastMode && wasClaudeFastSupported && !nextClaudeFastSupported) {
+                              useUIStore.getState().addToast({
+                                type: 'info',
+                                message: t('model.claudeFastModeAutoDegraded', { model: model.name }),
+                              })
+                            }
+                            handleRuntimeSelect({
+                              providerId: choice.providerId,
+                              modelId: model.id,
+                              ...(nextEffort ? { effortLevel: nextEffort } : {}),
+                              ...(choice.providerId === OPENAI_OFFICIAL_PROVIDER_ID &&
+                                activeRuntimeSelection?.providerId === OPENAI_OFFICIAL_PROVIDER_ID &&
+                                activeRuntimeSelection.openAIFastMode !== undefined
+                                ? { openAIFastMode: activeRuntimeSelection.openAIFastMode }
+                                : {}),
+                            })
+                            completeModelSelection()
+                          }}
+                          aria-current={isSelected || undefined}
+                          className={`${COMPOSER_MENU_ITEM} ${isMobileBrowser ? 'min-h-[56px] py-3' : ''} ${rowHighlightClass}`}
+                        >
+                          {isOrchestratorModel ? (
+                            <Network
+                              aria-hidden="true"
+                              size={14}
+                              strokeWidth={1.75}
+                              className={`shrink-0 ${isSelected ? 'text-[var(--color-brand)]' : 'text-[var(--color-text-tertiary)]'}`}
+                            />
+                          ) : (
+                            <ModelBrandIcon
+                              modelId={model.id}
+                              providerId={choiceBrandProviderId}
+                              presetId={choiceProvider?.presetId}
+                              providerName={choice.providerName}
+                              size={14}
+                              className={isSelected ? 'text-[var(--color-brand)]' : 'text-[var(--color-text-tertiary)]'}
+                            />
+                          )}
+                          <div className="grid min-w-0 flex-1 gap-px">
+                            {/* Model ids are identifiers, so they sit in the
+                                mono face alongside paths and token counts. */}
+                            <div className="truncate font-mono text-[13px] text-[var(--color-text-primary)]">
+                              {model.name}
+                            </div>
+                            {model.description && (
+                              <div className="truncate pr-[6px] text-xs text-[var(--color-text-tertiary)]">
+                                {model.description}
+                              </div>
+                            )}
+                          </div>
+
+                          {isSelected && (
+                            <Check aria-hidden="true" size={14} strokeWidth={1.75} className="flex-shrink-0 text-[var(--color-brand)]" />
+                          )}
+                        </button>
+                      )
+                    })
+                  })()}
                 </div>
               </div>
               )
@@ -1148,20 +1758,32 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
           <div className="space-y-px">
             {filteredAvailableModels.map((model) => {
               const isSelected = model.id === selectedModel?.id
+              const isActive = activeModelChoice?.model.id === model.id
+              const optionId = `${modelListId}-${model.id}`
+              const rowHighlightClass = isActive
+                ? `${COMPOSER_MENU_ITEM_ACTIVE} ring-1 ring-inset ring-[var(--color-border-focus)]`
+                : isSelected
+                  ? activeModelChoice
+                    ? 'bg-[var(--color-surface-hover)]'
+                    : COMPOSER_MENU_ITEM_ACTIVE
+                  : ''
               return (
                 <button
                   key={model.id}
+                  id={optionId}
                   type="button"
+                  role="option"
+                  aria-selected={isSelected}
                   onClick={() => {
                     if (isControlled) {
                       onChange?.(model.id)
                     } else {
                       void setModel(model.id)
                     }
-                    setOpen(false)
+                    completeModelSelection()
                   }}
                   aria-current={isSelected || undefined}
-                  className={`${COMPOSER_MENU_ITEM} ${isMobileBrowser ? 'min-h-[56px] py-3' : ''} ${isSelected ? COMPOSER_MENU_ITEM_ACTIVE : ''}`}
+                  className={`${COMPOSER_MENU_ITEM} ${isMobileBrowser ? 'min-h-[56px] py-3' : ''} ${rowHighlightClass}`}
                 >
                   <ModelBrandIcon
                     modelId={model.id}
@@ -1185,6 +1807,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
             })}
           </div>
         )}
+        </div>
       </div>
     </>
   )
@@ -1193,13 +1816,24 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     ? isMobileBrowser ? (
       <MobileBottomSheet
         open={open}
-        onClose={() => setOpen(false)}
+        onClose={() => closeSelector()}
         title={t('model.configuration')}
         closeLabel={t('tabs.close')}
         ariaLabel={t('model.configuration')}
         headerExtra={searchField}
         contentClassName="p-1"
         panelRef={dropdownRef}
+        onKeyDown={(event: KeyboardEvent<HTMLDivElement>) => {
+          if (event.target !== event.currentTarget) return
+          if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+            event.preventDefault()
+            searchInputRef.current?.focus({ preventScroll: true })
+            navigateModels(event.key === 'ArrowDown' ? 'down' : 'up')
+          } else if (event.key === 'Enter' && activeModelChoice) {
+            event.preventDefault()
+            clickActiveModelOption()
+          }
+        }}
         testId="model-selector-dropdown"
       >
         {dropdownContent}
@@ -1244,16 +1878,18 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
         } ${isMobileBrowser ? 'min-h-11' : ''} ${fluid ? 'w-full' : ''} ${disabled ? 'opacity-50' : ''}`}
       >
         <button
+          ref={triggerButtonRef}
           type="button"
           onClick={() => {
             if (disabled) return
             if (open) {
-              setOpen(false)
+              closeSelector()
               return
             }
             openSelector()
           }}
           disabled={disabled}
+          aria-busy={isCheckingProviders || undefined}
           aria-label={ariaLabel ?? (buttonProviderLabel ? `${buttonModelLabel}, ${buttonProviderLabel}` : buttonModelLabel)}
           title={buttonProviderLabel ? `${buttonProviderLabel} · ${buttonModelLabel}` : buttonModelLabel}
           // `focus-visible:rounded-*` restores the other pair of corners while
@@ -1262,21 +1898,35 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
           // rounded down one side and square down the other.
           className={`flex min-w-0 items-center gap-1.5 text-xs text-[var(--color-text-secondary)] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] disabled:cursor-not-allowed ${
             appearance === 'field'
-              ? `h-full min-w-0 flex-1 px-3 text-left ${showEffortPill ? 'rounded-l-[var(--radius-card-inner)] focus-visible:rounded-[var(--radius-card-inner)]' : 'rounded-[var(--radius-card-inner)]'}`
-              : `rounded-l-[var(--radius-control)] focus-visible:rounded-[var(--radius-control)] pl-2 hover:bg-[var(--color-surface-hover)] ${open ? 'bg-[var(--color-surface-hover)]' : ''} ${fluid ? 'flex-1' : ''} ${compact ? 'max-w-[112px]' : 'max-w-[220px]'} ${showEffortPill ? 'pr-1.5' : 'rounded-r-[var(--radius-control)] pr-1.5'}`
+              ? `h-full min-w-0 flex-1 px-3 text-left ${showSecondaryPill ? 'rounded-l-[var(--radius-card-inner)] focus-visible:rounded-[var(--radius-card-inner)]' : 'rounded-[var(--radius-card-inner)]'}`
+              : `rounded-l-[var(--radius-control)] focus-visible:rounded-[var(--radius-control)] pl-2 hover:bg-[var(--color-surface-hover)] ${open ? 'bg-[var(--color-surface-hover)]' : ''} ${fluid ? 'flex-1' : ''} ${compact ? 'max-w-[112px]' : 'max-w-[220px]'} ${showSecondaryPill ? 'pr-1.5' : 'rounded-r-[var(--radius-control)] pr-1.5'}`
           }`}
         >
-          {!needsProviderConfiguration && (selectedRuntimeModel?.id || selectedModel?.id) && (
-            <ModelBrandIcon
-              modelId={selectedRuntimeModel?.id ?? selectedModel?.id}
-              providerId={activeRuntimeSelection ? (activeRuntimeSelection.providerId ?? 'claude-official') : undefined}
-              presetId={selectedRuntimeProvider?.presetId}
-              providerName={buttonProviderLabel}
-              size={appearance === 'field' ? 15 : 13}
-              className="text-[var(--color-text-secondary)]"
+          {isCheckingProviders ? (
+            <Spinner
+              size={appearance === 'field' ? 14 : 12}
+              className="text-[var(--color-text-tertiary)]"
             />
+          ) : !needsProviderConfiguration && (isRuntimeScoped ? selectedRuntimeModel?.id : selectedModel?.id) && (
+            isSelectedAntigravityOrchestrator ? (
+              <Network
+                aria-hidden="true"
+                size={appearance === 'field' ? 15 : 13}
+                strokeWidth={1.75}
+                className="shrink-0 text-[var(--color-text-secondary)]"
+              />
+            ) : (
+              <ModelBrandIcon
+                modelId={selectedRuntimeModel?.id ?? selectedModel?.id}
+                providerId={activeRuntimeSelection ? (activeRuntimeSelection.providerId ?? 'claude-official') : undefined}
+                presetId={selectedRuntimeProvider?.presetId}
+                providerName={buttonProviderLabel}
+                size={appearance === 'field' ? 15 : 13}
+                className="text-[var(--color-text-secondary)]"
+              />
+            )
           )}
-          <span className={`${appearance === 'field' ? 'text-[13px]' : 'text-xs'} min-w-0 flex-1 truncate text-[var(--color-text-primary)]`}>
+          <span className={`${appearance === 'field' ? 'text-[13px]' : 'text-xs'} min-w-0 flex-1 truncate ${isCheckingProviders ? 'text-[var(--color-text-tertiary)]' : 'text-[var(--color-text-primary)]'}`}>
             {buttonModelLabel}
           </span>
           {(appearance === 'field' || !canEditRuntimeEffort) && !compact && buttonProviderLabel && (
@@ -1319,6 +1969,37 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
               {showOpenAIFastMode && activeRuntimeSelection?.openAIFastMode && (
                 <span className="text-[11px] text-[var(--color-text-tertiary)]">{t('model.openAIFastMode')}</span>
               )}
+              <ChevronDown aria-hidden="true" size={12} strokeWidth={1.75} className="flex-shrink-0 text-[var(--color-text-tertiary)]" />
+            </button>
+          </>
+        )}
+
+        {showOrchestratorPresetPill && selectedOrchestratorVariantLabel && (
+          <>
+            <span aria-hidden="true" className="my-1.5 w-px shrink-0 bg-[var(--color-border)]" />
+            <button
+              ref={effortButtonRef}
+              type="button"
+              data-testid="antigravity-orchestrator-preset-trigger"
+              disabled={disabled || effortLocked}
+              aria-label={`${t('model.antigravityOrchestratorPreset')}: ${selectedOrchestratorVariantLabel}`}
+              aria-expanded={effortOpen}
+              onClick={() => {
+                if (disabled) return
+                setOpen(false)
+                setEffortOpen(!effortOpen)
+              }}
+              className={`flex shrink-0 items-center gap-1 text-[var(--color-text-secondary)] outline-none transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] disabled:cursor-not-allowed ${
+                effortOpen ? 'bg-[var(--color-surface-hover)] text-[var(--color-text-primary)]' : ''
+              } ${
+                appearance === 'field'
+                  ? 'rounded-r-[var(--radius-card-inner)] px-2.5 focus-visible:rounded-[var(--radius-card-inner)]'
+                  : 'rounded-r-[var(--radius-control)] px-1.5 focus-visible:rounded-[var(--radius-control)]'
+              }`}
+            >
+              <span className="text-[11px] font-medium">
+                {selectedOrchestratorVariantLabel}
+              </span>
               <ChevronDown aria-hidden="true" size={12} strokeWidth={1.75} className="flex-shrink-0 text-[var(--color-text-tertiary)]" />
             </button>
           </>
@@ -1380,6 +2061,18 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
               : t('model.claudeFastModeUnsupported'),
             fastModeDisabled: !claudeFastModeSupported,
           } : {})}
+          onClose={() => setEffortOpen(false)}
+        />
+      )}
+      {showOrchestratorPresetPill && activeRuntimeSelection && (
+        <ReasoningEffortPopover<string>
+          open={effortOpen}
+          anchorRef={effortButtonRef}
+          options={antigravityOrchestratorModels.map((model) => model.id)}
+          value={activeRuntimeSelection.modelId}
+          labels={orchestratorPresetLabels}
+          ariaLabel={t('model.antigravityOrchestratorPreset')}
+          onChange={handleOrchestratorPresetSelect}
           onClose={() => setEffortOpen(false)}
         />
       )}

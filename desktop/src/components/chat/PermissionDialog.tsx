@@ -14,6 +14,7 @@ import { useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useProviderStore } from '../../stores/providerStore'
 import { useTranslation } from '../../i18n'
+import { useScrollEdgeFade } from '@/hooks/useScrollEdgeFade'
 import { Badge, StatusDot } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { Kbd } from '@/components/ui/Kbd'
@@ -46,6 +47,7 @@ type Props = {
   antigravityToolName?: string
   subagentName?: string
   supportsAllowAlways?: boolean
+  allowAlwaysLabel?: string
   /**
    * While the request waits, draw one marker line instead of the card. The
    * phone answers it from the approval bar in the composer's place.
@@ -64,6 +66,21 @@ const RESOLVED_ROW =
 /** Sunken inset for commands, paths and raw input inside the card. */
 const INSET_BLOCK =
   'rounded-[var(--radius-card-inner)] border border-[var(--color-border)] bg-[var(--color-code-bg)] px-3 py-2.5 font-mono text-xs leading-[1.6] text-[var(--color-code-fg)]'
+
+function PermissionCommandPreview({ command }: { command: string }) {
+  const scrollFade = useScrollEdgeFade<HTMLDivElement>()
+  return (
+    <div
+      ref={scrollFade.ref}
+      {...scrollFade.fadeProps}
+      className={`scrollbar-autohide scroll-edge-fade max-h-[240px] min-w-0 overflow-auto ${INSET_BLOCK}`}
+    >
+      <pre className="min-w-0 whitespace-pre-wrap break-words wrap-anywhere font-mono">
+        <span className="select-none text-[var(--color-brand)]">$ </span>{command}
+      </pre>
+    </div>
+  )
+}
 
 function renderPermissionPreview(toolName: string, input: unknown, antigravityToolName?: string) {
   const obj = (input && typeof input === 'object') ? input as Record<string, unknown> : {}
@@ -119,13 +136,7 @@ function renderPermissionPreview(toolName: string, input: unknown, antigravityTo
       ? obj.CommandLine
       : undefined
   if ((toolName === 'Bash' || isAntigravityCommand) && command !== undefined) {
-    return (
-      <div className={`scrollbar-autohide scroll-edge-fade max-h-[240px] overflow-auto ${INSET_BLOCK}`}>
-        <pre className="whitespace-pre-wrap break-words font-mono">
-          <span className="select-none text-[var(--color-brand)]">$ </span>{command}
-        </pre>
-      </div>
-    )
+    return <PermissionCommandPreview command={command} />
   }
 
   return null
@@ -141,6 +152,7 @@ export function PermissionDialog({
   antigravityToolName,
   subagentName,
   supportsAllowAlways,
+  allowAlwaysLabel,
   markerWhenPending = false,
 }: Props) {
   const respondToPermission = useChatStore((s) => s.respondToPermission)
@@ -153,6 +165,7 @@ export function PermissionDialog({
   const submitShortcut = detectPlatform() === 'mac' ? '⌘↵' : 'Ctrl+↵'
   const isPending = Boolean(pendingPermission)
   const [showRaw, setShowRaw] = useState(false)
+  const rawInputScrollFade = useScrollEdgeFade<HTMLPreElement>()
 
   if (isExitPlanModeTool(toolName)) {
     return (
@@ -180,6 +193,8 @@ export function PermissionDialog({
   const allowAlways =
     (supportsAllowAlways ?? pendingPermission?.supportsAllowAlways) !== false &&
     inputSupportsAllowAlways !== false
+  const effectiveAllowAlwaysLabel =
+    (allowAlwaysLabel ?? pendingPermission?.allowAlwaysLabel)?.trim() || t('permission.allowForSession')
   const ToolIcon = PERMISSION_TOOL_ICONS[toolName]
     ?? (effectiveAntigravityToolName ? PERMISSION_TOOL_ICONS[effectiveAntigravityToolName] : undefined)
     ?? Shield
@@ -303,7 +318,11 @@ export function PermissionDialog({
         )}
 
         {allowRawToggle && showRaw && (
-          <pre className={`scrollbar-autohide scroll-edge-fade mt-1.5 max-h-[220px] overflow-auto whitespace-pre-wrap break-words ${INSET_BLOCK}`}>
+          <pre
+            ref={rawInputScrollFade.ref}
+            {...rawInputScrollFade.fadeProps}
+            className={`scrollbar-autohide scroll-edge-fade mt-1.5 max-h-[220px] min-w-0 overflow-auto whitespace-pre-wrap break-words wrap-anywhere ${INSET_BLOCK}`}
+          >
             {rawInput}
           </pre>
         )}
@@ -324,10 +343,12 @@ export function PermissionDialog({
           <Button
             variant="secondary"
             size="base"
-            aria-label={`${t('permission.allowForSession')}: ${permissionContext}`}
+            className="max-w-full"
+            title={effectiveAllowAlwaysLabel}
+            aria-label={`${effectiveAllowAlwaysLabel}: ${permissionContext}`}
             onClick={() => targetSessionId && respondToPermission(targetSessionId, requestId, true, { rule: 'always' })}
           >
-            {t('permission.allowForSession')}
+            <span className="truncate">{effectiveAllowAlwaysLabel}</span>
           </Button>
         ) : null}
         <div className="flex-1" />

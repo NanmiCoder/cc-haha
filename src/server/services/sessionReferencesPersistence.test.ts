@@ -68,7 +68,7 @@ test('collaboration cursors traverse real bounded history pages without dropping
   const ids: string[] = []
   let longestCursor = 0
   do {
-    const result = await collaboration.read(id, { cursor, limit: 10 }) as { messages: Array<{ id: string }>; page: { nextCursor: string | null } }
+    const result = await collaboration.read(id, { callerSessionId: id, cursor, limit: 10 }) as { messages: Array<{ id: string }>; page: { nextCursor: string | null } }
     ids.unshift(...result.messages.map(message => message.id))
     cursor = result.page.nextCursor ?? undefined
     longestCursor = Math.max(longestCursor, cursor?.length ?? 0)
@@ -95,7 +95,7 @@ test('collaboration history identifies the page cap without claiming complete hi
   let result: { messages: Array<{ id: string }>; page: { nextCursor: string | null }; pageLimitReached?: boolean; historyComplete: boolean }
   const ids: string[] = []
   do {
-    result = await collaboration.read(id, { cursor, limit: 10 }) as typeof result
+    result = await collaboration.read(id, { callerSessionId: id, cursor, limit: 10 }) as typeof result
     ids.unshift(...result.messages.map(message => message.id))
     cursor = result.page.nextCursor ?? undefined
   } while (cursor)

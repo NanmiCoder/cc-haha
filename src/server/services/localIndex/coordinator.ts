@@ -13,6 +13,8 @@ import {
 } from './database.js'
 import {
   createSessionIndex,
+  readCompatibleFileSummaries,
+  type FileListSummaryLookup,
   type LocalIndexGateway,
   type IndexedSessionRow,
   type IndexedSessionSearchCandidate,
@@ -532,6 +534,12 @@ export function createLocalIndexCoordinator(
   let projector: SessionProjector | undefined
   let scope: string | undefined
   let databasePath: string | undefined
+  let unsupported: {
+    scope: string
+    path: string
+    retryAt: number
+    lookup?: FileListSummaryLookup | null
+  } | undefined
   let started = false
   let generation = 0
   let abortController: AbortController | undefined
@@ -1389,6 +1397,11 @@ export function createLocalIndexCoordinator(
     let openedDatabase: LocalIndexDatabase | undefined
     try {
       const resolution = resolveMode()
+      // Every API request calls start(). Do not reopen an incompatible database
+      // for every request in the launch burst. A manual rebuild bypasses this.
+      if (unsupported && resolution.mode === mode && now() < unsupported.retryAt &&
+        unsupported.scope === resolveScope() && unsupported.path === resolveDatabasePath()) return
+      unsupported = undefined
       mode = resolution.mode
       if (mode === 'off') {
         status = {
@@ -1409,6 +1422,9 @@ export function createLocalIndexCoordinator(
       try {
         openedDatabase = openDatabase(resolvedDatabasePath, resolvedScope)
       } catch (error) {
+        if (classifyLocalIndexFailure(error) === 'SCHEMA_UNSUPPORTED') {
+          unsupported = { scope: resolvedScope, path: resolvedDatabasePath, retryAt: now() + busyCooldownMs }
+        }
         if (!isConfirmedLocalIndexCorruption(error)) throw stableDatabaseError(error)
         log('database is corrupt; backing it up and reopening')
         await backupDatabaseFamily({
@@ -1607,6 +1623,7 @@ export function createLocalIndexCoordinator(
       const activeDatabasePath = databasePath
       generation += 1
       started = false
+      unsupported = undefined
       const watcherStop = activeWatcher?.stop()
       activeController?.abort()
       if (abortController === activeController) abortController = undefined
@@ -1736,6 +1753,20 @@ export function createLocalIndexCoordinator(
     getPublicStatus(): LocalIndexStatus {
       synchronizeRuntimeConfiguration()
       return cloneStatus(status)
+    },
+
+    getFileListSummary(file, stat) {
+      if (!unsupported || mode !== 'on' || resolveMode().mode !== 'on' ||
+        unsupported.scope !== resolveScope() || unsupported.path !== resolveDatabasePath()) return
+      if (unsupported.lookup === undefined) {
+        try {
+          unsupported.lookup = readCompatibleFileSummaries(unsupported.scope, unsupported.path)
+        } catch {
+          // A different layout, unsafe path or busy reader leaves files authoritative.
+          unsupported.lookup = null
+        }
+      }
+      return unsupported.lookup?.(file, stat)
     },
 
     isSessionScopeReady(): boolean {

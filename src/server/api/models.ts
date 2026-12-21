@@ -16,7 +16,7 @@ import { attributionHeaderEnvForModel } from '../services/attributionHeaderPolic
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
 import { hasOpenAIAuthLogin } from '../../utils/auth.js'
 import { getOpenAICodexModelCatalog } from '../../services/openaiAuth/modelCatalog.js'
-import { getDesktopOpenAICodexModelCatalog } from '../services/openaiModelCatalog.js'
+import { getDesktopOpenAICodexModelCatalog, resolveDesktopOpenAICodexModelCatalog } from '../services/openaiModelCatalog.js'
 import {
   OPENAI_DEFAULT_MAIN_MODEL,
   type OpenAIModelCatalogEntry,
@@ -26,7 +26,7 @@ import {
   OPENAI_OFFICIAL_PROVIDER_NAME,
   isOpenAIOfficialProviderId,
 } from '../services/openaiOfficialProvider.js'
-import { getDesktopGrokModelCatalog } from '../services/grokModelCatalog.js'
+import { getDesktopGrokModelCatalog, resolveDesktopGrokModelCatalog } from '../services/grokModelCatalog.js'
 import {
   GROK_DEFAULT_MAIN_MODEL,
   type GrokModelCatalogEntry,
@@ -40,6 +40,7 @@ import {
   DEEPSEEK_ACCOUNT_PROVIDER,
   isDeepSeekAccountProviderId,
   listDeepSeekAccountModels,
+  resolveDeepSeekAccountModels,
 } from '../services/deepseekAccountProvider.js'
 import type { DeepSeekAccountModel } from '../../services/deepseekAuth/modelCatalog.js'
 import {
@@ -47,10 +48,15 @@ import {
   isBuiltInProviderId,
 } from '../types/provider.js'
 import { resolveClaudeOfficialRuntimeModel } from '../services/claudeOfficialRuntime.js'
-import { CLAUDE_MODEL_CATALOG as DEFAULT_MODELS, getDesktopClaudeModelCatalog } from '../services/claudeModelCatalog.js'
+import {
+  CLAUDE_MODEL_CATALOG as DEFAULT_MODELS,
+  getDesktopClaudeModelCatalog,
+  resolveDesktopClaudeModelCatalog,
+} from '../services/claudeModelCatalog.js'
 import {
   getPresetDefaultEnv,
   getPresetReasoningProviderKind,
+  resolveManagedSettingsModelForActiveProvider,
 } from '../services/providerRuntimeEnv.js'
 import {
   getModelReasoningCapabilityOverride,
@@ -170,10 +176,18 @@ function buildOpenAIModelList(catalog: OpenAIModelCatalogEntry[]): ApiModelInfo[
   }))
 }
 
-type CatalogRefreshOptions = { forceRefresh?: boolean; throwOnError?: boolean }
+type CatalogRefreshOptions = { forceRefresh?: boolean; waitForInitial?: boolean; throwOnError?: boolean }
 
 async function getOpenAIModelList(options?: CatalogRefreshOptions): Promise<ApiModelInfo[]> {
   return buildOpenAIModelList(await getDesktopOpenAICodexModelCatalog(options))
+}
+
+async function resolveOpenAIModelCatalog(options?: CatalogRefreshOptions): Promise<{
+  models: ApiModelInfo[]
+  isFallback: boolean
+}> {
+  const { models, isFallback } = await resolveDesktopOpenAICodexModelCatalog(options)
+  return { models: buildOpenAIModelList(models), isFallback }
 }
 
 function buildGrokModelList(catalog: GrokModelCatalogEntry[]): ApiModelInfo[] {
@@ -194,6 +208,14 @@ function buildGrokModelList(catalog: GrokModelCatalogEntry[]): ApiModelInfo[] {
 
 async function getGrokModelList(options?: CatalogRefreshOptions): Promise<ApiModelInfo[]> {
   return buildGrokModelList(await getDesktopGrokModelCatalog(options))
+}
+
+async function resolveGrokModelCatalog(options?: CatalogRefreshOptions): Promise<{
+  models: ApiModelInfo[]
+  isFallback: boolean
+}> {
+  const { models, isFallback } = await resolveDesktopGrokModelCatalog(options)
+  return { models: buildGrokModelList(models), isFallback }
 }
 
 // Effort levels come from the same reasoning profile the CLI runs with, so
@@ -396,25 +418,35 @@ async function handleModelsList(): Promise<Response> {
 
 // The models one built-in OAuth provider's account can use, whichever provider
 // is active: the settings card of an inactive provider must not list the
-// active provider's models.
+// active provider's models. Unlike `/api/models` (which gates startup first
+// paint), this endpoint is requested lazily by settings and the model picker,
+// so a cold cache waits for the initial upstream listing instead of handing
+// back the bundled fallback.
 async function handleModelCatalog(url: URL): Promise<Response> {
   const providerId = url.searchParams.get('provider')
   if (!providerId || !isBuiltInProviderId(providerId)) {
     throw ApiError.notFound(`Official provider not found: ${providerId ?? ''}`)
   }
   const forceRefresh = url.searchParams.get('refresh') === 'true'
-  const options = { forceRefresh, throwOnError: forceRefresh }
+  const options: CatalogRefreshOptions = {
+    forceRefresh,
+    waitForInitial: !forceRefresh,
+    throwOnError: forceRefresh,
+  }
   try {
-    const models = isOpenAIOfficialProviderId(providerId)
-      ? await getOpenAIModelList(options)
+    const { models, isFallback } = isOpenAIOfficialProviderId(providerId)
+      ? await resolveOpenAIModelCatalog(options)
       : isGrokOfficialProviderId(providerId)
-        ? await getGrokModelList(options)
+        ? await resolveGrokModelCatalog(options)
         : isDeepSeekAccountProviderId(providerId)
-          ? buildDeepSeekAccountModelList(await listDeepSeekAccountModels({ ...options, forceRefresh: true }))
+          ? await resolveDeepSeekAccountModels({ ...options, forceRefresh: true }).then((result) => ({
+            models: buildDeepSeekAccountModelList(result.models),
+            isFallback: result.isFallback,
+          }))
           : providerId === CLAUDE_OFFICIAL_PROVIDER_ID
-            ? await getDesktopClaudeModelCatalog(options)
-            : []
-    return Response.json({ models })
+            ? await resolveDesktopClaudeModelCatalog(options)
+            : { models: [], isFallback: false }
+    return Response.json(isFallback ? { models, fallback: true } : { models })
   } catch {
     // Keep raw upstream errors and credentials out of API responses and logs.
     throw new ApiError(502, 'Could not refresh the account model list. Retry or sign in again.', 'MODEL_CATALOG_REFRESH_FAILED')
@@ -428,16 +460,24 @@ async function handleCurrentModel(req: Request): Promise<Response> {
     const isOpenAIProviderActive = isOpenAIOfficialProviderId(activeId)
     const isGrokProviderActive = isGrokOfficialProviderId(activeId)
     const activeProvider = await resolveActiveProvider(providers, activeId)
-    const settings = activeProvider || isOpenAIProviderActive || isGrokProviderActive
+    const isProviderScoped = Boolean(activeProvider || isOpenAIProviderActive || isGrokProviderActive)
+    const settings = isProviderScoped
       ? await providerService.getManagedSettings()
       : await settingsService.getUserSettings()
-    const explicitModel = (settings.model as string) || ''
-    const contextTier = (settings.modelContext as string) || undefined
+    const managedModel = isProviderScoped && activeId
+      ? resolveManagedSettingsModelForActiveProvider(settings, activeId, activeProvider)
+      : undefined
+    const explicitModel = isProviderScoped
+      ? (managedModel?.model ?? '')
+      : ((settings.model as string) || '')
+    const contextTier = isProviderScoped
+      ? managedModel?.modelContext
+      : ((settings.modelContext as string) || undefined)
     const env = (settings.env as Record<string, string>) || {}
     const runtimeEnvModel = process.env.ANTHROPIC_MODEL?.trim() || ''
-    const settingsEnvModel = typeof env.ANTHROPIC_MODEL === 'string'
-      ? env.ANTHROPIC_MODEL.trim()
-      : ''
+    const settingsEnvModel = isProviderScoped
+      ? (managedModel?.envModel ?? '')
+      : (typeof env.ANTHROPIC_MODEL === 'string' ? env.ANTHROPIC_MODEL.trim() : '')
     const claudeOfficialModel = activeId === null
       ? await resolveClaudeOfficialRuntimeModel(
           explicitModel || runtimeEnvModel || settingsEnvModel,
@@ -448,16 +488,15 @@ async function handleCurrentModel(req: Request): Promise<Response> {
     let currentModelName: string
 
     if (isOpenAIProviderActive) {
-      currentModelId = explicitModel || env.ANTHROPIC_MODEL || OPENAI_DEFAULT_MAIN_MODEL
+      currentModelId = explicitModel || settingsEnvModel || OPENAI_DEFAULT_MAIN_MODEL
       currentModelName = currentModelId
     } else if (isGrokProviderActive) {
-      currentModelId = explicitModel || env.ANTHROPIC_MODEL || GROK_DEFAULT_MAIN_MODEL
+      currentModelId = explicitModel || settingsEnvModel || GROK_DEFAULT_MAIN_MODEL
       currentModelName = currentModelId
     } else if (activeProvider) {
-      // Provider is active — only use the provider-managed cc-haha settings.
-      // This avoids leaking global ~/.claude/settings.json model choices into
-      // the active provider flow.
-      const providerEnvModel = env.ANTHROPIC_MODEL
+      // Provider is active — only use the provider-managed cc-haha settings
+      // when owned by and in sync with the active provider.
+      const providerEnvModel = settingsEnvModel
       if (providerEnvModel && !explicitModel) {
         currentModelId = providerEnvModel
         currentModelName = providerEnvModel
@@ -512,11 +551,12 @@ async function handleCurrentModel(req: Request): Promise<Response> {
       throw ApiError.badRequest('Missing or invalid "modelId" in request body')
     }
 
-    // Parse composite IDs like 'claude-opus-4-7-20250610:1m'
-    // Persist the base model ID for CLI compatibility and context tier separately
-    const colonIdx = modelId.indexOf(':')
-    const baseId = colonIdx !== -1 ? modelId.slice(0, colonIdx) : modelId
-    const contextTier = colonIdx !== -1 ? modelId.slice(colonIdx + 1) : undefined
+    // Parse composite IDs like 'claude-opus-4-7-20250610:1m'.
+    // Only split recognized context-tier suffixes so colon-tagged model IDs
+    // (such as Ollama 'ollama/qwen3.6:27b' or OpenRouter ':free') stay intact.
+    const contextMatch = /^(.+):(1m|200k)$/i.exec(modelId)
+    const baseId = contextMatch ? contextMatch[1]! : modelId
+    const contextTier = contextMatch ? contextMatch[2]!.toLowerCase() : undefined
 
     const updates: Record<string, unknown> = { model: baseId }
     if (contextTier) {
@@ -527,7 +567,11 @@ async function handleCurrentModel(req: Request): Promise<Response> {
     }
     const { activeId } = await providerService.listProviders()
     if (activeId) {
-      const currentManagedSettings = await providerService.getManagedSettings()
+      let currentManagedSettings = await providerService.getManagedSettings()
+      if (currentManagedSettings.providerEnvOwner !== activeId) {
+        await providerService.ensureManagedSettingsOwner(activeId)
+        currentManagedSettings = await providerService.getManagedSettings()
+      }
       const currentEnv =
         (currentManagedSettings.env as Record<string, string> | undefined) ?? {}
       await providerService.updateManagedSettings({

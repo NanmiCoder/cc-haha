@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { MessageCircle, FolderClosed, Globe, Ellipsis, Plus, SquareTerminal, SquareSplitVertical, X } from 'lucide-react'
+import { MessageCircle, FolderClosed, Globe, Monitor, Ellipsis, Plus, SquareTerminal, SquareSplitVertical, X } from 'lucide-react'
 import { IconButton } from '@/components/ui/IconButton'
 import { StatusDot } from '@/components/ui/Badge'
 import { tabChipClass, tabChipLabelClass } from '@/components/ui/tabChip'
 import { useBrowserUseStore } from '@/stores/browserUseStore'
 import { useDismissable } from '@/hooks/useDismissable'
 import { useAnchoredPosition } from '@/hooks/useAnchoredPosition'
+import { useHorizontalTabScroll } from '@/hooks/useHorizontalTabScroll'
 import { getTerminalRuntime, subscribeTerminalRuntime } from '@/lib/terminalRuntime'
 import { useTranslation } from '../../i18n'
 import { workspaceTabTitle } from '../../stores/workspaceStore'
@@ -20,11 +21,13 @@ const KIND_ICON = {
   'background-task': SquareTerminal,
   file: FolderClosed,
   browser: Globe,
+  'remote-browser': Monitor,
   review: SquareSplitVertical,
   terminal: SquareTerminal,
 } as const
 
 export type WorkspaceTabStripProps = {
+  sessionId?: string
   dock: WorkspaceDock
   placement?: 'window' | 'dock'
   tabs: WorkspaceTab[]
@@ -44,6 +47,7 @@ export type WorkspaceTabStripProps = {
 }
 
 export function WorkspaceTabStrip({
+  sessionId,
   dock,
   placement = 'dock',
   tabs,
@@ -62,6 +66,11 @@ export function WorkspaceTabStrip({
 }: WorkspaceTabStripProps) {
   const t = useTranslation()
   const browserAgentStates = useBrowserUseStore((state) => state.tabStates)
+  const sessionTakeover = useBrowserUseStore((state) =>
+    sessionId ? state.takeoverBySession[sessionId] ?? null : null,
+  )
+  const hasRemoteChromeTakeover =
+    sessionTakeover?.status === 'pending' && sessionTakeover.target === 'chrome'
   const [, refreshTerminalState] = useState(0)
   useEffect(() => {
     const unsubscribers = tabs.filter((tab) => tab.kind === 'terminal').map((tab) =>
@@ -87,6 +96,12 @@ export function WorkspaceTabStrip({
   const tabButtonRefs = useRef(new Map<string, HTMLButtonElement | null>())
   const tabListRef = useRef<HTMLDivElement>(null)
   const suppressClickRef = useRef(false)
+  const {
+    handleMiddleMouseDown,
+    shouldSuppressMiddleClick,
+  } = useHorizontalTabScroll(tabListRef, {
+    nativeHorizontalWheel: true,
+  })
 
   useLayoutEffect(() => {
     const strip = tabListRef.current
@@ -229,6 +244,11 @@ export function WorkspaceTabStrip({
           // inside report none: scrolled out, they would carve the session
           // strip to the left (globals.css, `.tab-strip-viewport`).
           className="tab-strip-viewport flex min-w-0 items-center gap-0.5 overflow-x-auto px-0.5 py-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          onMouseDown={(event) => {
+            if (event.button !== 1) return
+            event.preventDefault()
+            handleMiddleMouseDown(event)
+          }}
           onPointerMove={handlePointerMove}
           onPointerUp={endDrag}
           onPointerLeave={endDrag}
@@ -241,6 +261,7 @@ export function WorkspaceTabStrip({
               review: t('workspace.reviewTabTitle'),
               sideChat: t('sideChat.title'),
               backgroundTask: t('workspace.backgroundTask.header'),
+              remoteBrowser: t('workspace.remoteBrowserTabTitle'),
               files: t('workspace.files.openTitle'),
               terminal: (ordinal) => t('workspace.terminalTabTitle', { n: ordinal }),
             })
@@ -295,6 +316,7 @@ export function WorkspaceTabStrip({
                     if (event.button === 1) {
                       event.preventDefault()
                       event.stopPropagation()
+                      handleMiddleMouseDown(event)
                     }
                   }}
                   onMouseUp={(event) => {
@@ -307,6 +329,7 @@ export function WorkspaceTabStrip({
                     if (event.button !== 1) return
                     event.preventDefault()
                     event.stopPropagation()
+                    if (shouldSuppressMiddleClick()) return
                     onClose(tab.id)
                   }}
                   onKeyDown={(event) => {
@@ -331,6 +354,35 @@ export function WorkspaceTabStrip({
                         ? t('browserUse.takeoverCard.title')
                         : t('browserUse.overlay.controlling')}
                     />
+                  ) : null}
+                  {tab.kind === 'remote-browser' ? (
+                    hasRemoteChromeTakeover || tab.controlState === 'takeover' ? (
+                      <StatusDot
+                        tone="warning"
+                        size="sm"
+                        pulse
+                        label={t('browserUse.takeoverCard.title')}
+                      />
+                    ) : tab.controlState === 'active' ? (
+                      <StatusDot
+                        tone="info"
+                        size="sm"
+                        pulse
+                        label={t('browserUse.overlay.controlling')}
+                      />
+                    ) : tab.connected === true ? (
+                      <StatusDot
+                        tone="success"
+                        size="sm"
+                        label={t('browserUse.liveView.connected')}
+                      />
+                    ) : tab.connected === false ? (
+                      <StatusDot
+                        tone="danger"
+                        size="sm"
+                        label={t('status.disconnected')}
+                      />
+                    ) : null
                   ) : null}
                   {/*
                     A preview tab is quieter and nothing else: it never takes the

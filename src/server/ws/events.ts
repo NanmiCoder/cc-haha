@@ -3,6 +3,21 @@ import type {
   BrowserTakeoverState,
   BrowserUseActivityEvent,
 } from '../../services/browserUse/types.js'
+
+export type ComputerUsePreviewEvent = {
+  sessionId: string
+  status: 'active' | 'ended'
+  platform: 'darwin' | 'win32' | 'linux'
+  appName?: string
+  bundleId?: string
+  windowId?: string
+  actionLabel?: string
+  frameDataUrl?: string
+  width?: number
+  height?: number
+  cursor?: { x: number; y: number } | null
+  timestamp: number
+}
 /**
  * WebSocket event type definitions
  *
@@ -98,6 +113,7 @@ export type ServerMessage =
       antigravityToolName?: string
       subagentName?: string
       supportsAllowAlways?: boolean
+      allowAlwaysLabel?: string
       /** Server epoch milliseconds; null cancels a previously announced automatic-answer timer. */
       autoAnswerDeadline?: number | null
     }
@@ -127,7 +143,7 @@ export type ServerMessage =
    * the renderer to guess from content.
    */
   | { type: 'thinking'; text: string; complete?: boolean }
-  | { type: 'status'; state: ChatState; verb?: string; attemptStart?: boolean; compactProgress?: { outputChars: number } }
+  | { type: 'status'; state: ChatState; verb?: string; attemptStart?: boolean; compactProgress?: { outputChars: number }; flushStream?: boolean }
   | {
       type: typeof RUNTIME_CONFIG_APPLIED_EVENT
       requestedConfig?: { providerId: string | null; modelId: string; effortLevel?: string; openAIFastMode?: boolean }
@@ -140,6 +156,9 @@ export type ServerMessage =
   // 恢复到进入 plan 前的模式、Shift+Tab 切换）时，把新模式回传给前端，让桌面端
   // 选择器与 CLI 保持同步，而不是停留在本地影子值上。
   | { type: 'permission_mode_changed'; mode: PermissionMode }
+  // 当权限切换因需要重启且当前回合仍在运行而被延后时，明确告知客户端目标模式将在本轮结束后生效，
+  // 避免前端提前显示已切换或一直无响应。
+  | { type: 'permission_mode_pending'; mode: PermissionMode; reason: 'after_turn' }
   | {
       type: 'api_retry'
       attempt: number
@@ -153,7 +172,7 @@ export type ServerMessage =
   // 流式请求失败、CLI 已降级为非流式重试。非流式响应要等完整生成才返回，
   // 期间没有任何增量输出，前端据此显示"慢速模式"轻提示而不是裸转圈。
   | { type: 'streaming_fallback'; cause: StreamingFallbackCause }
-  | { type: 'error'; message: string; code: string; retryable?: boolean; businessErrorCode?: string; transcriptMessageId?: string; permissionRequestId?: string }
+  | { type: 'error'; message: string; code: string; retryable?: boolean; businessErrorCode?: string; transcriptMessageId?: string; permissionRequestId?: string; scope?: 'permission_mode' }
   | { type: 'background_task_stop_failed'; taskId: string; message: string }
   | { type: 'system_notification'; subtype: string; message?: string; data?: unknown }
   | { type: 'pong' }
@@ -168,6 +187,8 @@ export type ServerMessage =
   | { type: 'prompt_suggestion'; suggestion: string }
   | { type: 'browser_use_activity'; activity: BrowserUseActivityEvent }
   | { type: 'browser_use_takeover'; takeover: BrowserTakeoverState }
+  | { type: 'computer_use_preview'; preview: ComputerUsePreviewEvent }
+  | { type: 'theme_state_updated'; snapshot: import('../services/themeSpec.js').ThemeStateSnapshot }
 
 export type AgentRunStreamMessage =
   | { type: 'content_start'; blockType: 'text' | 'tool_use'; toolName?: string; toolUseId?: string; originalToolUseId?: string; parentToolUseId?: string }
@@ -175,7 +196,7 @@ export type AgentRunStreamMessage =
   | { type: 'tool_use_complete'; toolName: string; toolUseId: string; originalToolUseId?: string; input: unknown; parentToolUseId?: string }
   | { type: 'tool_result'; toolUseId: string; originalToolUseId?: string; content: unknown; isError: boolean; parentToolUseId?: string; durationMs?: number }
   | { type: 'thinking'; text: string; complete?: boolean }
-  | { type: 'status'; state: ChatState; verb?: string; attemptStart?: boolean; compactProgress?: { outputChars: number } }
+  | { type: 'status'; state: ChatState; verb?: string; attemptStart?: boolean; compactProgress?: { outputChars: number }; flushStream?: boolean }
   | { type: 'api_retry'; attempt: number; maxRetries: number; retryDelayMs: number; errorStatus: number | null; errorType?: string; errorMessage?: string; requestId?: string }
   | { type: 'streaming_fallback'; cause: StreamingFallbackCause }
   | { type: 'error'; message: string; code: string; retryable?: boolean; businessErrorCode?: string }

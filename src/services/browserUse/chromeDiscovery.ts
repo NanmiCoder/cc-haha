@@ -1,10 +1,12 @@
 import { spawn, type ChildProcess } from 'node:child_process'
+import { lookup as dnsLookup } from 'node:dns/promises'
 import {
   existsSync,
   mkdirSync,
   readFileSync,
   unlinkSync,
 } from 'node:fs'
+import { isIP } from 'node:net'
 import { homedir } from 'node:os'
 import { posix, win32 } from 'node:path'
 import { getManagedChromeProfileDir } from './config'
@@ -336,6 +338,7 @@ export interface ChromeConnectionManagerOptions {
   transportFactory?: ChromeTransportFactory
   customExecutablePath?: string
   customUserDataDir?: string
+  getUid?: () => number
 }
 
 const DEFAULT_APPROVAL_TIMEOUT_MS = 30_000
@@ -360,6 +363,7 @@ export class ChromeConnectionManager {
   private readonly approvalTimeoutMs: number
   private readonly spawnFn: typeof spawn
   private readonly transportFactory: ChromeTransportFactory
+  private readonly getUid?: () => number
   private customExecutablePath?: string
   private customUserDataDir?: string
 
@@ -377,6 +381,7 @@ export class ChromeConnectionManager {
     this.approvalTimeoutMs =
       options.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS
     this.spawnFn = options.spawnFn ?? spawn
+    this.getUid = options.getUid ?? (typeof process.getuid === 'function' ? () => process.getuid!() : undefined)
     this.customExecutablePath = options.customExecutablePath
     this.customUserDataDir = options.customUserDataDir
     this.transportFactory =
@@ -681,12 +686,36 @@ export class ChromeConnectionManager {
 
     await this.disconnect()
 
-    const profileDir = getManagedChromeProfileDir(this.env)
+    let profileDir = getManagedChromeProfileDir(this.env)
+    const isSnapChromium =
+      this.platform === 'linux' &&
+      targetBrowser.executablePath.startsWith('/snap/')
+    if (isSnapChromium && profileDir.split('/').some((seg) => seg.startsWith('.') && seg.length > 1)) {
+      // Snap-packaged Chromium on Ubuntu is AppArmor-confined and cannot read or
+      // write hidden dot-directories under $HOME (such as ~/.claude/...). Use a
+      // non-hidden directory under $HOME instead.
+      const home = this.env.HOME?.trim() || homedir()
+      profileDir = posix.join(home, 'cc-haha-chrome-profile')
+    }
     this.fsApi.mkdirSync(profileDir, { recursive: true })
 
     // Remove any stale DevToolsActivePort from a previous managed run
     const managedActivePort = joinForPlatform(this.platform, profileDir, 'DevToolsActivePort')
     this.tryRemoveStaleActivePort(managedActivePort)
+
+    const isHeadlessLinuxHost =
+      this.platform === 'linux' &&
+      !this.env.DISPLAY?.trim() &&
+      !this.env.WAYLAND_DISPLAY?.trim()
+    const useHeadless = Boolean(options.headless) || isHeadlessLinuxHost
+    const isContainerized =
+      this.env.CC_HAHA_CHROME_NO_SANDBOX === '1' ||
+      (this.platform === 'linux' && this.fsApi.existsSync('/.dockerenv'))
+    const isRootUser =
+      this.platform === 'linux' &&
+      typeof this.getUid === 'function' &&
+      this.getUid() === 0
+    const needsNoSandbox = isContainerized || isRootUser
 
     const args = [
       `--user-data-dir=${profileDir}`,
@@ -694,7 +723,17 @@ export class ChromeConnectionManager {
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-background-networking',
-      ...(options.headless ? ['--headless=new'] : []),
+      '--window-size=1280,800',
+      // Keep the compositor ticking when Managed Chrome runs on a headless
+      // Mac mini, a locked/asleep display, or behind other windows so CDP
+      // Page.startScreencast never stalls at 0 FPS.
+      '--disable-background-timer-throttling',
+      '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding',
+      '--disable-features=CalculateNativeWinOcclusion',
+      ...(useHeadless ? ['--headless=new'] : []),
+      ...(isContainerized ? ['--disable-dev-shm-usage'] : []),
+      ...(needsNoSandbox ? ['--no-sandbox'] : []),
       'about:blank',
     ]
 
@@ -757,6 +796,125 @@ export class ChromeConnectionManager {
         browserId: targetBrowser.id,
         browserName: targetBrowser.name,
         userDataDir: profileDir,
+        detectedBrowsers: detected,
+        error: err instanceof Error ? err.message : String(err),
+      }
+      return this.getState()
+    }
+  }
+
+  /**
+   * Tier 2.5: Connect to an external / sidecar Chromium CDP endpoint
+   * (e.g. `http://cc-haha-browser:9222` in Docker Compose `--profile browser`
+   * or a direct `ws://.../devtools/browser/...` URL).
+   */
+  async connectRemoteCdp(
+    endpointUrl: string,
+    options: {
+      timeoutMs?: number
+      fetchFn?: typeof fetch
+      lookupFn?: (hostname: string) => Promise<{ address: string; family: number }>
+    } = {},
+  ): Promise<ChromeConnectionState> {
+    const trimmed = endpointUrl.trim()
+    const detected = this.detectBrowsers()
+    let parsed: URL
+    try {
+      parsed = new URL(trimmed)
+    } catch {
+      this.state = {
+        mode: 'error',
+        detectedBrowsers: detected,
+        error: `Invalid CDP endpoint URL: ${trimmed}`,
+      }
+      return this.getState()
+    }
+
+    if (!['http:', 'https:', 'ws:', 'wss:'].includes(parsed.protocol)) {
+      this.state = {
+        mode: 'error',
+        detectedBrowsers: detected,
+        error: `Unsupported CDP endpoint protocol: ${parsed.protocol}`,
+      }
+      return this.getState()
+    }
+
+    await this.disconnect()
+
+    const timeoutMs = options.timeoutMs ?? 10_000
+    const fetchImpl = options.fetchFn ?? fetch
+    let effectiveHost = parsed.host
+    let wsEndpoint = trimmed
+
+    try {
+      // Chromium's DevTools HTTP handler (`HostIsValid`) rejects non-IP, non-localhost
+      // Host headers (such as Docker Compose DNS service names like `cc-haha-browser`)
+      // with HTTP 500. Resolve plain HTTP/WS hostnames to their IP literal up front
+      // so both `/json/version` and the CDP WebSocket upgrade succeed cleanly.
+      // Leave HTTPS/WSS hostnames untouched to preserve TLS SNI & cert verification.
+      const bareHost = parsed.hostname.replace(/^\[|\]$/g, '')
+      const needsIpLiteral =
+        (parsed.protocol === 'http:' || parsed.protocol === 'ws:') &&
+        bareHost.toLowerCase() !== 'localhost' &&
+        isIP(bareHost) === 0
+      if (needsIpLiteral) {
+        const lookupImpl = options.lookupFn ?? ((host: string) => dnsLookup(host))
+        try {
+          const resolved = await lookupImpl(bareHost)
+          const formattedIp = resolved.family === 6 ? `[${resolved.address}]` : resolved.address
+          effectiveHost = parsed.port ? `${formattedIp}:${parsed.port}` : formattedIp
+          if (parsed.protocol === 'ws:') {
+            wsEndpoint = `ws://${effectiveHost}${parsed.pathname}${parsed.search}`
+          }
+        } catch (lookupErr) {
+          // If the caller injected a custom fetchFn without lookupFn in unit tests,
+          // keep the original host; in real runtime propagate DNS errors immediately.
+          if (!options.fetchFn || options.lookupFn) {
+            throw lookupErr
+          }
+        }
+      }
+
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        const versionUrl = `${parsed.protocol}//${effectiveHost}/json/version`
+        const res = await fetchImpl(versionUrl, {
+          signal: AbortSignal.timeout(timeoutMs),
+        })
+        if (!res.ok) {
+          throw new Error(`CDP /json/version returned HTTP ${res.status}`)
+        }
+        const body = await res.json() as { webSocketDebuggerUrl?: string }
+        if (!body?.webSocketDebuggerUrl) {
+          throw new Error('CDP /json/version response missing webSocketDebuggerUrl')
+        }
+        // Containerized browsers often advertise 127.0.0.1 or localhost inside
+        // webSocketDebuggerUrl; rewrite host/port/scheme to match the reachable endpoint.
+        const advertised = new URL(body.webSocketDebuggerUrl)
+        const wsProtocol = parsed.protocol === 'https:' ? 'wss:' : 'ws:'
+        wsEndpoint = `${wsProtocol}//${effectiveHost}${advertised.pathname}${advertised.search}`
+      }
+
+      const transport = await this.transportFactory(wsEndpoint)
+      const version = await transport.send<{ product?: string }>(
+        'Browser.getVersion',
+        undefined,
+        { timeoutMs },
+      )
+      this.attachTransportLifecycle(transport)
+      const portNum = parsed.port ? Number(parsed.port) : (parsed.protocol === 'https:' || parsed.protocol === 'wss:' ? 443 : 80)
+      this.state = {
+        mode: 'managed',
+        browserId: 'chromium',
+        browserName: 'Remote CDP Chromium',
+        browserVersion: version.product || 'Chromium',
+        wsEndpoint,
+        port: Number.isFinite(portNum) ? portNum : undefined,
+        detectedBrowsers: detected,
+      }
+      return this.getState()
+    } catch (err) {
+      this.state = {
+        mode: 'error',
         detectedBrowsers: detected,
         error: err instanceof Error ? err.message : String(err),
       }
@@ -830,10 +988,11 @@ export class ChromeConnectionManager {
       }
 
       const onChildExit = (code: number | null, signal: NodeJS.Signals | null) => {
+        const stderrTail = stderrBuf.trim().slice(-400)
         finish(
           null,
           new Error(
-            `Managed Chrome exited before DevTools endpoint became ready (code=${code}, signal=${signal})`,
+            `Managed Chrome exited before DevTools endpoint became ready (code=${code}, signal=${signal})${stderrTail ? `: ${stderrTail}` : ''}`,
           ),
         )
       }

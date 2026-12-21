@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FocusEvent, type MouseEvent } from 'react'
-import { AlertTriangle, ArrowRight, Check, Clock, Info } from 'lucide-react'
+import { AlertTriangle, ArrowRight, Check, Clock, Info, X } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
+import { IconButton } from '@/components/ui/IconButton'
 import { Spinner } from '@/components/ui/Spinner'
 import { useDismissable } from '@/hooks/useDismissable'
 import { useTranslation } from '@/i18n'
@@ -10,7 +11,7 @@ import { isVocabularyCandidate } from './correctionChanges'
 import type { ComposerDictation, CorrectionNoticeKind } from './useComposerDictation'
 
 /** How long a correction notice stays up when nobody is looking at it. */
-export const CORRECTION_NOTICE_MS = 6_000
+export const CORRECTION_NOTICE_MS = 5_000
 
 const MESSAGE_KEYS: Record<Exclude<CorrectionNoticeKind, 'changes'>, TranslationKey> = {
   timeout: 'voice.correction.notice.timeout',
@@ -32,8 +33,8 @@ type Props = {
 
 /**
  * What AI correction did to the text that was just dictated: a short pill
- * beside the microphone ("AI changed 2 · View · Restore original"), and a
- * panel listing each change to revert or add to the vocabulary.
+ * floating above the composer ("AI changed 2 · View · Restore original · ×"),
+ * and a panel listing each change to revert or add to the vocabulary.
  *
  * Fallbacks (timeout, a rejected key, no model) are said here at info level:
  * the user's words still went in, so none of them is an error.
@@ -42,35 +43,62 @@ export function VoiceCorrectionNotice({ dictation, onOpenSettings }: Props) {
   const t = useTranslation()
   const notice = dictation.correctionNotice
   const [panelOpen, setPanelOpen] = useState(false)
-  const [attended, setAttended] = useState(false)
+  const [hovered, setHovered] = useState(false)
+  const [focused, setFocused] = useState(false)
   const [adding, setAdding] = useState<number | null>(null)
   const [addFailed, setAddFailed] = useState<'failed' | 'skipped' | null>(null)
   const rootRef = useRef<HTMLDivElement>(null)
+  const pillRef = useRef<HTMLDivElement>(null)
   const dismiss = dictation.dismissCorrectionNotice
 
   const kind = notice?.kind
   const id = notice?.id
 
-  // A different notice starts closed; a change list that empties closes it.
+  // A different notice starts closed and idle; a change list that empties closes it.
   useEffect(() => {
     setPanelOpen(false)
+    setHovered(false)
+    setFocused(false)
     setAddFailed(null)
   }, [id])
 
-  useDismissable({ open: panelOpen, refs: [rootRef], onDismiss: () => setPanelOpen(false) })
+  // If the window loses focus while the pointer is on the notice (for example
+  // switching apps or capturing a screenshot), Chromium may skip `pointerleave`,
+  // which would pause auto-hide forever.
+  useEffect(() => {
+    if (!hovered) return
+    const onWindowBlur = () => setHovered(false)
+    window.addEventListener('blur', onWindowBlur)
+    return () => window.removeEventListener('blur', onWindowBlur)
+  }, [hovered])
+
+  useDismissable({
+    open: panelOpen,
+    refs: [rootRef],
+    stopEscapePropagation: true,
+    onDismiss: (reason) => {
+      setPanelOpen(false)
+      // Closing the panel via outside click or Esc removes it from under a
+      // stationary pointer; Chromium may not fire `pointerleave` until the
+      // pointer moves again.
+      if (reason === 'outside' || !pillRef.current?.matches(':hover')) {
+        setHovered(false)
+      }
+    },
+  })
 
   // Auto-hide, paused while the panel is open or the pointer/focus is on the
   // notice, and never while "correct again" is still running.
   useEffect(() => {
-    if (id === undefined || panelOpen || attended || kind === 'retrying') return
+    if (id === undefined || panelOpen || hovered || focused || kind === 'retrying') return
     const timer = setTimeout(dismiss, CORRECTION_NOTICE_MS)
     return () => clearTimeout(timer)
-  }, [attended, dismiss, id, kind, panelOpen])
+  }, [dismiss, focused, hovered, id, kind, panelOpen])
 
   if (!notice) return null
 
   const leave = (event: FocusEvent<HTMLDivElement>) => {
-    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setAttended(false)
+    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setFocused(false)
   }
 
   const addToVocabulary = async (index: number) => {
@@ -92,9 +120,9 @@ export function VoiceCorrectionNotice({ dictation, onOpenSettings }: Props) {
       ref={rootRef}
       data-testid="voice-correction-notice"
       data-kind={notice.kind}
-      onPointerEnter={() => setAttended(true)}
-      onPointerLeave={() => setAttended(false)}
-      onFocus={() => setAttended(true)}
+      onPointerEnter={() => setHovered(true)}
+      onPointerLeave={() => setHovered(false)}
+      onFocus={() => setFocused(true)}
       onBlur={leave}
       className="absolute bottom-full right-0 z-[var(--z-popover)] mb-2 flex w-max max-w-[min(26rem,calc(100vw-2rem))] flex-col items-end gap-2"
     >
@@ -176,8 +204,9 @@ export function VoiceCorrectionNotice({ dictation, onOpenSettings }: Props) {
       ) : null}
 
       <div
+        ref={pillRef}
         role="status"
-        className="dropdown-glass inline-flex min-h-[30px] max-w-full items-center gap-2 rounded-[var(--radius-xl)] py-1 pl-3 pr-1 text-xs text-[var(--color-text-secondary)]"
+        className="dropdown-glass inline-flex min-h-[30px] max-w-full items-center gap-1.5 rounded-[var(--radius-xl)] py-1 pl-3 pr-1 text-xs text-[var(--color-text-secondary)]"
       >
         <NoticeIcon kind={notice.kind} />
         <span className="min-w-0 flex-1">
@@ -211,6 +240,15 @@ export function VoiceCorrectionNotice({ dictation, onOpenSettings }: Props) {
             {t('voice.correction.notice.openSettings')}
           </Button>
         ) : null}
+        <IconButton
+          icon={<X size={13} strokeWidth={1.75} aria-hidden="true" />}
+          label={t('voice.composer.dismiss')}
+          size="xs"
+          tone="muted"
+          shape="circle"
+          onMouseDown={keepCaret}
+          onClick={dismiss}
+        />
       </div>
     </div>
   )

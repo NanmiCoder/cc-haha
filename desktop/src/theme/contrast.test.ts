@@ -190,6 +190,7 @@ const STATUS_PAIRS = [
   { name: 'warning', fill: '--color-warning-container', text: '--color-on-warning-container' },
   { name: 'danger', fill: '--color-error-container', text: '--color-on-error-container' },
   { name: 'info', fill: '--color-info-container', text: '--color-on-info-container' },
+  { name: 'merged', fill: '--color-merged-container', text: '--color-on-merged-container' },
   // `--color-brand` itself is the identity color, used for borders, icons and
   // underlines where AA against a soft fill does not apply. Chip text on the
   // soft fill uses the darkened pair — on the two ink palettes the raw accent

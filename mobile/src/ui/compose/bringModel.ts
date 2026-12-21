@@ -2,9 +2,10 @@ import {
   mergeComposerReferences,
   type ComposerCandidate,
   type ComposerReference,
+  type SkillOrPluginReference,
 } from '../../core/composerReferences'
 import type { RecentItem, RecentKind } from '../../core/recentSkills'
-import { connectorSections, type Connector } from '../../core/connectors'
+import { connectorNeedsTrust, connectorSections, type Connector } from '../../core/connectors'
 
 /** 「＋ 带什么」里能带上的东西：技能、命令、连接器、Agent、工作流。 */
 export type BringGroup = 'skill' | 'command' | 'connector' | 'agent' | 'workflow'
@@ -73,7 +74,7 @@ export const connectorOnComputer = '在电脑上连接'
 export const referenceKey = (reference: Pick<ComposerReference, 'kind' | 'id'>) =>
   `ref:${reference.kind}:${reference.id}`
 
-export function bringItemFromReference(reference: ComposerReference, asSkill = false): BringItem {
+export function bringItemFromReference(reference: SkillOrPluginReference, asSkill = false): BringItem {
   const isConnector = !asSkill && reference.kind === 'plugin' && !!reference.mcpServerNames?.length
   return {
     key: referenceKey(reference),
@@ -97,6 +98,7 @@ export function candidateBringItems(
   const items: BringItem[] = []
   const seen = new Set<string>()
   for (const candidate of candidates) {
+    if (candidate.reference?.kind === 'session') continue
     const item: BringItem = candidate.reference
       ? bringItemFromReference(candidate.reference)
       : {
@@ -192,6 +194,8 @@ export function connectorBringItems(connectors: Connector[], existing: BringItem
   const sections = connectorSections(connectors)
   const plugins = existing.filter((item) => item.reference?.kind === 'plugin')
   const title = (connector: Connector) => connector.displayName || connector.id
+  const iconId = (connector: Connector) =>
+    connector.source === 'custom' || connector.source === 'plugin' ? undefined : connector.id
   const result: BringItem[] = []
   for (const connector of sections.connected) {
     const plugin = plugins.find((item) => item.reference?.id === connector.pluginId)
@@ -199,7 +203,7 @@ export function connectorBringItems(connectors: Connector[], existing: BringItem
       result.push({
         ...plugin,
         group: 'connector',
-        iconId: connector.id,
+        iconId: iconId(connector),
         token: title(connector),
         description: plugin.description || connector.description || '',
         section: 'connected',
@@ -209,7 +213,7 @@ export function connectorBringItems(connectors: Connector[], existing: BringItem
       result.push({
         key: `connector:${connector.id}`,
         group: 'connector',
-        iconId: connector.id,
+        iconId: iconId(connector),
         token: title(connector),
         name: title(connector),
         description: connector.description ?? '',
@@ -222,25 +226,30 @@ export function connectorBringItems(connectors: Connector[], existing: BringItem
     }
   }
   for (const connector of sections.attention) {
-    const failed = connector.status === 'error'
+    const needsTrust = connectorNeedsTrust(connector)
+    const failed = !needsTrust && connector.status === 'error'
     result.push({
       key: `connector:${connector.id}`,
       group: 'connector',
-      iconId: connector.id,
+      iconId: iconId(connector),
       token: title(connector),
       name: title(connector),
-      description: failed ? '连接出错' : '需要登录授权',
+      description: needsTrust ? '需要信任确认' : failed ? '连接出错' : '需要登录授权',
       section: 'attention',
       dot: 'attn',
-      unavailable: failed ? '需处理' : '需授权',
+      unavailable: needsTrust ? '需确认' : failed ? '需处理' : '需授权',
       tone: 'attn',
-      notice: failed ? '请在电脑上查看并处理' : '请在电脑上完成授权',
+      notice: needsTrust
+        ? '请在电脑上查看并批准信任'
+        : failed
+          ? '请在电脑上查看并处理'
+          : '请在电脑上完成授权',
     })
   }
   const offline = (connector: Connector, section: 'suggested' | 'rest'): BringItem => ({
     key: `connector:${connector.id}`,
     group: 'connector',
-    iconId: connector.id,
+    iconId: iconId(connector),
     token: title(connector),
     name: title(connector),
     description: connector.description ?? '',
@@ -283,7 +292,10 @@ export function assembleBringItems(input: {
   const { connectors, agents, workflows } = input.extras
   const owned = new Set((connectors ?? []).map((connector) => connector.pluginId).filter(Boolean))
   const plugins = base.map((item) =>
-    item.group === 'connector' && item.reference && owned.has(item.reference.id)
+    item.group === 'connector' &&
+    item.reference &&
+    item.reference.kind !== 'session' &&
+    owned.has(item.reference.id)
       ? bringItemFromReference(item.reference, true)
       : item
   )
@@ -428,7 +440,9 @@ export function toggleBringItem(selected: BringItem[], item: BringItem): BringIt
 
 /** 打开时输入框里已有的技能胶囊算「已选」，可以在这里取消。 */
 export const initialSelection = (references: ComposerReference[]): BringItem[] =>
-  mergeComposerReferences(references).map((reference) => bringItemFromReference(reference))
+  mergeComposerReferences(references)
+    .filter((reference): reference is SkillOrPluginReference => reference.kind !== 'session')
+    .map((reference) => bringItemFromReference(reference))
 
 export const doneLabel = (count: number) => (count > 0 ? `完成（${count}）` : '完成')
 
@@ -469,13 +483,14 @@ export function applyBringSelection(input: {
 /* ───────────── 最近用过 ───────────── */
 
 export function toRecent(item: BringItem): Omit<RecentItem, 'usedAt'> {
-  const kind: RecentKind = item.reference
-    ? item.reference.kind
-    : item.group === 'agent'
-      ? 'agent'
-      : item.group === 'workflow'
-        ? 'workflow'
-        : 'command'
+  const kind: RecentKind =
+    item.reference && item.reference.kind !== 'session'
+      ? item.reference.kind
+      : item.group === 'agent'
+        ? 'agent'
+        : item.group === 'workflow'
+          ? 'workflow'
+          : 'command'
   return { key: item.key, kind, name: item.name, displayName: item.displayName, description: item.description }
 }
 

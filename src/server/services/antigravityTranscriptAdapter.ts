@@ -29,6 +29,40 @@ export type AntigravityTranscriptUsage = {
   totalTokens?: number
 }
 
+export type AntigravityTranscriptStepUsage = {
+  model?: string
+  inputTokens: number
+  outputTokens: number
+  cacheReadInputTokens: number
+  cacheCreationInputTokens: number
+}
+
+export type AntigravityTranscriptCheckpointInfo = {
+  stepIndex?: number
+  summaryTokens: number
+  requestTotalTokens: number
+  inputTokens: number
+  outputTokens: number
+  cacheReadInputTokens: number
+  cacheCreationInputTokens: number
+}
+
+export type AntigravityTranscriptUsageSummary = {
+  latestStep: AntigravityTranscriptStepUsage
+  /** Present when the latest completed context step is a CHECKPOINT with no subsequent PLANNER_RESPONSE yet. */
+  trailingCheckpoint?: AntigravityTranscriptCheckpointInfo
+  /** Estimated system/tool baseline tokens from the initial PLANNER_RESPONSE when the transcript head was scanned. */
+  firstTurnBaselineTokens?: number
+  totals: {
+    inputTokens: number
+    outputTokens: number
+    cacheReadInputTokens: number
+    cacheCreationInputTokens: number
+    totalDuration: number
+  }
+  truncated: boolean
+}
+
 export type AntigravityTranscriptStatus = 'running' | 'completed' | 'failed' | 'unknown'
 
 export type AntigravityTranscriptResult = {
@@ -40,7 +74,10 @@ export type AntigravityTranscriptResult = {
   model?: string
   effort?: string
   status: AntigravityTranscriptStatus
+  lastStepIsToolError?: boolean
   finalResult?: string
+  toolUses?: number
+  lastToolName?: string
   updatedAt?: string
   truncated: boolean
   historyComplete: boolean
@@ -88,6 +125,9 @@ type RawTranscriptStep = {
   model?: unknown
   input_tokens?: unknown
   cache_read_tokens?: unknown
+  cache_read_input_tokens?: unknown
+  cache_creation_tokens?: unknown
+  cache_creation_input_tokens?: unknown
   output_tokens?: unknown
   tool_calls?: unknown
   error?: unknown
@@ -99,7 +139,11 @@ export function resolveAntigravityAppDataDir(override?: string): string {
   const configured = override?.trim()
     || process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR?.trim()
   if (configured) return path.resolve(configured)
-  return path.join(os.homedir(), '.gemini', 'antigravity-cli')
+  const userHome =
+    (process.platform === 'win32' ? process.env.USERPROFILE : process.env.HOME)?.trim() ||
+    process.env.HOME?.trim() ||
+    os.homedir()
+  return path.join(userHome, '.gemini', 'antigravity-cli')
 }
 
 export function isSafeAntigravityId(value: unknown): value is string {
@@ -121,6 +165,15 @@ export function antigravityTranscriptPath(
   const brainDir = antigravityBrainDir(conversationId, appDataDir)
   if (!brainDir) return null
   return path.join(brainDir, '.system_generated', 'logs', 'transcript.jsonl')
+}
+
+export function antigravityFullTranscriptPath(
+  conversationId: string,
+  appDataDir?: string,
+): string | null {
+  const brainDir = antigravityBrainDir(conversationId, appDataDir)
+  if (!brainDir) return null
+  return path.join(brainDir, '.system_generated', 'logs', 'transcript_full.jsonl')
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -153,29 +206,124 @@ export function parseAntigravityModelEffort(model: string | undefined): string |
   return match?.[1]?.toLowerCase()
 }
 
+const TRUNCATED_ANTIGRAVITY_JSON_STRING_RE = /^"([\s\S]*?)(\r?\n?<truncated \d+ bytes>)\s*$/
+const ANTIGRAVITY_TRUNCATION_MARKER_RE = /\r?\n?<truncated \d+ bytes>\s*$/
+
+export function isTruncatedAntigravityJsonString(value: string): boolean {
+  return TRUNCATED_ANTIGRAVITY_JSON_STRING_RE.test(value)
+}
+
+export function hasAntigravityTruncationMarker(value: string): boolean {
+  return ANTIGRAVITY_TRUNCATION_MARKER_RE.test(value)
+}
+
+function trimIncompleteTrailingJsonEscape(prefix: string): string {
+  let trimmed = prefix
+  // Drop an incomplete `\u`, `\uX`, `\uXX`, `\uXXX` escape at the cut boundary
+  // when preceded by an even number of backslashes (so the `\u` is unescaped).
+  const incompleteUnicode = trimmed.match(/(\\*)(?:\\u[0-9a-fA-F]{0,3})$/)
+  if (incompleteUnicode && (incompleteUnicode[1]!.length % 2 === 0)) {
+    trimmed = trimmed.slice(0, trimmed.length - (incompleteUnicode[0].length - incompleteUnicode[1]!.length))
+  }
+  // Drop a dangling odd trailing backslash left at the cut boundary.
+  const trailingSlashes = trimmed.match(/\\+$/)
+  if (trailingSlashes && (trailingSlashes[0].length % 2 === 1)) {
+    trimmed = trimmed.slice(0, -1)
+  }
+  return trimmed
+}
+
+function unescapePartialJsonString(raw: string): string {
+  let out = ''
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!
+    if (ch !== '\\' || i + 1 >= raw.length) {
+      out += ch
+      continue
+    }
+    const next = raw[i + 1]!
+    switch (next) {
+      case 'n': out += '\n'; i += 1; break
+      case 'r': out += '\r'; i += 1; break
+      case 't': out += '\t'; i += 1; break
+      case 'b': out += '\b'; i += 1; break
+      case 'f': out += '\f'; i += 1; break
+      case '"': out += '"'; i += 1; break
+      case '\\': out += '\\'; i += 1; break
+      case '/': out += '/'; i += 1; break
+      case 'u': {
+        const hex = raw.slice(i + 2, i + 6)
+        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+          out += String.fromCharCode(Number.parseInt(hex, 16))
+          i += 5
+        } else {
+          i = raw.length
+        }
+        break
+      }
+      default:
+        out += next
+        i += 1
+        break
+    }
+  }
+  return out
+}
+
 /**
- * Antigravity `transcript.jsonl` stores `tool_calls[].args` values as
- * JSON-encoded strings (e.g. `"\"ls -la\""`, `"5000"`, `"true"`). Decode them
- * safely back into structured values while falling back to raw strings.
+ * Antigravity compact `transcript.jsonl` truncates long JSON-encoded string
+ * args by slicing mid-string (dropping the closing `"`) and appending
+ * `\n<truncated N bytes>`. When `transcript_full.jsonl` is unavailable (or when
+ * reading a previously persisted truncated notification), recover the decoded
+ * Markdown/text instead of leaking raw `"..."` and literal `\n` escapes.
  */
-export function decodeAntigravityToolArgs(rawArgs: unknown): Record<string, unknown> {
+export function repairTruncatedAntigravityJsonString(value: string): string | null {
+  const match = value.match(TRUNCATED_ANTIGRAVITY_JSON_STRING_RE)
+  if (!match) return null
+  const safePrefix = trimIncompleteTrailingJsonEscape(match[1] ?? '')
+  const marker = match[2]!.trim()
+  let decoded: string
+  try {
+    const parsed = JSON.parse(`"${safePrefix}"`)
+    decoded = typeof parsed === 'string' ? parsed : unescapePartialJsonString(safePrefix)
+  } catch {
+    decoded = unescapePartialJsonString(safePrefix)
+  }
+  const body = decoded.trimEnd()
+  return body ? `${body}\n\n${marker}` : marker
+}
+
+/**
+ * Antigravity compact `transcript.jsonl` stores `tool_calls[].args` values as
+ * JSON-encoded strings (e.g. `"\"ls -la\""`, `"5000"`, `"true"`), whereas
+ * `transcript_full.jsonl` stores native JSON values directly. Decode compact
+ * values safely back into structured values while avoiding double-decoding
+ * native values from `transcript_full.jsonl`.
+ */
+export function decodeAntigravityToolArgs(
+  rawArgs: unknown,
+  options: { alreadyDecoded?: boolean } = {},
+): Record<string, unknown> {
   if (typeof rawArgs === 'string') {
     try {
       const parsed = JSON.parse(rawArgs)
-      if (isRecord(parsed)) return decodeAntigravityToolArgs(parsed)
+      if (isRecord(parsed)) return decodeAntigravityToolArgs(parsed, options)
     } catch {
       return { raw: rawArgs }
     }
     return { raw: rawArgs }
   }
   if (!isRecord(rawArgs)) return {}
+  if (options.alreadyDecoded) {
+    return { ...rawArgs }
+  }
   const decoded: Record<string, unknown> = {}
   for (const [key, value] of Object.entries(rawArgs)) {
     if (typeof value === 'string') {
       try {
         decoded[key] = JSON.parse(value)
       } catch {
-        decoded[key] = value
+        decoded[key] = repairTruncatedAntigravityJsonString(value) ?? value
       }
     } else {
       decoded[key] = value
@@ -218,14 +366,44 @@ function looksLikeErrorStep(step: RawTranscriptStep, content: string): boolean {
   return false
 }
 
-function deriveTranscriptStatus(lastStep: RawTranscriptStep | undefined): AntigravityTranscriptStatus {
+function deriveTranscriptStatus(
+  lastStep: RawTranscriptStep | undefined,
+  context: {
+    lastResolvedToolName?: string
+    lastStepToolCallCount: number
+    hasPendingToolCalls: boolean
+  },
+): AntigravityTranscriptStatus {
   if (!lastStep) return 'unknown'
   const status = typeof lastStep.status === 'string' ? lastStep.status.toUpperCase() : ''
   if (status === 'RUNNING' || status === 'PENDING' || status === 'IN_PROGRESS' || status === 'WAITING') {
     return 'running'
   }
   if (status === 'ERROR' || status === 'FAILED') return 'failed'
-  if (status === 'DONE' || status === 'COMPLETED' || status === 'SUCCESS') return 'completed'
+  if (status === 'DONE' || status === 'COMPLETED' || status === 'SUCCESS') {
+    const stepType = typeof lastStep.type === 'string' ? lastStep.type.toUpperCase() : ''
+    // A delivered input or a PLANNER_RESPONSE that requested tools means the
+    // subagent loop has more work to execute and is still actively running.
+    if (stepType === 'SYSTEM_MESSAGE' || stepType === 'USER_INPUT') return 'running'
+    if (stepType === 'PLANNER_RESPONSE') {
+      return context.lastStepToolCallCount > 0 ? 'running' : 'completed'
+    }
+    if (stepType === 'GENERIC') {
+      if (
+        (context.lastResolvedToolName === 'send_message' || context.lastResolvedToolName === 'post_message')
+        && !context.hasPendingToolCalls
+      ) {
+        return 'completed'
+      }
+      // If the transcript was tail-truncated before the preceding PLANNER_RESPONSE,
+      // fall back to the send_message completion envelope text.
+      if (!context.lastResolvedToolName && typeof lastStep.content === 'string' && /^Message sent to /i.test(lastStep.content.trim())) {
+        return 'completed'
+      }
+      return 'running'
+    }
+    return 'completed'
+  }
   return 'unknown'
 }
 
@@ -241,7 +419,7 @@ export type ParsedAntigravityTranscriptBuffer = Omit<
 export function parseAntigravityTranscriptContent(
   conversationId: string,
   text: string,
-  options: { truncated?: boolean; historyComplete?: boolean } = {},
+  options: { truncated?: boolean; historyComplete?: boolean; isFullTranscript?: boolean } = {},
 ): ParsedAntigravityTranscriptBuffer {
   const messages: MessageEntry[] = []
   const pendingToolCalls: Array<{ id: string; name: string }> = []
@@ -255,6 +433,11 @@ export function parseAntigravityTranscriptContent(
   let latestModel: string | undefined
   let latestTimestamp: string | undefined
   let finalResult: string | undefined
+  let sentMessageResult: string | undefined
+  let toolUses = 0
+  let lastToolName: string | undefined
+  let lastResolvedToolName: string | undefined
+  let lastStepToolCallCount = 0
   let lastStep: RawTranscriptStep | undefined
   let fallbackIndex = 0
 
@@ -322,15 +505,21 @@ export function parseAntigravityTranscriptContent(
       }
 
       const rawToolCalls = Array.isArray(step.tool_calls) ? step.tool_calls : []
+      let stepToolCalls = 0
       rawToolCalls.forEach((rawTool, toolIndex) => {
         if (!isRecord(rawTool)) return
         const tool = rawTool as RawToolCall
         const name = nonEmptyString(tool.name)
         if (!name) return
+        stepToolCalls += 1
+        toolUses += 1
+        lastToolName = name
         const toolId = nonEmptyString(tool.id)
           ?? nonEmptyString(tool.call_id)
           ?? `ag-${idPrefix}-s${stepIndex}-t${toolIndex}`
-        const input = decodeAntigravityToolArgs(tool.args ?? tool.arguments)
+        const input = decodeAntigravityToolArgs(tool.args ?? tool.arguments, {
+          alreadyDecoded: options.isFullTranscript === true,
+        })
         blocks.push({
           type: 'tool_use',
           id: toolId,
@@ -341,11 +530,15 @@ export function parseAntigravityTranscriptContent(
 
         // Antigravity subagents report back via `send_message`, swarm workers via `post_message`.
         if (name === 'send_message' && typeof input.Message === 'string' && input.Message.trim()) {
-          finalResult = input.Message.trim()
+          sentMessageResult = input.Message.trim()
+          finalResult = sentMessageResult
         } else if (name === 'post_message' && typeof input.text === 'string' && input.text.trim()) {
-          finalResult = input.text.trim()
+          sentMessageResult = input.text.trim()
+          finalResult = sentMessageResult
         }
       })
+      lastStepToolCallCount = stepToolCalls
+      lastResolvedToolName = undefined
 
       if (blocks.length > 0) {
         messages.push({
@@ -367,6 +560,8 @@ export function parseAntigravityTranscriptContent(
           ? JSON.stringify(step.content)
           : ''
       const pending = pendingToolCalls.shift()
+      lastResolvedToolName = pending?.name
+      lastStepToolCallCount = 0
       if (pending) {
         const isError = looksLikeErrorStep(step, content)
         messages.push({
@@ -392,6 +587,9 @@ export function parseAntigravityTranscriptContent(
     }
 
     if (stepType === 'USER_INPUT' || stepSource === 'USER_EXPLICIT') {
+      sentMessageResult = undefined
+      lastResolvedToolName = undefined
+      lastStepToolCallCount = 0
       const content = typeof step.content === 'string' ? step.content : ''
       if (content.trim()) {
         messages.push({
@@ -405,6 +603,9 @@ export function parseAntigravityTranscriptContent(
     }
 
     if (stepType === 'SYSTEM_MESSAGE') {
+      sentMessageResult = undefined
+      lastResolvedToolName = undefined
+      lastStepToolCallCount = 0
       const rawContent = typeof step.content === 'string' ? step.content : ''
       if (!rawContent.trim()) continue
       const parsedEnvelope = parseSystemMessageEnvelope(rawContent)
@@ -425,6 +626,8 @@ export function parseAntigravityTranscriptContent(
     }
 
     // Fallback for any unrecognized future step types carrying content
+    lastResolvedToolName = undefined
+    lastStepToolCallCount = 0
     const fallbackContent = typeof step.content === 'string' ? step.content : ''
     if (fallbackContent.trim()) {
       messages.push({
@@ -448,14 +651,28 @@ export function parseAntigravityTranscriptContent(
       }
     : undefined
 
+  const effectiveFinalResult = sentMessageResult ?? finalResult
+
+  const lastStepType = typeof lastStep?.type === 'string' ? lastStep.type.toUpperCase() : ''
+  const lastStepStatus = typeof lastStep?.status === 'string' ? lastStep.status.toUpperCase() : ''
+  const lastStepIsToolError =
+    lastStepType === 'GENERIC' && (lastStepStatus === 'ERROR' || lastStepStatus === 'FAILED')
+
   return {
     conversationId,
     messages,
     ...(usage ? { usage } : {}),
     ...(latestModel ? { model: latestModel } : {}),
     ...(parseAntigravityModelEffort(latestModel) ? { effort: parseAntigravityModelEffort(latestModel) } : {}),
-    status: deriveTranscriptStatus(lastStep),
-    ...(finalResult ? { finalResult } : {}),
+    status: deriveTranscriptStatus(lastStep, {
+      lastResolvedToolName,
+      lastStepToolCallCount,
+      hasPendingToolCalls: pendingToolCalls.length > 0,
+    }),
+    ...(lastStepIsToolError ? { lastStepIsToolError: true } : {}),
+    ...(effectiveFinalResult ? { finalResult: effectiveFinalResult } : {}),
+    ...(toolUses > 0 ? { toolUses } : {}),
+    ...(lastToolName ? { lastToolName } : {}),
     ...(latestTimestamp ? { updatedAt: latestTimestamp } : {}),
     truncated: options.truncated === true,
     historyComplete: options.historyComplete !== false,
@@ -532,15 +749,14 @@ export async function readAntigravityTranscript(
   conversationId: string,
   options: AntigravityAdapterOptions = {},
 ): Promise<AntigravityTranscriptResult | null> {
-  const filePath = antigravityTranscriptPath(conversationId, options.appDataDir)
-  if (!filePath) return null
+  const compactPath = antigravityTranscriptPath(conversationId, options.appDataDir)
+  if (!compactPath) return null
 
-  const maxBytes = options.maxBytes ?? DEFAULT_MAX_TRANSCRIPT_BYTES
-  const file = await readBoundedTextFile(filePath, maxBytes, options.signal)
-  if (!file) {
+  const raw = await readAntigravityTranscriptRaw(conversationId, options)
+  if (!raw) {
     return {
       conversationId,
-      filePath,
+      filePath: compactPath,
       exists: false,
       messages: [],
       status: 'unknown',
@@ -552,17 +768,264 @@ export async function readAntigravityTranscript(
     }
   }
 
-  const parsed = parseAntigravityTranscriptContent(conversationId, file.text, {
-    truncated: file.truncated,
-    historyComplete: !file.truncated,
+  const parsed = parseAntigravityTranscriptContent(conversationId, raw.text, {
+    truncated: raw.truncated,
+    historyComplete: !raw.truncated,
+    isFullTranscript: raw.isFullTranscript,
   })
   return {
     ...parsed,
-    filePath,
+    filePath: raw.filePath,
     exists: true,
-    fileSize: file.fileSize,
-    ctimeMs: file.ctimeMs,
+    fileSize: raw.fileSize,
+    ctimeMs: raw.ctimeMs,
   }
+}
+
+const TRANSCRIPT_HEAD_BASELINE_BYTES = 128 * 1024
+
+function positiveTokenCount(value: unknown): number {
+  const num = finiteNumber(value)
+  return num !== undefined && num > 0 ? num : 0
+}
+
+function isCompletedTranscriptStatus(status: unknown): boolean {
+  const normalized = typeof status === 'string' ? status.toUpperCase() : ''
+  return !normalized || normalized === 'DONE' || normalized === 'COMPLETED' || normalized === 'SUCCESS'
+}
+
+/**
+ * Estimate Antigravity's fixed system-prompt + tool-declaration baseline from the
+ * head of `transcript.jsonl` (first `PLANNER_RESPONSE` prompt minus estimated first
+ * user prompt tokens).
+ */
+export function parseAntigravityFirstTurnBaseline(content: string): number | undefined {
+  let firstUserChars: number | undefined
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line) continue
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (!isRecord(parsed)) continue
+    const step = parsed as RawTranscriptStep
+    const stepType = typeof step.type === 'string' ? step.type.toUpperCase() : ''
+    const stepSource = typeof step.source === 'string' ? step.source.toUpperCase() : ''
+    if (firstUserChars === undefined && (stepType === 'USER_INPUT' || stepSource === 'USER_EXPLICIT')) {
+      firstUserChars = typeof step.content === 'string' ? step.content.length : 0
+      continue
+    }
+    if (stepType === 'PLANNER_RESPONSE' && isCompletedTranscriptStatus(step.status)) {
+      const observedPromptTokens =
+        positiveTokenCount(step.input_tokens) +
+        positiveTokenCount(step.cache_read_tokens ?? step.cache_read_input_tokens) +
+        positiveTokenCount(step.cache_creation_tokens ?? step.cache_creation_input_tokens)
+      if (observedPromptTokens > 0) {
+        const estimatedUserTokens = Math.ceil((firstUserChars ?? 0) / 3.5)
+        return Math.max(0, observedPromptTokens - estimatedUserTokens)
+      }
+    }
+  }
+  return undefined
+}
+
+async function readAntigravityHeadBaseline(
+  filePath: string,
+  signal?: AbortSignal,
+): Promise<number | undefined> {
+  signal?.throwIfAborted()
+  let handle: Awaited<ReturnType<typeof fs.open>> | undefined
+  try {
+    handle = await fs.open(filePath, 'r')
+    const buf = Buffer.alloc(TRANSCRIPT_HEAD_BASELINE_BYTES)
+    const { bytesRead } = await handle.read(buf, 0, buf.length, 0)
+    if (bytesRead <= 0) return undefined
+    let chunk = buf.subarray(0, bytesRead).toString('utf8')
+    if (bytesRead === buf.length) {
+      const lastNewline = chunk.lastIndexOf('\n')
+      if (lastNewline >= 0) chunk = chunk.slice(0, lastNewline)
+    }
+    return parseAntigravityFirstTurnBaseline(chunk)
+  } catch {
+    return undefined
+  } finally {
+    await handle?.close().catch(() => {})
+  }
+}
+
+/**
+ * Extract the latest completed LLM step's context usage and cumulative totals
+ * from Antigravity's native `transcript.jsonl` content.
+ *
+ * Each completed `PLANNER_RESPONSE` step represents one parent-session model
+ * call (excluding subagent totals and naturally reflecting any internal
+ * auto-compaction drops). A trailing completed `CHECKPOINT` step (compaction
+ * with no subsequent `PLANNER_RESPONSE` yet) is surfaced separately so callers
+ * can compute post-compaction context instead of displaying stale pre-compact
+ * summarization request totals.
+ */
+export function parseAntigravityTranscriptUsageSummary(
+  content: string,
+  truncated = false,
+): AntigravityTranscriptUsageSummary | null {
+  let latestStep: AntigravityTranscriptStepUsage | null = null
+  let trailingCheckpoint: AntigravityTranscriptCheckpointInfo | undefined
+  let firstUserChars: number | undefined
+  let firstTurnBaselineTokens: number | undefined
+  let totalInput = 0
+  let totalOutput = 0
+  let totalCacheRead = 0
+  let totalCacheCreation = 0
+  let firstStepAt: number | null = null
+  let lastStepAt: number | null = null
+  const seenStepIndexes = new Set<number>()
+
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line) continue
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (!isRecord(parsed)) continue
+    const step = parsed as RawTranscriptStep
+    const stepType = typeof step.type === 'string' ? step.type.toUpperCase() : ''
+    const stepSource = typeof step.source === 'string' ? step.source.toUpperCase() : ''
+    if (!truncated && firstUserChars === undefined && (stepType === 'USER_INPUT' || stepSource === 'USER_EXPLICIT')) {
+      firstUserChars = typeof step.content === 'string' ? step.content.length : 0
+      continue
+    }
+    if (stepType !== 'PLANNER_RESPONSE' && stepType !== 'CHECKPOINT') continue
+    if (!isCompletedTranscriptStatus(step.status)) continue
+
+    const stepIndex = finiteNumber(step.step_index)
+    if (stepIndex !== undefined) {
+      if (seenStepIndexes.has(stepIndex)) continue
+      seenStepIndexes.add(stepIndex)
+    }
+
+    const inputTokens = positiveTokenCount(step.input_tokens)
+    const outputTokens = positiveTokenCount(step.output_tokens)
+    const cacheReadInputTokens = positiveTokenCount(step.cache_read_tokens ?? step.cache_read_input_tokens)
+    const cacheCreationInputTokens = positiveTokenCount(step.cache_creation_tokens ?? step.cache_creation_input_tokens)
+    const promptTokens = inputTokens + cacheReadInputTokens + cacheCreationInputTokens
+    const stepTotalTokens = promptTokens + outputTokens
+
+    if (stepType === 'CHECKPOINT') {
+      const summaryContentChars = typeof step.content === 'string' ? step.content.trim().length : 0
+      const summaryTokens = outputTokens > 0
+        ? outputTokens
+        : summaryContentChars > 0
+          ? Math.ceil(summaryContentChars / 4)
+          : 0
+      trailingCheckpoint = {
+        ...(stepIndex !== undefined ? { stepIndex } : {}),
+        summaryTokens,
+        requestTotalTokens: stepTotalTokens,
+        inputTokens,
+        outputTokens,
+        cacheReadInputTokens,
+        cacheCreationInputTokens,
+      }
+      if (stepTotalTokens > 0) {
+        totalInput += inputTokens
+        totalOutput += outputTokens
+        totalCacheRead += cacheReadInputTokens
+        totalCacheCreation += cacheCreationInputTokens
+        const ts = normalizeAntigravityTimestamp(step.updated_at) ?? normalizeAntigravityTimestamp(step.created_at)
+        if (ts) {
+          const time = Date.parse(ts)
+          if (!Number.isNaN(time)) {
+            firstStepAt = firstStepAt === null ? time : Math.min(firstStepAt, time)
+            lastStepAt = lastStepAt === null ? time : Math.max(lastStepAt, time)
+          }
+        }
+      }
+      continue
+    }
+
+    if (stepTotalTokens === 0) {
+      continue
+    }
+
+    if (!truncated && firstTurnBaselineTokens === undefined && promptTokens > 0) {
+      const estimatedUserTokens = Math.ceil((firstUserChars ?? 0) / 3.5)
+      firstTurnBaselineTokens = Math.max(0, promptTokens - estimatedUserTokens)
+    }
+
+    const model = nonEmptyString(step.model)?.trim()
+    if (promptTokens > 0 || !latestStep) {
+      latestStep = {
+        ...(model ? { model } : {}),
+        inputTokens,
+        outputTokens,
+        cacheReadInputTokens,
+        cacheCreationInputTokens,
+      }
+    }
+    if (promptTokens > 0) {
+      trailingCheckpoint = undefined
+    }
+
+    totalInput += inputTokens
+    totalOutput += outputTokens
+    totalCacheRead += cacheReadInputTokens
+    totalCacheCreation += cacheCreationInputTokens
+
+    const ts = normalizeAntigravityTimestamp(step.updated_at) ?? normalizeAntigravityTimestamp(step.created_at)
+    if (ts) {
+      const time = Date.parse(ts)
+      if (!Number.isNaN(time)) {
+        firstStepAt = firstStepAt === null ? time : Math.min(firstStepAt, time)
+        lastStepAt = lastStepAt === null ? time : Math.max(lastStepAt, time)
+      }
+    }
+  }
+
+  if (!latestStep && !trailingCheckpoint) return null
+
+  return {
+    latestStep: latestStep ?? {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadInputTokens: 0,
+      cacheCreationInputTokens: 0,
+    },
+    ...(trailingCheckpoint ? { trailingCheckpoint } : {}),
+    ...(firstTurnBaselineTokens !== undefined ? { firstTurnBaselineTokens } : {}),
+    totals: {
+      inputTokens: totalInput,
+      outputTokens: totalOutput,
+      cacheReadInputTokens: totalCacheRead,
+      cacheCreationInputTokens: totalCacheCreation,
+      totalDuration: firstStepAt !== null && lastStepAt !== null ? Math.max(0, lastStepAt - firstStepAt) : 0,
+    },
+    truncated,
+  }
+}
+
+export async function readAntigravityTranscriptUsageSummary(
+  conversationId: string,
+  options: AntigravityAdapterOptions = {},
+): Promise<AntigravityTranscriptUsageSummary | null> {
+  const filePath = antigravityTranscriptPath(conversationId, options.appDataDir)
+  if (!filePath) return null
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_TRANSCRIPT_BYTES
+  const file = await readBoundedTextFile(filePath, maxBytes, options.signal)
+  if (!file) return null
+  const summary = parseAntigravityTranscriptUsageSummary(file.text, file.truncated)
+  if (summary?.trailingCheckpoint && summary.firstTurnBaselineTokens === undefined && file.truncated) {
+    const headBaseline = await readAntigravityHeadBaseline(filePath, options.signal)
+    if (headBaseline !== undefined) {
+      summary.firstTurnBaselineTokens = headBaseline
+    }
+  }
+  return summary
 }
 
 export async function readAntigravityTranscriptRaw(
@@ -577,13 +1040,24 @@ export async function readAntigravityTranscriptRaw(
   ctimeMs: number
   dev: number
   ino: number
+  isFullTranscript: boolean
 } | null> {
-  const filePath = antigravityTranscriptPath(conversationId, options.appDataDir)
-  if (!filePath) return null
+  const fullPath = antigravityFullTranscriptPath(conversationId, options.appDataDir)
+  const compactPath = antigravityTranscriptPath(conversationId, options.appDataDir)
+  if (!compactPath || !fullPath) return null
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_TRANSCRIPT_BYTES
-  const file = await readBoundedTextFile(filePath, maxBytes, options.signal)
-  if (!file) return null
-  return { filePath, ...file }
+  const fullFile = await readBoundedTextFile(fullPath, maxBytes, options.signal)
+  if (fullFile && fullFile.fileSize > 0) {
+    return { filePath: fullPath, ...fullFile, isFullTranscript: true }
+  }
+  const compactFile = await readBoundedTextFile(compactPath, maxBytes, options.signal)
+  if (compactFile) {
+    return { filePath: compactPath, ...compactFile, isFullTranscript: false }
+  }
+  if (fullFile) {
+    return { filePath: fullPath, ...fullFile, isFullTranscript: true }
+  }
+  return null
 }
 
 /**
@@ -682,7 +1156,9 @@ export async function readAntigravityParentSubagentSpawns(
         if (!isRecord(rawTool)) continue
         const name = nonEmptyString((rawTool as RawToolCall).name)
         if (name !== 'invoke_subagent') continue
-        const args = decodeAntigravityToolArgs((rawTool as RawToolCall).args ?? (rawTool as RawToolCall).arguments)
+        const args = decodeAntigravityToolArgs((rawTool as RawToolCall).args ?? (rawTool as RawToolCall).arguments, {
+          alreadyDecoded: raw.isFullTranscript,
+        })
         pendingInvocations.push({
           role: nonEmptyString(args.Role) ?? nonEmptyString(args.role),
           typeName: nonEmptyString(args.TypeName) ?? nonEmptyString(args.typeName),

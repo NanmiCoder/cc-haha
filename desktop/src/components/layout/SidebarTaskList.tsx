@@ -1,5 +1,8 @@
+import type { SessionGitPrStatus } from '@/api/sessions'
 import type { TranslationKey } from '../../i18n'
 import type { SessionListItem } from '../../types/session'
+import { Button } from '@/components/ui/Button'
+import { Spinner } from '@/components/ui/Spinner'
 import { SidebarSessionCard } from './SidebarSessionCard'
 import type { SidebarTaskGroup, SidebarTaskGroupId } from './sidebarTaskGroups'
 
@@ -8,6 +11,7 @@ import type { SidebarTaskGroup, SidebarTaskGroupId } from './sidebarTaskGroups'
  * i18n 检查看不见 `t(\`a.${id}\`)`，五份文案里漏一个不会有人发现。
  */
 const GROUP_TITLE_KEYS: Record<SidebarTaskGroupId, TranslationKey> = {
+  pinned: 'sidebar.taskGroup.pinned',
   running: 'sidebar.taskGroup.running',
   today: 'sidebar.taskGroup.today',
   yesterday: 'sidebar.taskGroup.yesterday',
@@ -24,6 +28,7 @@ export type SidebarTaskListProps = {
   runningSessionIds: ReadonlySet<string>
   /** 停在权限请求上的会话：还没结束，但在等你，不是在干活。 */
   attentionSessionIds: ReadonlySet<string>
+  pinnedSessionIds?: ReadonlySet<string>
   selectedSessionIds: ReadonlySet<string>
   isBatchMode: boolean
   renamingId: string | null
@@ -35,6 +40,15 @@ export type SidebarTaskListProps = {
   onSessionClick: (event: React.MouseEvent, session: SessionListItem) => void
   onSessionContextMenu: (event: React.MouseEvent, sessionId: string) => void
   onSessionOpenMenu?: (event: React.MouseEvent<HTMLButtonElement>, sessionId: string) => void
+  gitPrStatuses?: Record<string, SessionGitPrStatus>
+  openGitPrSessionId?: string | null
+  onGitPrHoverStart?: (session: SessionListItem, anchorRect: DOMRect) => void
+  onGitPrHoverEnd?: () => void
+  onGitPrOpenPopover?: (session: SessionListItem, anchorRect: DOMRect) => void
+  hasMore?: boolean
+  isLoadingMore?: boolean
+  loadMoreError?: string | null
+  onLoadMore?: () => void
   t: Translate
 }
 
@@ -43,6 +57,7 @@ export function SidebarTaskList({
   activeTabId,
   runningSessionIds,
   attentionSessionIds,
+  pinnedSessionIds,
   selectedSessionIds,
   isBatchMode,
   renamingId,
@@ -54,6 +69,15 @@ export function SidebarTaskList({
   onSessionClick,
   onSessionContextMenu,
   onSessionOpenMenu,
+  gitPrStatuses,
+  openGitPrSessionId = null,
+  onGitPrHoverStart,
+  onGitPrHoverEnd,
+  onGitPrOpenPopover,
+  hasMore = false,
+  isLoadingMore = false,
+  loadMoreError = null,
+  onLoadMore,
   t,
 }: SidebarTaskListProps) {
   return (
@@ -79,6 +103,7 @@ export function SidebarTaskList({
                 {renamingId === session.id ? (
                   <input
                     autoFocus
+                    aria-label={t('common.rename')}
                     value={renameValue}
                     onChange={(event) => onRenameChange(event.target.value)}
                     onBlur={onFinishRename}
@@ -93,11 +118,17 @@ export function SidebarTaskList({
                     session={session}
                     variant="task"
                     workspaceLabel={workspaceLabelFor(session)}
+                    isPinned={group.id === 'pinned' || Boolean(pinnedSessionIds?.has(session.id))}
                     isActive={session.id === activeTabId}
                     isSelected={selectedSessionIds.has(session.id)}
                     isRunning={runningSessionIds.has(session.id)}
                     needsAttention={attentionSessionIds.has(session.id)}
                     isBatchMode={isBatchMode}
+                    gitPrStatus={gitPrStatuses?.[session.id] ?? null}
+                    isGitPrPopoverOpen={openGitPrSessionId === session.id}
+                    onGitPrHoverStart={onGitPrHoverStart}
+                    onGitPrHoverEnd={onGitPrHoverEnd}
+                    onGitPrOpenPopover={onGitPrOpenPopover}
                     onClick={onSessionClick}
                     onContextMenu={onSessionContextMenu}
                     onOpenMenu={onSessionOpenMenu}
@@ -109,6 +140,42 @@ export function SidebarTaskList({
           </div>
         </section>
       ))}
+      {isLoadingMore && (
+        <div
+          role="status"
+          data-testid="sidebar-task-list-loading"
+          className="flex items-center justify-center gap-1.5 py-2 text-[12px] text-[var(--color-text-tertiary)]"
+        >
+          <Spinner size={12} />
+          <span>{t('common.loading')}</span>
+        </div>
+      )}
+      {!isLoadingMore && loadMoreError && (
+        <div
+          role="alert"
+          data-testid="sidebar-task-list-error"
+          className="flex items-center justify-between gap-2 px-2 py-1.5 text-[12px] text-[var(--color-text-secondary)]"
+        >
+          <span>{t('sidebar.projectHistoryFailed')}</span>
+          {onLoadMore ? (
+            <Button size="sm" variant="ghost" onClick={onLoadMore}>
+              {t('common.retry')}
+            </Button>
+          ) : null}
+        </div>
+      )}
+      {!isLoadingMore && !loadMoreError && hasMore && onLoadMore && (
+        <div className="mt-1 flex justify-start px-1">
+          <button
+            type="button"
+            data-testid="sidebar-task-list-load-more"
+            onClick={onLoadMore}
+            className="inline-flex h-7 items-center justify-start rounded-[var(--radius-control)] px-2 text-[12px] text-[var(--color-text-tertiary)] transition-colors hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
+          >
+            {t('sidebar.archiveLoadMore')}
+          </button>
+        </div>
+      )}
     </div>
   )
 }

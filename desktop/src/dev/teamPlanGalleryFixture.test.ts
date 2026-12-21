@@ -18,7 +18,11 @@ describe('isolated team plan gallery', () => {
       const result = await teamPlansApi.act(plan!, 'approve', 'request')
       expect(result.plan.state).toBe('running')
       fixture.interrupt()
-      expect((await teamPlansApi.get('gallery-team-plan')).plan?.state).toBe('interrupted')
+      const { plan: interrupted } = await teamPlansApi.get('gallery-team-plan')
+      expect(interrupted?.state).toBe('interrupted')
+      const { plan: recovered } = await teamPlansApi.act(interrupted!, 'recover', 'recovery')
+      expect(recovered.state).toBe('running')
+      expect(recovered.launch?.memberIds).toEqual(interrupted?.launch?.memberIds)
     } finally {
       fixture.dispose()
     }

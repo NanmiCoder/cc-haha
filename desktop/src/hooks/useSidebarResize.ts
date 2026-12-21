@@ -65,11 +65,13 @@ export function useSidebarResize(enabled: boolean) {
 
   const trackPointer = useCallback((clientX: number) => {
     if (!shell) return
-    // The sidebar is flush against the window's left edge, so the pointer's
-    // clientX is the requested width outright — no grab-offset to drift.
-    const { sidebarOpen, sidebarWidth: storedWidth, setSidebarOpen } = useUIStore.getState()
+    // The sidebar sits flush against its docked window edge (left or right), so
+    // the distance from that edge is the requested width outright — no grab
+    // offset to drift.
+    const { sidebarOpen, sidebarWidth: storedWidth, sidebarPosition, setSidebarOpen } = useUIStore.getState()
+    const requestedWidth = sidebarPosition === 'right' ? window.innerWidth - clientX : clientX
 
-    if (sidebarOpen && clientX < COLLAPSE_AT) {
+    if (sidebarOpen && requestedWidth < COLLAPSE_AT) {
       // Restore the remembered width before collapsing: the rail ignores this
       // variable, and leaving the abandoned mid-drag value behind would shrink
       // the sidebar the next time it is opened from the toggle button.
@@ -79,10 +81,10 @@ export function useSidebarResize(enabled: boolean) {
       return
     }
 
-    if (!sidebarOpen && clientX <= EXPAND_AT) return
+    if (!sidebarOpen && requestedWidth <= EXPAND_AT) return
 
     shell.classList.add(RESIZING_CLASS)
-    applyWidth(clientX)
+    applyWidth(requestedWidth)
     if (!sidebarOpen) setSidebarOpen(true)
   }, [applyWidth, shell])
 
@@ -115,16 +117,18 @@ export function useSidebarResize(enabled: boolean) {
 
   const onKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
     if (!enabled) return
-    const { sidebarOpen, sidebarWidth: current, setSidebarOpen, setSidebarWidth } = useUIStore.getState()
+    const { sidebarOpen, sidebarWidth: current, sidebarPosition, setSidebarOpen, setSidebarWidth } = useUIStore.getState()
+    const shrinkKey = sidebarPosition === 'right' ? 'ArrowRight' : 'ArrowLeft'
+    const expandKey = sidebarPosition === 'right' ? 'ArrowLeft' : 'ArrowRight'
 
-    if (event.key === 'ArrowLeft') {
+    if (event.key === shrinkKey) {
       event.preventDefault()
       if (!sidebarOpen) return
       if (current <= SIDEBAR_MIN_WIDTH) setSidebarOpen(false)
       else setSidebarWidth(current - RESIZE_STEP)
       return
     }
-    if (event.key === 'ArrowRight') {
+    if (event.key === expandKey) {
       event.preventDefault()
       if (sidebarOpen) setSidebarWidth(current + RESIZE_STEP)
       else setSidebarOpen(true)

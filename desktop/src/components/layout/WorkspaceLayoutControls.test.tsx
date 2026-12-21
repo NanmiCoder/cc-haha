@@ -95,4 +95,9 @@ describe('WorkspaceLayoutControls', () => {
     expect(screen.getByTestId('workspace-toggle-bottom')).toHaveAttribute('data-pressed', 'true')
     expect(screen.getByTestId('workspace-toggle-fullscreen')).not.toHaveClass('control-bevel')
   })
+
+  it('exposes mirrored left workspace side metadata when the primary sidebar is docked right', () => {
+    renderControls({ layout: 'split', workspaceSide: 'left' })
+    expect(screen.getByTestId('workspace-toggle-side')).toHaveAttribute('data-workspace-side', 'left')
+  })
 })

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Button } from '@/components/ui/Button'
 import type { ComposerMention } from '@/lib/composerMentions'
+import { withDesktopImagePreviews } from '@/lib/composerAttachments'
 import { useTranslation } from '../../i18n'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { BrowserUseTargetPill } from '@/components/browser-use/BrowserUseEnableDialog'
@@ -46,6 +47,40 @@ export function UserMessageEditor({
     // Opening the editor is the only moment the draft's own length places the caret.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  const onDraftChangeRef = useRef(onDraftChange)
+  onDraftChangeRef.current = onDraftChange
+  useEffect(() => {
+    const needsPreview = initialDraft.attachments.some(
+      (attachment) => attachment.type === 'image' && !attachment.previewUrl && !attachment.data && Boolean(attachment.path),
+    )
+    if (!needsPreview) return
+    let cancelled = false
+    void withDesktopImagePreviews(initialDraft.attachments).then((prepared) => {
+      if (cancelled) return
+      const previewById = new Map<string, string>()
+      for (const attachment of prepared) {
+        if (attachment.id && attachment.previewUrl) previewById.set(attachment.id, attachment.previewUrl)
+      }
+      if (previewById.size === 0) return
+      setDraft((current) => {
+        let changed = false
+        const attachments = current.attachments.map((attachment) => {
+          const previewUrl = previewById.get(attachment.id)
+          if (!previewUrl || attachment.previewUrl) return attachment
+          changed = true
+          return { ...attachment, previewUrl }
+        })
+        if (!changed) return current
+        const next = { ...current, attachments }
+        onDraftChangeRef.current(next)
+        return next
+      })
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [initialDraft.attachments])
 
   const updateDraft = (next: UserMessageEditDraft) => {
     setDraft(next)

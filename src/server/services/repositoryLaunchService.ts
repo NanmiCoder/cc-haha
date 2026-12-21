@@ -108,6 +108,7 @@ export type PreparedSessionWorkspace = {
     worktreePath?: string
     worktreeBranch?: string
     worktreeSlug?: string
+    originalHeadCommit?: string | null
   }
 }
 
@@ -366,7 +367,10 @@ async function getDefaultBranch(repoRoot: string): Promise<string | null> {
   return currentBranch || null
 }
 
-export async function getRepositoryContext(workDir: string): Promise<RepositoryContextResult> {
+export async function getRepositoryContext(
+  workDir: string,
+  options?: { worktreesOnly?: boolean },
+): Promise<RepositoryContextResult> {
   let absWorkDir: string
   let gitRoot: string | null | undefined
   let canonicalRoot: string | undefined
@@ -410,6 +414,34 @@ export async function getRepositoryContext(workDir: string): Promise<RepositoryC
   try {
     const repoRoot = canonicalRoot ?? gitRoot
     registerCanonicalFilesystemAccessRoot(repoRoot)
+    if (options?.worktreesOnly) {
+      const worktreeResult = await runGit(repoRoot, ['worktree', 'list', '--porcelain'])
+      const rawWorktreeRecords = worktreeResult.code === 0 ? parseWorktreeList(worktreeResult.stdout) : []
+      const worktreeRecords: GitWorktreeRecord[] = []
+      for (const worktree of rawWorktreeRecords) {
+        worktreeRecords.push({
+          ...worktree,
+          path: await canonicalizeKnownPath(worktree.path),
+        })
+      }
+      const worktrees = worktreeRecords.map((worktree) => ({
+        path: worktree.path,
+        branch: worktree.branch,
+        current: isSameOrInsidePath(worktree.path, absWorkDir),
+      }))
+      return {
+        state: 'ok',
+        workDir: absWorkDir,
+        repoRoot,
+        repoName: path.basename(repoRoot),
+        currentBranch: worktrees.find((worktree) => worktree.current)?.branch ?? null,
+        defaultBranch: null,
+        headCommit: null,
+        dirty: false,
+        branches: [],
+        worktrees,
+      }
+    }
     const [branchResult, defaultBranch, statusResult, worktreeResult, headResult] = await Promise.all([
       runGit(gitRoot, ['branch', '--show-current']),
       getDefaultBranch(gitRoot),
@@ -673,6 +705,8 @@ async function createDesktopWorktree(
   }
 
   await performPostCreationSetup(context.repoRoot, worktreePath)
+  registerCanonicalFilesystemAccessRoot(worktreePath)
+  const originalHeadCommit = branch.commit ?? context.headCommit ?? null
 
   return {
     workDir: worktreePath,
@@ -685,7 +719,68 @@ async function createDesktopWorktree(
       worktreePath,
       worktreeBranch: branchName,
       worktreeSlug: slug,
+      ...(originalHeadCommit ? { originalHeadCommit } : {}),
     },
+  }
+}
+
+/**
+ * Best-effort rollback for an isolated desktop worktree that was created for a
+ * session launch which failed or was cancelled before taking ownership.
+ * Strictly guards that both path and branch belong to managed desktop worktrees.
+ */
+export async function cleanupDesktopWorktree(
+  repoRoot: string,
+  worktreePath: string,
+  worktreeBranch?: string,
+): Promise<void> {
+  const resolvedRepoRoot = path.resolve(repoRoot)
+  const claudeDir = path.resolve(resolvedRepoRoot, '.claude')
+  const worktreesRoot = path.resolve(claudeDir, 'worktrees')
+  const resolvedWorktreePath = path.resolve(worktreePath)
+  const leafName = path.basename(resolvedWorktreePath)
+  if (path.dirname(resolvedWorktreePath) !== worktreesRoot || !leafName.startsWith('desktop-')) return
+
+  // Verify every managed segment (.claude, .claude/worktrees, leaf) is not a
+  // symlink/junction and that the canonical path stays inside the repository.
+  for (const managedPath of [claudeDir, worktreesRoot, resolvedWorktreePath]) {
+    const metadata = await fs.lstat(managedPath).catch((error) => {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null
+      return 'error' as const
+    })
+    if (metadata === 'error' || metadata?.isSymbolicLink()) return
+  }
+
+  const canonicalRepoRoot = await fs.realpath(resolvedRepoRoot).catch(() => null)
+  if (!canonicalRepoRoot) return
+  let existingAncestor = resolvedWorktreePath
+  while (true) {
+    const canonicalAncestor = await fs.realpath(existingAncestor).catch((error) => {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null
+      return 'error' as const
+    })
+    if (canonicalAncestor === 'error') return
+    if (canonicalAncestor !== null) {
+      if (!isSameOrInsidePath(canonicalRepoRoot, canonicalAncestor)) return
+      break
+    }
+    const parent = path.dirname(existingAncestor)
+    if (parent === existingAncestor) return
+    existingAncestor = parent
+  }
+
+  const removeResult = await runGit(
+    resolvedRepoRoot,
+    ['worktree', 'remove', '--force', resolvedWorktreePath],
+    WORKTREE_TIMEOUT_MS,
+  )
+  if (removeResult.code !== 0) {
+    await fs.rm(resolvedWorktreePath, { recursive: true, force: true }).catch(() => {})
+    await runGit(resolvedRepoRoot, ['worktree', 'prune'], GIT_TIMEOUT_MS).catch(() => {})
+  }
+
+  if (worktreeBranch && isDesktopWorktreeBranch(worktreeBranch)) {
+    await runGit(resolvedRepoRoot, ['branch', '-D', worktreeBranch], GIT_TIMEOUT_MS).catch(() => {})
   }
 }
 
@@ -823,16 +918,28 @@ export async function resolveSessionWorkspaceLaunch(
     )
   }
 
-  return options.worktree
-    ? planIsolatedWorktree(context, branch, sessionId)
-    : {
-        workDir: context.workDir,
-        repository: {
-          requestedWorkDir: context.workDir,
-          repoRoot: context.repoRoot,
-          branch: branch.name,
-          worktree: false,
-          baseRef: branch.baseRef,
-        },
-      }
+  if (options.worktree) {
+    return planIsolatedWorktree(context, branch, sessionId)
+  }
+
+  // The checkout is already on the requested branch and no isolated worktree
+  // was requested, so there is no deferred branch switch to run on the first
+  // turn. Persisting `repository` here would turn an ordinary current-checkout
+  // session (e.g. one materialized when opening the docked terminal) into a
+  // forced `git switch <branch>` later — crashing if the repo enters a rebase
+  // conflict or reverting a branch switch made before the first message.
+  if (branch.name === context.currentBranch) {
+    return { workDir: context.workDir }
+  }
+
+  return {
+    workDir: context.workDir,
+    repository: {
+      requestedWorkDir: context.workDir,
+      repoRoot: context.repoRoot,
+      branch: branch.name,
+      worktree: false,
+      baseRef: branch.baseRef,
+    },
+  }
 }

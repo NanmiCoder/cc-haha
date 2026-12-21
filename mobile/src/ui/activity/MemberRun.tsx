@@ -1,6 +1,9 @@
-import { useCallback, useRef, useState } from 'react'
-import { FlatList, View } from 'react-native'
+import { useCallback, useMemo, useRef, useState } from 'react'
+import { FlatList, Linking, Platform, View } from 'react-native'
+import { router } from 'expo-router'
 import { useConnection } from '../../state/AppContext'
+import { useDashboard } from '../../state/DashboardContext'
+import { createToolImageLoader } from '../../core/toolImages'
 import { teamModel, type TeamRow } from '../../core/sessionActivityModel'
 import type { HistoryEntry } from '../../core/types'
 import { useFocusedResource } from '../../core/useFocusedResource'
@@ -9,7 +12,8 @@ import { Text } from '../Text'
 import { Message } from '../Message'
 import { StepGroup, TurnFold, type StepContext, type StepUi } from '../chat/StepGroup'
 import { StatusCaption } from '../chat/StatusCaption'
-import { toggleGroupOpen, visibleChatRows, type ChatRow } from '../chat/steps'
+import { resolveWorkspaceFilePath, toggleGroupOpen, visibleChatRows, type ChatRow } from '../chat/steps'
+import { ChatMediaContext, ToolImageLoaderContext } from '../chat/toolImageContext'
 import { loadMemberHistory, loadTeam } from './activityData'
 import { ReadOnlyBar, TaskPrompt } from './SubagentRun'
 import { subagentRunView } from './subagentView'
@@ -33,6 +37,38 @@ const toggle = (set: ReadonlySet<string>, key: string) => {
 export function MemberRun({ hostId, sessionId, agentId }: { hostId: string; sessionId: string; agentId: string }) {
   const colors = useColors()
   const { client, error: connectionError } = useConnection(hostId)
+  const { snapshot: dashboard } = useDashboard()
+  const workDir =
+    dashboard?.hostId === hostId
+      ? dashboard.sessions.find((item) => item.id === sessionId)?.workDir
+      : undefined
+  const toolImages = useMemo(() => (client ? createToolImageLoader(client) : null), [client])
+  const openWebUrl = useCallback((url: string) => {
+    if (Platform.OS === 'web' && /^mailto:/i.test(url)) {
+      if (typeof window !== 'undefined') window.location.href = url
+      return
+    }
+    void Linking.openURL?.(url).catch(() => {})
+  }, [])
+  const openLinkedFile = useMemo(
+    () =>
+      workDir
+        ? (targetPath: string) => {
+            const rel = resolveWorkspaceFilePath(targetPath, workDir)
+            if (rel) router.push({ pathname: '/file', params: { id: sessionId, host: hostId, path: rel } })
+          }
+        : undefined,
+    [hostId, sessionId, workDir]
+  )
+  const chatMedia = useMemo(
+    () => ({
+      sessionId,
+      workDir,
+      onOpenUrl: openWebUrl,
+      ...(openLinkedFile ? { onOpenFile: openLinkedFile } : {}),
+    }),
+    [openLinkedFile, openWebUrl, sessionId, workDir]
+  )
   const [live, setLive] = useState(true)
   const resource = useFocusedResource<Loaded>(
     useCallback(
@@ -57,7 +93,13 @@ export function MemberRun({ hostId, sessionId, agentId }: { hostId: string; sess
   const working = member?.tone === 'run'
   const view = subagentRunView(resource.value ? { messages: resource.value.messages } : null, working, { teammates: 'show' })
   const [ui, setUi] = useState<StepUi>({ expanded: new Set(), open: new Set(), closed: new Set(), revealed: new Set() })
-  const context: StepContext = { workDir: undefined, waiting: new Set(), background: new Set(), turnActive: working }
+  const context: StepContext = {
+    sessionId,
+    workDir,
+    waiting: new Set(),
+    background: new Set(),
+    turnActive: working,
+  }
   const rows = visibleChatRows(view.rows, ui.open)
   const list = useRef<FlatList<ChatRow>>(null)
   const stick = useRef(true)
@@ -69,6 +111,8 @@ export function MemberRun({ hostId, sessionId, agentId }: { hostId: string; sess
       </ScreenView>
     )
   return (
+    <ToolImageLoaderContext.Provider value={toolImages}>
+    <ChatMediaContext.Provider value={chatMedia}>
     <ScreenView>
       <NavBar
         title={member?.name ?? '团队成员'}
@@ -120,6 +164,7 @@ export function MemberRun({ hostId, sessionId, agentId }: { hostId: string; sess
             row.kind === 'turn' ? (
               <TurnFold
                 label={row.label}
+                images={row.images}
                 open={ui.open.has(row.key)}
                 onToggle={() => setUi((value) => ({ ...value, open: toggle(value.open, row.key) }))}
               />
@@ -147,5 +192,7 @@ export function MemberRun({ hostId, sessionId, agentId }: { hostId: string; sess
       )}
       <ReadOnlyBar />
     </ScreenView>
+    </ChatMediaContext.Provider>
+    </ToolImageLoaderContext.Provider>
   )
 }

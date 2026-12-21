@@ -1,9 +1,10 @@
-export type H5RequestKind = 'local-trusted' | 'internal-sdk' | 'h5-browser'
+export type H5RequestKind = 'local-trusted' | 'remote-desktop' | 'internal-sdk' | 'h5-browser'
 export type H5RequestContext = {
   clientAddress: string | null
   trustedRendererOrigin?: string | null
   localAccessTokenConfigured?: boolean
   localAccessAuthorized?: boolean
+  remoteDesktopAuthorized?: boolean
   internalSdkAuthorized?: boolean
 }
 
@@ -268,7 +269,9 @@ export function classifyH5Request(
   const origin = request.headers.get('Origin')
   const localTrusted = isLocalTrustedRequest(request, url, context, origin)
   if (isFilesystemCapabilityPath(url.pathname)) {
-    return localTrusted ? 'local-trusted' : 'h5-browser'
+    if (localTrusted) return 'local-trusted'
+    if (context.remoteDesktopAuthorized === true) return 'remote-desktop'
+    return 'h5-browser'
   }
 
   if (url.pathname.startsWith('/sdk/') && (localTrusted || context.internalSdkAuthorized)) {
@@ -277,6 +280,10 @@ export function classifyH5Request(
 
   if (localTrusted) {
     return 'local-trusted'
+  }
+
+  if (context.remoteDesktopAuthorized === true) {
+    return 'remote-desktop'
   }
 
   return 'h5-browser'
@@ -350,6 +357,10 @@ export function isH5AccessControlPath(pathname: string): boolean {
  */
 const LOCAL_CREDENTIAL_ONLY_PATHS: ReadonlySet<string> = new Set([
   '/api/settings/session-cleanup',
+  '/api/adapters/runtime/restart',
+  '/api/server-pair/create',
+  '/api/server-pair/status',
+  '/api/server-pair/cancel',
 ])
 
 /**
@@ -362,7 +373,12 @@ function normalizeApiPath(pathname: string): string {
 }
 
 export function isLocalCredentialOnlyPath(pathname: string): boolean {
-  return LOCAL_CREDENTIAL_ONLY_PATHS.has(normalizeApiPath(pathname))
+  const normalized = normalizeApiPath(pathname)
+  return (
+    LOCAL_CREDENTIAL_ONLY_PATHS.has(normalized) ||
+    normalized === '/api/server-auth' ||
+    normalized.startsWith('/api/server-auth/')
+  )
 }
 
 /**
@@ -381,6 +397,7 @@ export function requiresLocalAccessCredential(
   pathname: string,
   context: H5RequestContext,
 ): boolean {
+  if (context.remoteDesktopAuthorized === true) return false
   if (!context.localAccessTokenConfigured) return false
   if (!isH5AccessControlPath(pathname) && !isLocalCredentialOnlyPath(pathname)) {
     return false

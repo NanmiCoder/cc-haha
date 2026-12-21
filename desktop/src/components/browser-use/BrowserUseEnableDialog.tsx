@@ -1,4 +1,4 @@
-import { Globe, X } from 'lucide-react'
+import { Globe, Monitor, X } from 'lucide-react'
 import { useTranslation } from '@/i18n'
 import { ActionDialog } from '@/components/ui/ActionDialog'
 import type { BrowserPreferredTarget } from '@/api/browserUse'
@@ -69,36 +69,59 @@ const TARGET_CYCLE: readonly BrowserPreferredTarget[] = ['auto', 'workspace', 'c
  */
 export function BrowserUseTargetPill({
   target,
+  remoteHostName,
+  onOpenLiveView,
   onChange,
   onRemove,
   touch = false,
 }: {
   target: BrowserPreferredTarget
+  remoteHostName?: string
+  onOpenLiveView?: () => void
   onChange?: (next: BrowserPreferredTarget) => void
   onRemove?: () => void
   touch?: boolean
 }) {
   const t = useTranslation()
+  const isRemoteLocked = Boolean(remoteHostName)
   const labelKey = target === 'workspace'
     ? 'settings.browserUse.targetWorkspace'
     : target === 'chrome'
       ? 'settings.browserUse.targetChrome'
       : 'settings.browserUse.targetAuto'
   const nextTarget = TARGET_CYCLE[(TARGET_CYCLE.indexOf(target) + 1) % TARGET_CYCLE.length] ?? 'auto'
+  const remoteTargetLabel = remoteHostName
+    ? t('chat.capabilities.browserUseRemoteTarget', { host: remoteHostName })
+    : t(labelKey)
   const labelContent = (
     <>
-      <Globe size={12} strokeWidth={1.75} aria-hidden="true" />
+      {isRemoteLocked ? (
+        <Monitor size={12} strokeWidth={1.75} aria-hidden="true" />
+      ) : (
+        <Globe size={12} strokeWidth={1.75} aria-hidden="true" />
+      )}
       <span>{t('chat.capabilities.browserUseShort')}</span>
-      <span className="opacity-75">· {t(labelKey)}</span>
+      <span className="opacity-75">· {remoteTargetLabel}</span>
     </>
   )
+  const hasActionButton = isRemoteLocked ? Boolean(onOpenLiveView) : Boolean(onChange)
 
   return (
     <span
       data-testid="browser-use-target-pill"
-      className={`control-bevel inline-flex shrink-0 items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--color-primary-fixed-dim)] bg-[var(--color-brand-soft)] ${onChange || onRemove ? 'pl-1' : 'px-2'} text-xs font-medium text-[var(--color-on-brand-soft)] ${touch ? 'h-9' : 'h-6'}`}
+      className={`control-bevel inline-flex shrink-0 items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--color-primary-fixed-dim)] bg-[var(--color-brand-soft)] ${hasActionButton || onRemove ? 'pl-1' : 'px-2'} text-xs font-medium text-[var(--color-on-brand-soft)] ${touch ? 'h-9' : 'h-6'}`}
     >
-      {onChange ? (
+      {isRemoteLocked && onOpenLiveView ? (
+        <button
+          type="button"
+          onClick={onOpenLiveView}
+          aria-label={t('chat.capabilities.browserUseOpenRemoteLiveView', { host: remoteHostName! })}
+          title={t('chat.capabilities.browserUseOpenRemoteLiveView', { host: remoteHostName! })}
+          className="inline-flex h-full cursor-pointer items-center gap-1 rounded-[var(--radius-xs)] px-1 text-left hover:bg-[var(--color-brand-soft-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
+        >
+          {labelContent}
+        </button>
+      ) : !isRemoteLocked && onChange ? (
         <button
           type="button"
           onClick={() => onChange(nextTarget)}
@@ -109,7 +132,7 @@ export function BrowserUseTargetPill({
           {labelContent}
         </button>
       ) : (
-        <span className="inline-flex items-center gap-1">
+        <span className={`inline-flex items-center gap-1 ${onRemove ? 'px-1' : ''}`}>
           {labelContent}
         </span>
       )}

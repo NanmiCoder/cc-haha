@@ -1,4 +1,5 @@
-import { api } from './client'
+import { api, getAuthToken, getBaseUrl } from './client'
+import { requestRemoteWsTicket } from './websocket'
 
 export type BrowserTargetKind = 'workspace' | 'chrome'
 
@@ -102,9 +103,11 @@ export type BrowserUseConfig = {
   showCursorOverlay: boolean
   autoOpenWorkspacePanel: boolean
   managedChromeHeadless: boolean
+  autoLaunchManagedChrome?: boolean
   blockedLoopbackPorts?: number[]
   chromeBinaryPath?: string
   chromeUserDataDir?: string
+  chromeCdpUrl?: string
   consentAcceptedAt?: string
   updatedAt?: string
 }
@@ -202,13 +205,75 @@ export const browserUseApi = {
       { timeout: CHROME_CONNECT_TIMEOUT_MS },
     )
   },
+  connectRemoteCdp(cdpUrl?: string) {
+    return api.post<ChromeConnectResult>(
+      '/api/browser-use/chrome/connect-cdp',
+      cdpUrl ? { cdpUrl } : {},
+      { timeout: CHROME_CONNECT_TIMEOUT_MS },
+    )
+  },
   disconnectChrome() {
     return api.post<ChromeDisconnectResult>('/api/browser-use/chrome/disconnect', {})
+  },
+  requestTakeover(payload: { tabId?: string; sessionId?: string; reason?: string }) {
+    return api.post<{ ok: true; takeover: BrowserTakeoverState; sessionId: string; tabId: string }>(
+      '/api/browser-use/takeover/request',
+      payload,
+    )
   },
   resumeTakeover(payload: { sessionId: string; takeoverId?: string; note?: string }) {
     return api.post<TakeoverResumeResult>('/api/browser-use/takeover/resume', payload)
   },
   abortTakeover(payload: { sessionId: string; takeoverId?: string; reason?: string }) {
     return api.post<TakeoverAbortResult>('/api/browser-use/takeover/abort', payload)
+  },
+  buildLiveViewWsUrl(
+    tabId?: string,
+    options?: {
+      ticket?: string | null
+      sessionId?: string | null
+      target?: 'workspace' | 'chrome' | null
+      mode?: 'live' | 'pip' | null
+    },
+  ) {
+    const base = getBaseUrl().replace(/\/+$/, '')
+    const wsBase = base.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:')
+    const targetTab = encodeURIComponent(tabId?.trim() || 'active')
+    const params = new URLSearchParams()
+    const ticket = options?.ticket?.trim() || null
+    if (ticket) {
+      params.set('ticket', ticket)
+    } else {
+      const token = getAuthToken()
+      if (token) params.set('token', token)
+    }
+    const sessionId = options?.sessionId?.trim() || null
+    if (sessionId) {
+      params.set('sessionId', sessionId)
+    }
+    if (options?.target === 'workspace' || options?.target === 'chrome') {
+      params.set('target', options.target)
+    }
+    if (options?.mode === 'pip') {
+      params.set('mode', 'pip')
+    }
+    const qs = params.toString()
+    return `${wsBase}/ws/browser-use-live/${targetTab}${qs ? `?${qs}` : ''}`
+  },
+  async resolveLiveViewWsUrl(
+    tabId?: string,
+    options?: {
+      sessionId?: string | null
+      target?: 'workspace' | 'chrome' | null
+      mode?: 'live' | 'pip' | null
+    },
+  ): Promise<string> {
+    const ticket = await requestRemoteWsTicket()
+    return this.buildLiveViewWsUrl(tabId, {
+      ticket,
+      ...(options?.sessionId ? { sessionId: options.sessionId } : {}),
+      ...(options?.target ? { target: options.target } : {}),
+      ...(options?.mode ? { mode: options.mode } : {}),
+    })
   },
 }

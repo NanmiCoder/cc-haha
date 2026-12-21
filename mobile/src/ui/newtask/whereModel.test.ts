@@ -106,7 +106,7 @@ describe('branch section', () => {
       hidden: true,
       on: false,
       disabled: true,
-      detail: 'Antigravity 会话暂不支持新开工作树',
+      detail: '当前引擎暂不支持新开工作树',
     })
     expect(ag.follow.title).toBe('沿用电脑当前提交')
     expect(ag.rows.find((row) => row.name === 'fix/ws-replay')).toMatchObject({ disabled: true })

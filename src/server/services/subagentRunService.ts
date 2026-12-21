@@ -8,10 +8,12 @@ import {
 import { conversationService } from './conversationService.js'
 import {
   ANTIGRAVITY_PROVIDER_ID,
+  hasAntigravityTruncationMarker,
   isSafeAntigravityId,
   readAntigravityParentSubagentSpawns,
   readAntigravitySubagentRegistry,
   readAntigravityTranscript,
+  repairTruncatedAntigravityJsonString,
   type AntigravitySubagentRecord,
 } from './antigravityTranscriptAdapter.js'
 import { workflowService } from './workflowService.js'
@@ -388,8 +390,11 @@ export function parseCanonicalNestedAgentToolRef(
 }
 
 function isAsyncAgentLaunchResult(text: string): boolean {
-  return text.includes('Async agent launched successfully.') &&
-    text.includes('The agent is working in the background.')
+  return (
+    (text.includes('Async agent launched successfully.') &&
+      text.includes('The agent is working in the background.')) ||
+    text.includes('Created the following subagent:')
+  )
 }
 
 function cleanedAgentResultText(text: string): string | undefined {
@@ -792,16 +797,22 @@ function deriveAntigravitySubagentStatus(
   transcriptStatus: 'running' | 'completed' | 'failed' | 'unknown',
   hasFinalResult: boolean,
   registryState: string | undefined,
+  lastStepIsToolError = false,
 ): SubagentRunStatus {
   if (resolution?.isError) return 'failed'
   if (notification?.status) return notification.status
-  if (transcriptStatus === 'failed') return 'failed'
+  if (transcriptStatus === 'failed') {
+    // A mid-run tool error (GENERIC ERROR) while the subagent is still ALIVE
+    // is recoverable on the next planner turn; do not lock the run as failed.
+    if (lastStepIsToolError && registryState === 'SUBAGENT_STATE_ALIVE') return 'running'
+    return 'failed'
+  }
   if (transcriptStatus === 'running') return 'running'
-  if (resolution?.hasResult && !resolution.isAsyncLaunch) return 'completed'
   if (transcriptStatus === 'completed' && hasFinalResult) return 'completed'
   if (registryState === 'SUBAGENT_STATE_KILLED') return 'stopped'
-  if (transcriptStatus === 'completed') return 'completed'
   if (registryState === 'SUBAGENT_STATE_ALIVE') return 'running'
+  if (resolution?.hasResult && !resolution.isAsyncLaunch) return 'completed'
+  if (transcriptStatus === 'completed') return 'completed'
   return 'unknown'
 }
 
@@ -928,6 +939,7 @@ async function buildAntigravitySubagentResponse(params: {
     transcript?.status ?? 'unknown',
     Boolean(transcript?.finalResult),
     registryRecord?.state,
+    transcript?.lastStepIsToolError === true,
   )
   const updatedAt = latestTimestamp(
     resolution?.updatedAt,
@@ -938,7 +950,17 @@ async function buildAntigravitySubagentResponse(params: {
   const description = resolution?.description
     ?? registryRecord?.role
     ?? registryRecord?.typeName
-  const result = notification?.result ?? resolution?.result ?? transcript?.finalResult
+  const rawNotificationResult = notification?.result
+  const notificationResult = rawNotificationResult
+    ? (repairTruncatedAntigravityJsonString(rawNotificationResult) ?? rawNotificationResult)
+    : undefined
+  const notificationWasTruncated = Boolean(
+    notificationResult && hasAntigravityTruncationMarker(notificationResult),
+  )
+  const result = (notificationWasTruncated ? transcript?.finalResult : undefined)
+    ?? notificationResult
+    ?? (resolution?.isAsyncLaunch ? undefined : resolution?.result)
+    ?? transcript?.finalResult
 
   return {
     sessionId,
@@ -1036,6 +1058,9 @@ export async function getSubagentRunByAgentId(
   const workflowState = await workflowService
     .getAgentRunState(sessionId, transcript.agentId)
     .catch(() => null)
+  const workflowRunStatusUncertain =
+    workflowState?.run.status === 'running' &&
+    (workflowState.run.statusUncertain ?? workflowState.run.incomplete === true)
   const status: SubagentRunStatus = workflowState
     ? workflowState.agent.state === 'done'
       ? 'completed'
@@ -1043,7 +1068,9 @@ export async function getSubagentRunByAgentId(
         ? 'stopped'
         : workflowState.agent.state === 'error' || workflowState.run.status === 'failed'
           ? 'failed'
-          : 'running'
+          : workflowRunStatusUncertain
+            ? 'unknown'
+            : 'running'
     : transcript.historyComplete === false ? 'unknown' : 'completed'
 
   return {
@@ -1184,8 +1211,8 @@ export async function getSubagentRunByTool(
     const directCandidates = [
       resolution.agentId,
       childIdFromToolRef,
-      safeLiveTaskId,
-      notification?.taskId,
+      safeLiveTaskId && safeLiveTaskId !== toolUseId ? safeLiveTaskId : undefined,
+      notification?.taskId && notification.taskId !== toolUseId ? notification.taskId : undefined,
     ]
     let childConversationId: string | null = directCandidates.find(
       (candidate): candidate is string => isSafeAntigravityId(candidate),

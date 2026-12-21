@@ -29,9 +29,12 @@ import {
   type FlatActionStep,
 } from '../../services/browserUse/index.js'
 import { ApiError } from '../middleware/errorHandler.js'
+import { DesktopUiPreferencesService } from './desktopUiPreferencesService.js'
+import { getActiveServerMode } from './serverRuntimeMode.js'
 import type { ServerMessage } from '../ws/events.js'
 import {
   getSessionTurnState,
+  isSessionObservedByRemoteClient,
   sendToSession,
   stopSessionTurn,
   submitSessionTurn,
@@ -466,6 +469,11 @@ export class ElectronDebuggerTransport implements CdpTransport {
   readonly kind: BrowserTargetKind = 'workspace'
   private readonly eventListeners = new Set<CdpEventListener>()
   private readonly leases = new Map<string, string>()
+  private readonly pendingLeases = new Map<
+    string,
+    Promise<{ leaseId: string; zoomFactor: number; appZoomFactor: number }>
+  >()
+  private readonly leaseGenerations = new Map<string, number>()
   private readonly unsubPush: () => void
   private readonly onLeaseAcquired?: (tabId: string) => void
 
@@ -496,29 +504,65 @@ export class ElectronDebuggerTransport implements CdpTransport {
     })
   }
 
+  hasLease(tabId: string): boolean {
+    return this.leases.has(tabId) || this.pendingLeases.has(tabId)
+  }
+
   async acquireLease(tabId: string): Promise<{
     leaseId: string
     zoomFactor: number
     appZoomFactor: number
   }> {
-    const res = await this.client.rpcOverWs<{
-      leaseId: string
-      tabId: string
-      zoomFactor?: number
-      appZoomFactor?: number
-    }>('cdp.acquire', { tabId })
-    if (res.leaseId) {
-      this.leases.set(tabId, res.leaseId)
+    const existingPending = this.pendingLeases.get(tabId)
+    if (existingPending) {
+      return existingPending
     }
-    this.onLeaseAcquired?.(tabId)
-    return {
-      leaseId: res.leaseId,
-      zoomFactor: res.zoomFactor ?? 1,
-      appZoomFactor: res.appZoomFactor ?? 1,
+    const generation = (this.leaseGenerations.get(tabId) ?? 0) + 1
+    this.leaseGenerations.set(tabId, generation)
+    const pending = (async () => {
+      const res = await this.client.rpcOverWs<{
+        leaseId: string
+        tabId: string
+        zoomFactor?: number
+        appZoomFactor?: number
+      }>('cdp.acquire', { tabId })
+      if (this.leaseGenerations.get(tabId) !== generation) {
+        // releaseLease ran while acquire was in flight — immediately release
+        // the orphaned lease instead of keeping the debugger attached.
+        if (res.leaseId) {
+          void this.client
+            .rpcOverWs('cdp.release', { tabId, leaseId: res.leaseId })
+            .catch(() => {})
+        }
+        return {
+          leaseId: '',
+          zoomFactor: res.zoomFactor ?? 1,
+          appZoomFactor: res.appZoomFactor ?? 1,
+        }
+      }
+      if (res.leaseId) {
+        this.leases.set(tabId, res.leaseId)
+      }
+      this.onLeaseAcquired?.(tabId)
+      return {
+        leaseId: res.leaseId,
+        zoomFactor: res.zoomFactor ?? 1,
+        appZoomFactor: res.appZoomFactor ?? 1,
+      }
+    })()
+    this.pendingLeases.set(tabId, pending)
+    try {
+      return await pending
+    } finally {
+      if (this.pendingLeases.get(tabId) === pending) {
+        this.pendingLeases.delete(tabId)
+      }
     }
   }
 
   async releaseLease(tabId: string): Promise<void> {
+    this.leaseGenerations.set(tabId, (this.leaseGenerations.get(tabId) ?? 0) + 1)
+    this.pendingLeases.delete(tabId)
     const leaseId = this.leases.get(tabId)
     this.leases.delete(tabId)
     try {
@@ -594,6 +638,8 @@ export interface BrowserUseServiceDependencies {
   submitResumeTurn?: (sessionId: string, content: string) => Promise<void>
   stopSession?: (sessionId: string) => void
   waitForSessionIdle?: (sessionId: string, timeoutMs?: number) => Promise<boolean>
+  isRemoteSession?: (sessionId: string) => boolean
+  isLivePreviewPipEnabled?: () => Promise<boolean> | boolean
 }
 
 interface SessionTabOwnership {
@@ -601,6 +647,150 @@ interface SessionTabOwnership {
   tabId: string
   sessionId: string
   agentId?: string
+}
+
+export type RemoteBrowserLiveTabSummary = {
+  tabId: string
+  url: string
+  title: string
+  active: boolean
+}
+
+export type RemoteBrowserLiveFrameMessage = {
+  type: 'frame'
+  tabId: string
+  data: string
+  format: 'jpeg'
+  width: number
+  height: number
+  url: string
+  title: string
+  controlState: BrowserControlState
+}
+
+export type RemoteBrowserLiveStatusMessage = {
+  type: 'status'
+  tabId: string
+  url: string
+  title: string
+  controlState: BrowserControlState
+  connected: boolean
+  canGoBack?: boolean
+  canGoForward?: boolean
+  tabs?: RemoteBrowserLiveTabSummary[]
+  error?: string
+  actionError?: string
+}
+
+export type RemoteBrowserLiveEvent =
+  | RemoteBrowserLiveFrameMessage
+  | RemoteBrowserLiveStatusMessage
+
+export type RemoteBrowserLiveInputEvent =
+  | {
+    type: 'mouse'
+    eventType: 'mousePressed' | 'mouseReleased' | 'mouseMoved'
+    x: number
+    y: number
+    button?: 'left' | 'right' | 'middle'
+    clickCount?: number
+    modifiers?: number
+  }
+  | {
+    type: 'wheel'
+    x: number
+    y: number
+    deltaX: number
+    deltaY: number
+  }
+  | {
+    type: 'key'
+    eventType: 'keyDown' | 'keyUp'
+    key: string
+    code?: string
+    text?: string
+    windowsVirtualKeyCode?: number
+    modifiers?: number
+  }
+  | {
+    type: 'text'
+    text: string
+  }
+  | {
+    type: 'navigate'
+    url: string
+  }
+  | {
+    type: 'back'
+  }
+  | {
+    type: 'forward'
+  }
+  | {
+    type: 'reload'
+  }
+  | {
+    type: 'refresh'
+  }
+
+const LIVE_SCREENCAST_QUALITY = 76
+const LIVE_SCREENCAST_EVERY_NTH_FRAME = 1
+const LIVE_SCREENCAST_MIN_FRAME_INTERVAL_MS = 80
+const LIVE_SCREENCAST_KEEPALIVE_MS = 22_000
+const LIVE_SCREENCAST_FALLBACK_POLL_MS = 600
+const LIVE_SCREENCAST_STALE_MS = 1_000
+const LIVE_SCREENCAST_POST_ACTION_DELAY_MS = 180
+
+function frameFingerprint(data: string): string {
+  const len = data.length
+  if (len <= 96) return `${len}:${data}`
+  const mid = Math.floor(len / 2)
+  return `${len}:${data.slice(0, 32)}:${data.slice(mid - 16, mid + 16)}:${data.slice(len - 32)}`
+}
+
+interface LiveViewerHandle {
+  id: string
+  target: BrowserTargetKind
+  pipMode: boolean
+  send: (msg: RemoteBrowserLiveEvent) => void
+  isCongested?: () => boolean
+  followActive: boolean
+  sessionId?: string
+  minFrameIntervalMs: number
+  keepaliveIntervalMs: number
+  fallbackPollIntervalMs: number
+  onTabChanged?: (tabId: string) => void
+}
+
+interface ActiveLiveScreencast {
+  tabId: string
+  target: BrowserTargetKind
+  pipMode: boolean
+  cdpSessionId: string
+  viewers: Map<string, LiveViewerHandle>
+  unsubEvent: () => void
+  keepaliveTimer?: ReturnType<typeof setInterval>
+  fallbackPollTimer?: ReturnType<typeof setInterval>
+  pendingFlushTimer?: ReturnType<typeof setTimeout>
+  postActionCaptureTimer?: ReturnType<typeof setTimeout>
+  pendingFrame: RemoteBrowserLiveFrameMessage | null
+  lastFrame: RemoteBrowserLiveFrameMessage | null
+  lastFrameSentAt: number
+  lastScreencastFrameAt: number
+  lastFrameFingerprint: string
+  captureInFlight: boolean
+  minFrameIntervalMs: number
+  lastUrl: string
+  lastTitle: string
+  canGoBack: boolean
+  canGoForward: boolean
+}
+
+interface LiveViewerConnection {
+  viewer: LiveViewerHandle
+  tabId: string
+  detached: boolean
+  rebinding: boolean
 }
 
 export class BrowserUseService {
@@ -621,6 +811,8 @@ export class BrowserUseService {
     sessionId: string,
     timeoutMs?: number,
   ) => Promise<boolean>
+  private readonly isRemoteSessionFn: (sessionId: string) => boolean
+  private readonly isLivePreviewPipEnabledFn: () => Promise<boolean> | boolean
 
   private bridgeClient: ElectronBridgeRpcClient | null = null
   private workspaceTransport: ElectronDebuggerTransport | null = null
@@ -642,6 +834,12 @@ export class BrowserUseService {
   private readonly sessionTakeovers = new Map<string, BrowserTakeoverState>()
   // Synchronous in-flight guard so concurrent resume/abort calls stay strictly idempotent
   private readonly settlingTakeovers = new Set<string>()
+  // Serialized lazy auto-launch/auto-connect guard for remote/headless servers
+  private autoConnectPromise: Promise<void> | null = null
+  // Ref-counted CDP Page.startScreencast streams keyed by tabId
+  private readonly liveScreencasts = new Map<string, ActiveLiveScreencast>()
+  // Active viewer connections keyed by viewerId so follow-active viewers can switch tabs dynamically
+  private readonly liveViewConnections = new Map<string, LiveViewerConnection>()
 
   constructor(deps: BrowserUseServiceDependencies = {}) {
     this.env = deps.env ?? process.env
@@ -652,6 +850,9 @@ export class BrowserUseService {
     this.submitResumeTurnFn = deps.submitResumeTurn
     this.stopSessionFn = deps.stopSession ?? stopSessionTurn
     this.waitForSessionIdleFn = deps.waitForSessionIdle ?? waitForSessionTurnIdle
+    this.isRemoteSessionFn = deps.isRemoteSession ?? isSessionObservedByRemoteClient
+    const uiPrefs = new DesktopUiPreferencesService(this.env.CLAUDE_CONFIG_DIR)
+    this.isLivePreviewPipEnabledFn = deps.isLivePreviewPipEnabled ?? (() => uiPrefs.isLivePreviewPipEnabled())
 
     const config = loadBrowserUseConfig({ env: this.env, bypassCache: true })
     this.chromeManager =
@@ -731,7 +932,7 @@ export class BrowserUseService {
         const tabId = typeof params.tabId === 'string' ? params.tabId : ''
         if (tabId) {
           this.workspaceEngine?.unregisterTab(tabId)
-          this.clearTrackedTab(tabId)
+          this.handleWorkspaceTabClosed(tabId)
           void this.workspaceTransport?.releaseLease(tabId)
         }
         return
@@ -792,6 +993,7 @@ export class BrowserUseService {
       },
       setControlState: async (payload: BrowserControlStatePayload) => {
         const config = loadBrowserUseConfig({ env: this.env })
+        const autoReveal = await this.shouldRevealWorkspacePanel(config)
         try {
           await client.rpc(
             'ui.controlState',
@@ -807,7 +1009,7 @@ export class BrowserUseService {
                 : {}),
               ...(payload.sessionId ? { sessionId: payload.sessionId } : {}),
               showOverlay: config.showCursorOverlay,
-              autoReveal: config.autoOpenWorkspacePanel,
+              autoReveal,
             },
             { timeoutMs: 2_000 },
           )
@@ -863,6 +1065,18 @@ export class BrowserUseService {
         type: 'browser_use_takeover',
         takeover,
       })
+    }
+
+    if ((event.target === 'chrome' || event.target === 'workspace') && event.tabId) {
+      const stream = this.liveScreencasts.get(event.tabId)
+      if (stream && stream.target === event.target) {
+        if (event.url) stream.lastUrl = event.url
+        if (event.title !== undefined) stream.lastTitle = event.title
+        if (event.status === 'completed' || event.status === 'paused') {
+          this.scheduleFallbackCapture(stream, LIVE_SCREENCAST_POST_ACTION_DELAY_MS)
+        }
+      }
+      void this.rebindFollowViewersToTab(event.tabId, event.target, sessionId)
     }
   }
 
@@ -1077,16 +1291,39 @@ export class BrowserUseService {
     headless?: boolean
   } = {}): Promise<{ chrome: ChromeConnectionState; status: BrowserUseStatus }> {
     const config = this.getConfig()
+    const isHeadlessLinux =
+      process.platform === 'linux' &&
+      !this.env.DISPLAY?.trim() &&
+      !this.env.WAYLAND_DISPLAY?.trim()
     const chrome = await this.chromeManager.launchManagedChrome({
       browserId: options.browserId,
-      headless: options.headless ?? config.managedChromeHeadless,
+      headless: options.headless ?? (isHeadlessLinux ? true : config.managedChromeHeadless),
     })
     this.syncChromeEngine()
     const status = await this.getStatus()
     return { chrome, status }
   }
 
+  async connectRemoteCdp(
+    cdpUrl?: string,
+  ): Promise<{ chrome: ChromeConnectionState; status: BrowserUseStatus }> {
+    const config = this.getConfig()
+    const targetUrl =
+      cdpUrl?.trim() ||
+      config.chromeCdpUrl?.trim() ||
+      this.env.CC_HAHA_CHROME_CDP_URL?.trim() ||
+      ''
+    if (!targetUrl) {
+      throw ApiError.badRequest('chromeCdpUrl or CC_HAHA_CHROME_CDP_URL is required')
+    }
+    const chrome = await this.chromeManager.connectRemoteCdp(targetUrl)
+    this.syncChromeEngine()
+    const status = await this.getStatus()
+    return { chrome, status }
+  }
+
   async disconnectChrome(): Promise<BrowserUseStatus> {
+    this.stopAllLiveScreencasts()
     if (this.chromeEngine) {
       this.chromeEngine.dispose()
       this.chromeEngine = null
@@ -1094,6 +1331,91 @@ export class BrowserUseService {
     }
     await this.chromeManager.disconnect()
     return this.getStatus()
+  }
+
+  private async maybeAutoConnectChromeForRemote(
+    requested?: BrowserPreferredTarget,
+    options?: { forceRemoteSession?: boolean },
+  ): Promise<void> {
+    const config = this.getConfig()
+    if (!config.enabled) return
+    const pref = requested && requested !== 'auto' ? requested : config.preferredTarget
+    if (pref === 'workspace') return
+    if (this.chromeManager.getTransport()?.isConnected()) return
+
+    const isRemoteContext = getActiveServerMode() === 'remote' || options?.forceRemoteSession === true
+    const workspaceReady = Boolean(
+      this.bridgeClient && this.workspaceEngine && this.bridgeClient.isConnected(),
+    )
+    if (pref === 'auto' && workspaceReady && !isRemoteContext) return
+
+    const cdpUrl = config.chromeCdpUrl?.trim() || this.env.CC_HAHA_CHROME_CDP_URL?.trim() || ''
+    const allowManagedAutoLaunch =
+      config.autoLaunchManagedChrome === true ||
+      (isRemoteContext && config.autoLaunchManagedChrome !== false)
+
+    if (!cdpUrl && !allowManagedAutoLaunch) return
+
+    if (!this.autoConnectPromise) {
+      this.autoConnectPromise = (async () => {
+        try {
+          if (cdpUrl) {
+            const state = await this.chromeManager.connectRemoteCdp(cdpUrl)
+            if (state.mode === 'managed') {
+              this.syncChromeEngine()
+              return
+            }
+          }
+          if (allowManagedAutoLaunch) {
+            const detected = this.chromeManager.detectBrowsers()
+            if (detected.length > 0) {
+              const isHeadlessLinux =
+                process.platform === 'linux' &&
+                !this.env.DISPLAY?.trim() &&
+                !this.env.WAYLAND_DISPLAY?.trim()
+              await this.chromeManager.launchManagedChrome({
+                headless: isHeadlessLinux ? true : config.managedChromeHeadless,
+              })
+              this.syncChromeEngine()
+            }
+          }
+        } catch {
+          // Resolve will throw the standard descriptive 503/409 error below.
+        } finally {
+          this.autoConnectPromise = null
+        }
+      })()
+    }
+    await this.autoConnectPromise
+  }
+
+  private async resolveTargetWithAutoConnect(
+    requested?: BrowserPreferredTarget,
+    sessionId?: string,
+  ): Promise<BrowserTargetKind> {
+    const isRemoteSession = Boolean(sessionId && this.isRemoteSessionFn(sessionId))
+    // Remote clients (e.g. a laptop connected to a LAN Mac mini) cannot view or
+    // interact with the host's local Electron Workspace Browser, so always route
+    // remote-observed sessions to streamable Chrome even if an older client or
+    // prompt requested `workspace`.
+    const effectiveRequested: BrowserPreferredTarget | undefined =
+      isRemoteSession
+        ? 'chrome'
+        : requested
+    try {
+      return this.resolveTarget(effectiveRequested)
+    } catch (error) {
+      if (
+        error instanceof ApiError &&
+        (error.code === 'NO_BROWSER_TARGET_AVAILABLE' || error.code === 'CHROME_NOT_CONNECTED')
+      ) {
+        await this.maybeAutoConnectChromeForRemote(effectiveRequested, {
+          forceRemoteSession: isRemoteSession,
+        })
+        return this.resolveTarget(effectiveRequested)
+      }
+      throw error
+    }
   }
 
   private syncChromeEngine(): BrowserUseEngine | null {
@@ -1212,6 +1534,7 @@ export class BrowserUseService {
         }
       }
       const config = this.getConfig()
+      const revealWorkbench = await this.shouldRevealWorkspacePanel(config)
       if (options.url) {
         this.workspaceEngine.navigationGuard.assertAllowed(options.url)
       }
@@ -1222,7 +1545,7 @@ export class BrowserUseService {
           ...(desiredTabId ? { tabId: desiredTabId } : {}),
           ...(options.url ? { url: options.url } : {}),
           focus: true,
-          revealWorkbench: config.autoOpenWorkspacePanel,
+          revealWorkbench,
         },
       )
       if (ensured.sessionId && ensured.sessionId !== options.sessionId) {
@@ -1263,6 +1586,52 @@ export class BrowserUseService {
     }
 
     let tab = desiredTabId ? engine.getTab(desiredTabId) : null
+    if (!tab && this.chromeManager.getState().mode === 'managed') {
+      // In Managed Isolated Chrome (owned exclusively by cc-haha), reuse the
+      // initial blank `about:blank` tab if nobody owns it yet so Live View never
+      // gets stranded watching an orphaned blank Tab #1 while the agent works on Tab #2.
+      try {
+        const targetRes = await transport.send<{
+          targetInfos?: Array<{ targetId: string; type: string; title: string; url: string }>
+        }>('Target.getTargets', undefined, { timeoutMs: 3_000 })
+        const reusableBlank = (targetRes.targetInfos ?? []).find((t) => {
+          if (t.type !== 'page') return false
+          if (t.url !== 'about:blank' && t.url !== '') return false
+          const existing = engine.getTab(t.targetId)
+          return !existing?.ownerSessionId || existing.ownerSessionId === options.sessionId
+        })
+        if (reusableBlank) {
+          const existing = engine.getTab(reusableBlank.targetId)
+          let cdpSessionId = existing?.cdpSessionId
+          if (!cdpSessionId) {
+            const attached = await transport.send<{ sessionId: string }>(
+              'Target.attachToTarget',
+              { targetId: reusableBlank.targetId, flatten: true },
+            )
+            cdpSessionId = attached.sessionId
+          }
+          this.chromeManager.pinTab(reusableBlank.targetId)
+          tab = engine.registerTab({
+            ...(existing ?? {}),
+            tabId: reusableBlank.targetId,
+            target: 'chrome',
+            targetId: reusableBlank.targetId,
+            cdpSessionId,
+            url: options.url ?? reusableBlank.url ?? 'about:blank',
+            title: existing?.title ?? '',
+            active: true,
+            pinned: true,
+            ownerSessionId: options.sessionId,
+            ownerAgentId: options.agentId,
+          })
+          if (options.url && options.url !== 'about:blank') {
+            await transport.send('Page.navigate', { url: options.url }, { sessionId: cdpSessionId, timeoutMs: 10_000 }).catch(() => {})
+          }
+        }
+      } catch {
+        // Fall back to creating a fresh target below
+      }
+    }
     if (!tab) {
       // Tab Pinning: in Live Attach mode, create and pin a dedicated agent tab
       // so we never hijack the user's active browser tab!
@@ -1301,12 +1670,19 @@ export class BrowserUseService {
       })
     }
 
+    // Activate the tab so Chrome's compositor ticks for Page.startScreencast.
+    void transport.send('Target.activateTarget', { targetId: tab.targetId ?? tab.tabId }, { timeoutMs: 2_000 }).catch(() => {})
+    if (tab.cdpSessionId) {
+      void transport.send('Page.bringToFront', undefined, { sessionId: tab.cdpSessionId, timeoutMs: 2_000 }).catch(() => {})
+    }
+
     this.recordTabOwnership(
       options.sessionId,
       options.agentId,
       'chrome',
       tab.tabId,
     )
+    void this.rebindFollowViewersToTab(tab.tabId, 'chrome', options.sessionId)
     return { engine, tab }
   }
 
@@ -1317,7 +1693,7 @@ export class BrowserUseService {
       signal?: AbortSignal
     },
   ): Promise<Record<string, unknown>> {
-    const target = this.resolveTarget(input.target)
+    const target = await this.resolveTargetWithAutoConnect(input.target, input.sessionId)
 
     if (target === 'workspace') {
       if (!this.bridgeClient || !this.workspaceEngine) {
@@ -1356,6 +1732,7 @@ export class BrowserUseService {
           this.workspaceEngine.navigationGuard.assertAllowed(input.url)
         }
         const config = this.getConfig()
+        const revealWorkbench = await this.shouldRevealWorkspacePanel(config)
         const ensured = await this.bridgeClient.rpc<BridgeTabDescriptor>(
           'tabs.ensure',
           {
@@ -1363,7 +1740,7 @@ export class BrowserUseService {
             createNew: true,
             ...(input.url ? { url: input.url } : {}),
             focus: true,
-            revealWorkbench: config.autoOpenWorkspacePanel,
+            revealWorkbench,
           },
           { signal: input.signal },
         )
@@ -1390,6 +1767,7 @@ export class BrowserUseService {
           'workspace',
           tab.tabId,
         )
+        void this.rebindFollowViewersToTab(tab.tabId, 'workspace', input.sessionId)
         return {
           target,
           tab,
@@ -1409,12 +1787,13 @@ export class BrowserUseService {
           )
         }
         const config = this.getConfig()
+        const revealWorkbench = await this.shouldRevealWorkspacePanel(config)
         await this.bridgeClient.rpc(
           'tabs.focus',
           {
             tabId: input.tabId,
             sessionId: input.sessionId,
-            revealWorkbench: config.autoOpenWorkspacePanel,
+            revealWorkbench,
           },
           { signal: input.signal },
         )
@@ -1425,6 +1804,7 @@ export class BrowserUseService {
           'workspace',
           input.tabId,
         )
+        void this.rebindFollowViewersToTab(input.tabId, 'workspace', input.sessionId)
         return { ok: true, target, tabId: input.tabId, ...(tab ? { tab } : {}) }
       }
       if (input.action === 'close') {
@@ -1444,7 +1824,7 @@ export class BrowserUseService {
         )
         await this.workspaceTransport?.releaseLease(input.tabId)
         this.workspaceEngine.unregisterTab(input.tabId)
-        this.clearTrackedTab(input.tabId)
+        this.handleWorkspaceTabClosed(input.tabId)
         return { ok: true, target, tabId: input.tabId }
       }
     }
@@ -1514,6 +1894,8 @@ export class BrowserUseService {
         'chrome',
         tab.tabId,
       )
+      void transport.send('Target.activateTarget', { targetId: tab.tabId }, { timeoutMs: 2_000 }).catch(() => {})
+      void this.rebindFollowViewersToTab(tab.tabId, 'chrome', input.sessionId)
       return { target, tab, tabs: engine.listTabs() }
     }
     if (input.action === 'focus') {
@@ -1524,6 +1906,7 @@ export class BrowserUseService {
         { signal: input.signal },
       )
       const tab = engine.setActiveTab(input.tabId)
+      void this.rebindFollowViewersToTab(input.tabId, 'chrome', input.sessionId)
       return { ok: true, target, tabId: input.tabId, ...(tab ? { tab } : {}) }
     }
     if (input.action === 'close') {
@@ -1535,6 +1918,8 @@ export class BrowserUseService {
       )
       engine.unregisterTab(input.tabId)
       this.chromeManager.unpinTab(input.tabId)
+      this.clearTrackedTab(input.tabId)
+      await this.handleChromeTabClosed(input.tabId)
       return { ok: true, target, tabId: input.tabId }
     }
     throw ApiError.badRequest(`Unsupported tabs action: ${String(input.action)}`)
@@ -1547,7 +1932,7 @@ export class BrowserUseService {
       signal?: AbortSignal
     },
   ): Promise<BrowserNavigateResult> {
-    const target = this.resolveTarget(input.target)
+    const target = await this.resolveTargetWithAutoConnect(input.target, input.sessionId)
     const { engine, tab } = await this.ensureTargetTab({
       target,
       tabId: input.tabId,
@@ -1573,7 +1958,7 @@ export class BrowserUseService {
       signal?: AbortSignal
     },
   ): Promise<BrowserSnapshotResult> {
-    const target = this.resolveTarget(input.target)
+    const target = await this.resolveTargetWithAutoConnect(input.target, input.sessionId)
     const { engine, tab } = await this.ensureTargetTab({
       target,
       tabId: input.tabId,
@@ -1600,7 +1985,7 @@ export class BrowserUseService {
       signal?: AbortSignal
     },
   ): Promise<BrowserActResult> {
-    const target = this.resolveTarget(input.target)
+    const target = await this.resolveTargetWithAutoConnect(input.target, input.sessionId)
     const { engine, tab } = await this.ensureTargetTab({
       target,
       tabId: input.tabId,
@@ -1625,7 +2010,7 @@ export class BrowserUseService {
       signal?: AbortSignal
     },
   ): Promise<BrowserInspectResult> {
-    const target = this.resolveTarget(input.target)
+    const target = await this.resolveTargetWithAutoConnect(input.target, input.sessionId)
     const { engine, tab } = await this.ensureTargetTab({
       target,
       tabId: input.tabId,
@@ -1651,7 +2036,7 @@ export class BrowserUseService {
       agentId?: string
     },
   ): Promise<BrowserTakeoverState> {
-    const target = this.resolveTarget(input.target)
+    const target = await this.resolveTargetWithAutoConnect(input.target, input.sessionId)
     const { engine, tab } = await this.ensureTargetTab({
       target,
       tabId: input.tabId,
@@ -1672,25 +2057,51 @@ export class BrowserUseService {
     return takeover
   }
 
-  hasPendingTakeover(sessionId: string): boolean {
-    if (this.sessionTakeovers.get(sessionId)?.status === 'pending') {
-      return true
+  getPendingTakeover(sessionId: string): BrowserTakeoverState | null {
+    const tracked = this.sessionTakeovers.get(sessionId)
+    if (tracked?.status === 'pending') {
+      return { ...tracked, sessionId }
     }
     const workspaceTakeover = this.workspaceEngine?.getActiveTakeover({ sessionId })
     if (
       workspaceTakeover?.status === 'pending' &&
       workspaceTakeover.sessionId === sessionId
     ) {
-      return true
+      return { ...workspaceTakeover, sessionId }
     }
     const chromeTakeover = this.chromeEngine?.getActiveTakeover({ sessionId })
     if (
       chromeTakeover?.status === 'pending' &&
       chromeTakeover.sessionId === sessionId
     ) {
-      return true
+      return { ...chromeTakeover, sessionId }
     }
-    return false
+    return null
+  }
+
+  listPendingTakeovers(): Array<BrowserTakeoverState & { sessionId: string }> {
+    const bySession = new Map<string, BrowserTakeoverState & { sessionId: string }>()
+    for (const [sessionId, takeover] of this.sessionTakeovers) {
+      if (takeover.status === 'pending') {
+        bySession.set(sessionId, { ...takeover, sessionId })
+      }
+    }
+    for (const engine of [this.workspaceEngine, this.chromeEngine]) {
+      for (const takeover of engine?.getActiveTakeovers() ?? []) {
+        if (
+          takeover.status === 'pending' &&
+          takeover.sessionId &&
+          !bySession.has(takeover.sessionId)
+        ) {
+          bySession.set(takeover.sessionId, { ...takeover, sessionId: takeover.sessionId })
+        }
+      }
+    }
+    return [...bySession.values()]
+  }
+
+  hasPendingTakeover(sessionId: string): boolean {
+    return this.getPendingTakeover(sessionId) !== null
   }
 
   private claimPendingTakeover(
@@ -1762,6 +2173,7 @@ export class BrowserUseService {
           takeover: resumed,
         })
       }
+      this.broadcastLiveViewStatus(claimed.tabId, 'active')
 
       const resumeMessage = options.note
         ? `[Browser Use] The user completed the manual browser takeover (${options.note}). Call BrowserSnapshot to observe the updated page and continue.`
@@ -1903,6 +2315,7 @@ export class BrowserUseService {
           takeover: aborted,
         })
       }
+      this.broadcastLiveViewStatus(claimed.tabId, 'idle')
 
       if (isStopRequest) {
         await this.releaseAllTabsForSession(options.sessionId)
@@ -1950,7 +2363,1449 @@ export class BrowserUseService {
     return { ok: true, preservedTakeover: false }
   }
 
+  async requestTakeoverFromUi(options: {
+    tabId?: string
+    sessionId?: string
+    reason?: string
+  }): Promise<{ takeover: BrowserTakeoverState; sessionId: string; tabId: string }> {
+    const resolvedSessionId =
+      options.sessionId?.trim() ||
+      (options.tabId ? this.findSessionIdForTab(options.tabId) : undefined) ||
+      [...this.sessionTabs.values()].pop()?.sessionId
+    if (!resolvedSessionId) {
+      throw ApiError.notFound('No active browser session found to take over')
+    }
+
+    const message =
+      !options.reason || options.reason.trim() === '' || options.reason.trim() === 'user_requested'
+        ? 'User took over browser control.'
+        : options.reason.trim()
+
+    let tabId = options.tabId?.trim()
+    let engine: BrowserUseEngine | null = null
+
+    if (tabId && this.chromeEngine?.getTab(tabId)) {
+      engine = this.chromeEngine
+    } else if (tabId && this.workspaceEngine?.getTab(tabId)) {
+      engine = this.workspaceEngine
+    } else {
+      const owned = [...this.sessionTabs.values()].find((entry) => entry.sessionId === resolvedSessionId)
+      if (owned) {
+        tabId = owned.tabId
+        engine = owned.target === 'chrome' ? this.chromeEngine : this.workspaceEngine
+      } else if (this.chromeEngine) {
+        const activeChromeTab = this.chromeEngine.getTab()
+        if (activeChromeTab) {
+          tabId = activeChromeTab.tabId
+          engine = this.chromeEngine
+        }
+      }
+    }
+
+    if (!engine || !tabId) {
+      throw ApiError.notFound('No active browser tab found for takeover')
+    }
+
+    const takeover = await engine.requestTakeover({
+      tabId,
+      reason: 'user_requested',
+      message,
+      sessionId: resolvedSessionId,
+    })
+    const enriched = { ...takeover, sessionId: resolvedSessionId }
+    this.sessionTakeovers.set(resolvedSessionId, enriched)
+    this.broadcastLiveViewStatus(tabId, 'takeover')
+
+    try {
+      this.stopSessionFn(resolvedSessionId)
+    } catch {
+      // Best-effort turn interrupt
+    }
+
+    return { takeover: enriched, sessionId: resolvedSessionId, tabId }
+  }
+
+  private clearLiveStreamTimers(stream: ActiveLiveScreencast): void {
+    if (stream.keepaliveTimer) {
+      clearInterval(stream.keepaliveTimer)
+      stream.keepaliveTimer = undefined
+    }
+    if (stream.fallbackPollTimer) {
+      clearInterval(stream.fallbackPollTimer)
+      stream.fallbackPollTimer = undefined
+    }
+    if (stream.pendingFlushTimer) {
+      clearTimeout(stream.pendingFlushTimer)
+      stream.pendingFlushTimer = undefined
+    }
+    if (stream.postActionCaptureTimer) {
+      clearTimeout(stream.postActionCaptureTimer)
+      stream.postActionCaptureTimer = undefined
+    }
+    stream.pendingFrame = null
+  }
+
+  private async listChromeLiveTabs(activeTabId?: string): Promise<RemoteBrowserLiveTabSummary[]> {
+    const transport = this.chromeManager.getTransport()
+    const engine = this.chromeEngine
+    if (!transport || !transport.isConnected()) return []
+    try {
+      const targetRes = await transport.send<{
+        targetInfos?: Array<{ targetId: string; type: string; title: string; url: string }>
+      }>('Target.getTargets', undefined, { timeoutMs: 2_500 })
+      const pages = (targetRes.targetInfos ?? []).filter((t) => t.type === 'page')
+      return pages.map((t) => {
+        const tracked = engine?.getTab(t.targetId)
+        return {
+          tabId: t.targetId,
+          url: tracked?.url && tracked.url !== 'about:blank' ? tracked.url : (t.url || 'about:blank'),
+          title: tracked?.title || t.title || '',
+          active: activeTabId ? t.targetId === activeTabId : Boolean(tracked?.active),
+        }
+      })
+    } catch {
+      // Fall back to engine-tracked tabs only when Target.getTargets fails
+      return (engine?.listTabs() ?? []).map((t) => ({
+        tabId: t.tabId,
+        url: t.url || 'about:blank',
+        title: t.title || '',
+        active: activeTabId ? t.tabId === activeTabId : t.active,
+      }))
+    }
+  }
+
+  private sendFrameToViewers(
+    stream: ActiveLiveScreencast,
+    msg: RemoteBrowserLiveFrameMessage,
+    onlyViewerId?: string,
+  ): void {
+    if (onlyViewerId) {
+      const viewer = stream.viewers.get(onlyViewerId)
+      if (!viewer || viewer.isCongested?.()) return
+      try {
+        viewer.send(msg)
+      } catch {
+        // ignore viewer send error
+      }
+      return
+    }
+    for (const viewer of stream.viewers.values()) {
+      if (viewer.isCongested?.()) continue
+      try {
+        viewer.send(msg)
+      } catch {
+        // ignore viewer send error
+      }
+    }
+  }
+
+  private emitScreencastFrame(
+    stream: ActiveLiveScreencast,
+    msg: RemoteBrowserLiveFrameMessage,
+  ): void {
+    stream.lastFrame = msg
+    stream.lastFrameFingerprint = frameFingerprint(msg.data)
+    const now = Date.now()
+    const elapsed = now - stream.lastFrameSentAt
+    if (stream.minFrameIntervalMs > 0 && elapsed < stream.minFrameIntervalMs) {
+      // Trailing-edge coalescing: retain the latest frame and flush once the
+      // rate-limit window opens so the final settled paint of a navigation,
+      // scroll, or click is NEVER dropped permanently.
+      stream.pendingFrame = msg
+      if (!stream.pendingFlushTimer) {
+        const delay = Math.max(1, stream.minFrameIntervalMs - elapsed)
+        stream.pendingFlushTimer = setTimeout(() => {
+          stream.pendingFlushTimer = undefined
+          const pending = stream.pendingFrame
+          stream.pendingFrame = null
+          if (!pending || stream.viewers.size === 0) return
+          if (this.liveScreencasts.get(stream.tabId) !== stream) return
+          stream.lastFrameSentAt = Date.now()
+          this.sendFrameToViewers(stream, pending)
+        }, delay)
+        stream.pendingFlushTimer.unref?.()
+      }
+      return
+    }
+    if (stream.pendingFlushTimer) {
+      clearTimeout(stream.pendingFlushTimer)
+      stream.pendingFlushTimer = undefined
+    }
+    stream.pendingFrame = null
+    stream.lastFrameSentAt = now
+    this.sendFrameToViewers(stream, msg)
+  }
+
+  private async shouldRevealWorkspacePanel(config: BrowserUseConfig): Promise<boolean> {
+    if (!config.autoOpenWorkspacePanel) return false
+    try {
+      const pipEnabled = await this.isLivePreviewPipEnabledFn()
+      return !pipEnabled
+    } catch {
+      return config.autoOpenWorkspacePanel
+    }
+  }
+
+  private getLiveTransportAndEngine(target: BrowserTargetKind): {
+    transport: CdpTransport | null
+    engine: BrowserUseEngine | null
+  } {
+    if (target === 'workspace') {
+      return {
+        transport: this.workspaceTransport,
+        engine: this.workspaceEngine,
+      }
+    }
+    return {
+      transport: this.chromeManager.getTransport(),
+      engine: this.chromeEngine,
+    }
+  }
+
+  private async captureFallbackFrame(
+    stream: ActiveLiveScreencast,
+    options?: { force?: boolean; onlyViewerId?: string },
+  ): Promise<void> {
+    if (stream.viewers.size === 0) return
+    if (this.liveScreencasts.get(stream.tabId) !== stream) return
+    if (!options?.onlyViewerId && stream.captureInFlight) return
+
+    const { transport, engine } = this.getLiveTransportAndEngine(stream.target)
+    if (!transport || !transport.isConnected() || !engine) return
+    if (
+      stream.target === 'workspace'
+      && !options?.force
+      && !this.workspaceTransport?.hasLease(stream.cdpSessionId)
+      && engine.getControlState(stream.tabId) === 'idle'
+    ) {
+      // Do not re-acquire a CDP lease for background polling after turn cleanup
+      // has already released the workspace tab lease.
+      return
+    }
+
+    if (!options?.onlyViewerId) {
+      stream.captureInFlight = true
+    }
+    try {
+      const [metrics, shot] = await Promise.all([
+        transport
+          .send<{
+            cssLayoutViewport?: { clientWidth?: number; clientHeight?: number }
+            layoutViewport?: { clientWidth?: number; clientHeight?: number }
+          }>('Page.getLayoutMetrics', undefined, { sessionId: stream.cdpSessionId, timeoutMs: 2_000 })
+          .catch(() => null),
+        transport.send<{ data?: string }>(
+          'Page.captureScreenshot',
+          { format: 'jpeg', quality: LIVE_SCREENCAST_QUALITY, fromSurface: true },
+          { sessionId: stream.cdpSessionId, timeoutMs: 3_000 },
+        ),
+      ])
+      if (!shot?.data) return
+      if (this.liveScreencasts.get(stream.tabId) !== stream) return
+      if (options?.onlyViewerId && !stream.viewers.has(options.onlyViewerId)) return
+      if (!options?.onlyViewerId && stream.viewers.size === 0) return
+
+      const fp = frameFingerprint(shot.data)
+      if (!options?.force && !options?.onlyViewerId && fp === stream.lastFrameFingerprint) {
+        return
+      }
+
+      const viewport = metrics?.cssLayoutViewport ?? metrics?.layoutViewport
+      const width =
+        typeof viewport?.clientWidth === 'number' && viewport.clientWidth > 0
+          ? viewport.clientWidth
+          : (stream.lastFrame?.width ?? 1280)
+      const height =
+        typeof viewport?.clientHeight === 'number' && viewport.clientHeight > 0
+          ? viewport.clientHeight
+          : (stream.lastFrame?.height ?? 800)
+      const latestTab = engine.getTab(stream.tabId)
+      const url = latestTab?.url || stream.lastUrl
+      const title = latestTab?.title || stream.lastTitle
+      stream.lastUrl = url
+      stream.lastTitle = title
+
+      const msg: RemoteBrowserLiveFrameMessage = {
+        type: 'frame',
+        tabId: stream.tabId,
+        data: shot.data,
+        format: 'jpeg',
+        width,
+        height,
+        url,
+        title,
+        controlState: engine.getControlState(stream.tabId),
+      }
+      stream.lastFrame = msg
+      stream.lastFrameFingerprint = fp
+      stream.lastFrameSentAt = Date.now()
+      this.sendFrameToViewers(stream, msg, options?.onlyViewerId)
+    } catch {
+      // Best-effort fallback capture; connection loss is handled by disconnect events
+    } finally {
+      if (!options?.onlyViewerId) {
+        stream.captureInFlight = false
+      }
+    }
+  }
+
+  private scheduleFallbackCapture(
+    stream: ActiveLiveScreencast,
+    delayMs = LIVE_SCREENCAST_POST_ACTION_DELAY_MS,
+  ): void {
+    if (stream.viewers.size === 0) return
+    const scheduledAt = Date.now()
+    if (stream.postActionCaptureTimer) {
+      clearTimeout(stream.postActionCaptureTimer)
+    }
+    stream.postActionCaptureTimer = setTimeout(() => {
+      stream.postActionCaptureTimer = undefined
+      if (this.liveScreencasts.get(stream.tabId) !== stream) return
+      if (stream.viewers.size === 0) return
+      // Skip if Chrome's push screencast already delivered a newer frame
+      if (stream.lastScreencastFrameAt >= scheduledAt) return
+      void this.captureFallbackFrame(stream)
+    }, delayMs)
+    stream.postActionCaptureTimer.unref?.()
+  }
+
+  private async syncLiveTabMetadata(stream: ActiveLiveScreencast): Promise<void> {
+    if (this.liveScreencasts.get(stream.tabId) !== stream) return
+    const { transport, engine } = this.getLiveTransportAndEngine(stream.target)
+    if (!transport || !transport.isConnected() || !engine) return
+    if (
+      stream.target === 'workspace'
+      && !this.workspaceTransport?.hasLease(stream.cdpSessionId)
+      && engine.getControlState(stream.tabId) === 'idle'
+    ) {
+      return
+    }
+    const [titleRes, histRes, tabs] = await Promise.all([
+      transport
+        .send<{ result?: { value?: string } }>(
+          'Runtime.evaluate',
+          { expression: 'document.title || ""', returnByValue: true },
+          { sessionId: stream.cdpSessionId, timeoutMs: 2_000 },
+        )
+        .catch(() => null),
+      transport
+        .send<{ currentIndex?: number; entries?: Array<{ id: number; url: string; title?: string }> }>(
+          'Page.getNavigationHistory',
+          undefined,
+          { sessionId: stream.cdpSessionId, timeoutMs: 2_000 },
+        )
+        .catch(() => null),
+      stream.target === 'chrome' ? this.listChromeLiveTabs(stream.tabId) : Promise.resolve(undefined),
+    ])
+    if (this.liveScreencasts.get(stream.tabId) !== stream) return
+
+    const histEntries = histRes?.entries ?? []
+    const histIdx = typeof histRes?.currentIndex === 'number' ? histRes.currentIndex : -1
+    const currentHist = histIdx >= 0 ? histEntries[histIdx] : undefined
+    const nextUrl = currentHist?.url || stream.lastUrl
+    const evalTitle = typeof titleRes?.result?.value === 'string' ? titleRes.result.value : ''
+    const nextTitle = evalTitle || currentHist?.title || stream.lastTitle
+    if (histIdx >= 0 && histEntries.length > 0) {
+      stream.canGoBack = histIdx > 0
+      stream.canGoForward = histIdx < histEntries.length - 1
+    }
+    stream.lastUrl = nextUrl
+    stream.lastTitle = nextTitle
+    const existing = engine.getTab(stream.tabId)
+    if (existing) {
+      engine.registerTab({ ...existing, url: nextUrl, title: nextTitle })
+    }
+    this.broadcastLiveViewStatus(stream.tabId, engine.getControlState(stream.tabId), {
+      url: nextUrl,
+      title: nextTitle,
+      canGoBack: stream.canGoBack,
+      canGoForward: stream.canGoForward,
+      tabs,
+    })
+  }
+
+  getLiveTabControlState(tabId?: string): BrowserControlState {
+    if (tabId) {
+      const stream = this.liveScreencasts.get(tabId)
+      if (stream?.target === 'workspace') {
+        return this.workspaceEngine?.getControlState(tabId) ?? 'idle'
+      }
+    }
+    return this.chromeEngine?.getControlState(tabId)
+      ?? this.workspaceEngine?.getControlState(tabId)
+      ?? 'idle'
+  }
+
+  private broadcastLiveViewStatus(
+    tabId: string,
+    controlState: BrowserControlState,
+    overrides?: {
+      url?: string
+      title?: string
+      canGoBack?: boolean
+      canGoForward?: boolean
+      tabs?: RemoteBrowserLiveTabSummary[]
+      actionError?: string
+    },
+  ): void {
+    const stream = this.liveScreencasts.get(tabId)
+    if (!stream || stream.viewers.size === 0) return
+    const { engine } = this.getLiveTransportAndEngine(stream.target)
+    const currentTab = engine?.getTab(tabId)
+    if (overrides?.url) stream.lastUrl = overrides.url
+    if (overrides?.title !== undefined) stream.lastTitle = overrides.title
+    if (overrides?.canGoBack !== undefined) stream.canGoBack = overrides.canGoBack
+    if (overrides?.canGoForward !== undefined) stream.canGoForward = overrides.canGoForward
+    const msg: RemoteBrowserLiveStatusMessage = {
+      type: 'status',
+      tabId,
+      url: overrides?.url ?? currentTab?.url ?? stream.lastUrl,
+      title: overrides?.title ?? currentTab?.title ?? stream.lastTitle,
+      controlState,
+      connected: true,
+      canGoBack: stream.canGoBack,
+      canGoForward: stream.canGoForward,
+      ...(overrides?.tabs ? { tabs: overrides.tabs } : {}),
+      ...(overrides?.actionError ? { actionError: overrides.actionError } : {}),
+    }
+    for (const viewer of stream.viewers.values()) {
+      try {
+        viewer.send(msg)
+      } catch {
+        // ignore viewer send error
+      }
+    }
+  }
+
+  private async resolveChromeLiveTab(
+    requestedTabId?: string,
+    sessionId?: string,
+    options?: { strictTabMatch?: boolean; strictSessionScope?: boolean },
+  ): Promise<{
+    transport: CdpTransport
+    engine: BrowserUseEngine
+    tab: BrowserTabInfo
+  }> {
+    if (this.autoConnectPromise) {
+      await this.autoConnectPromise.catch(() => {})
+    }
+    const transport = this.chromeManager.getTransport()
+    const engine = this.syncChromeEngine()
+    if (!transport || !transport.isConnected() || !engine) {
+      throw new ApiError(
+        409,
+        'System Chrome is not connected for live view.',
+        'CHROME_NOT_CONNECTED',
+      )
+    }
+    const normalized = requestedTabId && requestedTabId !== 'active' ? requestedTabId : undefined
+    const strict = Boolean(options?.strictTabMatch && normalized)
+    const strictSession = Boolean(options?.strictSessionScope && sessionId)
+    let tab: BrowserTabInfo | null = normalized ? engine.getTab(normalized) : null
+
+    if (tab && strictSession && tab.ownerSessionId && tab.ownerSessionId !== sessionId) {
+      throw new ApiError(
+        403,
+        `Chrome browser tab ${tab.tabId} belongs to another session`,
+        'CHROME_TAB_SESSION_MISMATCH',
+      )
+    }
+
+    if (!tab && !normalized && sessionId) {
+      // Prefer the active Chrome tab owned by this chat session
+      const owned = [...this.sessionTabs.values()]
+        .reverse()
+        .find((entry) => entry.sessionId === sessionId && entry.target === 'chrome')
+      if (owned) {
+        tab = engine.getTab(owned.tabId)
+      }
+      if (!tab) {
+        tab = engine.listTabs().find((t) => t.ownerSessionId === sessionId) ?? null
+      }
+    }
+
+    if (!tab && !normalized && !strictSession) {
+      const active = engine.getTab()
+      const allTracked = engine.listTabs()
+      const nonBlankTracked = allTracked.find((t) => t.url && t.url !== 'about:blank')
+      tab =
+        (active && active.url && active.url !== 'about:blank' ? active : null) ??
+        nonBlankTracked ??
+        active ??
+        allTracked[0] ??
+        null
+    }
+
+    if (!tab && (!strictSession || Boolean(normalized))) {
+      const targetRes = await transport.send<{
+        targetInfos?: Array<{ targetId: string; type: string; title: string; url: string }>
+      }>('Target.getTargets', undefined, { timeoutMs: 5_000 })
+      const pageTargets = (targetRes.targetInfos ?? []).filter((t) => t.type === 'page')
+      const pageTarget = strict || strictSession
+        ? pageTargets.find((t) => t.targetId === normalized)
+        : (normalized ? pageTargets.find((t) => t.targetId === normalized) : null) ??
+          pageTargets.find((t) => t.url && t.url !== 'about:blank') ??
+          pageTargets[0]
+      if (pageTarget) {
+        tab = engine.registerTab({
+          tabId: pageTarget.targetId,
+          target: 'chrome',
+          url: pageTarget.url || 'about:blank',
+          title: pageTarget.title || '',
+          active: true,
+        })
+      }
+    }
+
+    if (!tab) {
+      throw ApiError.notFound(
+        strict
+          ? `Chrome tab "${normalized}" is no longer open`
+          : 'No active Chrome tab available for live view',
+      )
+    }
+
+    if (!tab.cdpSessionId) {
+      const attached = await transport.send<{ sessionId?: string }>(
+        'Target.attachToTarget',
+        { targetId: tab.tabId, flatten: true },
+        { timeoutMs: 5_000 },
+      )
+      if (!attached?.sessionId) {
+        throw ApiError.internal('Failed to attach CDP session to Chrome tab')
+      }
+      tab = engine.registerTab({
+        ...tab,
+        cdpSessionId: attached.sessionId,
+      })
+    }
+
+    return { transport, engine, tab }
+  }
+
+  private async resolveWorkspaceLiveTab(
+    requestedTabId?: string,
+    sessionId?: string,
+  ): Promise<{
+    transport: CdpTransport
+    engine: BrowserUseEngine
+    tab: BrowserTabInfo
+  }> {
+    if (!this.workspaceTransport || !this.workspaceEngine || !this.bridgeClient) {
+      throw new ApiError(
+        409,
+        'Workspace browser is not connected for live view.',
+        'WORKSPACE_NOT_CONNECTED',
+      )
+    }
+    const normalized = requestedTabId && requestedTabId !== 'active' ? requestedTabId : undefined
+    let tab: BrowserTabInfo | null = normalized ? this.workspaceEngine.getTab(normalized) : null
+
+    if (tab && sessionId && tab.ownerSessionId && tab.ownerSessionId !== sessionId) {
+      throw new ApiError(
+        403,
+        `Workspace browser tab ${tab.tabId} belongs to another session`,
+        'WORKSPACE_TAB_SESSION_MISMATCH',
+      )
+    }
+
+    if (!tab && !normalized && sessionId) {
+      const owned = [...this.sessionTabs.values()]
+        .reverse()
+        .find((entry) => entry.sessionId === sessionId && entry.target === 'workspace')
+      if (owned) {
+        tab = this.workspaceEngine.getTab(owned.tabId)
+      }
+      if (!tab) {
+        tab = this.workspaceEngine.listTabs().find((t) => t.ownerSessionId === sessionId) ?? null
+      }
+    }
+
+    // Only allow cross-session fallback when no sessionId scope was requested.
+    if (!tab && !normalized && !sessionId) {
+      tab = this.workspaceEngine.getTab() ?? this.workspaceEngine.listTabs()[0] ?? null
+    }
+
+    if (!tab) {
+      const listed = await this.bridgeClient
+        .rpc<{ tabs?: BridgeTabDescriptor[] }>(
+          'tabs.list',
+          sessionId ? { sessionId } : {},
+          { timeoutMs: 3_000 },
+        )
+        .catch(() => null)
+      const candidates = listed?.tabs ?? []
+      const scopedCandidates = sessionId
+        ? candidates.filter((t) => !t.sessionId || t.sessionId === sessionId)
+        : candidates
+      const match = (normalized ? scopedCandidates.find((t) => t.tabId === normalized) : null)
+        ?? (sessionId ? candidates.find((t) => t.sessionId === sessionId) : null)
+        ?? (!sessionId ? candidates[0] : undefined)
+      if (match) {
+        tab = this.workspaceEngine.registerTab({
+          tabId: match.tabId,
+          target: 'workspace',
+          url: match.url || 'about:blank',
+          title: match.title || '',
+          active: true,
+          ownerSessionId: match.sessionId ?? sessionId,
+          cdpSessionId: match.tabId,
+        })
+      }
+    }
+
+    if (!tab) {
+      throw ApiError.notFound('No active Workspace browser tab available for live view')
+    }
+
+    if (!tab.cdpSessionId) {
+      tab = this.workspaceEngine.registerTab({
+        ...tab,
+        cdpSessionId: tab.tabId,
+      })
+    }
+
+    return {
+      transport: this.workspaceTransport,
+      engine: this.workspaceEngine,
+      tab,
+    }
+  }
+
+  private async resolveLiveTab(
+    target: BrowserTargetKind,
+    requestedTabId?: string,
+    sessionId?: string,
+    options?: { strictTabMatch?: boolean; strictSessionScope?: boolean },
+  ): Promise<{
+    transport: CdpTransport
+    engine: BrowserUseEngine
+    tab: BrowserTabInfo
+  }> {
+    if (target === 'workspace') {
+      return this.resolveWorkspaceLiveTab(requestedTabId, sessionId)
+    }
+    return this.resolveChromeLiveTab(requestedTabId, sessionId, options)
+  }
+
+  private getScreencastParams(pipMode: boolean): Record<string, unknown> {
+    return pipMode
+      ? {
+          format: 'jpeg',
+          quality: 74,
+          maxWidth: 960,
+          maxHeight: 600,
+          everyNthFrame: 2,
+        }
+      : {
+          format: 'jpeg',
+          quality: LIVE_SCREENCAST_QUALITY,
+          maxWidth: 1280,
+          maxHeight: 800,
+          everyNthFrame: LIVE_SCREENCAST_EVERY_NTH_FRAME,
+        }
+  }
+
+  private async ensureLiveScreencastForTab(
+    transport: CdpTransport,
+    engine: BrowserUseEngine,
+    tab: BrowserTabInfo,
+    options: {
+      target: BrowserTargetKind
+      pipMode?: boolean
+      minFrameIntervalMs: number
+      keepaliveIntervalMs: number
+      fallbackPollIntervalMs: number
+    },
+  ): Promise<ActiveLiveScreencast> {
+    const tabId = tab.tabId
+    const cdpSessionId = tab.cdpSessionId!
+    const wantPipMode = options.pipMode === true
+    const existing = this.liveScreencasts.get(tabId)
+    if (existing) {
+      // If a full-resolution interactive viewer attaches to a stream started in
+      // compact PiP mode, upgrade the screencast resolution and cadence in-place.
+      if (existing.pipMode && !wantPipMode) {
+        existing.pipMode = false
+        existing.minFrameIntervalMs = Math.min(existing.minFrameIntervalMs, options.minFrameIntervalMs)
+        const hdParams = this.getScreencastParams(false)
+        if (existing.target === 'chrome') {
+          void transport.send('Target.activateTarget', { targetId: tabId }, { timeoutMs: 2_000 }).catch(() => {})
+          void transport.send('Page.bringToFront', undefined, { sessionId: cdpSessionId, timeoutMs: 2_000 }).catch(() => {})
+        }
+        await transport
+          .send('Page.startScreencast', hdParams, { sessionId: cdpSessionId, timeoutMs: 5_000 })
+          .catch(() => {})
+      }
+      return existing
+    }
+
+    const viewers = new Map<string, LiveViewerHandle>()
+    const activeStream: ActiveLiveScreencast = {
+      tabId,
+      target: options.target,
+      pipMode: wantPipMode,
+      cdpSessionId,
+      viewers,
+      unsubEvent: () => {},
+      pendingFrame: null,
+      lastFrame: null,
+      lastFrameSentAt: 0,
+      lastScreencastFrameAt: 0,
+      lastFrameFingerprint: '',
+      captureInFlight: false,
+      minFrameIntervalMs: options.minFrameIntervalMs,
+      lastUrl: tab.url,
+      lastTitle: tab.title,
+      canGoBack: false,
+      canGoForward: false,
+    }
+
+    activeStream.unsubEvent = transport.onEvent((method, params, sessionId) => {
+      if (method === 'Target.targetDestroyed') {
+        if (params.targetId === tabId) {
+          engine.unregisterTab(tabId)
+          if (options.target === 'chrome') {
+            this.chromeManager.unpinTab(tabId)
+            void this.handleChromeTabClosed(tabId)
+          } else {
+            this.handleWorkspaceTabClosed(tabId)
+          }
+        }
+        return
+      }
+      if (method === 'Target.detachedFromTarget') {
+        const detachedSession = typeof params.sessionId === 'string' ? params.sessionId : undefined
+        const detachedTarget = typeof params.targetId === 'string' ? params.targetId : undefined
+        if (detachedSession === cdpSessionId || detachedTarget === tabId) {
+          engine.unregisterTab(tabId)
+          if (options.target === 'chrome') {
+            this.chromeManager.unpinTab(tabId)
+            void this.handleChromeTabClosed(tabId)
+          } else {
+            this.handleWorkspaceTabClosed(tabId)
+          }
+        }
+        return
+      }
+      if (method === 'Target.targetInfoChanged') {
+        const info = params.targetInfo && typeof params.targetInfo === 'object'
+          ? (params.targetInfo as Record<string, unknown>)
+          : null
+        if (info?.targetId === tabId) {
+          const nextUrl = typeof info.url === 'string' ? info.url : activeStream.lastUrl
+          const nextTitle = typeof info.title === 'string' ? info.title : activeStream.lastTitle
+          const current = engine.getTab(tabId)
+          if (current) {
+            engine.registerTab({ ...current, url: nextUrl, title: nextTitle })
+          }
+          this.broadcastLiveViewStatus(tabId, engine.getControlState(tabId), {
+            url: nextUrl,
+            title: nextTitle,
+          })
+        }
+        return
+      }
+      if (sessionId !== cdpSessionId) return
+      if (method === 'Inspector.detached') {
+        if (options.target === 'chrome') {
+          engine.unregisterTab(tabId)
+          this.chromeManager.unpinTab(tabId)
+          void this.handleChromeTabClosed(tabId)
+        }
+        return
+      }
+      if (method === 'Page.frameNavigated') {
+        const frame = params.frame && typeof params.frame === 'object'
+          ? (params.frame as Record<string, unknown>)
+          : null
+        const nextUrl = frame && !frame.parentId && typeof frame.url === 'string' ? frame.url : ''
+        if (nextUrl) {
+          activeStream.lastUrl = nextUrl
+          const current = engine.getTab(tabId)
+          if (current) {
+            engine.registerTab({ ...current, url: nextUrl })
+          }
+          this.broadcastLiveViewStatus(tabId, engine.getControlState(tabId), { url: nextUrl })
+          this.scheduleFallbackCapture(activeStream, LIVE_SCREENCAST_POST_ACTION_DELAY_MS)
+        }
+        return
+      }
+      if (method === 'Page.navigatedWithinDocument') {
+        const nextUrl = typeof params.url === 'string' ? params.url : ''
+        if (nextUrl) {
+          activeStream.lastUrl = nextUrl
+          const current = engine.getTab(tabId)
+          if (current) {
+            engine.registerTab({ ...current, url: nextUrl })
+          }
+          void this.syncLiveTabMetadata(activeStream)
+          this.scheduleFallbackCapture(activeStream, LIVE_SCREENCAST_POST_ACTION_DELAY_MS)
+        }
+        return
+      }
+      if (method === 'Page.loadEventFired' || method === 'Page.domContentEventFired') {
+        void this.syncLiveTabMetadata(activeStream)
+        this.scheduleFallbackCapture(activeStream, LIVE_SCREENCAST_POST_ACTION_DELAY_MS)
+        return
+      }
+      if (method !== 'Page.screencastFrame') return
+      const data = typeof params.data === 'string' ? params.data : ''
+      const frameSessionId = typeof params.sessionId === 'number' ? params.sessionId : undefined
+      const metadata = (params.metadata && typeof params.metadata === 'object'
+        ? params.metadata
+        : {}) as Record<string, unknown>
+      if (frameSessionId !== undefined) {
+        void transport
+          .send('Page.screencastFrameAck', { sessionId: frameSessionId }, { sessionId: cdpSessionId, timeoutMs: 2_000 })
+          .catch(() => {})
+      }
+      if (!data) return
+      activeStream.lastScreencastFrameAt = Date.now()
+      const currentTab = engine.getTab(tabId)
+      const width = typeof metadata.deviceWidth === 'number' && metadata.deviceWidth > 0 ? metadata.deviceWidth : 1280
+      const height = typeof metadata.deviceHeight === 'number' && metadata.deviceHeight > 0 ? metadata.deviceHeight : 800
+      activeStream.lastUrl = currentTab?.url ?? activeStream.lastUrl
+      activeStream.lastTitle = currentTab?.title ?? activeStream.lastTitle
+      const msg: RemoteBrowserLiveFrameMessage = {
+        type: 'frame',
+        tabId,
+        data,
+        format: 'jpeg',
+        width,
+        height,
+        url: activeStream.lastUrl,
+        title: activeStream.lastTitle,
+        controlState: engine.getControlState(tabId),
+      }
+      this.emitScreencastFrame(activeStream, msg)
+    })
+
+    if (options.keepaliveIntervalMs > 0) {
+      activeStream.keepaliveTimer = setInterval(() => {
+        this.broadcastLiveViewStatus(tabId, engine.getControlState(tabId))
+      }, options.keepaliveIntervalMs)
+      activeStream.keepaliveTimer.unref?.()
+    }
+
+    if (options.fallbackPollIntervalMs > 0) {
+      activeStream.fallbackPollTimer = setInterval(() => {
+        if (activeStream.viewers.size === 0 || activeStream.captureInFlight) return
+        if (Date.now() - activeStream.lastScreencastFrameAt < LIVE_SCREENCAST_STALE_MS) return
+        void this.captureFallbackFrame(activeStream)
+      }, options.fallbackPollIntervalMs)
+      activeStream.fallbackPollTimer.unref?.()
+    }
+
+    this.liveScreencasts.set(tabId, activeStream)
+
+    try {
+      const screencastParams = this.getScreencastParams(wantPipMode)
+
+      if (options.target === 'workspace') {
+        await transport.send('Page.enable', undefined, { sessionId: cdpSessionId, timeoutMs: 5_000 }).catch(() => {})
+        await transport
+          .send('Page.startScreencast', screencastParams, { sessionId: cdpSessionId, timeoutMs: 5_000 })
+          .catch(() => {
+            // If screencast cannot start on a parked guest, keep the fallback screenshot poller active.
+          })
+      } else {
+        // Activate and bring the tab to front so Chromium produces compositor
+        // frames for Page.startScreencast instead of idling as a background tab.
+        await Promise.allSettled([
+          transport.send('Target.activateTarget', { targetId: tabId }, { timeoutMs: 2_000 }),
+          transport.send('Page.bringToFront', undefined, { sessionId: cdpSessionId, timeoutMs: 2_000 }),
+          transport.send('Page.enable', undefined, { sessionId: cdpSessionId, timeoutMs: 5_000 }),
+        ])
+        await transport.send(
+          'Page.startScreencast',
+          screencastParams,
+          { sessionId: cdpSessionId, timeoutMs: 5_000 },
+        )
+      }
+    } catch (err) {
+      this.clearLiveStreamTimers(activeStream)
+      activeStream.unsubEvent()
+      this.liveScreencasts.delete(tabId)
+      throw err
+    }
+
+    return activeStream
+  }
+
+  private detachViewerFromStream(tabId: string, viewerId: string): void {
+    const active = this.liveScreencasts.get(tabId)
+    if (!active) return
+    active.viewers.delete(viewerId)
+    if (active.viewers.size === 0) {
+      this.clearLiveStreamTimers(active)
+      active.unsubEvent()
+      this.liveScreencasts.delete(tabId)
+      if (active.target === 'workspace') {
+        // Only send Page.stopScreencast while an active CDP lease is held;
+        // sending without a lease would auto-acquire a fresh un-released lease
+        // after turn cleanup has already detached the debugger.
+        if (this.workspaceTransport?.isConnected() && this.workspaceTransport.hasLease(active.cdpSessionId)) {
+          void this.workspaceTransport
+            .send('Page.stopScreencast', undefined, { sessionId: active.cdpSessionId, timeoutMs: 2_000 })
+            .catch(() => {})
+            .finally(() => {
+              if (
+                !this.liveScreencasts.has(active.tabId)
+                && this.workspaceEngine?.getControlState(active.tabId) === 'idle'
+                && this.workspaceTransport?.hasLease(active.cdpSessionId)
+              ) {
+                void this.workspaceTransport.releaseLease(active.cdpSessionId)
+              }
+            })
+        }
+      } else {
+        const { transport: currentTransport } = this.getLiveTransportAndEngine(active.target)
+        if (currentTransport?.isConnected()) {
+          void currentTransport
+            .send('Page.stopScreencast', undefined, { sessionId: active.cdpSessionId, timeoutMs: 2_000 })
+            .catch(() => {})
+        }
+      }
+      return
+    }
+
+    // If all remaining viewers are compact PiP viewers and the stream was
+    // previously upgraded to HD, step back down to compact PiP cadence.
+    if (!active.pipMode && [...active.viewers.values()].every((v) => v.pipMode)) {
+      active.pipMode = true
+      active.minFrameIntervalMs = Math.min(
+        ...[...active.viewers.values()].map((v) => v.minFrameIntervalMs),
+      )
+      const { transport: currentTransport } = this.getLiveTransportAndEngine(active.target)
+      if (
+        currentTransport?.isConnected()
+        && (active.target !== 'workspace' || this.workspaceTransport?.hasLease(active.cdpSessionId))
+      ) {
+        void currentTransport
+          .send('Page.startScreencast', this.getScreencastParams(true), {
+            sessionId: active.cdpSessionId,
+            timeoutMs: 3_000,
+          })
+          .catch(() => {})
+      }
+    }
+  }
+
+  private handleWorkspaceTabClosed(closedTabId: string): void {
+    this.clearTrackedTab(closedTabId)
+    const deadStream = this.liveScreencasts.get(closedTabId)
+    if (deadStream && deadStream.target === 'workspace') {
+      this.clearLiveStreamTimers(deadStream)
+      deadStream.unsubEvent()
+      this.liveScreencasts.delete(closedTabId)
+    }
+
+    for (const conn of [...this.liveViewConnections.values()]) {
+      if (conn.detached || conn.viewer.target !== 'workspace' || conn.tabId !== closedTabId) {
+        continue
+      }
+      try {
+        conn.viewer.send({
+          type: 'status',
+          tabId: closedTabId,
+          url: '',
+          title: '',
+          controlState: 'idle',
+          connected: false,
+          error: 'The watched Workspace browser tab was closed.',
+        })
+      } catch {
+        // Ignore viewer send error
+      }
+    }
+  }
+
+  private async handleChromeTabClosed(
+    closedTabId: string,
+    preferredFallbackTabId?: string | null,
+  ): Promise<void> {
+    this.clearTrackedTab(closedTabId)
+    const deadStream = this.liveScreencasts.get(closedTabId)
+    if (deadStream) {
+      this.clearLiveStreamTimers(deadStream)
+      deadStream.unsubEvent()
+      this.liveScreencasts.delete(closedTabId)
+    }
+
+    const orphanedConns = [...this.liveViewConnections.values()].filter(
+      (conn) => !conn.detached && conn.tabId === closedTabId,
+    )
+    if (orphanedConns.length > 0) {
+      let fallbackTabId = preferredFallbackTabId && preferredFallbackTabId !== closedTabId
+        ? preferredFallbackTabId
+        : null
+      if (!fallbackTabId) {
+        const remaining = (await this.listChromeLiveTabs()).filter((t) => t.tabId !== closedTabId)
+        fallbackTabId = remaining[0]?.tabId ?? null
+      }
+      for (const conn of orphanedConns) {
+        if (conn.detached) continue
+        if (fallbackTabId) {
+          conn.rebinding = true
+          try {
+            await this.switchViewerConnectionToTab(conn, fallbackTabId)
+          } catch {
+            if (!conn.detached) {
+              conn.viewer.send({
+                type: 'status',
+                tabId: closedTabId,
+                url: '',
+                title: '',
+                controlState: 'idle',
+                connected: false,
+                tabs: [],
+                error: 'The watched Chrome tab was closed.',
+              })
+            }
+          } finally {
+            conn.rebinding = false
+          }
+        } else {
+          conn.viewer.send({
+            type: 'status',
+            tabId: closedTabId,
+            url: '',
+            title: '',
+            controlState: 'idle',
+            connected: false,
+            tabs: [],
+            error: 'The watched Chrome tab was closed.',
+          })
+        }
+      }
+    }
+
+    // Refresh tab strip on any remaining active streams so closed tabs vanish immediately.
+    for (const stream of this.liveScreencasts.values()) {
+      if (stream.viewers.size > 0) {
+        void this.syncLiveTabMetadata(stream)
+      }
+    }
+  }
+
+  private async switchViewerConnectionToTab(
+    conn: LiveViewerConnection,
+    nextTabId: string,
+  ): Promise<string> {
+    if (conn.detached) return conn.tabId
+    const existingStream = this.liveScreencasts.get(nextTabId)
+    if (conn.tabId === nextTabId && existingStream) {
+      await this.syncLiveTabMetadata(existingStream)
+      return conn.tabId
+    }
+    const prevTabId = conn.tabId
+    const target = conn.viewer.target
+    const { transport, engine, tab } = await this.resolveLiveTab(target, nextTabId, conn.viewer.sessionId)
+    if (conn.detached) return prevTabId
+    const nextStream = await this.ensureLiveScreencastForTab(transport, engine, tab, {
+      target,
+      pipMode: conn.viewer.pipMode,
+      minFrameIntervalMs: conn.viewer.minFrameIntervalMs,
+      keepaliveIntervalMs: conn.viewer.keepaliveIntervalMs,
+      fallbackPollIntervalMs: conn.viewer.fallbackPollIntervalMs,
+    })
+    if (conn.detached) {
+      this.detachViewerFromStream(tab.tabId, conn.viewer.id)
+      return prevTabId
+    }
+
+    nextStream.viewers.set(conn.viewer.id, conn.viewer)
+    conn.tabId = tab.tabId
+    if (prevTabId && prevTabId !== tab.tabId) {
+      this.detachViewerFromStream(prevTabId, conn.viewer.id)
+    }
+    conn.viewer.onTabChanged?.(tab.tabId)
+
+    const tabs = target === 'chrome' ? await this.listChromeLiveTabs(tab.tabId) : undefined
+    if (conn.detached) return tab.tabId
+    conn.viewer.send({
+      type: 'status',
+      tabId: tab.tabId,
+      url: tab.url,
+      title: tab.title,
+      controlState: engine.getControlState(tab.tabId),
+      connected: true,
+      canGoBack: nextStream.canGoBack,
+      canGoForward: nextStream.canGoForward,
+      ...(tabs ? { tabs } : {}),
+    })
+    if (nextStream.lastFrame) {
+      this.sendFrameToViewers(nextStream, nextStream.lastFrame, conn.viewer.id)
+    }
+    void this.captureFallbackFrame(nextStream, { force: true, onlyViewerId: conn.viewer.id })
+    void this.syncLiveTabMetadata(nextStream)
+    return tab.tabId
+  }
+
+  private async rebindFollowViewersToTab(
+    newTabId: string,
+    target: BrowserTargetKind,
+    sessionId?: string,
+  ): Promise<void> {
+    if (this.liveViewConnections.size === 0) return
+    const candidates = [...this.liveViewConnections.values()].filter((conn) =>
+      !conn.detached &&
+      !conn.rebinding &&
+      conn.viewer.target === target &&
+      conn.viewer.followActive &&
+      conn.tabId !== newTabId &&
+      (!conn.viewer.sessionId || !sessionId || conn.viewer.sessionId === sessionId),
+    )
+    if (candidates.length === 0) return
+    for (const conn of candidates) {
+      conn.rebinding = true
+      try {
+        await this.switchViewerConnectionToTab(conn, newTabId)
+      } catch {
+        // Keep current stream intact if rebind fails transiently
+      } finally {
+        conn.rebinding = false
+      }
+    }
+  }
+
+  async attachLiveView(
+    requestedTabId: string | undefined,
+    listener: (event: RemoteBrowserLiveEvent) => void,
+    options?: {
+      target?: BrowserTargetKind
+      pipMode?: boolean
+      isCongested?: () => boolean
+      minFrameIntervalMs?: number
+      keepaliveIntervalMs?: number
+      fallbackPollIntervalMs?: number
+      sessionId?: string
+      followActive?: boolean
+      onTabChanged?: (tabId: string) => void
+    },
+  ): Promise<{
+    tabId: string
+    detach: () => void
+    switchToTab: (nextTabId: string) => Promise<string>
+  }> {
+    const target: BrowserTargetKind = options?.target ?? 'chrome'
+    const pipMode = options?.pipMode === true
+    const followActive =
+      options?.followActive ??
+      (!requestedTabId || requestedTabId === 'active' || Boolean(options?.sessionId))
+    const { transport, engine, tab } = await this.resolveLiveTab(
+      target,
+      requestedTabId,
+      options?.sessionId,
+      { strictSessionScope: pipMode },
+    )
+    const tabId = tab.tabId
+    const viewerId = randomUUID()
+    const minFrameIntervalMs = options?.minFrameIntervalMs
+      ?? (pipMode ? 160 : LIVE_SCREENCAST_MIN_FRAME_INTERVAL_MS)
+    const keepaliveIntervalMs = options?.keepaliveIntervalMs ?? LIVE_SCREENCAST_KEEPALIVE_MS
+    const fallbackPollIntervalMs = options?.fallbackPollIntervalMs ?? LIVE_SCREENCAST_FALLBACK_POLL_MS
+
+    const stream = await this.ensureLiveScreencastForTab(transport, engine, tab, {
+      target,
+      pipMode,
+      minFrameIntervalMs,
+      keepaliveIntervalMs,
+      fallbackPollIntervalMs,
+    })
+
+    const viewer: LiveViewerHandle = {
+      id: viewerId,
+      target,
+      pipMode,
+      send: listener,
+      isCongested: options?.isCongested,
+      followActive,
+      sessionId: options?.sessionId,
+      minFrameIntervalMs,
+      keepaliveIntervalMs,
+      fallbackPollIntervalMs,
+      onTabChanged: options?.onTabChanged,
+    }
+    const conn: LiveViewerConnection = {
+      viewer,
+      tabId,
+      detached: false,
+      rebinding: false,
+    }
+    this.liveViewConnections.set(viewerId, conn)
+    stream.viewers.set(viewerId, viewer)
+
+    listener({
+      type: 'status',
+      tabId,
+      url: tab.url,
+      title: tab.title,
+      controlState: engine.getControlState(tabId),
+      connected: true,
+      canGoBack: stream.canGoBack,
+      canGoForward: stream.canGoForward,
+    })
+
+    if (stream.lastFrame) {
+      this.sendFrameToViewers(stream, stream.lastFrame, viewerId)
+    }
+
+    // Emit one immediate screenshot with actual viewport dimensions (via
+    // Page.getLayoutMetrics) so static idle pages display right away without
+    // coordinate skew on non-1280x800 headless viewports (e.g. 800x600).
+    void this.captureFallbackFrame(stream, { force: true, onlyViewerId: viewerId })
+    void this.syncLiveTabMetadata(stream)
+
+    const detach = () => {
+      if (conn.detached) return
+      conn.detached = true
+      this.liveViewConnections.delete(viewerId)
+      this.detachViewerFromStream(conn.tabId, viewerId)
+    }
+
+    const switchToTab = async (nextTabId: string): Promise<string> => {
+      return this.switchViewerConnectionToTab(conn, nextTabId)
+    }
+
+    return { tabId, detach, switchToTab }
+  }
+
+  async openLiveTab(url?: string): Promise<string> {
+    const transport = this.chromeManager.getTransport()
+    const engine = this.syncChromeEngine()
+    if (!transport || !transport.isConnected() || !engine) {
+      throw new ApiError(409, 'System Chrome is not connected for live view.', 'CHROME_NOT_CONNECTED')
+    }
+    const targetUrl = url?.trim()
+      ? engine.navigationGuard.assertAllowed(url.trim()).href
+      : 'about:blank'
+    const created = await transport.send<{ targetId: string }>(
+      'Target.createTarget',
+      { url: targetUrl },
+      { timeoutMs: 5_000 },
+    )
+    const attached = await transport.send<{ sessionId: string }>(
+      'Target.attachToTarget',
+      { targetId: created.targetId, flatten: true },
+      { timeoutMs: 5_000 },
+    )
+    this.chromeManager.pinTab(created.targetId)
+    engine.registerTab({
+      tabId: created.targetId,
+      target: 'chrome',
+      targetId: created.targetId,
+      cdpSessionId: attached.sessionId,
+      url: targetUrl,
+      title: '',
+      active: true,
+      pinned: true,
+    })
+    void transport.send('Target.activateTarget', { targetId: created.targetId }, { timeoutMs: 2_000 }).catch(() => {})
+    return created.targetId
+  }
+
+  async closeLiveTab(
+    tabId: string,
+    activeViewerTabId?: string,
+  ): Promise<{ closed: boolean; nextTabId: string | null; closedActive: boolean }> {
+    const transport = this.chromeManager.getTransport()
+    const engine = this.syncChromeEngine()
+    if (!transport || !transport.isConnected() || !engine) {
+      throw new ApiError(409, 'System Chrome is not connected for live view.', 'CHROME_NOT_CONNECTED')
+    }
+    const tabsBefore = await this.listChromeLiveTabs(activeViewerTabId ?? tabId)
+    if (tabsBefore.length <= 1) {
+      // Keep at least one tab open so closing the last tab navigates to blank instead of killing Chrome.
+      await this.dispatchLiveInput(tabId, { type: 'navigate', url: 'about:blank' }).catch(() => {})
+      const activeStream = this.liveScreencasts.get(activeViewerTabId ?? tabId)
+      if (activeStream) {
+        await this.syncLiveTabMetadata(activeStream)
+      }
+      return { closed: false, nextTabId: activeViewerTabId ?? tabId, closedActive: false }
+    }
+    await transport.send('Target.closeTarget', { targetId: tabId }, { timeoutMs: 5_000 })
+    engine.unregisterTab(tabId)
+    this.chromeManager.unpinTab(tabId)
+    const remaining = tabsBefore.filter((t) => t.tabId !== tabId)
+    const closedActive = !activeViewerTabId || activeViewerTabId === tabId
+    const nextTabId = closedActive ? (remaining[0]?.tabId ?? null) : activeViewerTabId
+    await this.handleChromeTabClosed(tabId, nextTabId)
+    return { closed: true, nextTabId, closedActive }
+  }
+
+  async dispatchLiveInput(
+    requestedTabId: string | undefined,
+    event: RemoteBrowserLiveInputEvent,
+  ): Promise<void> {
+    const strictTabMatch = Boolean(requestedTabId && requestedTabId !== 'active')
+    const { transport, engine, tab } = await this.resolveChromeLiveTab(
+      requestedTabId,
+      undefined,
+      { strictTabMatch },
+    )
+    const sessionId = tab.cdpSessionId!
+    const stream = this.liveScreencasts.get(tab.tabId)
+
+    if (event.type === 'mouse') {
+      const button = event.button ?? 'left'
+      await transport.send(
+        'Input.dispatchMouseEvent',
+        {
+          type: event.eventType,
+          x: Math.round(event.x),
+          y: Math.round(event.y),
+          button: event.eventType === 'mouseMoved' ? 'none' : button,
+          clickCount: event.clickCount ?? (event.eventType === 'mouseMoved' ? 0 : 1),
+          modifiers: event.modifiers ?? 0,
+        },
+        { sessionId, timeoutMs: 3_000 },
+      )
+      if (stream && event.eventType !== 'mouseMoved') {
+        this.scheduleFallbackCapture(stream, LIVE_SCREENCAST_POST_ACTION_DELAY_MS)
+      }
+      return
+    }
+
+    if (event.type === 'wheel') {
+      await transport.send(
+        'Input.dispatchMouseEvent',
+        {
+          type: 'mouseWheel',
+          x: Math.round(event.x),
+          y: Math.round(event.y),
+          deltaX: Math.round(event.deltaX),
+          deltaY: Math.round(event.deltaY),
+        },
+        { sessionId, timeoutMs: 3_000 },
+      )
+      if (stream) {
+        this.scheduleFallbackCapture(stream, LIVE_SCREENCAST_POST_ACTION_DELAY_MS)
+      }
+      return
+    }
+
+    if (event.type === 'key') {
+      await transport.send(
+        'Input.dispatchKeyEvent',
+        {
+          type: event.eventType,
+          key: event.key,
+          ...(event.code ? { code: event.code } : {}),
+          ...(event.text ? { text: event.text, unmodifiedText: event.text } : {}),
+          ...(event.windowsVirtualKeyCode !== undefined ? { windowsVirtualKeyCode: event.windowsVirtualKeyCode } : {}),
+          modifiers: event.modifiers ?? 0,
+        },
+        { sessionId, timeoutMs: 3_000 },
+      )
+      if (stream && event.eventType === 'keyUp') {
+        this.scheduleFallbackCapture(stream, LIVE_SCREENCAST_POST_ACTION_DELAY_MS)
+      }
+      return
+    }
+
+    if (event.type === 'text') {
+      if (event.text) {
+        await transport.send(
+          'Input.insertText',
+          { text: event.text },
+          { sessionId, timeoutMs: 3_000 },
+        )
+        if (stream) {
+          this.scheduleFallbackCapture(stream, LIVE_SCREENCAST_POST_ACTION_DELAY_MS)
+        }
+      }
+      return
+    }
+
+    if (event.type === 'navigate') {
+      const targetHref = event.url === 'about:blank'
+        ? 'about:blank'
+        : engine.navigationGuard.assertAllowed(event.url).href
+      const navRes = await transport.send<{ errorText?: string }>(
+        'Page.navigate',
+        { url: targetHref },
+        { sessionId, timeoutMs: 10_000 },
+      )
+      if (navRes?.errorText) {
+        throw new Error(`Navigation failed: ${navRes.errorText}`)
+      }
+      const currentTab = engine.getTab(tab.tabId)
+      if (currentTab) {
+        engine.registerTab({ ...currentTab, url: targetHref })
+      }
+      this.broadcastLiveViewStatus(tab.tabId, engine.getControlState(tab.tabId), {
+        url: targetHref,
+      })
+      if (stream) {
+        this.scheduleFallbackCapture(stream, LIVE_SCREENCAST_POST_ACTION_DELAY_MS)
+      }
+      return
+    }
+
+    if (event.type === 'back' || event.type === 'forward') {
+      const hist = await transport.send<{
+        currentIndex?: number
+        entries?: Array<{ id: number; url: string; title?: string }>
+      }>('Page.getNavigationHistory', undefined, { sessionId, timeoutMs: 3_000 })
+      const idx = hist.currentIndex ?? 0
+      const targetIdx = event.type === 'back' ? idx - 1 : idx + 1
+      const entry = hist.entries?.[targetIdx]
+      if (!entry) return
+      if (entry.url && entry.url !== 'about:blank') {
+        engine.navigationGuard.assertAllowed(entry.url)
+      }
+      await transport.send(
+        'Page.navigateToHistoryEntry',
+        { entryId: entry.id },
+        { sessionId, timeoutMs: 10_000 },
+      )
+      if (stream) {
+        void this.syncLiveTabMetadata(stream)
+        this.scheduleFallbackCapture(stream, LIVE_SCREENCAST_POST_ACTION_DELAY_MS)
+      }
+      return
+    }
+
+    if (event.type === 'reload') {
+      await transport.send('Page.reload', {}, { sessionId, timeoutMs: 10_000 })
+      if (stream) {
+        this.scheduleFallbackCapture(stream, LIVE_SCREENCAST_POST_ACTION_DELAY_MS)
+      }
+      return
+    }
+
+    if (event.type === 'refresh') {
+      if (stream) {
+        await Promise.allSettled([
+          this.captureFallbackFrame(stream, { force: true }),
+          this.syncLiveTabMetadata(stream),
+        ])
+      }
+    }
+  }
+
+  private stopAllLiveScreencasts(): void {
+    const transport = this.chromeManager.getTransport()
+    for (const conn of this.liveViewConnections.values()) {
+      conn.detached = true
+    }
+    this.liveViewConnections.clear()
+    for (const active of this.liveScreencasts.values()) {
+      this.clearLiveStreamTimers(active)
+      active.unsubEvent()
+      if (transport?.isConnected()) {
+        void transport
+          .send('Page.stopScreencast', undefined, { sessionId: active.cdpSessionId, timeoutMs: 1_500 })
+          .catch(() => {})
+      }
+    }
+    this.liveScreencasts.clear()
+  }
+
   async dispose(): Promise<void> {
+    this.stopAllLiveScreencasts()
     this.unsubBridgeEvents?.()
     this.unsubBridgeEvents = null
     this.workspaceEngine?.dispose()
@@ -1976,6 +3831,11 @@ export function getBrowserUseService(): BrowserUseService {
   if (!singletonService) {
     singletonService = new BrowserUseService()
   }
+  return singletonService
+}
+
+/** Read-only peek that never lazily constructs the BrowserUseService singleton. */
+export function peekBrowserUseService(): BrowserUseService | null {
   return singletonService
 }
 

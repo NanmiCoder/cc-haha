@@ -59,7 +59,7 @@ export function resolveHistoryPhases(
   if (run.phases.length > 0) return run.phases
   if (detail?.phases?.length) {
     return detail.phases
-      .map((phase, index) => ({ index: index + 1, title: phase.title.trim() }))
+      .map((phase, index) => ({ index: index + 1, title: phase.title.trim(), agents: [] }))
       .filter((phase) => phase.title.length > 0)
   }
   return []

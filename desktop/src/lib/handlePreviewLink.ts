@@ -1,5 +1,6 @@
 import { classifyPreviewLink, type PreviewLinkTarget } from './previewLinkRouter'
 import { shouldOfferStaticHtmlPreview } from './htmlPreviewPolicy'
+import type { FileLinkOpenMode } from './openTargetPreferences'
 
 export type PreviewLinkReveal = { line: number; column?: number }
 
@@ -10,6 +11,10 @@ export type PreviewLinkDeps = {
   /** `reveal` carries the `:42` suffix through to the code view's scroll target. */
   openFilePreview: (sessionId: string, path: string, reveal?: PreviewLinkReveal) => void
   openSystemFile: (path: string) => void
+  /** Reveal a local file in the OS file manager (Finder / File Explorer / File Manager). */
+  revealInFileManager?: (path: string) => void
+  /** Preferred default action for local file links; defaults to `'workspace'`. */
+  fileLinkOpenMode?: FileLinkOpenMode
   openExternal: (url: string) => void
 }
 
@@ -78,12 +83,53 @@ export function filesystemImageUrl(base: string, filePath: string): string {
   return `${base.replace(/\/$/, '')}/api/filesystem/file?path=${encodeURIComponent(filePath)}`
 }
 
+/**
+ * True when a `~/...` path climbs above `~` (e.g. `~/../outside.html`).
+ * Such paths cannot travel as PATH segments under `/local-file/` because WHATWG
+ * URL parsing collapses `..` and pops `~` (or even `/local-file/`), pointing
+ * the server at the wrong filesystem path.
+ */
+function homeRelativeClimbsAboveHome(p: string): boolean {
+  const slashed = p.replace(/\\/g, '/')
+  if (!slashed.startsWith('~/')) return false
+  let depth = 0
+  for (const segment of slashed.slice(2).split('/')) {
+    if (!segment || segment === '.') continue
+    if (segment === '..') {
+      depth -= 1
+      if (depth < 0) return true
+    } else {
+      depth += 1
+    }
+  }
+  return false
+}
+
 /** Returns true if handled (caller should preventDefault). */
 export function handlePreviewLink(href: PreviewLinkTarget, deps: PreviewLinkDeps): boolean {
   const cls = classifyPreviewLink(href)
+  const fileLinkOpenMode = deps.fileLinkOpenMode ?? 'workspace'
   const reveal: PreviewLinkReveal | undefined = cls.line
     ? { line: cls.line, ...(cls.column ? { column: cls.column } : {}) }
     : undefined
+
+  // Local files honor the user's preferred left-click action while keeping
+  // loopback URLs (in-app browser) and remote URLs (external browser) intact.
+  const isLocalFile =
+    cls.kind === 'browser-file'
+    || cls.kind === 'file-preview'
+    || cls.kind === 'system-file'
+  if (isLocalFile && cls.path) {
+    if (fileLinkOpenMode === 'system') {
+      deps.openSystemFile(cls.path)
+      return true
+    }
+    if (fileLinkOpenMode === 'fileManager' && deps.revealInFileManager) {
+      deps.revealInFileManager(cls.path)
+      return true
+    }
+  }
+
   switch (cls.kind) {
     case 'browser-localhost':
       deps.openBrowser(deps.sessionId, cls.url!)
@@ -95,6 +141,10 @@ export function handlePreviewLink(href: PreviewLinkTarget, deps: PreviewLinkDeps
       // Relative paths stay workspace-scoped via /preview-fs.
       if (!isRootedLocalPath(filePath) && !shouldOfferStaticHtmlPreview(filePath)) {
         deps.openFilePreview(deps.sessionId, filePath, reveal)
+        return true
+      }
+      if (homeRelativeClimbsAboveHome(filePath)) {
+        deps.openSystemFile(filePath)
         return true
       }
       const url = isRootedLocalPath(filePath)

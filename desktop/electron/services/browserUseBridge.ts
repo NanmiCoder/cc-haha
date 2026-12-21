@@ -118,6 +118,7 @@ export type ElectronBrowserBridgeOptions = {
   workspaceBrowser: BrowserUseWorkspaceHost
   emitToRenderer: (event: BrowserUseRendererEvent) => boolean
   isRendererVisible?: () => boolean
+  restartAdapters?: (target?: 'wechat') => Promise<void>
   ensureTabTimeoutMs?: number
 }
 
@@ -196,6 +197,7 @@ export class ElectronBrowserBridge {
   private readonly workspaceBrowser: BrowserUseWorkspaceHost
   private readonly emitToRenderer: (event: BrowserUseRendererEvent) => boolean
   private readonly isRendererVisible: () => boolean
+  private readonly restartAdapters?: (target?: 'wechat') => Promise<void>
   private readonly ensureTabTimeoutMs: number
   private server: http.Server | null = null
   private startPromise: Promise<string> | null = null
@@ -213,6 +215,7 @@ export class ElectronBrowserBridge {
     this.workspaceBrowser = options.workspaceBrowser
     this.emitToRenderer = options.emitToRenderer
     this.isRendererVisible = options.isRendererVisible ?? (() => true)
+    this.restartAdapters = options.restartAdapters
     this.ensureTabTimeoutMs = options.ensureTabTimeoutMs ?? DEFAULT_ENSURE_TAB_TIMEOUT_MS
     this.unsubPageClosed = this.workspaceBrowser.onPageClosed(event => {
       this.activeControlTabs.delete(event.tabId)
@@ -276,6 +279,11 @@ export class ElectronBrowserBridge {
 
   /** Called by the CDP lease manager when a guest emits a CDP event or detaches. */
   pushCdpEvent(event: { tabId: string, method: string, params: Record<string, unknown> }): void {
+    if (event.method === 'Inspector.detached') {
+      for (const client of this.wsClients) {
+        client.leases.delete(event.tabId)
+      }
+    }
     this.broadcastEvent('cdp.event', event)
   }
 
@@ -418,6 +426,26 @@ export class ElectronBrowserBridge {
     const url = new URL(request.url ?? '/', 'http://127.0.0.1')
     if (request.method === 'GET' && url.pathname === '/health') {
       writeJson(response, 200, { ok: true })
+      return
+    }
+
+    if (request.method === 'POST' && url.pathname === '/host/adapters/restart') {
+      if (!this.restartAdapters) {
+        writeJson(response, 501, { ok: false, error: 'Adapter restart hook is not configured' })
+        return
+      }
+      try {
+        const body = await readBody(request, MAX_HTTP_BODY_BYTES)
+        const parsed = body.length > 0 ? JSON.parse(body.toString('utf8')) as unknown : {}
+        const target = isPlainRecord(parsed) && parsed.target === 'wechat' ? 'wechat' : undefined
+        await this.restartAdapters(target)
+        writeJson(response, 200, { ok: true })
+      } catch (error) {
+        writeJson(response, 500, {
+          ok: false,
+          error: error instanceof Error ? error.message : 'Failed to restart adapters',
+        })
+      }
       return
     }
 

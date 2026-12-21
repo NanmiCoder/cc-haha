@@ -1,5 +1,11 @@
 import type { AttachmentRef } from '../../../src/server/ws/events'
-import type { ChatItem, ClientMessage, Host } from './types'
+import {
+  stripBrowserUseRequest,
+  withBrowserUseRequest,
+  type BrowserPreferredTarget,
+} from './browserUse'
+import type { ChatItem, ClientMessage, Host, SessionReference } from './types'
+export type { SessionReference } from './types'
 
 export type ComposerAttachment = AttachmentRef & {
   id: string
@@ -16,16 +22,98 @@ export type SkillCommand = {
 }
 const teamBlock =
   '<agent-team-request>\nUse an Agent Team for this request: create a team, split the goal below into tasks with clear owners, and coordinate the teammates until the goal is done.\n</agent-team-request>'
+const TEAM_REQUEST_BLOCK = /<agent-team-request>[\s\S]*?<\/agent-team-request>\n*/
 export const attachmentOnlyPlaceholder = (text: string) =>
   text === 'Please analyze the attached files.' ||
   text === 'Please analyze the attached image.'
+export function stripAgentTeamRequest(text: string): {
+  content: string
+  requested: boolean
+} {
+  if (!text.includes('<agent-team-request>')) return { content: text, requested: false }
+  const next = text.replace(TEAM_REQUEST_BLOCK, '')
+  return { content: next, requested: next !== text }
+}
+export function normalizeSessionReferences(value: unknown): SessionReference[] {
+  if (!Array.isArray(value)) return []
+  const byId = new Map<string, SessionReference>()
+  for (const item of value.slice(0, 20)) {
+    if (
+      item &&
+      typeof item === 'object' &&
+      typeof (item as { sessionId?: unknown }).sessionId === 'string' &&
+      (item as { sessionId: string }).sessionId.length > 0 &&
+      (item as { sessionId: string }).sessionId.length <= 200
+    ) {
+      const sessionId = (item as { sessionId: string }).sessionId
+      const rawTitle = (item as { title?: unknown }).title
+      const title = typeof rawTitle === 'string' && rawTitle.trim() ? rawTitle.trim() : undefined
+      if (!byId.has(sessionId) || (!byId.get(sessionId)?.title && title)) {
+        byId.set(sessionId, title ? { sessionId, title } : { sessionId })
+      }
+    }
+  }
+  return [...byId.values()]
+}
+
+/** Restore the server's trailing envelope, leaving literal/invalid tags untouched. */
+export function splitSessionReferenceContext(text: string): {
+  content: string
+  sessionReferences: SessionReference[]
+} {
+  const match =
+    /(?:^|\n\n)<session_references>\n[^\n]*\n([^\n]+)\n<\/session_references>\s*$/.exec(text)
+  if (!match) return { content: text, sessionReferences: [] }
+  try {
+    const value: unknown = JSON.parse(match[1]!)
+    const references = normalizeSessionReferences(value)
+    if (!Array.isArray(value) || !references.length || references.length !== value.length) {
+      return { content: text, sessionReferences: [] }
+    }
+    return { content: text.slice(0, match.index).trimEnd(), sessionReferences: references }
+  } catch {
+    return { content: text, sessionReferences: [] }
+  }
+}
+
+export function stripComposerRequestEnvelopes(text: string): {
+  content: string
+  team: boolean
+  browserTarget?: BrowserPreferredTarget
+  sessionReferences?: SessionReference[]
+} {
+  const sessionResult = splitSessionReferenceContext(text)
+  let content = sessionResult.content
+  let team = false
+  let browserTarget: BrowserPreferredTarget | undefined
+  // Strip each envelope at most once in either order so quoted tags inside user text survive.
+  for (let pass = 0; pass < 2; pass++) {
+    if (!team) {
+      const teamResult = stripAgentTeamRequest(content)
+      if (teamResult.requested) {
+        team = true
+        content = teamResult.content
+      }
+    }
+    if (!browserTarget) {
+      const browserResult = stripBrowserUseRequest(content)
+      if (browserResult.requested) {
+        browserTarget = browserResult.target ?? 'auto'
+        content = browserResult.content
+      }
+    }
+  }
+  return {
+    content,
+    team,
+    ...(browserTarget ? { browserTarget } : {}),
+    ...(sessionResult.sessionReferences.length
+      ? { sessionReferences: sessionResult.sessionReferences }
+      : {}),
+  }
+}
 export function visibleMessageText(text: string) {
-  return text
-    .replace(/<agent-team-request>[\s\S]*?<\/agent-team-request>\n*/, '')
-    .replace(
-      /<browser-use-request(?:\s+target="(?:auto|workspace|chrome)")?>[\s\S]*?<\/browser-use-request>\n*/,
-      ''
-    )
+  return stripComposerRequestEnvelopes(text).content
 }
 // Same generated formats as desktop/src/stores/chatStore.ts. These are only
 // consumed with a real history image or an optimistic image attachment.
@@ -118,18 +206,33 @@ export function buildComposerMessage(
   text: string,
   attachments: ComposerAttachment[],
   team: boolean,
-  options?: { antigravity?: boolean }
+  options?: {
+    antigravity?: boolean
+    browserUse?: BrowserPreferredTarget | false
+    sessionReferences?: { sessionId: string }[]
+  }
 ): Extract<ClientMessage, { type: 'user_message' }> {
   const content = text.trim()
   if (!content && !attachments.length)
     throw new Error('请先写下消息或添加材料。')
+  const antigravitySwarm = team && options?.antigravity
+  const body =
+    antigravitySwarm && options?.browserUse && LEADING_SWARM_COMMAND.test(content)
+      ? content.replace(/^\/swarm(?:\s+|$)/i, '')
+      : content
+  const withBrowser = options?.browserUse
+    ? withBrowserUseRequest(body, options.browserUse)
+    : body
+  const sessionReferences = normalizeSessionReferences(options?.sessionReferences).map(
+    ({ sessionId }) => ({ sessionId })
+  )
   return {
     type: 'user_message',
     content: team
       ? (options?.antigravity
-          ? withAntigravitySwarmRequest(content)
-          : `${teamBlock}${content ? `\n\n${content}` : ''}`)
-      : content,
+          ? withAntigravitySwarmRequest(withBrowser)
+          : `${teamBlock}${withBrowser ? `\n\n${withBrowser}` : ''}`)
+      : withBrowser,
     ...(attachments.length
       ? {
           attachments: attachments.map(
@@ -143,6 +246,7 @@ export function buildComposerMessage(
           ),
         }
       : {}),
+    ...(sessionReferences.length ? { sessionReferences } : {}),
   }
 }
 /** 一条消息（含附件）的上限：局域网 8 MB，公网中继 1 MB。 */

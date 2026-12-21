@@ -23,6 +23,7 @@ const openProjectMenuMock = vi.hoisted(() => ({
 }))
 const sessionsApiMock = vi.hoisted(() => ({
   delete: vi.fn(() => Promise.resolve()),
+  getLiveStatus: vi.fn(async () => ({ sessions: [] as Array<{ id: string; activityState: 'running' | 'waiting' }> })),
 }))
 const teamsApiMock = vi.hoisted(() => ({
   getWorkbenchForSession: vi.fn<() => Promise<TeamWorkbenchSessionTimeline>>(),
@@ -159,6 +160,7 @@ vi.mock('../../api/sessions', () => ({
     branch: vi.fn(),
     create: vi.fn(),
     delete: deleteSessionMock,
+    getLiveStatus: sessionsApiMock.getLiveStatus,
     list: vi.fn(),
     rename: vi.fn(),
   },
@@ -167,7 +169,7 @@ vi.mock('../../api/sessions', () => ({
 vi.mock('../../i18n', () => ({
   useTranslation: () => (key: string, params?: Record<string, string | number>) => {
     const translations: Record<string, string> = {
-      'sidebar.extensions': 'Extension Market',
+      'sidebar.extensions': 'Plugins',
       'sidebar.sessionNeedsAttention': 'Waiting for your approval',
       'tabs.close': 'Close',
       'tabs.closeOthers': 'Close Others',
@@ -292,6 +294,8 @@ describe('TabBar', () => {
     openProjectMenuMock.paths = []
     sessionsApiMock.delete.mockClear()
     sessionsApiMock.delete.mockResolvedValue(undefined)
+    sessionsApiMock.getLiveStatus.mockReset()
+    sessionsApiMock.getLiveStatus.mockResolvedValue({ sessions: [] })
     teamsApiMock.getWorkbenchForSession.mockReset()
     windowControlsMock.show = true
     vi.resetModules()
@@ -1280,6 +1284,89 @@ describe('TabBar', () => {
     expect(screen.queryByTestId('session-activity-badge')).not.toBeInTheDocument()
   })
 
+  it('shows a quiet running dot on the Activity button while a SubAgent runs and hides it when opened or settled', async () => {
+    const { TabBar } = await import('./TabBar')
+    const { useTabStore } = await import('../../stores/tabStore')
+    const { useChatStore } = await import('../../stores/chatStore')
+    const { useSessionStore } = await import('../../stores/sessionStore')
+    const { useActivityPanelStore } = await import('../../stores/activityPanelStore')
+
+    const sessionId = 'session-subagent-dot'
+    useActivityPanelStore.getState().close(sessionId)
+    useTabStore.setState({
+      tabs: [{ sessionId, title: 'SubAgent Session', type: 'session', status: 'idle' }],
+      activeTabId: sessionId,
+    })
+    useSessionStore.setState({
+      sessions: [{ id: sessionId, title: 'SubAgent Session', workDir: '/tmp/project', workDirExists: true }],
+    } as Partial<ReturnType<typeof useSessionStore.getState>>)
+    useChatStore.setState({
+      sessions: {
+        [sessionId]: {
+          ...makeChatSession('idle'),
+          backgroundAgentTasks: {
+            'agent-1': {
+              taskId: 'agent-1',
+              toolUseId: 'tu-agent-1',
+              taskType: 'local_agent',
+              status: 'running',
+              description: 'CC-Haha Codebase Researcher',
+              startedAt: 1000,
+              updatedAt: 1000,
+            },
+          },
+        },
+      },
+      disconnectSession: vi.fn(),
+    } as Partial<ReturnType<typeof useChatStore.getState>>)
+
+    await act(async () => {
+      render(<TabBar />)
+    })
+
+    const button = screen.getByRole('button', { name: /activity/i })
+    expect(button).toHaveAttribute('data-running', 'true')
+    expect(screen.getByTestId('session-activity-running-dot')).toBeInTheDocument()
+    expect(screen.queryByTestId('session-activity-badge')).not.toBeInTheDocument()
+
+    // Opening the Activity panel hides the running dot since the panel itself shows the live status.
+    act(() => {
+      useActivityPanelStore.getState().open(sessionId)
+    })
+    expect(screen.queryByTestId('session-activity-running-dot')).not.toBeInTheDocument()
+
+    // Closing while still running restores the dot.
+    act(() => {
+      useActivityPanelStore.getState().close(sessionId)
+    })
+    expect(screen.getByTestId('session-activity-running-dot')).toBeInTheDocument()
+
+    // Once the SubAgent finishes, the dot disappears without leaving any attention badge behind.
+    act(() => {
+      useChatStore.setState({
+        sessions: {
+          [sessionId]: {
+            ...makeChatSession('idle'),
+            backgroundAgentTasks: {
+              'agent-1': {
+                taskId: 'agent-1',
+                toolUseId: 'tu-agent-1',
+                taskType: 'local_agent',
+                status: 'completed',
+                description: 'CC-Haha Codebase Researcher',
+                startedAt: 1000,
+                updatedAt: 2000,
+              },
+            },
+          },
+        },
+      })
+    })
+    expect(screen.getByRole('button', { name: /activity/i })).toHaveAttribute('data-running', 'false')
+    expect(screen.queryByTestId('session-activity-running-dot')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('session-activity-badge')).not.toBeInTheDocument()
+  })
+
   it('drops the glyph from chat tabs but keeps it on the ones that are not chats', async () => {
     const { TabBar } = await import('./TabBar')
     const { useTabStore } = await import('../../stores/tabStore')
@@ -1309,7 +1396,7 @@ describe('TabBar', () => {
     const glyphOf = (title: string) => screen.getByText(title).previousElementSibling
     expect(glyphOf('Idle Session')?.querySelector('svg')).toBeNull()
     expect(glyphOf('Terminal')?.querySelector('[data-tab-type-icon="terminal"]')).toHaveClass('lucide-square-terminal')
-    expect(glyphOf('Extension Market')?.querySelector('[data-tab-type-icon="market"]')).toHaveClass('lucide-store')
+    expect(glyphOf('Plugins')?.querySelector('[data-tab-type-icon="market"]')).toHaveClass('lucide-puzzle')
     // Glyphs are svg now; no icon-font ligature text leaks into the title row.
     expect(glyphOf('Terminal')?.textContent).toBe('')
   })
@@ -1905,7 +1992,7 @@ describe('TabBar', () => {
     for (const [title, id] of [
       ['Localized Settings', '__settings__'],
       ['Terminal', '__terminal__1'],
-      ['Extension Market', '__market__'],
+      ['Plugins', '__market__'],
       ['Header session', 'header-session'],
     ] as const) {
       fireEvent.click(screen.getByText(title))
@@ -2757,7 +2844,7 @@ describe('TabBar', () => {
       render(<TabBar />)
     })
 
-    fireEvent.click(screen.getByLabelText('Close Extension Market'))
+    fireEvent.click(screen.getByLabelText('Close Plugins'))
 
     expect(disconnectSession).not.toHaveBeenCalled()
     expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual(['tab-1'])
@@ -4032,6 +4119,346 @@ describe('TabBar', () => {
           'focus-visible:ring-[var(--color-border-focus)]',
         )
       }
+    })
+
+    it('closes a background tab on middle-click without activating or dragging it', async () => {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+
+      useTabStore.setState({
+        tabs: [
+          { sessionId: 'tab-a', title: 'Session A', type: 'session', status: 'idle' },
+          { sessionId: 'tab-b', title: 'Session B', type: 'session', status: 'idle' },
+          { sessionId: 'tab-c', title: 'Session C', type: 'session', status: 'idle' },
+        ],
+        activeTabId: 'tab-a',
+        closedSessionTabs: [],
+      })
+
+      await act(async () => {
+        render(<TabBar />)
+      })
+
+      const targetTab = screen.getByText('Session B').closest('.tab-strip-item') as HTMLElement
+      const down = new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 1 })
+      const up = new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 1 })
+      const aux = new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 })
+
+      act(() => {
+        targetTab.dispatchEvent(down)
+        targetTab.dispatchEvent(up)
+        targetTab.dispatchEvent(aux)
+      })
+
+      expect(down.defaultPrevented).toBe(true)
+      expect(up.defaultPrevented).toBe(true)
+      expect(aux.defaultPrevented).toBe(true)
+      expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual(['tab-a', 'tab-c'])
+      expect(useTabStore.getState().activeTabId).toBe('tab-a')
+    })
+
+    it('opens the running-session close confirmation dialog on middle-click', async () => {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+      const { useChatStore } = await import('../../stores/chatStore')
+
+      useTabStore.setState({
+        tabs: [
+          { sessionId: 'tab-a', title: 'Session A', type: 'session', status: 'idle' },
+          { sessionId: 'tab-running', title: 'Running Session', type: 'session', status: 'running' },
+        ],
+        activeTabId: 'tab-a',
+        closedSessionTabs: [],
+      })
+      useChatStore.setState({
+        sessions: {
+          'tab-running': makeChatSession('streaming'),
+        },
+      } as Partial<ReturnType<typeof useChatStore.getState>>)
+
+      await act(async () => {
+        render(<TabBar />)
+      })
+
+      const runningTab = screen.getByText('Running Session').closest('.tab-strip-item') as HTMLElement
+      act(() => {
+        runningTab.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 }))
+      })
+
+      expect(screen.getByRole('dialog', { name: 'Session Running' })).toBeInTheDocument()
+      expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual(['tab-a', 'tab-running'])
+      expect(useTabStore.getState().activeTabId).toBe('tab-a')
+    })
+
+    it('does not close a tab on non-middle auxclick buttons', async () => {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+
+      useTabStore.setState({
+        tabs: [
+          { sessionId: 'tab-a', title: 'Session A', type: 'session', status: 'idle' },
+          { sessionId: 'tab-b', title: 'Session B', type: 'session', status: 'idle' },
+        ],
+        activeTabId: 'tab-a',
+        closedSessionTabs: [],
+      })
+
+      await act(async () => {
+        render(<TabBar />)
+      })
+
+      const targetTab = screen.getByText('Session B').closest('.tab-strip-item') as HTMLElement
+      act(() => {
+        for (const button of [0, 2]) {
+          targetTab.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, cancelable: true, button }))
+        }
+      })
+
+      expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual(['tab-a', 'tab-b'])
+      expect(useTabStore.getState().activeTabId).toBe('tab-a')
+    })
+
+    it('scrolls the overflowing tab strip horizontally on mouse wheel and keeps user scroll position across resizes', async () => {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+
+      useTabStore.setState({
+        tabs: [
+          { sessionId: 'tab-1', title: 'Session 1', type: 'session', status: 'idle' },
+          { sessionId: 'tab-2', title: 'Session 2', type: 'session', status: 'idle' },
+          { sessionId: 'tab-3', title: 'Session 3', type: 'session', status: 'idle' },
+          { sessionId: 'tab-4', title: 'Session 4', type: 'session', status: 'idle' },
+        ],
+        activeTabId: 'tab-1',
+      })
+
+      await act(async () => {
+        render(<TabBar />)
+      })
+
+      const strip = screen.getByTestId('tab-bar-scroll-region')
+      const activeTab = strip.querySelector('[data-active="true"]') as HTMLElement
+      let scrollLeft = 0
+      stubRect(strip, 0, 300)
+      stubRect(activeTab, -40, 100)
+      Object.defineProperty(strip, 'clientWidth', { configurable: true, get: () => 300 })
+      Object.defineProperty(strip, 'scrollWidth', { configurable: true, get: () => 900 })
+      Object.defineProperty(strip, 'scrollLeft', {
+        configurable: true,
+        get: () => scrollLeft,
+        set: (value: number) => { scrollLeft = value },
+      })
+
+      const wheelRight = new WheelEvent('wheel', { deltaY: 140, bubbles: true, cancelable: true })
+      act(() => { strip.dispatchEvent(wheelRight) })
+
+      expect(wheelRight.defaultPrevented).toBe(true)
+      expect(scrollLeft).toBe(140)
+      expect(screen.getByRole('button', { name: 'Scroll tabs left' })).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Scroll tabs right' })).toBeInTheDocument()
+
+      // A chevron mounting narrows the strip and fires ResizeObserver; wheel
+      // scrolling marks the strip user-driven so it must not snap back.
+      scrollIntoViewMock.mockClear()
+      fireStripResize()
+      expect(scrollIntoViewMock).not.toHaveBeenCalled()
+
+      // Trackpad horizontal swipe (`deltaX`) scrolls the same strip.
+      const swipeLeft = new WheelEvent('wheel', { deltaX: -60, deltaY: 0, bubbles: true, cancelable: true })
+      act(() => { strip.dispatchEvent(swipeLeft) })
+      expect(swipeLeft.defaultPrevented).toBe(true)
+      expect(scrollLeft).toBe(80)
+
+      // Zoom gestures (Ctrl+wheel) are left alone.
+      const zoomWheel = new WheelEvent('wheel', { deltaY: 100, ctrlKey: true, bubbles: true, cancelable: true })
+      act(() => { strip.dispatchEvent(zoomWheel) })
+      expect(zoomWheel.defaultPrevented).toBe(false)
+      expect(scrollLeft).toBe(80)
+    })
+
+    it('pans the overflowing tab strip on middle-button drag without closing the tab', async () => {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+
+      useTabStore.setState({
+        tabs: [
+          { sessionId: 'tab-a', title: 'Session A', type: 'session', status: 'idle' },
+          { sessionId: 'tab-b', title: 'Session B', type: 'session', status: 'idle' },
+          { sessionId: 'tab-c', title: 'Session C', type: 'session', status: 'idle' },
+        ],
+        activeTabId: 'tab-a',
+        closedSessionTabs: [],
+      })
+
+      await act(async () => {
+        render(<TabBar />)
+      })
+
+      const strip = screen.getByTestId('tab-bar-scroll-region')
+      let scrollLeft = 40
+      Object.defineProperty(strip, 'clientWidth', { configurable: true, get: () => 300 })
+      Object.defineProperty(strip, 'scrollWidth', { configurable: true, get: () => 900 })
+      Object.defineProperty(strip, 'scrollLeft', {
+        configurable: true,
+        get: () => scrollLeft,
+        set: (value: number) => { scrollLeft = value },
+      })
+
+      const targetTab = screen.getByText('Session B').closest('.tab-strip-item') as HTMLElement
+      act(() => {
+        targetTab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 1, clientX: 200 }))
+        window.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 110 }))
+        targetTab.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 1, clientX: 110 }))
+        targetTab.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 }))
+      })
+
+      expect(scrollLeft).toBe(130)
+      expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual(['tab-a', 'tab-b', 'tab-c'])
+
+      // A plain middle-click afterwards still closes the tab.
+      act(() => {
+        targetTab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 1, clientX: 200 }))
+        targetTab.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 1, clientX: 200 }))
+        targetTab.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 }))
+      })
+      expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual(['tab-a', 'tab-c'])
+    })
+
+    it('surfaces session project name and directory in the top tab hover tooltip', async () => {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+      const { useSessionStore } = await import('../../stores/sessionStore')
+
+      useTabStore.setState({
+        tabs: [
+          { sessionId: 'tab-1', title: 'Fix scrollbar', type: 'session', status: 'idle' },
+          { sessionId: 'settings', title: 'Settings', type: 'settings', status: 'idle' },
+        ],
+        activeTabId: 'tab-1',
+      })
+      useSessionStore.setState({
+        sessions: [{
+          id: 'tab-1',
+          title: 'Fix scrollbar',
+          createdAt: '2026-05-13T00:00:00.000Z',
+          modifiedAt: '2026-05-13T00:00:00.000Z',
+          messageCount: 3,
+          projectPath: '/Users/dev/cc-haha',
+          workDir: '/Users/dev/cc-haha',
+          workDirExists: true,
+        }],
+        activeSessionId: 'tab-1',
+      })
+
+      await act(async () => {
+        render(<TabBar />)
+      })
+
+      const sessionTab = screen.getByText('Fix scrollbar').closest('.tab-strip-item') as HTMLElement
+      const settingsTab = screen.getByText('Localized Settings').closest('.tab-strip-item') as HTMLElement
+      expect(sessionTab).toHaveAttribute('title', 'Fix scrollbar\ncc-haha · /Users/dev/cc-haha')
+      expect(settingsTab).toHaveAttribute('title', 'Localized Settings')
+    })
+
+    it('reserves macOS traffic-light space, omits Windows controls, and mirrors workspace controls when the sidebar is docked right', async () => {
+      const previousPlatform = Object.getOwnPropertyDescriptor(window.navigator, 'platform')
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+      const { useUIStore } = await import('../../stores/uiStore')
+
+      useTabStore.setState({
+        tabs: [{ sessionId: 'tab-right', title: 'Right Sidebar Tab', type: 'session', status: 'idle' }],
+        activeTabId: 'tab-right',
+      })
+      useUIStore.setState({ sidebarPosition: 'right', sidebarOpen: true })
+      windowControlsMock.show = true
+
+      try {
+        Object.defineProperty(window.navigator, 'platform', { configurable: true, value: 'MacIntel' })
+        const { rerender } = render(<TabBar />)
+
+        const macSpacer = screen.getByTestId('tab-bar-macos-traffic-light-spacer')
+        expect(macSpacer).toHaveAttribute('data-desktop-drag-region')
+        expect(macSpacer.style.width).toBe('calc(88px / var(--app-zoom, 1))')
+        expect(screen.queryByTestId('window-controls')).not.toBeInTheDocument()
+        expect(screen.queryByTestId('tab-bar-window-controls-spacer')).not.toBeInTheDocument()
+        expect(screen.getByTestId('workspace-toggle-side')).toHaveAttribute('data-workspace-side', 'left')
+
+        // On Windows when collapsed to the 72px rail, reserve the remaining 66px so
+        // top-right window controls never overlap TabBar's workspace controls.
+        Object.defineProperty(window.navigator, 'platform', { configurable: true, value: 'Win32' })
+        act(() => {
+          useUIStore.setState({ sidebarOpen: false })
+        })
+        rerender(<TabBar />)
+        expect(screen.queryByTestId('tab-bar-macos-traffic-light-spacer')).not.toBeInTheDocument()
+        expect(screen.getByTestId('tab-bar-window-controls-spacer')).toHaveClass('w-[66px]')
+        expect(screen.getByTestId('tab-bar-window-controls-spacer')).toHaveAttribute('data-desktop-drag-region')
+      } finally {
+        useUIStore.setState({ sidebarPosition: 'left', sidebarOpen: true })
+        windowControlsMock.show = false
+        if (previousPlatform) {
+          Object.defineProperty(window.navigator, 'platform', previousPlatform)
+        } else {
+          Reflect.deleteProperty(window.navigator, 'platform')
+        }
+      }
+    })
+
+    it('merges server live-status for unconnected tabs, respects connected socket state, and reflects cliRunState and isPreparingTurn', async () => {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+      const { useChatStore } = await import('../../stores/chatStore')
+
+      sessionsApiMock.getLiveStatus.mockResolvedValue({
+        sessions: [
+          { id: 'tab-remote-running', activityState: 'running' },
+          { id: 'tab-remote-waiting', activityState: 'waiting' },
+          { id: 'tab-connected-idle', activityState: 'running' },
+        ],
+      })
+      useTabStore.setState({
+        tabs: [
+          { sessionId: 'tab-remote-running', title: 'Remote Running', type: 'session', status: 'idle' },
+          { sessionId: 'tab-remote-waiting', title: 'Remote Waiting', type: 'session', status: 'idle' },
+          { sessionId: 'tab-connected-idle', title: 'Connected Idle', type: 'session', status: 'idle' },
+          { sessionId: 'tab-cli-running', title: 'CLI Running', type: 'session', status: 'idle' },
+          { sessionId: 'tab-preparing', title: 'Preparing Turn', type: 'session', status: 'idle' },
+        ],
+        activeTabId: 'tab-connected-idle',
+      })
+      useChatStore.setState({
+        sessions: {
+          'tab-connected-idle': makeChatSession('idle', { connectionState: 'connected' }),
+          'tab-cli-running': makeChatSession('idle', { connectionState: 'connected', cliRunState: 'running' }),
+          'tab-preparing': makeChatSession('idle', { connectionState: 'connected', isPreparingTurn: true }),
+        },
+      } as Partial<ReturnType<typeof useChatStore.getState>>)
+
+      render(<TabBar />)
+
+      await waitFor(() => {
+        const remoteRunningTab = screen.getByText('Remote Running').closest('.tab-strip-item') as HTMLElement
+        expect(within(remoteRunningTab).getByLabelText('Session running')).toBeInTheDocument()
+      })
+
+      const remoteWaitingTab = screen.getByText('Remote Waiting').closest('.tab-strip-item') as HTMLElement
+      expect(remoteWaitingTab).toHaveAttribute('data-attention', 'true')
+
+      const connectedIdleTab = screen.getByText('Connected Idle').closest('.tab-strip-item') as HTMLElement
+      expect(within(connectedIdleTab).queryByLabelText('Session running')).not.toBeInTheDocument()
+
+      const cliRunningTab = screen.getByText('CLI Running').closest('.tab-strip-item') as HTMLElement
+      expect(within(cliRunningTab).getByLabelText('Session running')).toBeInTheDocument()
+
+      const preparingTab = screen.getByText('Preparing Turn').closest('.tab-strip-item') as HTMLElement
+      expect(within(preparingTab).getByLabelText('Session running')).toBeInTheDocument()
+
+      // Closing an unconnected live-status running tab opens the running-session confirmation dialog.
+      const remoteRunningTab = screen.getByText('Remote Running').closest('.tab-strip-item') as HTMLElement
+      fireEvent.click(within(remoteRunningTab).getByRole('button', { name: 'Close Remote Running' }))
+      expect(await screen.findByText('Session Running')).toBeInTheDocument()
+      expect(useTabStore.getState().tabs.some((tab) => tab.sessionId === 'tab-remote-running')).toBe(true)
     })
   })
 })

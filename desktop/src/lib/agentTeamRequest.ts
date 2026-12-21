@@ -16,10 +16,20 @@ export const AGENT_TEAM_REQUEST_INSTRUCTION =
 
 const REQUEST_BLOCK = new RegExp(`${OPEN_TAG}[\\s\\S]*?${CLOSE_TAG}\\n*`)
 const LEADING_SWARM_COMMAND = /^\/swarm(?:\s|$)/i
+const LEADING_SLASH_COMMAND = /^\/([a-z0-9][\w:.-]*)(?:\s|$)/i
 
 export function withAgentTeamRequest(content: string): string {
   const block = `${OPEN_TAG}\n${AGENT_TEAM_REQUEST_INSTRUCTION}\n${CLOSE_TAG}`
   return content ? `${block}\n\n${content}` : block
+}
+
+/**
+ * Match genuine leading slash commands (`/clear`, `/init`, `/plan refactor`,
+ * `/plugin:cmd`, `/mcp:tool (MCP)`) while leaving Unix paths (`/Users/...`,
+ * `/tmp/...`) and comments (`// ...`) as ordinary prompts.
+ */
+export function isLeadingSlashCommand(text: string): boolean {
+  return LEADING_SLASH_COMMAND.test(text.trimStart())
 }
 
 export function isAntigravitySwarmRequest(text: string): boolean {

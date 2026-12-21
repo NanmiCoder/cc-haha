@@ -82,9 +82,11 @@ const CONFIG_PATCH_KEYS = new Set([
   'showCursorOverlay',
   'autoOpenWorkspacePanel',
   'managedChromeHeadless',
+  'autoLaunchManagedChrome',
   'blockedLoopbackPorts',
   'chromeBinaryPath',
   'chromeUserDataDir',
+  'chromeCdpUrl',
   'consentAcceptedAt',
 ])
 
@@ -134,6 +136,10 @@ export function parseBrowserUseConfigPatch(
   if ('managedChromeHeadless' in value) {
     if (typeof value.managedChromeHeadless !== 'boolean') return null
     patch.managedChromeHeadless = value.managedChromeHeadless
+  }
+  if ('autoLaunchManagedChrome' in value) {
+    if (typeof value.autoLaunchManagedChrome !== 'boolean') return null
+    patch.autoLaunchManagedChrome = value.autoLaunchManagedChrome
   }
   if ('blockedLoopbackPorts' in value) {
     if (
@@ -191,6 +197,29 @@ export function parseBrowserUseConfigPatch(
       typeof value.chromeUserDataDir === 'string'
         ? value.chromeUserDataDir.trim()
         : ''
+  }
+  if ('chromeCdpUrl' in value) {
+    if (
+      value.chromeCdpUrl !== undefined &&
+      value.chromeCdpUrl !== null &&
+      typeof value.chromeCdpUrl !== 'string'
+    ) {
+      return null
+    }
+    const trimmed =
+      typeof value.chromeCdpUrl === 'string' ? value.chromeCdpUrl.trim() : ''
+    if (trimmed) {
+      if (/[\r\n\0]/.test(trimmed) || trimmed.length > 512) return null
+      try {
+        const parsed = new URL(trimmed)
+        if (!['http:', 'https:', 'ws:', 'wss:'].includes(parsed.protocol)) {
+          return null
+        }
+      } catch {
+        return null
+      }
+    }
+    patch.chromeCdpUrl = trimmed
   }
   if ('consentAcceptedAt' in value) {
     if (
@@ -363,7 +392,8 @@ export async function handleBrowserUseToolApi(
 
 /**
  * Desktop UI / Settings REST surface mounted in `src/server/router.ts`.
- * Strictly excluded from `src/server/publicAccess.ts`.
+ * Remote / H5 callers are restricted by `src/server/remoteBrowserPolicy.ts`
+ * and `src/server/publicAccess.ts` to projected `GET/PUT /api/browser-use/config`.
  */
 export async function handleBrowserUseUiApi(
   req: Request,
@@ -435,6 +465,18 @@ export async function handleBrowserUseUiApi(
         })
       }
 
+      if (subAction === 'connect-cdp') {
+        const body = await readJsonObject(req, { allowEmpty: true })
+        const cdpUrl = typeof body.cdpUrl === 'string' ? body.cdpUrl.trim() : undefined
+        const result = await service.connectRemoteCdp(cdpUrl)
+        return Response.json({
+          ok: result.chrome.mode === 'managed',
+          chrome: result.chrome,
+          status: result.status,
+          ...(result.chrome.error ? { error: result.chrome.error } : {}),
+        })
+      }
+
       if (subAction === 'disconnect') {
         const status = await service.disconnectChrome()
         return Response.json({ ok: true, status })
@@ -442,6 +484,15 @@ export async function handleBrowserUseUiApi(
     }
 
     if (resource === 'takeover' && req.method === 'POST') {
+      if (subAction === 'request') {
+        const body = await readJsonObject(req, { allowEmpty: true })
+        const tabId = typeof body.tabId === 'string' && body.tabId.trim() ? body.tabId.trim() : undefined
+        const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined
+        const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim().slice(0, 500) : undefined
+        const result = await service.requestTakeoverFromUi({ tabId, sessionId, reason })
+        return Response.json({ ok: true, ...result })
+      }
+
       if (subAction === 'resume') {
         const body = await readJsonObject(req)
         const sessionId =

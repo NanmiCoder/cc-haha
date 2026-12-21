@@ -4,10 +4,19 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { matchRuntimeCrashExitCode, splitStartupError, StartupErrorView } from './StartupErrorView'
 import { formatSidecarStartupTimeout } from '../../lib/sidecarStartupError'
+import { browserHost } from '../../lib/desktopHost/browserHost'
+import { useServerConnectionStore } from '../../stores/serverConnectionStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 
 beforeEach(() => {
   useSettingsStore.setState({ locale: 'zh' })
+  useServerConnectionStore.setState({
+    activeProfileId: 'local',
+    activeMode: 'local',
+    profiles: [],
+    switching: false,
+  })
+  Reflect.deleteProperty(window, 'desktopHost')
 })
 
 describe('splitStartupError', () => {
@@ -128,5 +137,55 @@ describe('StartupErrorView', () => {
         value: originalClipboard,
       })
     }
+  })
+
+  it('shows remote unreachable messaging, hides local doctor panel, and surfaces switch-back failures', async () => {
+    window.desktopHost = {
+      ...browserHost,
+      kind: 'electron',
+      isDesktop: true,
+    }
+    useServerConnectionStore.setState({
+      activeProfileId: 'srv-lan',
+      activeMode: 'remote',
+      profiles: [
+        {
+          id: 'srv-lan',
+          name: '工作室 Mac',
+          mode: 'remote',
+          baseUrl: 'http://192.168.1.50:3456',
+          defaultWorkDir: null,
+          tokenSet: true,
+          tokenPreview: 'cch_...1234',
+          lastConnectedAt: null,
+          lastKnownHost: null,
+          lastKnownOs: null,
+          lastKnownVersion: null,
+        },
+      ],
+      switching: false,
+    })
+
+    const onRetry = vi.fn()
+    const onSwitchBackToLocal = vi.fn().mockRejectedValueOnce(new Error('local sidecar failed'))
+
+    render(
+      <StartupErrorView
+        error="Server healthcheck failed: Timed out connecting to http://192.168.1.50:3456 after 5s"
+        onRetry={onRetry}
+        onSwitchBackToLocal={onSwitchBackToLocal}
+      />,
+    )
+
+    expect(screen.getByRole('heading', { name: '无法连接到「工作室 Mac」' })).toBeInTheDocument()
+    expect(screen.getByText(/远程电脑可能已关机/)).toBeInTheDocument()
+    expect(screen.getByText('http://192.168.1.50:3456')).toBeInTheDocument()
+    expect(screen.queryByText('本地服务启动失败')).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '重试' }))
+    expect(onRetry).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(screen.getByRole('button', { name: '切换回本地运行' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('local sidecar failed')
   })
 })

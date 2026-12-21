@@ -9,7 +9,13 @@ import { MarketSkillDetail } from '../components/market/MarketSkillDetail'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import type { NormalizedSkill } from '../types/market'
 
-export function Market({ featured }: { featured?: ReactNode } = {}) {
+export function Market({
+  featured,
+  onOpenInstalled,
+}: {
+  featured?: ReactNode
+  onOpenInstalled?: () => void
+} = {}) {
   const t = useTranslation()
   const selectedId = useMarketStore((s) => s.selectedId)
   const installingIds = useMarketStore((s) => s.installingIds)
@@ -89,7 +95,7 @@ export function Market({ featured }: { featured?: ReactNode } = {}) {
       {selectedId ? (
         <MarketSkillDetail onRequestInstall={requestInstall} onRequestUninstall={requestUninstall} />
       ) : (
-        <MarketHome onRequestInstall={requestInstall} featured={featured} />
+        <MarketHome onRequestInstall={requestInstall} featured={featured} onOpenInstalled={onOpenInstalled} />
       )}
 
       <InstallConfirmDialog

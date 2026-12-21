@@ -1,5 +1,5 @@
 import { handleSideChatsRoute } from './sideChats.js'
-import { emitSessionTurnEvent } from '../services/sessionTurnEvents.js'
+import { clearAuthorizedSessionReferences, emitSessionTurnEvent } from '../services/sessionTurnEvents.js'
 /**
  * Session REST API Routes
  *
@@ -8,6 +8,7 @@ import { emitSessionTurnEvent } from '../services/sessionTurnEvents.js'
  * Routes:
  *   GET    /api/sessions            — 列出会话
  *   GET    /api/sessions/project-history — 按逻辑项目分批浏览历史会话
+ *   GET    /api/sessions/recent-history — 按全局最新活动时间分批浏览历史会话
  *   GET    /api/sessions/prompt-history — 按项目/会话读取输入框历史（共享 CLI history.jsonl）
  *   POST   /api/sessions/prompt-history — 追加桌面端输入框历史（共享 CLI history.jsonl）
  *   GET    /api/sessions/:id        — 获取会话详情
@@ -33,11 +34,30 @@ import { emitSessionTurnEvent } from '../services/sessionTurnEvents.js'
  *   PATCH  /api/sessions/:id/archive — 归档或恢复会话（保留全部内容）
  */
 
+import * as os from 'node:os'
 import * as path from 'node:path'
 import { handleSideQuestionRoute } from './sideQuestions.js'
 import { handlePromptOptimizeRoute } from './promptOptimize.js'
 import { sessionService } from '../services/sessionService.js'
-import { loadRenderedToolImage } from '../services/toolImageMedia.js'
+import {
+  loadRenderedSessionMediaImage,
+  loadRenderedToolImage,
+  sessionMediaImageMimeType,
+  transcriptMentionsAnyPath,
+} from '../services/toolImageMedia.js'
+import { resolveAntigravityAppDataDir } from '../services/antigravityTranscriptAdapter.js'
+import { expandTilde } from '../../utils/permissions/pathValidation.js'
+import { activeStorageRoot, resolveRelocatedAttachmentPath } from '../../utils/storageRelocations.js'
+import {
+  canonicalizeFilesystemAccessPath,
+  isWithinRegisteredFilesystemRoot,
+} from '../services/filesystemAccessRoots.js'
+import { canonicalizeExistingFilesystemPath } from '../services/filesystemPathSecurity.js'
+import {
+  isSameOrInsidePathForPlatform,
+  normalizeDriveRootPathForPlatform,
+} from '../services/windowsDrivePath.js'
+import { isAllowedFilesystemPath } from './filesystem.js'
 import { projectSessionBackgroundActivity, readSessionBackgroundTaskOutputFromTranscript } from '../services/sessionBackgroundActivity.js'
 import { getMobileSessionActivity } from '../services/mobileSessionActivityRuntime.js'
 import { getPowerActivitySnapshot } from '../services/powerActivityRuntime.js'
@@ -65,6 +85,7 @@ import { ReviewService, type ReviewSource } from '../services/reviewService.js'
 import {
   createRepositoryBranch,
   getRepositoryContext,
+  isMaterializedWorktreeLaunch,
   type CreateSessionRepositoryOptions,
   type RepositoryContextResult,
 } from '../services/repositoryLaunchService.js'
@@ -84,6 +105,7 @@ import {
 import { registerChangedFileAccessRoot, registerFilesystemAccessRoot } from '../services/filesystemAccessRoots.js'
 import { findExplicitProjectRoot, readProjectIdentity } from '../services/projectIdentity.js'
 import { findGitRoot } from '../../utils/git.js'
+import { gitPrStatusService, type SessionGitPrEntry } from '../services/gitPrStatusService.js'
 import { traceCaptureService, trimTraceCallPreviews } from '../services/traceCaptureService.js'
 import { getSubagentRunByAgentId, getSubagentRunByTool } from '../services/subagentRunService.js'
 import {
@@ -214,6 +236,21 @@ export async function handleSessionsApi(
       }))
     }
 
+    if (sessionId === 'recent-history') {
+      if (req.method !== 'GET') return Response.json(
+        { error: 'METHOD_NOT_ALLOWED', message: `Method ${req.method} not allowed` }, { status: 405 },
+      )
+      const limit = url.searchParams.get('limit')
+      if (limit !== null && !/^\d+$/.test(limit)) throw ApiError.badRequest('Invalid limit parameter')
+      return Response.json(await sessionService.listRecentHistory({
+        archived: parseArchivedFilter(url),
+        ...(limit !== null ? { limit: Number(limit) } : {}),
+        ...(url.searchParams.has('cursor') ? { cursor: url.searchParams.get('cursor')! } : {}),
+        ...(url.searchParams.has('beforeModifiedAt') ? { beforeModifiedAt: url.searchParams.get('beforeModifiedAt')! } : {}),
+        ...(url.searchParams.has('beforeId') ? { beforeId: url.searchParams.get('beforeId')! } : {}),
+      }))
+    }
+
     if (sessionId === 'prompt-history') {
       if (segments.length !== 3) throw ApiError.notFound('Prompt history route not found')
       if (req.method === 'GET') {
@@ -274,6 +311,17 @@ export async function handleSessionsApi(
       return await createSessionRepositoryBranch(req)
     }
 
+    // Special collection route: /api/sessions/git-pr-status
+    if (sessionId === 'git-pr-status') {
+      if (req.method !== 'POST') {
+        return Response.json(
+          { error: 'METHOD_NOT_ALLOWED', message: `Method ${req.method} not allowed` },
+          { status: 405 }
+        )
+      }
+      return await getSessionsGitPrStatus(req)
+    }
+
     // -----------------------------------------------------------------------
     // Sub-resource routes: /api/sessions/:id/messages
     // -----------------------------------------------------------------------
@@ -288,6 +336,27 @@ export async function handleSessionsApi(
       const archived = (body as { archived: boolean }).archived
       await sessionService.setSessionArchived(sessionId, archived, () => assertSessionCanArchive(sessionId))
       return Response.json({ success: true, archived })
+    }
+
+    if (subResource === 'pin') {
+      if (segments.length !== 4) throw ApiError.notFound('Pin route not found')
+      if (req.method !== 'PATCH' && req.method !== 'PUT') {
+        return Response.json({ error: 'METHOD_NOT_ALLOWED' }, { status: 405 })
+      }
+      let body: unknown
+      try { body = await req.json() } catch { throw ApiError.badRequest('Invalid JSON body') }
+      if (!body || typeof body !== 'object' || Array.isArray(body) || typeof (body as { pinned?: unknown }).pinned !== 'boolean') {
+        throw ApiError.badRequest('pinned (boolean) is required in request body')
+      }
+      const rawReplace = (body as { replaceSessionId?: unknown }).replaceSessionId
+      if (rawReplace !== undefined && (typeof rawReplace !== 'string' || rawReplace.trim().length === 0)) {
+        throw ApiError.badRequest('replaceSessionId must be a non-empty string when provided')
+      }
+      const pinned = (body as { pinned: boolean }).pinned
+      const pinnedSessionIds = await sessionService.setSessionPinned(sessionId, pinned, {
+        replaceSessionId: typeof rawReplace === 'string' ? rawReplace.trim() : undefined,
+      })
+      return Response.json({ success: true, pinned, pinnedSessionIds })
     }
 
     if (subResource === 'summary') {
@@ -321,6 +390,17 @@ export async function handleSessionsApi(
       }
       if (segments.length !== 6) throw ApiError.notFound('Tool image not found')
       return await getToolImage(sessionId, segments[4], segments[5], url)
+    }
+
+    if (subResource === 'media-image') {
+      if (req.method !== 'GET') {
+        return Response.json(
+          { error: 'METHOD_NOT_ALLOWED', message: `Method ${req.method} not allowed` },
+          { status: 405 }
+        )
+      }
+      if (segments.length !== 4) throw ApiError.notFound('Media image not found')
+      return await getSessionMediaImage(sessionId, url)
     }
 
     if (subResource === 'history-recovery' && req.method === 'GET') {
@@ -640,9 +720,14 @@ async function listSessions(req: Request, url: URL): Promise<Response> {
     if (!Number.isSafeInteger(perProjectLimit) || perProjectLimit <= 0) {
       throw ApiError.badRequest('Invalid perProjectLimit parameter')
     }
+    const liveSessionIds = new Set(listLiveSessionActivity().map((entry) => entry.id))
     return Response.json({
-      ...await sessionService.listProjectPreviews(perProjectLimit),
+      ...await sessionService.listProjectPreviews(perProjectLimit, {
+        ...(liveSessionIds.size > 0 ? { alwaysIncludeIds: liveSessionIds } : {}),
+      }),
+      ...(liveSessionIds.size > 0 ? { liveSessionIds: [...liveSessionIds] } : {}),
       archivedSessionIds: sessionService.listArchivedSessionIds(),
+      pinnedSessionIds: sessionService.listPinnedSessionIds(),
       index: localIndexCoordinator.getPublicStatus(),
     })
   }
@@ -704,6 +789,8 @@ async function getSessionMessages(req: Request, sessionId: string, url: URL): Pr
     // `mode=full` returns the whole transcript up to the reader's byte budget in
     // one response so the desktop timeline never stitches pages together.
     full: mode === 'full',
+    // Opt in only for continuation requests assembling a complete transcript.
+    largeBatch: Boolean(cursor) && media !== 'ref' && url.searchParams.get('batch') === 'large',
     // Remote clients fetch tool images by reference instead of inline base64.
     mediaRefs: media === 'ref',
     signal: req.signal,
@@ -726,6 +813,179 @@ async function getToolImage(sessionId: string, rawToolUseId: string | undefined,
       'Content-Length': String(image.bytes.length),
       // A tool result never changes once recorded.
       'Cache-Control': 'private, max-age=86400',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  })
+}
+
+const MAX_MEDIA_IMAGE_PATH_LENGTH = 4096
+
+/**
+ * Normalize a local image reference supplied by Markdown (`file:///...`,
+ * `/abs/path.png`, `~/path.png`, `C:\path.png`, or workspace-relative path).
+ * Returns null for remote URLs, UNC shares, malformed escapes, or control chars.
+ */
+export function normalizeSessionMediaImagePath(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > MAX_MEDIA_IMAGE_PATH_LENGTH || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    return null
+  }
+  let candidate = trimmed
+  if (/^file:\/\//i.test(candidate)) {
+    let parsed: URL
+    try {
+      parsed = new URL(candidate.replaceAll(' ', '%20'))
+    } catch {
+      return null
+    }
+    if (parsed.protocol !== 'file:') return null
+    if (parsed.hostname && parsed.hostname.toLowerCase() !== 'localhost') return null
+    try {
+      candidate = decodeURIComponent(parsed.pathname)
+    } catch {
+      return null
+    }
+  } else {
+    // Reject non-file URI schemes (http:, https:, data:, javascript:, etc.) while
+    // keeping Windows drive paths like `C:\...` or `C:/...`.
+    if (!/^[A-Za-z]:[\\/]/.test(candidate) && /^[a-z][a-z0-9+.-]*:/i.test(candidate)) {
+      return null
+    }
+    if (candidate.startsWith('//') || candidate.startsWith('\\\\')) return null
+    // `url.searchParams.get('path')` has already decoded query percent-encoding once;
+    // do not run a second `decodeURIComponent` on non-`file://` paths so literal `%`
+    // and `%20` characters in real filenames survive intact.
+    candidate = candidate.split('#')[0]!.split('?')[0]!
+  }
+  if (!candidate || candidate.startsWith('//') || /^\/?\\\\/.test(candidate)) {
+    return null
+  }
+  candidate = candidate.replace(/^\/(?=[A-Za-z]:[\\/])/, '')
+  return candidate || null
+}
+
+function encodePathSegmentsForUri(localPath: string): string {
+  return localPath
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((segment) => (!segment || /^[A-Za-z]:$/.test(segment) ? segment : encodeURIComponent(segment)))
+    .join('/')
+}
+
+function transcriptPathNeedles(canonicalPath: string, normalized: string, rawPath: string, tildeAlias: string): string[] {
+  const candidates = new Set<string>()
+  const add = (value: string) => {
+    if (!value) return
+    candidates.add(value)
+    // JSONL lines serialize backslashes as `\\` (Windows paths).
+    const jsonEscaped = JSON.stringify(value).slice(1, -1)
+    if (jsonEscaped && jsonEscaped !== value) candidates.add(jsonEscaped)
+    const forward = value.replace(/\\/g, '/')
+    if (forward !== value) candidates.add(forward)
+    const uriEncoded = encodePathSegmentsForUri(value)
+    if (uriEncoded && uriEncoded !== value) candidates.add(uriEncoded)
+  }
+  add(canonicalPath)
+  add(normalized)
+  add(rawPath.trim())
+  add(tildeAlias)
+  return [...candidates]
+}
+
+function isWithinCanonicalRoot(targetPath: string, rootPath: string | null | undefined): boolean {
+  if (!rootPath) return false
+  return isSameOrInsidePathForPlatform(targetPath, canonicalizeFilesystemAccessPath(rootPath))
+}
+
+async function getSessionMediaImage(sessionId: string, url: URL): Promise<Response> {
+  const rawPath = url.searchParams.get('path') ?? ''
+  const variant = url.searchParams.get('variant') ?? 'thumb'
+  if (variant !== 'thumb' && variant !== 'full') {
+    throw ApiError.badRequest('Invalid media image variant')
+  }
+  const normalized = normalizeSessionMediaImagePath(rawPath)
+  if (!normalized) {
+    throw ApiError.badRequest('Invalid media image path')
+  }
+  if (!sessionMediaImageMimeType(normalized)) {
+    throw ApiError.badRequest('Unsupported media image type')
+  }
+
+  const [liveWorkDir, sessionFile, summary] = await Promise.all([
+    Promise.resolve(conversationService.getSessionWorkDir(sessionId)),
+    sessionService.findSessionFile(sessionId),
+    sessionService.getSessionSummary(sessionId),
+  ])
+  const workDir = liveWorkDir || summary?.workDir || await sessionService.getSessionWorkDir(sessionId)
+  const projectRoot = summary?.projectRoot ?? null
+  if (!workDir && !sessionFile && !summary) {
+    throw ApiError.notFound(`Session not found: ${sessionId}`)
+  }
+
+  const expanded = normalizeDriveRootPathForPlatform(expandTilde(normalized))
+  const isRelative = !path.isAbsolute(expanded)
+  if (isRelative && !workDir) {
+    throw ApiError.forbidden('Access denied: relative media image requires session workDir')
+  }
+  const resolved = isRelative
+    ? path.resolve(workDir!, expanded)
+    : resolveRelocatedAttachmentPath(path.resolve(expanded))
+  const canonicalPath = await canonicalizeExistingFilesystemPath(resolved)
+  if (!canonicalPath) {
+    throw ApiError.notFound('Media image not found')
+  }
+  if (!sessionMediaImageMimeType(canonicalPath)) {
+    throw ApiError.badRequest('Unsupported media image type')
+  }
+
+  const inWorkDir = isWithinCanonicalRoot(canonicalPath, workDir)
+  const inProjectRoot = isWithinCanonicalRoot(canonicalPath, projectRoot)
+  if (isRelative && !inWorkDir) {
+    throw ApiError.forbidden('Access denied: relative media image escapes session workDir')
+  }
+
+  if (!inWorkDir && !inProjectRoot) {
+    if (!isAllowedFilesystemPath(canonicalPath)) {
+      throw ApiError.forbidden('Access denied: media image outside allowed directory')
+    }
+    const brainRoot = path.join(resolveAntigravityAppDataDir(), 'brain')
+    const storageRoot = activeStorageRoot()
+    const tmpRoots = [os.tmpdir(), '/tmp', ...(process.platform === 'darwin' ? ['/private/tmp'] : [])]
+    const inTrustedMediaRoot =
+      isWithinCanonicalRoot(canonicalPath, brainRoot) ||
+      isWithinCanonicalRoot(canonicalPath, storageRoot) ||
+      tmpRoots.some((root) => isWithinCanonicalRoot(canonicalPath, root)) ||
+      isWithinRegisteredFilesystemRoot(canonicalPath)
+
+    if (!inTrustedMediaRoot) {
+      // Arbitrary `$HOME` paths outside workspace/brain/storage/tmp are only served
+      // if this session's transcript actually referenced the image path.
+      const home = os.homedir()
+      const tildeAlias = home && canonicalPath.startsWith(`${home}${path.sep}`)
+        ? `~/${canonicalPath.slice(home.length + 1).replace(/\\/g, '/')}`
+        : ''
+      const referenced = sessionFile?.filePath
+        ? await transcriptMentionsAnyPath(
+            sessionFile.filePath,
+            transcriptPathNeedles(canonicalPath, normalized, rawPath, tildeAlias),
+          )
+        : false
+      if (!referenced) {
+        throw ApiError.forbidden('Access denied: media image not owned by session')
+      }
+    }
+  }
+
+  const image = await loadRenderedSessionMediaImage(canonicalPath, variant)
+  if (!image) {
+    throw ApiError.notFound('Media image not found')
+  }
+  return new Response(new Uint8Array(image.bytes), {
+    headers: {
+      'Content-Type': image.mediaType,
+      'Content-Length': String(image.bytes.length),
+      // Revalidate so regenerated screenshots under the same filename stay fresh.
+      'Cache-Control': 'private, no-cache',
       'X-Content-Type-Options': 'nosniff',
     },
   })
@@ -1351,6 +1611,7 @@ async function deleteSession(sessionId: string): Promise<Response> {
     throw error
   }
   closeSessionConnection(sessionId, 'session deleted')
+  clearAuthorizedSessionReferences(sessionId)
   forgetAntigravitySwarmSessionMappingsForSession(sessionId)
   emitSessionTurnEvent({ type: 'deleted', sessionId })
   cleanupAdapterSessionMappings(sessionId)
@@ -1378,6 +1639,7 @@ async function batchDeleteSessions(req: Request): Promise<Response> {
 
   for (const sessionId of result.successes) {
     closeSessionConnection(sessionId, 'session deleted')
+    clearAuthorizedSessionReferences(sessionId)
     forgetAntigravitySwarmSessionMappingsForSession(sessionId)
     emitSessionTurnEvent({ type: 'deleted', sessionId })
     cleanupAdapterSessionMappings(sessionId)
@@ -1741,8 +2003,21 @@ function chooseRicherUsage(
     : currentUsage
 }
 
-function sameResolvedPath(left: string | null | undefined, right: string | null | undefined): boolean {
+function isWindowsPathLike(filePath: string): boolean {
+  return /^[a-zA-Z]:(?:[\\/]|$)/.test(filePath) || /^[\\/]{2}[^\\/]/.test(filePath)
+}
+
+export function sameResolvedPath(
+  left: string | null | undefined,
+  right: string | null | undefined,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
   if (!left || !right) return false
+  if (platform === 'win32' || (isWindowsPathLike(left) && isWindowsPathLike(right))) {
+    const normalizedLeft = path.win32.resolve(normalizeDriveRootPathForPlatform(left, 'win32')).toLowerCase()
+    const normalizedRight = path.win32.resolve(normalizeDriveRootPathForPlatform(right, 'win32')).toLowerCase()
+    return normalizedLeft === normalizedRight
+  }
   return path.resolve(left) === path.resolve(right)
 }
 
@@ -1760,11 +2035,12 @@ async function runGitInfoCommand(workDir: string, args: string[]): Promise<strin
   let timeout: ReturnType<typeof setTimeout> | null = null
 
   try {
-    proc = Bun.spawn(['git', ...args], {
+    proc = Bun.spawn(['git', '-c', 'core.fsmonitor=false', ...args], {
       cwd: workDir,
       stdin: 'ignore',
       stdout: 'pipe',
       stderr: 'ignore',
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
       windowsHide: true,
     })
 
@@ -1807,15 +2083,24 @@ function repoNameFromWorkDir(workDir: string): string {
   return path.basename(workDir) || workDir.split(/[\\/]/).filter(Boolean).at(-1) || ''
 }
 
-async function getGitInfo(sessionId: string): Promise<Response> {
-  const workDir = conversationService.getSessionWorkDir(sessionId) || await sessionService.getSessionWorkDir(sessionId)
-  if (!workDir) {
-    throw ApiError.notFound(`Session not found: ${sessionId}`)
-  }
-  registerFilesystemAccessRoot(workDir)
-  const launchInfo = await sessionService.getSessionLaunchInfo(sessionId).catch(() => null)
+const MAX_GIT_PR_STATUS_BATCH = 50
+
+function resolveSessionWorktreeLaunchMeta(
+  workDir: string,
+  launchInfo: Awaited<ReturnType<typeof sessionService.getSessionLaunchInfo>> | null,
+) {
   const repository = launchInfo?.repository
   const worktreeSession = launchInfo?.worktreeSession
+  const pendingLaunch =
+    launchInfo &&
+    launchInfo.transcriptMessageCount === 0 &&
+    repository &&
+    !isMaterializedWorktreeLaunch(launchInfo)
+      ? {
+          branch: repository.branch,
+          worktree: Boolean(repository.worktree),
+        }
+      : null
   const preferRepositoryBranch =
     Boolean(repository?.worktree) &&
     (!worktreeSession || sameResolvedPath(worktreeSession.worktreePath, repository.worktreePath))
@@ -1842,6 +2127,131 @@ async function getGitInfo(sessionId: string): Promise<Response> {
         branch: worktreeSession?.worktreeBranch || repository?.worktreeBranch || null,
       }
     : null
+  const materializedWorktree = Boolean(worktree) && (
+    sameResolvedPath(workDir, worktree!.path) ||
+    sameResolvedPath(workDir, worktree!.plannedPath)
+  )
+  const plannedUnmaterializedWorktree = Boolean(worktree) &&
+    !materializedWorktree &&
+    (launchInfo?.transcriptMessageCount ?? 0) === 0 &&
+    Boolean(repository?.worktree) &&
+    worktreeSession !== null
+
+  return {
+    pendingLaunch,
+    sessionBranch,
+    worktree,
+    materializedWorktree,
+    plannedUnmaterializedWorktree,
+  }
+}
+
+async function getSessionsGitPrStatus(req: Request): Promise<Response> {
+  let body: unknown
+  try {
+    body = await req.json()
+  } catch {
+    throw ApiError.badRequest('Invalid JSON body')
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw ApiError.badRequest('Object body is required')
+  }
+  const { sessionIds, force } = body as { sessionIds?: unknown; force?: unknown }
+  if (!Array.isArray(sessionIds)) {
+    throw ApiError.badRequest('sessionIds array is required')
+  }
+  const uniqueIds: string[] = []
+  const seen = new Set<string>()
+  for (const id of sessionIds) {
+    if (typeof id !== 'string') continue
+    const trimmed = id.trim()
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    uniqueIds.push(trimmed)
+    if (uniqueIds.length >= MAX_GIT_PR_STATUS_BATCH) break
+  }
+
+  if (uniqueIds.length === 0) {
+    return Response.json({ statuses: {} }, { headers: { 'Cache-Control': 'no-store' } })
+  }
+
+  const resolved = await Promise.all(
+    uniqueIds.map(async (id): Promise<SessionGitPrEntry | null> => {
+      try {
+        const workDir =
+          conversationService.getSessionWorkDir(id) ||
+          (await sessionService.getSessionWorkDir(id))
+        if (!workDir) return null
+        const launchInfo =
+          typeof sessionService.getSessionLaunchInfo === 'function'
+            ? await sessionService.getSessionLaunchInfo(id).catch(() => null)
+            : null
+        const meta = resolveSessionWorktreeLaunchMeta(workDir, launchInfo)
+        return {
+          sessionId: id,
+          workDir,
+          businessBranch:
+            meta.materializedWorktree || meta.plannedUnmaterializedWorktree
+              ? meta.sessionBranch
+              : null,
+          worktreeBranch: meta.materializedWorktree ? (meta.worktree?.branch ?? null) : null,
+          isPlannedUnmaterializedWorktree: meta.plannedUnmaterializedWorktree,
+        }
+      } catch {
+        return null
+      }
+    }),
+  )
+  const entries = resolved.filter((entry): entry is SessionGitPrEntry => entry !== null)
+  const statuses = await gitPrStatusService.getStatusesForSessions(entries, {
+    force: Boolean(force),
+  })
+  return Response.json({ statuses }, { headers: { 'Cache-Control': 'no-store' } })
+}
+
+type GitWorkDirInfo = {
+  rawGitBranch: string | null
+  remote: string | null
+  statusText: string | null
+}
+
+const gitInfoInFlight = new Map<string, Promise<GitWorkDirInfo>>()
+
+function readGitWorkDirInfo(workDir: string): Promise<GitWorkDirInfo> {
+  const key = path.resolve(workDir)
+  const existing = gitInfoInFlight.get(key)
+  if (existing) return existing
+  const pending = Promise.all([
+    // `branch --show-current` reports the live branch on normal and unborn checkouts,
+    // empty stdout (`''`) on detached HEAD, and `null` when git fails or times out.
+    runGitInfoCommand(workDir, ['branch', '--show-current']),
+    runGitInfoCommand(workDir, ['remote', 'get-url', 'origin']),
+    runGitInfoCommand(workDir, ['status', '--porcelain']),
+  ])
+    .then(([rawGitBranch, remote, statusText]) => ({ rawGitBranch, remote, statusText }))
+    .finally(() => {
+      if (gitInfoInFlight.get(key) === pending) {
+        gitInfoInFlight.delete(key)
+      }
+    })
+  gitInfoInFlight.set(key, pending)
+  return pending
+}
+
+async function getGitInfo(sessionId: string): Promise<Response> {
+  const workDir = conversationService.getSessionWorkDir(sessionId) || await sessionService.getSessionWorkDir(sessionId)
+  if (!workDir) {
+    throw ApiError.notFound(`Session not found: ${sessionId}`)
+  }
+  registerFilesystemAccessRoot(workDir)
+  const launchInfo = await sessionService.getSessionLaunchInfo(sessionId).catch(() => null)
+  const {
+    pendingLaunch,
+    sessionBranch,
+    worktree,
+    materializedWorktree,
+    plannedUnmaterializedWorktree,
+  } = resolveSessionWorktreeLaunchMeta(workDir, launchInfo)
 
   // Fast check: if workDir is not inside a git repo, skip spawning git commands.
   // findGitRoot uses fs.stat traversal with LRU cache (<5ms), avoiding 3 slow git
@@ -1855,24 +2265,14 @@ async function getGitInfo(sessionId: string): Promise<Response> {
       workDir,
       changedFiles: 0,
       worktree,
+      ...(pendingLaunch ? { pendingLaunch } : {}),
     })
   }
 
   try {
-    // `branch --show-current` reports the live branch on normal and unborn checkouts,
-    // empty stdout (`''`) on detached HEAD, and `null` when git fails or times out.
-    const rawGitBranch = await runGitInfoCommand(workDir, ['branch', '--show-current'])
+    const { rawGitBranch, remote, statusText } = await readGitWorkDirInfo(workDir)
     const isDetachedHead = rawGitBranch === ''
     const gitBranch = rawGitBranch || null
-    const materializedWorktree = !!worktree && (
-      sameResolvedPath(workDir, worktree.path) ||
-      sameResolvedPath(workDir, worktree.plannedPath)
-    )
-    const plannedUnmaterializedWorktree = !!worktree &&
-      !materializedWorktree &&
-      (launchInfo?.transcriptMessageCount ?? 0) === 0 &&
-      !!repository?.worktree &&
-      worktreeSession !== null
 
     let branch: string | null
     if (plannedUnmaterializedWorktree) {
@@ -1891,12 +2291,7 @@ async function getGitInfo(sessionId: string): Promise<Response> {
       branch = gitBranch
     }
 
-    // Get repo name from remote or directory
-    const remote = await runGitInfoCommand(workDir, ['remote', 'get-url', 'origin'])
     const repoName = repoNameFromRemote(remote) || repoNameFromWorkDir(workDir)
-
-    // Get short status
-    const statusText = await runGitInfoCommand(workDir, ['-c', 'core.fsmonitor=false', 'status', '--porcelain'])
     const changedFiles = statusText?.split('\n').filter(Boolean).length ?? 0
 
     return Response.json({
@@ -1905,6 +2300,7 @@ async function getGitInfo(sessionId: string): Promise<Response> {
       workDir,
       changedFiles,
       worktree,
+      ...(pendingLaunch ? { pendingLaunch } : {}),
     })
   } catch {
     // Not a git repo or git not available
@@ -1914,6 +2310,7 @@ async function getGitInfo(sessionId: string): Promise<Response> {
       workDir,
       changedFiles: 0,
       worktree,
+      ...(pendingLaunch ? { pendingLaunch } : {}),
     })
   }
 }
@@ -1940,6 +2337,10 @@ async function rewindSession(req: Request, sessionId: string): Promise<Response>
   const result = body.dryRun
     ? await previewSessionRewind(sessionId, body)
     : await runSessionRewind(sessionId, stopRuntime => executeSessionRewind(sessionId, body, mode, stopRuntime))
+  if (!body.dryRun) {
+    clearAuthorizedSessionReferences(sessionId)
+    sessionService.invalidateSessionListCache()
+  }
 
   return Response.json(result)
 }
@@ -1965,9 +2366,6 @@ async function branchSession(req: Request, sessionId: string): Promise<Response>
   if (!launchInfo) {
     throw ApiError.notFound(`Session not found: ${sessionId}`)
   }
-  if (launchInfo.runtimeProviderId === ANTIGRAVITY_PROVIDER_ID) {
-    throw ApiError.conflict('Antigravity does not support forking a conversation.')
-  }
 
   try {
     const result = await createSessionBranch({
@@ -1978,9 +2376,11 @@ async function branchSession(req: Request, sessionId: string): Promise<Response>
       sourceWorkDir: launchInfo.workDir,
       sourceRepository: launchInfo.repository,
       sourceWorktreeSession: launchInfo.worktreeSession,
+      detachNativeSession: launchInfo.runtimeProviderId === ANTIGRAVITY_PROVIDER_ID,
     })
 
     recentProjectsCache = null
+    sessionService.invalidateSessionListCache()
 
     return Response.json({
       sessionId: result.sessionId,
@@ -1988,6 +2388,11 @@ async function branchSession(req: Request, sessionId: string): Promise<Response>
       workDir: result.workDir ?? launchInfo.workDir,
       sourceSessionId: sessionId,
       targetMessageId: body.targetMessageId.trim(),
+      messageCount: result.serializedMessages.length,
+      ...(launchInfo.runtimeProviderId !== undefined ? { runtimeProviderId: launchInfo.runtimeProviderId } : {}),
+      ...(launchInfo.runtimeModelId ? { runtimeModelId: launchInfo.runtimeModelId } : {}),
+      ...(launchInfo.effortLevel ? { effortLevel: launchInfo.effortLevel } : {}),
+      ...(launchInfo.permissionMode ? { permissionMode: launchInfo.permissionMode } : {}),
     }, { status: 201 })
   } catch (error) {
     if (error instanceof SessionBranchingError) {

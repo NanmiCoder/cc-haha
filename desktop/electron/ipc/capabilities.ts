@@ -1,6 +1,13 @@
 import { isIdlePowerSettings } from '../../src/lib/idlePower'
 import { PUBLIC_ACCESS_CONSENT_VERSION } from '../../src/lib/desktopHost/types'
 import { isPublicAccessConfiguration } from '../../src/lib/desktopHost/publicAccessConfiguration'
+import {
+  isServerConnectionTestInput,
+  isServerPairingClaimInput,
+  isServerProfileDeleteInput,
+  isServerProfileSaveInput,
+  isServerProfileSwitchInput,
+} from '../../src/lib/desktopHost/serverProfileConfiguration'
 import { ELECTRON_IPC_CHANNELS, type ElectronIpcChannel } from './channels'
 
 type Validator = (payload: unknown) => boolean
@@ -12,6 +19,11 @@ const noPayload: Validator = value => value === undefined
 const optionalRecord: Validator = value => value === undefined || isRecord(value)
 const stringPayload: Validator = value => typeof value === 'string'
 const booleanPayload: Validator = value => typeof value === 'boolean'
+const localImagePathPayload: Validator = value =>
+  typeof value === 'string'
+  && value.length > 0
+  && value.length <= 32_768
+  && !/[\u0000-\u001f\u007f]/.test(value)
 const hasOnlyKeys = (value: Record<string, unknown>, allowedKeys: string[]) =>
   Object.keys(value).every(key => allowedKeys.includes(key))
 
@@ -353,6 +365,12 @@ const localePreference: Validator = value =>
   || value === 'jp'
   || value === 'kr'
 
+const launchAtLoginOptions: Validator = value =>
+  isRecord(value)
+  && hasOnlyKeys(value, ['openAtLogin', 'openAsHidden'])
+  && typeof value.openAtLogin === 'boolean'
+  && (value.openAsHidden === undefined || typeof value.openAsHidden === 'boolean')
+
 export const usageWidgetShowOptions: Validator = value =>
   value === undefined
   || (
@@ -372,8 +390,71 @@ const usageWidgetMenuBarSync: Validator = value =>
 const usageWidgetSettingsTab: Validator = value =>
   value === undefined || value === 'general' || value === 'providers'
 
+const localSyncReadProviders: Validator = value =>
+  isRecord(value)
+  && hasOnlyKeys(value, ['ids'])
+  && Array.isArray(value.ids)
+  && value.ids.length <= 100
+  && value.ids.every((id) => typeof id === 'string' && id.length > 0 && id.length <= 128)
+
+const localSyncReadSkillBundle: Validator = value =>
+  isRecord(value)
+  && hasOnlyKeys(value, ['name', 'rootFlavor'])
+  && typeof value.name === 'string'
+  && value.name.length > 0
+  && value.name.length <= 128
+  && !value.name.includes('/')
+  && !value.name.includes('\\')
+  && !value.name.includes('..')
+  && (value.rootFlavor === 'claude' || value.rootFlavor === 'agents')
+
+const localSyncStartOAuthRelay: Validator = value =>
+  isRecord(value)
+  && hasOnlyKeys(value, ['callbackPath', 'preferredPort'])
+  && typeof value.callbackPath === 'string'
+  && value.callbackPath.startsWith('/')
+  && value.callbackPath.length <= 128
+  && (value.preferredPort === undefined || (typeof value.preferredPort === 'number' && Number.isInteger(value.preferredPort) && value.preferredPort >= 0 && value.preferredPort <= 65_535))
+
+const localSyncWaitOAuthRelay: Validator = value =>
+  isRecord(value)
+  && hasOnlyKeys(value, ['relayId', 'timeoutMs'])
+  && typeof value.relayId === 'string'
+  && value.relayId.length > 0
+  && value.relayId.length <= 128
+  && (value.timeoutMs === undefined || (typeof value.timeoutMs === 'number' && Number.isFinite(value.timeoutMs) && value.timeoutMs > 0))
+
+const localSyncCancelOAuthRelay: Validator = value =>
+  isRecord(value)
+  && hasOnlyKeys(value, ['relayId'])
+  && typeof value.relayId === 'string'
+  && value.relayId.length > 0
+  && value.relayId.length <= 128
+
+const hostTunnelStart: Validator = value =>
+  isRecord(value)
+  && hasOnlyKeys(value, ['mode', 'tunnelToken', 'customUrl', 'keepAwake'])
+  && (value.mode === 'quick' || value.mode === 'named')
+  && (value.tunnelToken === undefined || (typeof value.tunnelToken === 'string' && value.tunnelToken.length <= 16_384))
+  && (value.customUrl === undefined || (typeof value.customUrl === 'string' && value.customUrl.length <= 2_048))
+  && (value.keepAwake === undefined || typeof value.keepAwake === 'boolean')
+
 export const ELECTRON_IPC_VALIDATORS = {
+  [ELECTRON_IPC_CHANNELS.serverProfilesGetState]: noPayload,
+  [ELECTRON_IPC_CHANNELS.serverProfilesSave]: isServerProfileSaveInput,
+  [ELECTRON_IPC_CHANNELS.serverProfilesDelete]: isServerProfileDeleteInput,
+  [ELECTRON_IPC_CHANNELS.serverProfilesTestConnection]: isServerConnectionTestInput,
+  [ELECTRON_IPC_CHANNELS.serverProfilesClaimPairing]: isServerPairingClaimInput,
+  [ELECTRON_IPC_CHANNELS.serverProfilesSwitch]: isServerProfileSwitchInput,
+  [ELECTRON_IPC_CHANNELS.serverProfilesStopLocalSidecar]: noPayload,
+  [ELECTRON_IPC_CHANNELS.localSyncScan]: noPayload,
+  [ELECTRON_IPC_CHANNELS.localSyncReadProviders]: localSyncReadProviders,
+  [ELECTRON_IPC_CHANNELS.localSyncReadSkillBundle]: localSyncReadSkillBundle,
+  [ELECTRON_IPC_CHANNELS.localSyncStartOAuthRelay]: localSyncStartOAuthRelay,
+  [ELECTRON_IPC_CHANNELS.localSyncWaitOAuthRelay]: localSyncWaitOAuthRelay,
+  [ELECTRON_IPC_CHANNELS.localSyncCancelOAuthRelay]: localSyncCancelOAuthRelay,
   [ELECTRON_IPC_CHANNELS.appGetVersion]: noPayload,
+  [ELECTRON_IPC_CHANNELS.filesReadImagePreview]: localImagePathPayload,
   [ELECTRON_IPC_CHANNELS.powerSetPreventSleepWhileRunning]: booleanPayload,
   [ELECTRON_IPC_CHANNELS.powerGetIdleActionState]: noPayload,
   [ELECTRON_IPC_CHANNELS.powerConfigureIdleAction]: isIdlePowerSettings,
@@ -381,6 +462,8 @@ export const ELECTRON_IPC_VALIDATORS = {
   [ELECTRON_IPC_CHANNELS.appGetLocalePreference]: noPayload,
   [ELECTRON_IPC_CHANNELS.appSetLocalePreference]: localePreference,
   [ELECTRON_IPC_CHANNELS.appGetPreferredSystemLanguages]: noPayload,
+  [ELECTRON_IPC_CHANNELS.appGetLaunchAtLoginStatus]: noPayload,
+  [ELECTRON_IPC_CHANNELS.appSetLaunchAtLogin]: launchAtLoginOptions,
   [ELECTRON_IPC_CHANNELS.publicAccessGetStatus]: noPayload,
   [ELECTRON_IPC_CHANNELS.publicAccessConfigure]: isPublicAccessConfiguration,
   // Tracks the shared consent constant so a version bump cannot silently
@@ -390,6 +473,10 @@ export const ELECTRON_IPC_VALIDATORS = {
   [ELECTRON_IPC_CHANNELS.publicAccessSetAutoStart]: booleanPayload,
   [ELECTRON_IPC_CHANNELS.publicAccessSetP2PEnabled]: booleanPayload,
   [ELECTRON_IPC_CHANNELS.publicAccessSetKeepAwake]: booleanPayload,
+  [ELECTRON_IPC_CHANNELS.hostTunnelGetStatus]: noPayload,
+  [ELECTRON_IPC_CHANNELS.hostTunnelStart]: hostTunnelStart,
+  [ELECTRON_IPC_CHANNELS.hostTunnelStop]: noPayload,
+  [ELECTRON_IPC_CHANNELS.hostTunnelSetKeepAwake]: booleanPayload,
   [ELECTRON_IPC_CHANNELS.runtimeGetServerUrl]: noPayload,
   [ELECTRON_IPC_CHANNELS.runtimeGetLocalAccessToken]: noPayload,
   [ELECTRON_IPC_CHANNELS.runtimeGetPetAccessToken]: noPayload,
@@ -399,6 +486,7 @@ export const ELECTRON_IPC_VALIDATORS = {
   [ELECTRON_IPC_CHANNELS.clipboardWriteText]: stringPayload,
   [ELECTRON_IPC_CHANNELS.shellOpen]: stringPayload,
   [ELECTRON_IPC_CHANNELS.shellOpenPath]: stringPayload,
+  [ELECTRON_IPC_CHANNELS.shellShowItemInFolder]: stringPayload,
   [ELECTRON_IPC_CHANNELS.petsList]: noPayload,
   [ELECTRON_IPC_CHANNELS.petsCreateFromImage]: petCreateFromAtlas,
   [ELECTRON_IPC_CHANNELS.petsCreateFromAtlas]: petCreateFromAtlas,
@@ -444,6 +532,7 @@ export const ELECTRON_IPC_VALIDATORS = {
   [ELECTRON_IPC_CHANNELS.windowRequestAttention]: noPayload,
   [ELECTRON_IPC_CHANNELS.windowFocus]: noPayload,
   [ELECTRON_IPC_CHANNELS.windowIsMaximized]: noPayload,
+  [ELECTRON_IPC_CHANNELS.windowOpenThemeDiy]: noPayload,
   [ELECTRON_IPC_CHANNELS.terminalSpawn]: terminalSpawn,
   [ELECTRON_IPC_CHANNELS.terminalWrite]: terminalWrite,
   [ELECTRON_IPC_CHANNELS.terminalResize]: terminalResize,

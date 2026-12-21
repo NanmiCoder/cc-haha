@@ -1,7 +1,7 @@
 import { useSideChatStore } from '@/stores/sideChatStore'
-import { forwardRef, useState, useRef, useEffect, useCallback, useId, useImperativeHandle } from 'react'
+import { forwardRef, useState, useRef, useEffect, useLayoutEffect, useCallback, useId, useImperativeHandle } from 'react'
 import DOMPurify from 'dompurify'
-import { Check, ChevronDown, CirclePlay, DraftingCompass, Folder, Gavel, ShieldCheck, Zap, type LucideIcon } from 'lucide-react'
+import { Check, ChevronDown, CirclePlay, Clock, DraftingCompass, Folder, Gavel, ShieldCheck, Zap, type LucideIcon } from 'lucide-react'
 import { useDismissable } from '@/hooks/useDismissable'
 import { useRoomAbove } from '@/hooks/useRoomAbove'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -14,10 +14,11 @@ import type { PermissionMode } from '../../types/settings'
 import { useMobileViewport } from '../../hooks/useMobileViewport'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
 import { Badge, StatusDot, type Tone } from '@/components/ui/Badge'
+import { Spinner } from '@/components/ui/Spinner'
 import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
 import { ActionDialog } from '@/components/ui/ActionDialog'
 import { AutoModeOptInDialog } from './AutoModeOptInDialog'
-import { useResolvedPermissionMode } from './permissionModeState'
+import { usePendingPermissionMode, useResolvedPermissionMode } from './permissionModeState'
 import {
   COMPOSER_MENU_ITEM,
   COMPOSER_MENU_ITEM_ACTIVE,
@@ -42,6 +43,27 @@ const MODE_DOT_TONE: Record<PermissionMode, Tone> = {
   bypassPermissions: 'danger',
   dontAsk: 'danger',
 }
+
+const MODE_TONE_TEXT: Record<Tone, string> = {
+  neutral: 'text-[var(--color-text-tertiary)]',
+  brand: 'text-[var(--color-brand)]',
+  success: 'text-[var(--color-success)]',
+  warning: 'text-[var(--color-warning)]',
+  danger: 'text-[var(--color-error)]',
+  info: 'text-[var(--color-info)]',
+}
+
+const MODE_RISK_RANK: Record<PermissionMode, number> = {
+  plan: 0,
+  default: 0,
+  acceptEdits: 1,
+  auto: 1,
+  bypassPermissions: 2,
+  dontAsk: 2,
+}
+
+/** Delay before showing the inline spinner so fast (<150ms) switches stay flicker-free. */
+const PENDING_SPINNER_DELAY_MS = 150
 
 const MODE_ICONS: Record<PermissionMode, LucideIcon> = {
   default: ShieldCheck,
@@ -116,10 +138,74 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
   const ref = useRef<HTMLDivElement>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
   const [roomRef, menuRoom, roomSide] = useRoomAbove<HTMLDivElement>({ allowBelow: menuPlacement !== 'bottom' })
+  const [horizontalShift, setHorizontalShift] = useState(0)
+  const [maxMenuWidth, setMaxMenuWidth] = useState<number | null>(null)
   const setDesktopMenuRef = useCallback((node: HTMLDivElement | null) => {
     menuRef.current = node
     roomRef(node)
   }, [roomRef])
+
+  useLayoutEffect(() => {
+    if (!open || isMobile) {
+      setHorizontalShift(0)
+      setMaxMenuWidth(null)
+      return
+    }
+    const updateHorizontalShift = () => {
+      const menu = menuRef.current
+      if (!menu) return
+      const menuRect = menu.getBoundingClientRect()
+      if (menuRect.width <= 0) {
+        setHorizontalShift(0)
+        setMaxMenuWidth(null)
+        return
+      }
+      // Find nearest horizontal clipping ancestor so menus inside drawers/side-panels never clip.
+      let minLeft = 8
+      let maxRight = (window.innerWidth || document.documentElement.clientWidth || 0) - 8
+      let parent = menu.parentElement
+      while (parent && parent !== document.body && parent !== document.documentElement) {
+        const style = window.getComputedStyle(parent)
+        if (/hidden|clip|auto|scroll/.test(style.overflowX)) {
+          const rect = parent.getBoundingClientRect()
+          if (rect.width > 0) {
+            minLeft = Math.max(minLeft, rect.left + 8)
+            maxRight = Math.min(maxRight, rect.right - 8)
+            break
+          }
+        }
+        parent = parent.parentElement
+      }
+      if (maxRight <= minLeft) {
+        setHorizontalShift(0)
+        setMaxMenuWidth(null)
+        return
+      }
+      const availableWidth = Math.max(220, Math.floor(maxRight - minLeft))
+      setMaxMenuWidth(availableWidth < 340 ? availableWidth : null)
+      const effectiveWidth = Math.min(menuRect.width, availableWidth)
+      // Compute unshifted menu horizontal bounds by subtracting any applied shift.
+      setHorizontalShift((prevShift) => {
+        const baseLeft = menuRect.left - prevShift
+        const baseRight = baseLeft + effectiveWidth
+        let nextShift = 0
+        if (baseLeft < minLeft) {
+          nextShift = minLeft - baseLeft
+        } else if (baseRight > maxRight) {
+          nextShift = maxRight - baseRight
+        }
+        if (baseLeft + nextShift < minLeft) {
+          nextShift = minLeft - baseLeft
+        }
+        return Math.round(nextShift)
+      })
+    }
+    updateHorizontalShift()
+    window.addEventListener('resize', updateHorizontalShift)
+    return () => {
+      window.removeEventListener('resize', updateHorizontalShift)
+    }
+  }, [open, isMobile, menuAlign])
 
   const isControlled = value !== undefined
   const PERMISSION_ITEMS: Array<{
@@ -203,19 +289,62 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
     ? sessions.find((s) => s.id === activeTabId)
     : null
   const currentMode = useResolvedPermissionMode(sessionId, value)
+  const pendingPermissionMode = usePendingPermissionMode(sessionId, isControlled)
+  const isTurnActive = useChatStore((s) => (
+    !isControlled && activeTabId ? (s.sessions[activeTabId]?.chatState ?? 'idle') !== 'idle' : false
+  ))
+  const isApplying = pendingPermissionMode?.status === 'applying'
+  const isDeferred = pendingPermissionMode?.status === 'deferred'
+  // Never display a lower-risk mode as active before server confirmation while
+  // a turn is running (e.g. Turbo -> Plan mid-turn): hold the currently active
+  // high-risk mode with a syncing indicator until the backend actually confirms.
+  const holdCurrentForDowngrade =
+    isApplying &&
+    Boolean(pendingPermissionMode) &&
+    isTurnActive &&
+    MODE_RISK_RANK[pendingPermissionMode.target] < MODE_RISK_RANK[currentMode]
+  const displayMode =
+    isApplying && pendingPermissionMode && !holdCurrentForDowngrade
+      ? pendingPermissionMode.target
+      : currentMode
+  const [showPendingSpinner, setShowPendingSpinner] = useState(false)
+
+  useEffect(() => {
+    if (!isApplying || !pendingPermissionMode) {
+      setShowPendingSpinner(false)
+      return
+    }
+    const elapsed = Math.max(0, Date.now() - pendingPermissionMode.requestedAt)
+    const remaining = PENDING_SPINNER_DELAY_MS - elapsed
+    if (remaining <= 0) {
+      setShowPendingSpinner(true)
+      return
+    }
+    setShowPendingSpinner(false)
+    const timer = window.setTimeout(() => setShowPendingSpinner(true), remaining)
+    return () => window.clearTimeout(timer)
+  }, [isApplying, pendingPermissionMode])
+
   const workDir = workDirProp || activeSession?.workDir || sideChat?.workDir || '~'
   // A quiet 28px chip on the composer row (risk dot + label + chevron); the
   // compact desktop form keeps only the mode glyph, and the phone form grows
   // to the 44px touch target.
   // Plan mode shares the default's green dot but is not the default: it stops
   // the agent from editing, so it is named rather than reduced to a glyph.
-  const glyphOnly = compact || (trigger === 'quiet' && currentMode === 'default')
+  const glyphOnly = compact || (trigger === 'quiet' && displayMode === 'default' && !isDeferred)
   const compactButtonClass = glyphOnly
     ? isMobile
       ? 'h-11 w-11 justify-center rounded-[var(--radius-card-inner)] p-0'
       : 'h-7 w-7 justify-center rounded-[var(--radius-control)] p-0'
     : 'v6c-raised v6c-pressable h-7 gap-1.5 rounded-[var(--radius-control)] border border-[var(--color-surface-glass-border)] px-2 text-xs'
-  const TriggerIcon = MODE_ICONS[currentMode]
+  const TriggerIcon = MODE_ICONS[displayMode]
+  const triggerTitle = isApplying && pendingPermissionMode
+    ? t('permMode.switchingTo', { mode: MODE_LABELS[pendingPermissionMode.target] })
+    : isDeferred && pendingPermissionMode
+      ? t('permMode.pendingAfterTurn', { mode: MODE_LABELS[pendingPermissionMode.target] })
+      : glyphOnly
+        ? MODE_LABELS[displayMode]
+        : undefined
   const effectivePlacement = menuPlacement === 'bottom' ? 'bottom' : roomSide
   const menuPlacementClass = effectivePlacement === 'bottom'
     ? 'top-full mt-2'
@@ -276,7 +405,12 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
               interactionTabIdRef.current = null
               return
             }
-            if (!antigravity && item.value === 'auto' && item.value !== currentMode) {
+            if (!isControlled && isApplying && pendingPermissionMode?.target === item.value) {
+              setOpen(false)
+              interactionTabIdRef.current = null
+              return
+            }
+            if (!antigravity && item.value === 'auto' && item.value !== currentMode && item.value !== pendingPermissionMode?.target) {
               setOpen(false)
               setAutoDialog(true)
               return
@@ -294,7 +428,7 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
             setOpen(false)
             interactionTabIdRef.current = null
           }}
-          className={`${COMPOSER_MENU_ITEM} items-start ${item.value === currentMode ? COMPOSER_MENU_ITEM_ACTIVE : ''}`}
+          className={`${COMPOSER_MENU_ITEM} items-start ${item.value === displayMode ? COMPOSER_MENU_ITEM_ACTIVE : ''}`}
         >
           {/* Fixed 20px box so every title starts on the same column whatever
               the glyph's own width. */}
@@ -314,18 +448,30 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
                   {item.badge.label}
                 </Badge>
               )}
+              {isDeferred && pendingPermissionMode?.target === item.value && (
+                <Badge tone="info" size="xs" pill={false} data-testid="permission-mode-deferred-badge">
+                  {t('permMode.badge.pending')}
+                </Badge>
+              )}
             </div>
             <div className="text-xs leading-snug text-[var(--color-text-tertiary)]">{item.description}</div>
           </div>
-          {item.value === currentMode && (
+          {isApplying && pendingPermissionMode?.target === item.value ? (
+            <span
+              data-testid="permission-mode-item-spinner"
+              className="mt-0.5 inline-flex shrink-0 items-center"
+            >
+              <Spinner size={12} tone="brand" />
+            </span>
+          ) : item.value === currentMode ? (
             <Check aria-hidden="true" size={14} strokeWidth={1.75} className="mt-0.5 shrink-0 text-[var(--color-brand)]" />
-          )}
+          ) : null}
         </button>
       ))}
     </>
   )
 
-  const showTrigger = trigger !== 'elevatedOnly' || MODE_DOT_TONE[currentMode] !== 'success'
+  const showTrigger = trigger !== 'elevatedOnly' || MODE_DOT_TONE[displayMode] !== 'success' || pendingPermissionMode !== null
 
   return (
     <div ref={ref} className="relative">
@@ -342,11 +488,12 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
           interactionTabIdRef.current = actionTabId
           setOpen(true)
         }}
-        aria-label={MODE_LABELS[currentMode]}
+        aria-label={MODE_LABELS[displayMode]}
+        aria-busy={isApplying || undefined}
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
-        title={glyphOnly ? MODE_LABELS[currentMode] : undefined}
+        title={triggerTitle}
         // `shrink-0` / `whitespace-nowrap`: it shares the composer toolbar with
         // the run-location pill, whose branch name can be arbitrarily long.
         // Without these the label wrapped to two lines and grew the whole row.
@@ -356,14 +503,47 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
             : `hover:[background:var(--v6c-raised-fill-hover)] ${open ? '[background:var(--v6c-raised-fill-hover)] text-[var(--color-text-primary)]' : ''}`
         } ${compactButtonClass}`}
       >
-        {glyphOnly ? (
-          <TriggerIcon data-mode-icon={currentMode} aria-hidden="true" size={isMobile ? 18 : 14} strokeWidth={1.75} />
+        {isApplying && showPendingSpinner ? (
+          <span
+            data-testid="permission-mode-spinner"
+            className={`inline-flex shrink-0 items-center ${MODE_TONE_TEXT[MODE_DOT_TONE[displayMode]]}`}
+          >
+            <Spinner size={glyphOnly ? (isMobile ? 16 : 14) : 12} />
+          </span>
+        ) : glyphOnly ? (
+          isDeferred ? (
+            <span className="relative inline-flex items-center justify-center">
+              <TriggerIcon data-mode-icon={displayMode} aria-hidden="true" size={isMobile ? 18 : 14} strokeWidth={1.75} />
+              <StatusDot
+                tone={MODE_DOT_TONE[displayMode]}
+                pulse
+                size="sm"
+                data-testid="permission-mode-dot"
+                className="absolute -right-1 -top-1"
+              />
+            </span>
+          ) : (
+            <TriggerIcon data-mode-icon={displayMode} aria-hidden="true" size={isMobile ? 18 : 14} strokeWidth={1.75} />
+          )
         ) : (
-          <StatusDot tone={MODE_DOT_TONE[currentMode]} data-testid="permission-mode-dot" />
+          <StatusDot
+            tone={MODE_DOT_TONE[displayMode]}
+            pulse={isApplying || isDeferred}
+            data-testid="permission-mode-dot"
+          />
         )}
         {!glyphOnly && (
           <>
-            <span>{MODE_LABELS[currentMode]}</span>
+            <span>{MODE_LABELS[displayMode]}</span>
+            {isDeferred && (
+              <Clock
+                aria-hidden="true"
+                size={11}
+                strokeWidth={1.75}
+                data-testid="permission-mode-deferred-icon"
+                className="shrink-0 text-[var(--color-text-tertiary)]"
+              />
+            )}
             <ChevronDown aria-hidden="true" size={12} strokeWidth={1.75} className="text-[var(--color-text-tertiary)]" />
           </>
         )}
@@ -389,8 +569,12 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
             id={menuId}
             ref={setDesktopMenuRef}
             role="menu"
-            style={menuPlacement !== 'bottom' && menuRoom ? { maxHeight: menuRoom } : undefined}
-            className={`absolute ${menuAlignClass} ${menuPlacementClass} z-[var(--z-dropdown)] scrollbar-autohide w-[340px] overflow-y-auto ${COMPOSER_POPOVER}`}
+            style={{
+              ...(menuPlacement !== 'bottom' && menuRoom ? { maxHeight: menuRoom } : {}),
+              ...(maxMenuWidth !== null ? { maxWidth: `${maxMenuWidth}px` } : {}),
+              ...(horizontalShift !== 0 ? { transform: `translateX(${horizontalShift}px)` } : {}),
+            }}
+            className={`absolute ${menuAlignClass} ${menuPlacementClass} z-[var(--z-dropdown)] scrollbar-autohide w-[340px] max-w-[calc(100vw-24px)] overflow-y-auto ${COMPOSER_POPOVER}`}
           >
             <div className={COMPOSER_MENU_SECTION}>
               {t('permMode.executionPermissions')}

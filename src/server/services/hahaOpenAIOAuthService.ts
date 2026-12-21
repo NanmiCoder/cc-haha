@@ -28,6 +28,7 @@ import {
   type OpenAITokenFetchOptions,
 } from '../../services/openaiAuth/client.js'
 import type { OpenAIOAuthTokenResponse } from '../../services/openaiAuth/types.js'
+import { ApiError } from '../middleware/errorHandler.js'
 import {
   getNetworkProxyUrl,
   loadNetworkSettings,
@@ -63,7 +64,7 @@ const SESSION_TTL_MS = 5 * 60 * 1000
 const HTML_SUCCESS = `<!doctype html>
 <html><head><meta charset="utf-8"><title>OpenAI Login Success</title>
 <style>body{font-family:-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#fafafa;color:#333}.card{text-align:center;padding:40px;background:white;border-radius:12px;box-shadow:0 4px 16px rgba(0,0,0,.06)}h1{color:#16a34a;margin:0 0 12px}p{color:#666}</style>
-</head><body><div class="card"><h1>OpenAI Login Successful</h1><p>You can close this window and return to Claude Code Haha.</p></div>
+</head><body><div class="card"><h1>OpenAI Login Successful</h1><p>You can close this window and return to cc-haha.</p></div>
 <script>setTimeout(() => window.close(), 1500)</script>
 </body></html>`
 
@@ -90,8 +91,24 @@ export function getHahaOpenAIOAuthFilePath(): string {
   return path.join(configDir, 'cc-haha', 'openai-oauth.json')
 }
 
+function isOpenAIUpstreamNetworkError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const rec = err as { name?: unknown; code?: unknown; message?: unknown; status?: unknown; cause?: unknown }
+  if (typeof rec.status === 'number') return false
+  const causeCode = rec.cause && typeof rec.cause === 'object' ? String((rec.cause as { code?: unknown }).code ?? '') : ''
+  const code = String(rec.code ?? '') || causeCode
+  if (/^(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|EPIPE|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|ERR_NETWORK)$/i.test(code)) {
+    return true
+  }
+  const name = String(rec.name ?? '')
+  const message = String(rec.message ?? '')
+  if (name === 'TimeoutError' || name === 'AbortError') return true
+  return /fetch failed|network|socket hang up|timed out|timeout|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|TLS|certificate/i.test(message)
+}
+
 export class HahaOpenAIOAuthService {
   private sessions = new Map<string, OpenAIOAuthSession>()
+  private inFlightStates = new Set<string>()
   private refreshFn: OpenAIRefreshFn = refreshOpenAITokens
   private callbackPort: number
 
@@ -151,25 +168,36 @@ export class HahaOpenAIOAuthService {
     }
   }
 
-  async startSession(_input: { serverPort: number }): Promise<OpenAIOAuthSession> {
+  async startSession(input: {
+    serverPort?: number
+    manual?: boolean
+    redirectPort?: number
+  } = {}): Promise<OpenAIOAuthSession> {
     this.pruneExpiredSessions()
     this.dispose()
 
     const codeVerifier = generateOpenAICodeVerifier()
     const state = generateOpenAIState()
-    const authCodeListener = new AuthCodeListener(OPENAI_CODEX_REDIRECT_PATH)
+    const manual = input.manual === true
+    const effectivePort = input.redirectPort && Number.isInteger(input.redirectPort) && input.redirectPort > 0
+      ? input.redirectPort
+      : this.callbackPort
 
-    try {
-      await authCodeListener.start(this.callbackPort)
-    } catch (err) {
-      authCodeListener.close()
-      const message = err instanceof Error ? err.message : String(err)
-      throw new Error(
-        `OpenAI OAuth callback port ${this.callbackPort} is unavailable: ${message}`,
-      )
+    let authCodeListener: AuthCodeListener | undefined
+    if (!manual) {
+      authCodeListener = new AuthCodeListener(OPENAI_CODEX_REDIRECT_PATH)
+      try {
+        await authCodeListener.start(effectivePort)
+      } catch (err) {
+        authCodeListener.close()
+        const message = err instanceof Error ? err.message : String(err)
+        throw new Error(
+          `OpenAI OAuth callback port ${effectivePort} is unavailable: ${message}`,
+        )
+      }
     }
 
-    const redirectUri = `http://localhost:${this.callbackPort}${OPENAI_CODEX_REDIRECT_PATH}`
+    const redirectUri = `http://localhost:${effectivePort}${OPENAI_CODEX_REDIRECT_PATH}`
     const authorizeUrl = buildOpenAIAuthorizeUrl({
       redirectUri,
       codeVerifier,
@@ -182,7 +210,7 @@ export class HahaOpenAIOAuthService {
       authorizeUrl,
       redirectUri,
       createdAt: Date.now(),
-      authCodeListener,
+      ...(authCodeListener ? { authCodeListener } : {}),
     }
     session.expiresTimer = setTimeout(() => {
       if (this.sessions.get(state) === session) {
@@ -193,7 +221,9 @@ export class HahaOpenAIOAuthService {
     session.expiresTimer.unref?.()
 
     this.sessions.set(state, session)
-    this.waitForDesktopCallback(session)
+    if (authCodeListener) {
+      this.waitForDesktopCallback(session)
+    }
     return session
   }
 
@@ -291,26 +321,49 @@ export class HahaOpenAIOAuthService {
     if (!session) {
       throw new Error('OpenAI OAuth session not found or expired')
     }
-
-    const response = await exchangeOpenAICodeForTokens({
-      code: authorizationCode,
-      redirectUri: session.redirectUri,
-      codeVerifier: session.codeVerifier,
-      ...(await this.getOpenAITokenFetchOptions()),
-    })
-
-    const normalized = normalizeOpenAITokens(response)
-    const tokens: StoredOpenAIOAuthTokens = {
-      accessToken: normalized.accessToken,
-      refreshToken: normalized.refreshToken,
-      expiresAt: normalized.expiresAt,
-      idToken: normalized.idToken ?? null,
-      email: normalized.email ?? null,
-      accountId: normalized.accountId ?? null,
-      clientId: normalized.clientId ?? null,
+    if (this.inFlightStates.has(state)) {
+      throw new Error('OpenAI OAuth session completion is already in progress')
     }
-    await this.saveTokens(tokens)
-    return tokens
+    this.inFlightStates.add(state)
+
+    try {
+      let response: OpenAIOAuthTokenResponse
+      try {
+        response = await exchangeOpenAICodeForTokens({
+          code: authorizationCode,
+          redirectUri: session.redirectUri,
+          codeVerifier: session.codeVerifier,
+          ...(await this.getOpenAITokenFetchOptions()),
+        })
+      } catch (err) {
+        if (isOpenAIUpstreamNetworkError(err)) {
+          if (!session.authCodeListener && Date.now() - session.createdAt <= SESSION_TTL_MS) {
+            this.sessions.set(state, session)
+          }
+          const detail = err instanceof Error ? err.message : String(err)
+          throw new ApiError(
+            502,
+            `Unable to reach OpenAI authentication server from this host (${detail}). Check outbound network access or configure a server proxy in Settings -> Network, then retry.`,
+            'OAUTH_UPSTREAM_NETWORK_ERROR',
+          )
+        }
+        throw err
+      }
+      const normalized = normalizeOpenAITokens(response)
+      const tokens: StoredOpenAIOAuthTokens = {
+        accessToken: normalized.accessToken,
+        refreshToken: normalized.refreshToken,
+        expiresAt: normalized.expiresAt,
+        idToken: normalized.idToken ?? null,
+        email: normalized.email ?? null,
+        accountId: normalized.accountId ?? null,
+        clientId: normalized.clientId ?? null,
+      }
+      await this.saveTokens(tokens)
+      return tokens
+    } finally {
+      this.inFlightStates.delete(state)
+    }
   }
 
   async ensureFreshTokens(): Promise<StoredOpenAIOAuthTokens | null> {

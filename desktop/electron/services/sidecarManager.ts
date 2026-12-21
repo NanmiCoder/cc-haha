@@ -541,7 +541,7 @@ export function sanitizeHostDiagnostic(line: string, homeDir = os.homedir()): st
       /\b((?:(?:[a-z0-9]+_)*(?:api[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|session[_-]?token|password|secret))\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
       '$1[REDACTED]',
     )
-    .replace(/\b(?:sk-(?:ant-api03-|proj-)?|ghp_)[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]')
+    .replace(/\b(?:sk-(?:ant-api03-|proj-)?|ghp_|cch_srv_|cch_pair_)[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]')
     .trimEnd()
   if (homeDir) sanitized = sanitized.replaceAll(homeDir, '[HOME]')
   return truncateUtf8(sanitized, HOST_DIAGNOSTICS_LINE_BYTE_LIMIT)
@@ -755,7 +755,7 @@ export function spawnSidecar(plan: SidecarPlan, deps: SpawnSidecarDeps = {}): Si
     const code = (error as NodeJS.ErrnoException | null)?.code
     if (typeof code !== 'string' || !UNEXECUTABLE_SIDECAR_ERROR_CODES.has(code)) throw error
     throw new Error(
-      `Electron sidecar could not be executed (${code}): ${plan.command}. The file may be damaged, incomplete, or blocked by security software. Reinstall Claude Code Haha with the full installer, and allow its install directory in your security software if this keeps happening.`,
+      `Electron sidecar could not be executed (${code}): ${plan.command}. The file may be damaged, incomplete, or blocked by security software. Reinstall cc-haha with the full installer, and allow its install directory in your security software if this keeps happening.`,
       { cause: error },
     )
   }

@@ -399,7 +399,7 @@ const config = (patch: Partial<ActivityConfig> = {}): ActivityConfig => ({
 
 function harness(initial: Partial<ActivityFetchResult> = {}) {
   const timers = new FakeTimers()
-  const calls: { team: boolean }[] = []
+  const calls: { team: boolean; workflows?: boolean }[] = []
   const sent: ClientMessage[] = []
   let result: ActivityFetchResult = { errors: [], tasks: [], team: null, background: [], ...initial }
   let gate: Promise<void> | null = null
@@ -803,5 +803,51 @@ describe('工作流分组与隔离', () => {
     expect(h.sent).toEqual([])
     h.store.stopAll()
     expect(h.sent).toEqual([{ type: 'stop_background_task', taskId: 'c1' }])
+  })
+
+  test('incomplete 且状态不确定的重建运行不会触发 ActivityStore 空闲轮询，而仅 journal 超限的确认运行会继续轮询', async () => {
+    const h = harness({
+      workflowRuns: [
+        {
+          runId: 'wf_uncertain',
+          taskId: 't-uncertain',
+          workflowName: 'truncated',
+          status: 'running',
+          incomplete: true,
+          statusUncertain: true,
+          startedAt: 1000,
+          updatedAt: 1000,
+          agents: [],
+        },
+      ],
+    })
+    h.store.configure(config())
+    await settle()
+    expect(h.timers.pending).toBe(0)
+    expect(h.calls).toHaveLength(1)
+
+    // Subsequent manual refresh does not re-request workflows just for uncertain incomplete runs
+    await h.store.refresh()
+    expect(h.calls.at(-1)?.workflows).toBe(false)
+
+    // Confirmed running run (statusUncertain=false, e.g. large journal in non-truncated session) DOES poll
+    const h2 = harness({
+      workflowRuns: [
+        {
+          runId: 'wf_active_large',
+          taskId: 't-active-large',
+          workflowName: 'active-flow',
+          status: 'running',
+          incomplete: true,
+          statusUncertain: false,
+          startedAt: 2000,
+          updatedAt: 2500,
+          agents: [],
+        },
+      ],
+    })
+    h2.store.configure(config())
+    await settle()
+    expect(h2.timers.pending).toBe(1)
   })
 })

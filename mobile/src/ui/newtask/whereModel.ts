@@ -36,7 +36,7 @@ export function wherePageModel({
   branch: string | null
   worktree: boolean
   query: string
-  /** Antigravity sessions do not support git worktree launch. */
+  /** False when the selected engine does not support git worktree launch. */
   worktreeSupported?: boolean
 }) {
   const effectiveWorktree = worktreeSupported && worktree
@@ -74,7 +74,7 @@ export function wherePageModel({
       on: effectiveWorktree && !noCommits,
       disabled: !worktreeSupported || noCommits,
       detail: !worktreeSupported
-        ? 'Antigravity 会话暂不支持新开工作树'
+        ? '当前引擎暂不支持新开工作树'
         : noCommits
           ? '仓库还没有提交，暂时无法创建工作树'
           : effectiveWorktree

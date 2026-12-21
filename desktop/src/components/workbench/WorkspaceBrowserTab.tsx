@@ -96,6 +96,7 @@ export function WorkspaceBrowserTab({ sessionId, tab, active }: WorkspaceBrowser
   const panelRef = useRef<HTMLDivElement>(null)
   const appZoom = useSettingsStore((state) => state.uiZoom)
   const theme = useUIStore((state) => state.theme)
+  const sidebarPosition = useUIStore((state) => state.sidebarPosition)
   const available = useMemo(() => isWorkspaceBrowserAvailable(), [])
   const browserTabId = tab.browserTabId
   // Bumped when this page's registration settles; readiness itself is read
@@ -248,11 +249,20 @@ export function WorkspaceBrowserTab({ sessionId, tab, active }: WorkspaceBrowser
     !tab.loadError &&
     Boolean(tab.url)
 
+  // If a hidden background guest was suspended while this component stayed
+  // mounted (e.g. behind the Downloads/History overlay), transparently rebuild
+  // it as soon as the page becomes visible again.
+  useEffect(() => {
+    if (!available || !pageVisible || tab.loadError || ready) return
+    if (lifetimeRef.current?.id === browserTabId && !lifetimeRef.current.ready) return
+    setCreateAttempt((attempt) => attempt + 1)
+  }, [available, browserTabId, page?.registered, pageVisible, ready, tab.loadError])
+
   useLayoutEffect(() => {
     const stage = stageRef.current
     if (!available || !stage) return
     return placeWorkspaceBrowserGuest(browserTabId, stage, pageVisible && ready)
-  }, [available, browserTabId, pageVisible, ready])
+  }, [available, browserTabId, pageVisible, ready, sidebarPosition])
 
   // Only the shown page acts as browser chrome in the host (shortcuts, the zoom
   // capsule), and a native menu of a page that goes away has to close with it.

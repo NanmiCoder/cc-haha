@@ -1222,4 +1222,166 @@ describe('WorkspaceService document previews', () => {
       await expect(service.resolveRawFile('session-1', 'huge.xlsx')).rejects.toMatchObject({ statusCode: 413 })
     })
   })
+
+  describe('video preview metadata', () => {
+    it.each([
+      ['outputs/demo.mp4', 'video/mp4'],
+      ['outputs/demo.webm', 'video/webm'],
+      ['outputs/demo.mov', 'video/quicktime'],
+      ['outputs/demo.m4v', 'video/x-m4v'],
+    ])('classifies %s as video metadata (%s) without reading file bytes', async (relPath, mimeType) => {
+      const workDir = await makeTempDir('workspace-service-video-')
+      await fs.mkdir(path.join(workDir, 'outputs'), { recursive: true })
+      const fullPath = path.join(workDir, relPath)
+      // Include NUL bytes to prove videos are not misclassified as binary.
+      await fs.writeFile(fullPath, Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]))
+
+      const service = new WorkspaceService(async (sessionId) => sessionId === 'session-1' ? workDir : null)
+      const result = await service.readFile('session-1', relPath)
+
+      expect(result).toMatchObject({
+        state: 'ok',
+        path: relPath,
+        previewType: 'video',
+        mimeType,
+        language: 'video',
+        size: 8,
+      })
+      expect(result.version).toBeTruthy()
+      expect(result.mediaToken).toBeTruthy()
+      expect(result.content).toBeUndefined()
+      expect(result.dataUrl).toBeUndefined()
+    })
+  })
+
+  describe('audio and extended image preview metadata', () => {
+    it.each([
+      ['outputs/take.mp3', 'audio/mpeg'],
+      ['outputs/take.wav', 'audio/wav'],
+      ['outputs/take.m4a', 'audio/mp4'],
+      ['outputs/take.flac', 'audio/flac'],
+      ['outputs/take.aac', 'audio/aac'],
+      ['outputs/take.ogg', 'audio/ogg'],
+      ['outputs/take.opus', 'audio/ogg'],
+    ])('classifies %s as audio metadata (%s) without reading file bytes', async (relPath, mimeType) => {
+      const workDir = await makeTempDir('workspace-service-audio-')
+      await fs.mkdir(path.join(workDir, 'outputs'), { recursive: true })
+      await fs.writeFile(path.join(workDir, relPath), Buffer.from([0x00, 0x49, 0x44, 0x33, 0x00]))
+
+      const service = new WorkspaceService(async (sessionId) => sessionId === 'session-1' ? workDir : null)
+      const result = await service.readFile('session-1', relPath)
+
+      expect(result).toMatchObject({
+        state: 'ok',
+        path: relPath,
+        previewType: 'audio',
+        mimeType,
+        language: 'audio',
+        size: 5,
+      })
+      expect(result.version).toBeTruthy()
+      expect(result.mediaToken).toBeTruthy()
+      expect(result.content).toBeUndefined()
+      expect(result.dataUrl).toBeUndefined()
+    })
+
+    it.each([
+      ['assets/icon.ico', 'image/x-icon'],
+      ['assets/bitmap.bmp', 'image/bmp'],
+    ])('serves %s as an image preview (%s) rather than binary', async (relPath, mimeType) => {
+      const workDir = await makeTempDir('workspace-service-img-ext-')
+      await fs.mkdir(path.join(workDir, 'assets'), { recursive: true })
+      await fs.writeFile(path.join(workDir, relPath), Buffer.from([0x00, 0x01, 0x02, 0x03]))
+
+      const service = new WorkspaceService(async (sessionId) => sessionId === 'session-1' ? workDir : null)
+      const result = await service.readFile('session-1', relPath)
+
+      expect(result).toMatchObject({
+        state: 'ok',
+        path: relPath,
+        previewType: 'image',
+        mimeType,
+        language: 'image',
+      })
+      expect(result.dataUrl).toStartWith(`data:${mimeType};base64,`)
+    })
+
+    it('reports too_large for oversized uncompressed images instead of base64-encoding them', async () => {
+      const workDir = await makeTempDir('workspace-service-img-large-')
+      const hugeBmp = path.join(workDir, 'huge.bmp')
+      await fs.writeFile(hugeBmp, '')
+      await fs.truncate(hugeBmp, 20 * ONE_MIB + 1)
+
+      const service = new WorkspaceService(async (sessionId) => sessionId === 'session-1' ? workDir : null)
+      const result = await service.readFile('session-1', 'huge.bmp')
+
+      expect(result).toMatchObject({
+        state: 'too_large',
+        path: 'huge.bmp',
+        previewType: 'image',
+        mimeType: 'image/bmp',
+      })
+      expect(result.dataUrl).toBeUndefined()
+    })
+
+    it('allows readFile and statFiles for shell-generated media under /tmp without loosening text, traversal, symlink, or download boundaries', async () => {
+      const workDir = await makeTempDir('workspace-service-local-media-work-')
+      const tmpMediaDir = await fs.mkdtemp(path.join('/tmp', 'workspace-service-local-media-'))
+      cleanupDirs.add(tmpMediaDir)
+      const outsideVideo = path.join(tmpMediaDir, 'render.mp4')
+      const outsideAudio = path.join(tmpMediaDir, 'voice.mp3')
+      const outsideImage = path.join(tmpMediaDir, 'frame.png')
+      const outsideText = path.join(tmpMediaDir, 'secret.txt')
+      const evilSymlink = path.join(tmpMediaDir, 'disguised.png')
+      await fs.writeFile(outsideVideo, Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]))
+      await fs.writeFile(outsideAudio, Buffer.from([0x49, 0x44, 0x33, 0x03]))
+      await fs.writeFile(outsideImage, Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+      await fs.writeFile(outsideText, 'do not leak\n')
+      await fs.symlink(outsideText, evilSymlink)
+
+      const service = new WorkspaceService(async (sessionId) => sessionId === 'session-1' ? workDir : null)
+
+      const videoResult = await service.readFile('session-1', outsideVideo)
+      expect(videoResult).toMatchObject({
+        state: 'ok',
+        previewType: 'video',
+        mimeType: 'video/mp4',
+      })
+      expect(videoResult.mediaToken).toBeTruthy()
+
+      const audioResult = await service.readFile('session-1', outsideAudio)
+      expect(audioResult).toMatchObject({
+        state: 'ok',
+        previewType: 'audio',
+        mimeType: 'audio/mpeg',
+      })
+      expect(audioResult.mediaToken).toBeTruthy()
+
+      const imageResult = await service.readFile('session-1', outsideImage)
+      expect(imageResult).toMatchObject({
+        state: 'ok',
+        previewType: 'image',
+        mimeType: 'image/png',
+      })
+      expect(imageResult.dataUrl).toStartWith('data:image/png;base64,')
+
+      const stats = await service.statFiles('session-1', [
+        outsideVideo,
+        path.join(tmpMediaDir, 'missing.mp4'),
+        outsideText,
+        evilSymlink,
+        '../escape.mp4',
+      ])
+      expect(stats[0]).toMatchObject({ path: outsideVideo, state: 'file' })
+      expect(stats[1]).toEqual({ path: path.join(tmpMediaDir, 'missing.mp4'), state: 'missing' })
+      expect(stats[2]).toEqual({ path: outsideText, state: 'unavailable' })
+      expect(stats[3]).toEqual({ path: evilSymlink, state: 'unavailable' })
+      expect(stats[4]).toEqual({ path: '../escape.mp4', state: 'unavailable' })
+
+      await expect(service.readFile('session-1', outsideText)).rejects.toThrow(/outside workspace/)
+      await expect(service.readFile('session-1', evilSymlink)).rejects.toThrow(/outside workspace/)
+      await expect(service.readFile('session-1', '../escape.mp4')).rejects.toThrow(/outside workspace/)
+      await expect(service.readDownloadFile('session-1', outsideVideo)).rejects.toThrow(/outside workspace/)
+    })
+  })
 })

@@ -50,6 +50,7 @@ import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import { clearAllOutputStylesCache } from '../../constants/outputStyles.js'
 import { clearOutputStyleCaches } from '../../outputStyles/loadOutputStylesDir.js'
 import * as terminalShellEnvironment from '../../utils/terminalShellEnvironment.js'
+import { clearAntigravityTokenUsageCache } from '../services/antigravityTokenUsage.js'
 
 // ─── Test helpers ─────────────────────────────────────────────────────────────
 
@@ -69,12 +70,14 @@ let originalAnthropicDefaultOpusModel: string | undefined
 let originalAnthropicDefaultFableModel: string | undefined
 let originalAnthropicDefaultFableModelName: string | undefined
 let originalDisable1mContext: string | undefined
+let originalAntigravityAppDataDir: string | undefined
 
 async function setup() {
   tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'claude-test-'))
   resetSettingsCache()
   clearAllOutputStylesCache()
   clearOutputStyleCaches()
+  clearAntigravityTokenUsageCache()
   originalConfigDir = process.env.CLAUDE_CONFIG_DIR
   originalHome = process.env.HOME
   originalUserProfile = process.env.USERPROFILE
@@ -90,6 +93,7 @@ async function setup() {
   originalAnthropicDefaultFableModel = process.env.ANTHROPIC_DEFAULT_FABLE_MODEL
   originalAnthropicDefaultFableModelName = process.env.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME
   originalDisable1mContext = process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT
+  originalAntigravityAppDataDir = process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR
   process.env.CLAUDE_CONFIG_DIR = tmpDir
   process.env.HOME = tmpDir
   process.env.USERPROFILE = tmpDir
@@ -104,6 +108,7 @@ async function setup() {
   delete process.env.ANTHROPIC_DEFAULT_FABLE_MODEL
   delete process.env.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME
   delete process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT
+  delete process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR
   clearKeychainCache()
   primeKeychainCacheFromPrefetch(null)
   clearOpenAIOAuthTokenCache()
@@ -113,9 +118,16 @@ async function teardown() {
   plainTextStorage.delete()
   clearKeychainCache()
   clearOpenAIOAuthTokenCache()
+  clearAntigravityTokenUsageCache()
   resetSettingsCache()
   clearAllOutputStylesCache()
   clearOutputStyleCaches()
+
+  if (originalAntigravityAppDataDir !== undefined) {
+    process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR = originalAntigravityAppDataDir
+  } else {
+    delete process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR
+  }
 
   if (originalConfigDir !== undefined) {
     process.env.CLAUDE_CONFIG_DIR = originalConfigDir
@@ -635,6 +647,39 @@ describe('Settings API', () => {
 
   it.each(['false', null, 1])('rejects invalid team preference %j without changing settings', async value => {
     const put = makeRequest('PUT', '/api/settings/user', { agentTeamsEnabled: value })
+    expect((await handleSettingsApi(put.req, put.url, put.segments)).status).toBe(400)
+    expect(await new SettingsService().getUserSettings()).toEqual({})
+  })
+
+  it('reads legacy settings without agentTeamsDefaultForNewSessions as false without rewriting and round-trips booleans', async () => {
+    const settingsPath = path.join(tmpDir, 'settings.json')
+    const legacy = { env: { KEEP_ME: 'unchanged' }, futureSetting: { keep: true } }
+    const original = JSON.stringify(legacy)
+    await fs.writeFile(settingsPath, original)
+
+    const service = new SettingsService()
+    expect((await service.getUserSettings()).agentTeamsDefaultForNewSessions).toBeUndefined()
+    expect(await fs.readFile(settingsPath, 'utf-8')).toBe(original)
+
+    for (const enabled of [true, false]) {
+      const put = makeRequest('PUT', '/api/settings/user', { agentTeamsDefaultForNewSessions: enabled })
+      expect((await handleSettingsApi(put.req, put.url, put.segments)).status).toBe(200)
+      const get = makeRequest('GET', '/api/settings/user')
+      const response = await handleSettingsApi(get.req, get.url, get.segments)
+      expect(await response.json()).toMatchObject({
+        agentTeamsDefaultForNewSessions: enabled,
+        futureSetting: { keep: true },
+      })
+      const persisted = JSON.parse(await fs.readFile(settingsPath, 'utf-8'))
+      expect(persisted.agentTeamsDefaultForNewSessions).toBe(enabled)
+      expect(persisted.env.KEEP_ME).toBe('unchanged')
+      expect(persisted.futureSetting).toEqual({ keep: true })
+      expect(persisted.schemaVersion).toBeUndefined()
+    }
+  })
+
+  it.each(['true', null, 1])('rejects invalid agentTeamsDefaultForNewSessions preference %j without changing settings', async value => {
+    const put = makeRequest('PUT', '/api/settings/user', { agentTeamsDefaultForNewSessions: value })
     expect((await handleSettingsApi(put.req, put.url, put.segments)).status).toBe(400)
     expect(await new SettingsService().getUserSettings()).toEqual({})
   })
@@ -1513,6 +1558,122 @@ describe('Models API', () => {
     expect(globalSettings.model).toBeUndefined()
   })
 
+  it('PUT /api/models/current preserves colon-tagged model IDs while splitting explicit :1m context tiers', async () => {
+    const providerSvc = new ProviderService()
+    const magpie = await providerSvc.addProvider({
+      presetId: 'magpie',
+      name: 'Magpie',
+      baseUrl: 'http://127.0.0.1:3425',
+      apiKey: '',
+      apiFormat: 'anthropic',
+      models: {
+        main: 'ollama/qwen3.6:27b',
+        haiku: 'ollama/qwen3.6:27b',
+        sonnet: 'ollama/qwen3.6:27b',
+        opus: 'ollama/qwen3.6:27b',
+      },
+    })
+    await providerSvc.activateProvider(magpie.id)
+
+    for (const modelId of ['ollama/qwen3.6:27b', 'openrouter/deepseek/deepseek-r1:free', 'provider/model:high']) {
+      const putReq = makeRequest('PUT', '/api/models/current', { modelId })
+      expect((await handleModelsApi(putReq.req, putReq.url, putReq.segments)).status).toBe(200)
+
+      const managed = await providerSvc.getManagedSettings()
+      expect(managed.model).toBe(modelId)
+      expect(managed.modelContext).toBeUndefined()
+
+      const getReq = makeRequest('GET', '/api/models/current')
+      const getBody = await (await handleModelsApi(getReq.req, getReq.url, getReq.segments)).json()
+      expect(getBody.model.id).toBe(modelId)
+    }
+
+    const tierPut = makeRequest('PUT', '/api/models/current', { modelId: 'claude-opus-4-7-20250610:1m' })
+    expect((await handleModelsApi(tierPut.req, tierPut.url, tierPut.segments)).status).toBe(200)
+    const managedTier = await providerSvc.getManagedSettings()
+    expect(managedTier.model).toBe('claude-opus-4-7-20250610')
+    expect(managedTier.modelContext).toBe('1m')
+  })
+
+  it('GET /api/models/current ignores stale cc-haha/settings.json model after external Connect, model switch, or Disconnect', async () => {
+    const providerSvc = new ProviderService()
+    const glm = await providerSvc.addProvider({
+      presetId: 'zhipuglm',
+      name: 'Zhipu GLM',
+      baseUrl: 'https://open.bigmodel.cn/api/anthropic',
+      apiKey: 'test-key',
+      apiFormat: 'anthropic',
+      models: { main: 'glm-5.1', haiku: 'glm-4.5-air', sonnet: 'glm-5-turbo', opus: 'glm-5.1' },
+    })
+    await providerSvc.activateProvider(glm.id)
+    const setGlmModel = makeRequest('PUT', '/api/models/current', { modelId: 'glm-5-turbo' })
+    expect((await handleModelsApi(setGlmModel.req, setGlmModel.url, setGlmModel.segments)).status).toBe(200)
+
+    // Simulate external Magpie Connect: providers.json switches activeId to "magpie"
+    // without touching cc-haha/settings.json (which still has providerEnvOwner: glm.id, model: glm-5-turbo).
+    const providersPath = path.join(tmpDir, 'cc-haha', 'providers.json')
+    const index = JSON.parse(await fs.readFile(providersPath, 'utf-8')) as {
+      activeId: string | null
+      providers: Array<Record<string, unknown>>
+    }
+    index.providers.push({
+      id: 'magpie',
+      presetId: 'magpie',
+      name: 'Magpie',
+      apiKey: '',
+      baseUrl: 'http://127.0.0.1:3425',
+      apiFormat: 'anthropic',
+      runtimeKind: 'anthropic_compatible',
+      models: { main: 'deepseek/pro', haiku: 'kimi/kimi-k3', sonnet: 'deepseek/pro', opus: 'deepseek/pro' },
+    })
+    index.activeId = 'magpie'
+    await fs.writeFile(providersPath, JSON.stringify(index, null, 2))
+
+    // Chain 3A: GET /api/models/current must return Magpie's main model, not stale glm-5-turbo.
+    const afterConnect = await (await handleModelsApi(...Object.values(makeRequest('GET', '/api/models/current')) as [Request, URL, string[]])).json()
+    expect(afterConnect.model.id).toBe('deepseek/pro')
+
+    // Picking a model explicitly in Desktop after external Connect syncs providerEnvOwner so it sticks.
+    const pickAfterConnect = makeRequest('PUT', '/api/models/current', { modelId: 'kimi/kimi-k3' })
+    expect((await handleModelsApi(pickAfterConnect.req, pickAfterConnect.url, pickAfterConnect.segments)).status).toBe(200)
+    expect((await providerSvc.getManagedSettings()).providerEnvOwner).toBe('magpie')
+    const afterPick = await (await handleModelsApi(...Object.values(makeRequest('GET', '/api/models/current')) as [Request, URL, string[]])).json()
+    expect(afterPick.model.id).toBe('kimi/kimi-k3')
+
+    // Chain 3B: Simulate external Magpie model switch (main -> claude/claude-opus-5-5[1m], haiku stays kimi/kimi-k3).
+    const switchedIndex = JSON.parse(await fs.readFile(providersPath, 'utf-8')) as {
+      providers: Array<{ id: string; models: Record<string, string> }>
+    }
+    const magpieEntry = switchedIndex.providers.find((p) => p.id === 'magpie')!
+    magpieEntry.models.main = 'claude/claude-opus-5-5[1m]'
+    await fs.writeFile(providersPath, JSON.stringify(switchedIndex, null, 2))
+
+    const afterSwitch = await (await handleModelsApi(...Object.values(makeRequest('GET', '/api/models/current')) as [Request, URL, string[]])).json()
+    expect(afterSwitch.model.id).toBe('claude/claude-opus-5-5[1m]')
+
+    // Chain 3C: Simulate external Magpie Disconnect clearing providerEnvOwner & env
+    // while leaving top-level model in settings.json and restoring activeId to openai-official.
+    const settingsPath = path.join(tmpDir, 'cc-haha', 'settings.json')
+    await fs.writeFile(settingsPath, JSON.stringify({ model: 'kimi/kimi-k3' }, null, 2))
+    const disconnectedIndex = JSON.parse(await fs.readFile(providersPath, 'utf-8')) as {
+      activeId: string | null
+    }
+    disconnectedIndex.activeId = 'openai-official'
+    await fs.writeFile(providersPath, JSON.stringify(disconnectedIndex, null, 2))
+
+    const afterDisconnect = await (await handleModelsApi(...Object.values(makeRequest('GET', '/api/models/current')) as [Request, URL, string[]])).json()
+    expect(afterDisconnect.model.id).toBe('gpt-6-sol')
+
+    // activateOfficial() also clears top-level model & modelContext from cc-haha/settings.json.
+    await providerSvc.activateProvider(glm.id)
+    const setModelCtx = makeRequest('PUT', '/api/models/current', { modelId: 'glm-5.1:1m' })
+    expect((await handleModelsApi(setModelCtx.req, setModelCtx.url, setModelCtx.segments)).status).toBe(200)
+    await providerSvc.activateOfficial()
+    const clearedSettings = await providerSvc.getManagedSettings()
+    expect(clearedSettings.model).toBeUndefined()
+    expect(clearedSettings.modelContext).toBeUndefined()
+  })
+
   it('GET /api/models should return the OpenAI model catalog when ChatGPT Official is active', async () => {
     const providerSvc = new ProviderService()
     await providerSvc.activateProvider('openai-official')
@@ -2211,7 +2372,7 @@ describe('Activity Stats API', () => {
 
   afterEach(teardown)
 
-  it('GET /api/activity-stats should default to the all range', async () => {
+  it('GET /api/activity-stats should default to the all range and all source', async () => {
     const { req, url } = makeRequest('GET', '/api/activity-stats')
     const res = await handleApiRequest(req, url)
 
@@ -2219,21 +2380,25 @@ describe('Activity Stats API', () => {
 
     const body = await res.json()
     expect(body.range).toBe('all')
+    expect(body.source).toBe('all')
     expect(body.stats.totalSessions).toBe(0)
     expect(body.stats.toolUsage).toEqual({})
     expect(body.stats.skillUsage).toEqual({})
     expect(new Date(body.generatedAt).toString()).not.toBe('Invalid Date')
   })
 
-  it('GET /api/activity-stats/:range should return stats for supported ranges', async () => {
+  it('GET /api/activity-stats/:range should return stats for supported ranges and sources', async () => {
     for (const range of ['7d', '30d', 'all'] as const) {
-      const { req, url } = makeRequest('GET', `/api/activity-stats/${range}`)
-      const res = await handleApiRequest(req, url)
+      for (const source of ['all', 'claude', 'antigravity'] as const) {
+        const { req, url } = makeRequest('GET', `/api/activity-stats/${range}?source=${source}`)
+        const res = await handleApiRequest(req, url)
 
-      expect(res.status).toBe(200)
-      const body = await res.json()
-      expect(body.range).toBe(range)
-      expect(body.stats).toBeDefined()
+        expect(res.status).toBe(200)
+        const body = await res.json()
+        expect(body.range).toBe(range)
+        expect(body.source).toBe(source)
+        expect(body.stats).toBeDefined()
+      }
     }
   })
 
@@ -2244,10 +2409,13 @@ describe('Activity Stats API', () => {
     expect(res.status).toBe(405)
   })
 
-  it('should reject unknown activity stats ranges', async () => {
+  it('should reject unknown activity stats ranges and sources', async () => {
     const { req, url } = makeRequest('GET', '/api/activity-stats/90d')
     const res = await handleApiRequest(req, url)
-
     expect(res.status).toBe(400)
+
+    const { req: badSourceReq, url: badSourceUrl } = makeRequest('GET', '/api/activity-stats?source=codex')
+    const badSourceRes = await handleApiRequest(badSourceReq, badSourceUrl)
+    expect(badSourceRes.status).toBe(400)
   })
 })

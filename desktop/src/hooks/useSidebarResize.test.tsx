@@ -72,7 +72,7 @@ function drag(...points: number[]) {
 describe('useSidebarResize', () => {
   beforeEach(() => {
     localStorage.clear()
-    useUIStore.setState({ sidebarOpen: true, sidebarWidth: SIDEBAR_DEFAULT_WIDTH })
+    useUIStore.setState({ sidebarOpen: true, sidebarWidth: SIDEBAR_DEFAULT_WIDTH, sidebarPosition: 'left' })
   })
 
   it('publishes the stored width onto the shell', () => {
@@ -224,6 +224,55 @@ describe('useSidebarResize', () => {
       expect(useUIStore.getState().sidebarWidth).toBe(SIDEBAR_MIN_WIDTH)
 
       fireEvent.keyDown(handle, { key: 'ArrowRight' })
+      expect(useUIStore.getState().sidebarOpen).toBe(true)
+    })
+  })
+
+  describe('right-docked sidebar', () => {
+    beforeEach(() => {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 })
+      useUIStore.setState({ sidebarOpen: true, sidebarWidth: SIDEBAR_DEFAULT_WIDTH, sidebarPosition: 'right' })
+    })
+
+    it('tracks width from the right window edge and collapses when dragged past the right threshold', () => {
+      render(<Harness />)
+
+      // Dragging left to clientX=920 yields 1280 - 920 = 360px.
+      drag(920)
+      expect(shellWidth()).toBe(360)
+      expect(useUIStore.getState().sidebarWidth).toBe(360)
+
+      // Dragging right to clientX=1160 yields 120px < COLLAPSE_AT, collapsing while keeping remembered width.
+      drag(1000, 1160)
+      expect(useUIStore.getState().sidebarOpen).toBe(false)
+      expect(useUIStore.getState().sidebarWidth).toBe(360)
+      expect(shellWidth()).toBe(360)
+
+      // Dragging back left past EXPAND_AT re-expands cleanly.
+      pressHandle()
+      movePointerTo(1280 - (SIDEBAR_MIN_WIDTH - 50))
+      expect(useUIStore.getState().sidebarOpen).toBe(false)
+      movePointerTo(960)
+      releasePointer()
+      expect(useUIStore.getState().sidebarOpen).toBe(true)
+      expect(useUIStore.getState().sidebarWidth).toBe(320)
+    })
+
+    it('reverses arrow-key directions so ArrowLeft widens/expands and ArrowRight shrinks/collapses', () => {
+      useUIStore.setState({ sidebarWidth: SIDEBAR_MIN_WIDTH, sidebarPosition: 'right' })
+      render(<Harness />)
+      const handle = screen.getByTestId('handle')
+
+      fireEvent.keyDown(handle, { key: 'ArrowLeft' })
+      expect(useUIStore.getState().sidebarWidth).toBe(SIDEBAR_MIN_WIDTH + 20)
+
+      fireEvent.keyDown(handle, { key: 'ArrowRight' })
+      expect(useUIStore.getState().sidebarWidth).toBe(SIDEBAR_MIN_WIDTH)
+
+      fireEvent.keyDown(handle, { key: 'ArrowRight' })
+      expect(useUIStore.getState().sidebarOpen).toBe(false)
+
+      fireEvent.keyDown(handle, { key: 'ArrowLeft' })
       expect(useUIStore.getState().sidebarOpen).toBe(true)
     })
   })

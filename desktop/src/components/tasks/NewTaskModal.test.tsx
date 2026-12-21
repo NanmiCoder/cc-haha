@@ -101,7 +101,7 @@ describe('NewTaskModal', () => {
       await Promise.resolve()
     })
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /provider-fast/i }))
+      fireEvent.click(screen.getByRole('option', { name: /provider-fast/i }))
       await Promise.resolve()
     })
     await act(async () => {

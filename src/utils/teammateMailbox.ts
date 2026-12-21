@@ -549,10 +549,17 @@ export async function returnClaimedMailboxMessages(
   claimed: readonly TeammateMessage[],
 ): Promise<void> {
   if (claimed.length === 0) return
-  await updateInbox(getInboxPath(agentName, teamName), messages => {
-    const existing = new Set(messages.map(getMailboxMessageIdentity))
-    return [...claimed.filter(message => !existing.has(getMailboxMessageIdentity(message))).map(message => ({ ...message, read: false })), ...messages]
-  })
+  try {
+    await updateInbox(getInboxPath(agentName, teamName), messages => {
+      const existing = new Set(messages.map(getMailboxMessageIdentity))
+      return [...claimed.filter(message => !existing.has(getMailboxMessageIdentity(message))).map(message => ({ ...message, read: false })), ...messages]
+    })
+  } catch (error) {
+    // Without an inbox (e.g. team deleted on team_runtime_ended), there is
+    // nowhere left to return the claimed messages.
+    if (getErrnoCode(error) === 'ENOENT') return
+    throw error
+  }
 }
 
 /**

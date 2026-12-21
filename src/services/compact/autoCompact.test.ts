@@ -11,9 +11,11 @@ import {
 } from './autoCompact.js'
 import { getContextWindowForModel, getEffectiveModelContextWindow } from '../../utils/context.js'
 import {
+  AUTO_COMPACT_PERCENT_ENV_KEY,
   MODEL_CONTEXT_WINDOWS_ENV_KEY,
   MODEL_MAX_OUTPUT_TOKENS_ENV_KEY,
 } from '../../utils/model/modelContextWindows.js'
+import { runWithAgentProviderRoute } from '../../utils/model/providerEnvScope.js'
 import { getModelMaxOutputTokens } from '../../utils/context.js'
 import { jsonStringify } from '../../utils/slowOperations.js'
 import {
@@ -24,6 +26,7 @@ import { zodToJsonSchema } from '../../utils/zodToJsonSchema.js'
 import { z } from 'zod/v4'
 
 let originalAutoCompactWindow: string | undefined
+let originalAutoCompactPercent: string | undefined
 let originalContextWindows: string | undefined
 let originalMaxOutputTokens: string | undefined
 let originalDisableCompact: string | undefined
@@ -34,11 +37,13 @@ beforeEach(() => {
   originalToolSchemaCache = [...getToolSchemaCache()]
   clearToolSchemaCache()
   originalAutoCompactWindow = process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW
+  originalAutoCompactPercent = process.env[AUTO_COMPACT_PERCENT_ENV_KEY]
   originalContextWindows = process.env[MODEL_CONTEXT_WINDOWS_ENV_KEY]
   originalMaxOutputTokens = process.env[MODEL_MAX_OUTPUT_TOKENS_ENV_KEY]
   originalDisableCompact = process.env.DISABLE_COMPACT
   originalDisableAutoCompact = process.env.DISABLE_AUTO_COMPACT
   delete process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW
+  delete process.env[AUTO_COMPACT_PERCENT_ENV_KEY]
   delete process.env[MODEL_CONTEXT_WINDOWS_ENV_KEY]
   delete process.env[MODEL_MAX_OUTPUT_TOKENS_ENV_KEY]
   delete process.env.DISABLE_COMPACT
@@ -54,6 +59,11 @@ afterEach(() => {
     delete process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW
   } else {
     process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = originalAutoCompactWindow
+  }
+  if (originalAutoCompactPercent === undefined) {
+    delete process.env[AUTO_COMPACT_PERCENT_ENV_KEY]
+  } else {
+    process.env[AUTO_COMPACT_PERCENT_ENV_KEY] = originalAutoCompactPercent
   }
   if (originalContextWindows === undefined) {
     delete process.env[MODEL_CONTEXT_WINDOWS_ENV_KEY]
@@ -504,5 +514,48 @@ describe('rapid-refill breaker (#1544)', () => {
       assistantWithPrompt(84_000),
       assistantWithPrompt(95_000),
     ] as never)).toBe(84_000)
+  })
+})
+
+describe('percentage-based auto-compact threshold (#2098)', () => {
+  test('computes threshold as percentage of the model context window and recalculates across models', () => {
+    process.env[MODEL_CONTEXT_WINDOWS_ENV_KEY] = JSON.stringify({
+      'group/work': 1_000_000,
+      'group/small': 200_000,
+    })
+    process.env[AUTO_COMPACT_PERCENT_ENV_KEY] = '40'
+
+    expect(getAutoCompactThreshold('group/work')).toBe(400_000)
+    expect(getAutoCompactThreshold('group/small')).toBe(80_000)
+  })
+
+  test('clamps high percentages to the safe default threshold reserving summary and buffer tokens', () => {
+    process.env[MODEL_CONTEXT_WINDOWS_ENV_KEY] = JSON.stringify({
+      'ollama/qwen3.6:27b': 32_768,
+    })
+    process.env[MODEL_MAX_OUTPUT_TOKENS_ENV_KEY] = JSON.stringify({
+      'ollama/qwen3.6:27b': 8_192,
+    })
+    const safeDefault = getAutoCompactThreshold('ollama/qwen3.6:27b')
+    process.env[AUTO_COMPACT_PERCENT_ENV_KEY] = '98'
+
+    expect(getAutoCompactThreshold('ollama/qwen3.6:27b')).toBe(safeDefault)
+  })
+
+  test('honors scoped provider env overrides for subagent routes', () => {
+    process.env[MODEL_CONTEXT_WINDOWS_ENV_KEY] = JSON.stringify({ 'group/work': 1_000_000 })
+    const threshold = runWithAgentProviderRoute(
+      {
+        providerId: 'scoped-provider',
+        providerName: 'Scoped',
+        model: 'scoped/model',
+        env: {
+          [MODEL_CONTEXT_WINDOWS_ENV_KEY]: JSON.stringify({ 'scoped/model': 500_000 }),
+          [AUTO_COMPACT_PERCENT_ENV_KEY]: '30',
+        },
+      },
+      () => getAutoCompactThreshold('scoped/model'),
+    )
+    expect(threshold).toBe(150_000)
   })
 })

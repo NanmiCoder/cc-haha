@@ -6,7 +6,7 @@ import { useTranslation, type TranslationKey } from '../../i18n'
 import { useChatStore } from '../../stores/chatStore'
 import { useTeamStore } from '../../stores/teamStore'
 import { useTabStore } from '../../stores/tabStore'
-import { isAntigravitySwarmPaused } from '../../lib/teamRunning'
+import { isAntigravitySwarmPaused } from '@/lib/teamRunning'
 import type {
   TeamMember,
   TeamWorkbenchSnapshot,
@@ -128,7 +128,8 @@ export function AgentTeamsWorkbench({ sessionId }: { sessionId: string }) {
   )
   const setHistoryIndex = useTeamStore((state) => state.setWorkbenchHistoryIndex)
   const openMemberSession = useTeamStore((state) => state.openMemberSession)
-  const leadIsStreaming = useChatStore(
+  const reconnecting = useChatStore((state) => state.sessions[sessionId]?.connectionState === 'reconnecting')
+  const liveLeadIsStreaming = useChatStore(
     (state) => (state.sessions[sessionId]?.chatState ?? 'idle') !== 'idle',
   )
   const [communicationOpen, setCommunicationOpen] = useState(false)
@@ -144,14 +145,25 @@ export function AgentTeamsWorkbench({ sessionId }: { sessionId: string }) {
   const snapshots = timeline?.snapshots ?? []
   const latestIndex = snapshots.length - 1
   const latestSnapshot = snapshots[latestIndex]
-  const followingLive = historyIndex === null && !latestSnapshot?.deletedAt
+  const archived = timeline?.source === 'archive' || timeline?.source === 'transcript'
+  const viewingCurrent = historyIndex === null && !latestSnapshot?.deletedAt && !archived
   const selectedIndex = historyIndex === null
     ? latestIndex
     : Math.max(0, Math.min(latestIndex, historyIndex))
-  const snapshot = useMemo(
-    () => snapshotWithHistoricalMembers(snapshots, selectedIndex),
-    [selectedIndex, snapshots],
-  )
+  const leadIsStreaming = viewingCurrent && !reconnecting ? liveLeadIsStreaming : undefined
+  const snapshot = useMemo(() => {
+    const frame = snapshotWithHistoricalMembers(snapshots, selectedIndex)
+    if (!frame || !viewingCurrent || !frame.stoppedWorkerIds?.length) return frame
+    const members = frame.team.members.map((member): TeamMember => frame.stoppedWorkerIds!.includes(member.agentId)
+      ? { ...member, activity: 'stopped', autoRetry: undefined }
+      : member)
+    return { ...frame, team: { ...frame.team, members } }
+  }, [selectedIndex, snapshots, viewingCurrent])
+  const latestWorkers = latestSnapshot?.team.members.filter(member => member.agentId !== latestSnapshot.team.leadAgentId)
+  const isStopped = (member: TeamMember) => member.activity === 'stopped' || latestSnapshot?.stoppedWorkerIds?.includes(member.agentId)
+  const workersStopped = latestWorkers?.some(isStopped)
+    && latestWorkers.every(member => isStopped(member) || getMemberWorkState(member) === 'exited')
+  const followingLive = viewingCurrent && !reconnecting && !workersStopped
   const previousSnapshot = useMemo(
     () => snapshotWithHistoricalMembers(snapshots, selectedIndex - 1),
     [selectedIndex, snapshots],
@@ -222,7 +234,8 @@ export function AgentTeamsWorkbench({ sessionId }: { sessionId: string }) {
 
   const rawPhase = getWorkbenchPhase(snapshot)
   const phase: WorkbenchPhase =
-    isAntigravitySwarmPaused(snapshot) && (rawPhase === 'running' || rawPhase === 'forming')
+    (rawPhase === 'running' || rawPhase === 'forming')
+    && ((viewingCurrent && workersStopped) || isAntigravitySwarmPaused(snapshot))
       ? 'interrupted'
       : rawPhase
   const counts = stateCounts(snapshot)
@@ -371,16 +384,18 @@ export function AgentTeamsWorkbench({ sessionId }: { sessionId: string }) {
             <TimelineStat label={t('agentTeams.stats.blocked')} value={counts.blocked} tone="muted" />
           </div>
 
-          {followingLive ? (
-            <div data-testid="agent-teams-live-controls" className="flex min-w-0 flex-[1_1_480px] items-center gap-3.5">
-              <div className="flex shrink-0 items-center gap-1.5 rounded-[var(--radius-control)] bg-[var(--color-info-container)] px-2.5 py-1">
-                <span className="agent-teams-live-dot h-1.5 w-1.5 rounded-full bg-[var(--color-info)]" aria-hidden="true" />
-                <span className="whitespace-nowrap text-xs font-medium text-[var(--color-on-info-container)]">
-                  {t('agentTeams.live.following')}
-                </span>
-              </div>
+          {viewingCurrent ? (
+            <div data-testid={followingLive ? 'agent-teams-live-controls' : 'agent-teams-current-controls'} className="flex min-w-0 flex-[1_1_480px] items-center gap-3.5">
+              {followingLive && (
+                <div className="flex shrink-0 items-center gap-1.5 rounded-[var(--radius-control)] bg-[var(--color-info-container)] px-2.5 py-1">
+                  <span className="agent-teams-live-dot h-1.5 w-1.5 rounded-full bg-[var(--color-info)]" aria-hidden="true" />
+                  <span className="whitespace-nowrap text-xs font-medium text-[var(--color-on-info-container)]">
+                    {t('agentTeams.live.following')}
+                  </span>
+                </div>
+              )}
               <span className="min-w-0 flex-1 truncate text-xs text-[var(--color-text-secondary)]">
-                {liveHint}
+                {reconnecting ? t('status.reconnecting') : followingLive ? liveHint : null}
               </span>
               <Button variant="secondary" size="sm" className="shrink-0 whitespace-nowrap" onClick={enterReplay}>
                 {t('agentTeams.reviewHistory')}
@@ -481,7 +496,7 @@ export function AgentTeamsWorkbench({ sessionId }: { sessionId: string }) {
                   />
                 </div>
               </div>
-              {!latestSnapshot?.deletedAt ? (
+              {!latestSnapshot?.deletedAt && !archived ? (
                 <Button
                   variant="secondary"
                   size="sm"
@@ -489,7 +504,7 @@ export function AgentTeamsWorkbench({ sessionId }: { sessionId: string }) {
                   icon={<Radio size={12} strokeWidth={1.75} aria-hidden="true" />}
                   onClick={returnToLive}
                 >
-                  {t('agentTeams.backToLive')}
+                  {reconnecting || workersStopped ? t('chat.jumpToLatest') : t('agentTeams.backToLive')}
                 </Button>
               ) : null}
               <div className="shrink-0 border-l border-[var(--color-border)] pl-3.5">
@@ -500,7 +515,7 @@ export function AgentTeamsWorkbench({ sessionId }: { sessionId: string }) {
         </div>
       </header>
 
-      <AgentTeamsRuntimeControls team={snapshot.team} readOnly={!followingLive || timeline?.source === 'archive' || timeline?.source === 'transcript'} />
+      <AgentTeamsRuntimeControls team={snapshot.team} readOnly={!viewingCurrent} />
 
       <div className="relative flex min-h-0 flex-1">
         <div
