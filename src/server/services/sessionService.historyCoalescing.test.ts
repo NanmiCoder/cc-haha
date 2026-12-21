@@ -103,18 +103,26 @@ describe('SessionService.getSessionHistoryPage coalescing (#2235)', () => {
       projectHistoryPageEntries: (...args: unknown[]) => Promise<{ entries: unknown[]; contextScanBytes: number }>
     }
     const gate = deferred<void>()
+    const readStarted = deferred<void>()
+    const pending: Promise<unknown>[] = []
     let reads = 0
     const original = internals.projectHistoryPageEntries.bind(service)
-    const spy = spyOn(internals, 'projectHistoryPageEntries').mockImplementation(async (...args: unknown[]) => {
-      reads += 1
-      await gate.promise
-      return original(...args)
+    const spy = spyOn(internals, 'projectHistoryPageEntries').mockImplementation((...args: unknown[]) => {
+      const run = (async () => {
+        reads += 1
+        if (reads === 1) readStarted.resolve()
+        await gate.promise
+        return original(...args)
+      })()
+      pending.push(run)
+      return run
     })
     try {
       const first = service.getSessionHistoryPage(sessionId, { full: true })
       const second = service.getSessionHistoryPage(sessionId, { full: true })
       const third = service.getSessionHistoryPage(sessionId, { full: true })
-      await new Promise(resolve => setTimeout(resolve, 10))
+      pending.push(first, second, third)
+      await readStarted.promise
       expect(reads).toBe(1)
 
       gate.resolve()
@@ -124,10 +132,13 @@ describe('SessionService.getSessionHistoryPage coalescing (#2235)', () => {
       expect(r1.messages.length).toBe(2)
 
       // Not cached after settlement: a new request performs a fresh read.
-      await service.getSessionHistoryPage(sessionId, { full: true })
+      const fourth = service.getSessionHistoryPage(sessionId, { full: true })
+      pending.push(fourth)
+      await fourth
       expect(reads).toBe(2)
     } finally {
       gate.resolve()
+      await Promise.allSettled(pending)
       spy.mockRestore()
     }
   })
@@ -138,23 +149,32 @@ describe('SessionService.getSessionHistoryPage coalescing (#2235)', () => {
       findSessionFile: (id: string) => Promise<{ filePath: string; projectDir: string } | null>
     }
     const gate = deferred<void>()
+    const allLookupsStarted = deferred<void>()
+    const pending: Promise<unknown>[] = []
     let lookups = 0
     const original = internals.findSessionFile.bind(service)
-    const spy = spyOn(internals, 'findSessionFile').mockImplementation(async (id: string) => {
-      lookups += 1
-      await gate.promise
-      return original(id)
+    const spy = spyOn(internals, 'findSessionFile').mockImplementation((id: string) => {
+      const run = (async () => {
+        lookups += 1
+        if (lookups === 3) allLookupsStarted.resolve()
+        await gate.promise
+        return original(id)
+      })()
+      pending.push(run)
+      return run
     })
     try {
       const p1 = service.getSessionHistoryPage(sessionId, { full: true })
       const p2 = service.getSessionHistoryPage(sessionId, { full: false })
       const p3 = service.getSessionHistoryPage(sessionId, { full: true, projectContext: false })
-      await new Promise(resolve => setTimeout(resolve, 10))
+      pending.push(p1, p2, p3)
+      await allLookupsStarted.promise
       expect(lookups).toBe(3)
       gate.resolve()
       await Promise.all([p1, p2, p3])
     } finally {
       gate.resolve()
+      await Promise.allSettled(pending)
       spy.mockRestore()
     }
   })
@@ -165,19 +185,27 @@ describe('SessionService.getSessionHistoryPage coalescing (#2235)', () => {
       projectHistoryPageEntries: (...args: unknown[]) => Promise<{ entries: unknown[]; contextScanBytes: number }>
     }
     const gate = deferred<void>()
+    const readStarted = deferred<void>()
+    const pending: Promise<unknown>[] = []
     let sharedSignal: AbortSignal | undefined
     const original = internals.projectHistoryPageEntries.bind(service)
-    const spy = spyOn(internals, 'projectHistoryPageEntries').mockImplementation(async (...args: unknown[]) => {
-      sharedSignal = args[2] as AbortSignal | undefined
-      await gate.promise
-      return original(...args)
+    const spy = spyOn(internals, 'projectHistoryPageEntries').mockImplementation((...args: unknown[]) => {
+      const run = (async () => {
+        sharedSignal = args[2] as AbortSignal | undefined
+        readStarted.resolve()
+        await gate.promise
+        return original(...args)
+      })()
+      pending.push(run)
+      return run
     })
     try {
       const c1 = new AbortController()
       const c2 = new AbortController()
       const p1 = service.getSessionHistoryPage(sessionId, { full: true, signal: c1.signal })
       const p2 = service.getSessionHistoryPage(sessionId, { full: true, signal: c2.signal })
-      await new Promise(resolve => setTimeout(resolve, 20))
+      pending.push(p1, p2)
+      await readStarted.promise
       expect(sharedSignal).toBeDefined()
       expect(sharedSignal?.aborted).toBe(false)
 
@@ -190,6 +218,7 @@ describe('SessionService.getSessionHistoryPage coalescing (#2235)', () => {
       expect(result2.messages.length).toBe(2)
     } finally {
       gate.resolve()
+      await Promise.allSettled(pending)
       spy.mockRestore()
     }
   })
@@ -200,23 +229,31 @@ describe('SessionService.getSessionHistoryPage coalescing (#2235)', () => {
       projectHistoryPageEntries: (...args: unknown[]) => Promise<{ entries: unknown[]; contextScanBytes: number }>
     }
     const gate = deferred<void>()
+    const readStarted = deferred<void>()
+    const pending: Promise<unknown>[] = []
     let callCount = 0
     let firstSharedSignal: AbortSignal | undefined
     const original = internals.projectHistoryPageEntries.bind(service)
-    const spy = spyOn(internals, 'projectHistoryPageEntries').mockImplementation(async (...args: unknown[]) => {
-      callCount += 1
-      if (callCount === 1) {
-        firstSharedSignal = args[2] as AbortSignal | undefined
-        await gate.promise
-      }
-      return original(...args)
+    const spy = spyOn(internals, 'projectHistoryPageEntries').mockImplementation((...args: unknown[]) => {
+      const run = (async () => {
+        callCount += 1
+        if (callCount === 1) {
+          firstSharedSignal = args[2] as AbortSignal | undefined
+          readStarted.resolve()
+          await gate.promise
+        }
+        return original(...args)
+      })()
+      pending.push(run)
+      return run
     })
     try {
       const c1 = new AbortController()
       const c2 = new AbortController()
       const p1 = service.getSessionHistoryPage(sessionId, { full: true, signal: c1.signal })
       const p2 = service.getSessionHistoryPage(sessionId, { full: true, signal: c2.signal })
-      await new Promise(resolve => setTimeout(resolve, 20))
+      pending.push(p1, p2)
+      await readStarted.promise
       expect(firstSharedSignal?.aborted).toBe(false)
 
       c1.abort(new DOMException('First cancelled', 'AbortError'))
@@ -228,11 +265,14 @@ describe('SessionService.getSessionHistoryPage coalescing (#2235)', () => {
       expect(firstSharedSignal?.aborted).toBe(true)
 
       gate.resolve()
-      const fresh = await service.getSessionHistoryPage(sessionId, { full: true })
+      const fresh = service.getSessionHistoryPage(sessionId, { full: true })
+      pending.push(fresh)
+      const freshResult = await fresh
       expect(callCount).toBe(2)
-      expect(fresh.messages.length).toBe(2)
+      expect(freshResult.messages.length).toBe(2)
     } finally {
       gate.resolve()
+      await Promise.allSettled(pending)
       spy.mockRestore()
     }
   })
