@@ -249,6 +249,77 @@ describe('AntigravityConversation upstream executor warning handling and retry',
     expect(JSON.stringify(persisted)).not.toContain('NOT_FOUND (code 404)')
   })
 
+  test('a failed prompt with an unfinished tool cannot block the next prompt on the same connection', async () => {
+    const emitted: Frame[] = []
+    const mock = createMockAcp(async (_blocks, { emit, sessionId }) => {
+      if (mock.prompts.length === 1) {
+        emit('session/update', {
+          sessionId,
+          update: { sessionUpdate: 'tool_call', toolCallId: 'orphan', name: 'read_file', status: 'in_progress' },
+        })
+        throw new AntigravityError('ANTIGRAVITY_TURN_FAILED', 'Prompt RPC failed')
+      }
+      emit('session/update', {
+        sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Recovered' } },
+      })
+      return { stopReason: 'end_turn' }
+    })
+    const conv = new AntigravityConversation(mock.acp, msg => emitted.push(msg), async () => {})
+
+    expect(conv.send([{ type: 'text', text: 'Read file' }], 'u1')).toBe(true)
+    await conv.pendingTurnCompletion
+    expect(conv.send([{ type: 'text', text: 'Retry' }], 'u2')).toBe(true)
+    await conv.pendingTurnCompletion
+    expect(conv.isResponding).toBe(false)
+    expect(emitted.filter(m => m.type === 'result').map(m => m.subtype)).toEqual(['error', 'success'])
+    expect(conv.send([{ type: 'text', text: 'Next' }], 'u3')).toBe(true)
+    await conv.pendingTurnCompletion
+  })
+
+  test('ignores late failed-turn tool updates but keeps daemons and waits for the current tool', async () => {
+    const persisted: Frame[] = []
+    const mock = createMockAcp(async (_blocks, { emit, sessionId }) => {
+      const startTool = (toolCallId: string, isDaemon = false) => emit('session/update', {
+        sessionId,
+        update: {
+          sessionUpdate: 'tool_call', toolCallId, name: 'run_command', status: 'in_progress',
+          rawInput: { CommandLine: toolCallId, IsDaemon: isDaemon },
+        },
+      })
+      if (mock.prompts.length === 1) {
+        startTool('daemon', true)
+        startTool('orphan')
+        throw new AntigravityError('ANTIGRAVITY_TURN_FAILED', 'Prompt RPC failed')
+      }
+      startTool('current')
+      return { stopReason: 'end_turn' }
+    })
+    const conv = new AntigravityConversation(mock.acp, () => {}, async entries => { persisted.push(...entries) })
+    const complete = (toolCallId: string) => mock.emit('session/update', {
+      sessionId: mock.sessionId,
+      update: { sessionUpdate: 'tool_call_update', toolCallId, status: 'completed' },
+    })
+
+    conv.send([{ type: 'text', text: 'Start tools' }], 'u1')
+    await conv.pendingTurnCompletion
+    conv.send([{ type: 'text', text: 'Run again' }], 'u2')
+    // Drain the mock prompt's microtasks so the current tool alone keeps the turn open.
+    await new Promise<void>(resolve => setImmediate(resolve))
+    complete('orphan')
+    expect(conv.isResponding).toBe(true)
+    complete('current')
+    await conv.pendingTurnCompletion
+    expect(conv.isResponding).toBe(false)
+    complete('daemon')
+    await conv.pendingTurnCompletion
+    const results = persisted.flatMap(entry => {
+      const content = (entry.message as { content?: Frame[] })?.content ?? []
+      return content.filter(block => block.type === 'tool_result').map(block => block.tool_use_id)
+    })
+    expect(results).toEqual(['current', 'daemon'])
+  })
+
   test('converts non-retryable quota warning chunk directly into structured error without retrying', async () => {
     const emitted: Frame[] = []
 

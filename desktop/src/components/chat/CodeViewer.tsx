@@ -94,7 +94,6 @@ type ShikiHighlighterProps = {
 
 type ReactShikiModule = {
   ShikiHighlighter: ComponentType<any>
-  createJavaScriptRegexEngine: (options: { forgiving: boolean }) => unknown
 }
 
 type ShikiRuntime = {
@@ -127,12 +126,16 @@ function canUseShikiRuntime(): boolean {
 
 function loadShikiRuntime(): Promise<ShikiRuntime | null> {
   if (!canUseShikiRuntime()) return Promise.resolve(null)
-  shikiRuntimePromise ??= import('react-shiki')
-    .then((mod) => {
+  shikiRuntimePromise ??= Promise.all([
+    import('react-shiki'),
+    import('shiki/engine/oniguruma'),
+  ])
+    .then(async ([mod, { createOnigurumaEngine }]) => {
       const shiki = mod as unknown as ReactShikiModule
       return {
         Highlighter: shiki.ShikiHighlighter as ComponentType<ShikiHighlighterProps>,
-        engine: shiki.createJavaScriptRegexEngine({ forgiving: true }),
+        // 流式 Go 结构体会让 JavaScript 正则灾难性回溯，阻塞整个 renderer。
+        engine: await createOnigurumaEngine(import('shiki/wasm')),
       }
     })
     .catch(() => null)
