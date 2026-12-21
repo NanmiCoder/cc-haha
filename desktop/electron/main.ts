@@ -840,6 +840,7 @@ async function applyUsageMenuBarSync(payload: UsageMenuBarSyncPayload) {
           isQuitting = true
           app.quit()
         },
+        locale: currentAppLocale(),
       }).catch((error) => {
         console.error('[desktop] failed to create macOS usage menu bar tray', error)
         return null
@@ -1053,7 +1054,13 @@ function emitNotificationAction(payload: unknown) {
   mainWindow?.webContents.send(ELECTRON_EVENT_CHANNELS.notificationAction, payload)
 }
 
+function currentAppLocale(): Locale {
+  return readLocalePreference(app) ?? resolveSupportedLocale(app.getPreferredSystemLanguages())
+}
+
 function broadcastLocaleChanged(locale: Locale) {
+  trayController?.setLocale(locale)
+  usageMenuBarTrayController?.setLocale(locale)
   for (const window of BrowserWindow.getAllWindows()) {
     if (window.isDestroyed()) continue
     window.webContents.send(ELECTRON_EVENT_CHANNELS.appLocaleChanged, locale)
@@ -1917,6 +1924,7 @@ app.whenReady().then(async () => {
         isQuitting = true
         app.quit()
       },
+      locale: currentAppLocale(),
     }).catch(error => {
       console.error('[desktop] failed to create Electron tray', error)
       return null

@@ -7059,7 +7059,7 @@ describe('chatStore history mapping', () => {
       prewarm: false,
       applyRuntimeSelection: false,
     })
-    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID, { messages: [] })
     const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
     onConnectionState?.('connected')
     onConnectionState?.('reconnecting')
@@ -10079,6 +10079,58 @@ describe('chatStore history mapping', () => {
     expect(useSessionRuntimeStore.getState().selections[TEST_SESSION_ID]?.modelId).toBe('model-b')
     useSessionRuntimeStore.getState().syncFromSessions([remote], useSessionRuntimeStore.getState().selections)
     expect(useSessionRuntimeStore.getState().selections[TEST_SESSION_ID]?.modelId).toBe('model-a')
+  })
+
+  it('adopts a runtime applied by another client when the local choice is settled', () => {
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ runtimeConfigReadyCount: 0 }) } })
+    useSessionRuntimeStore.getState().syncFromSessions([{
+      id: TEST_SESSION_ID, runtimeProviderId: 'desktop-provider', runtimeModelId: 'desktop-model', effortLevel: 'high',
+    } as SessionListItem])
+    expect(useSessionRuntimeStore.getState().selections[TEST_SESSION_ID]).toMatchObject({
+      providerId: 'desktop-provider', modelId: 'desktop-model', effortLevel: 'high',
+    })
+
+    // A mobile/CLI switch is broadcast to every connection without requestedConfig.
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'runtime_config_applied',
+      providerId: 'mobile-provider',
+      modelId: 'mobile-model',
+      effortLevel: 'max',
+    })
+
+    expect(useSessionRuntimeStore.getState().selections[TEST_SESSION_ID]).toMatchObject({
+      providerId: 'mobile-provider', modelId: 'mobile-model', effortLevel: 'max',
+    })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.runtimeConfigReadyCount).toBe(1)
+  })
+
+  it('adopts a runtime applied by another client when this window has no local choice', () => {
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ runtimeConfigReadyCount: 0 }) } })
+
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'runtime_config_applied', providerId: 'mobile-provider', modelId: 'mobile-model',
+    })
+
+    expect(useSessionRuntimeStore.getState().selections[TEST_SESSION_ID]).toMatchObject({
+      providerId: 'mobile-provider', modelId: 'mobile-model',
+    })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.runtimeConfigReadyCount).toBe(1)
+  })
+
+  it('keeps a pending local runtime choice when another client applies a different one', () => {
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ runtimeConfigReadyCount: 0 }) } })
+    useSessionRuntimeStore.getState().setSelection(TEST_SESSION_ID, {
+      providerId: 'desktop-provider', modelId: 'desktop-model',
+    })
+
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'runtime_config_applied', providerId: 'mobile-provider', modelId: 'mobile-model',
+    })
+
+    expect(useSessionRuntimeStore.getState().selections[TEST_SESSION_ID]).toMatchObject({
+      providerId: 'desktop-provider', modelId: 'desktop-model',
+    })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.runtimeConfigReadyCount).toBe(0)
   })
 
   it('accepts a corrected runtime acknowledgement only for the matching restored choice', () => {
@@ -17721,18 +17773,93 @@ describe('chatStore activity state survival across reload paths', () => {
     expect(useChatStore.getState().sessions[TEST_SESSION_ID]).toBeUndefined()
   })
 
-  it('aborts a superseded authoritative history reload', async () => {
+  it('coalesces concurrent unguarded best-effort history reloads at the same mutation epoch', async () => {
     let firstSignal: AbortSignal | undefined
-    vi.mocked(sessionsApi.getFullHistory).mockImplementationOnce((_id, options) => new Promise((_resolve, reject) => {
+    let resolveFirst!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getFullHistory).mockImplementationOnce((_id, options) => new Promise((resolve) => {
       firstSignal = options?.signal
-      firstSignal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+      resolveFirst = resolve
     }))
     useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession() } })
     const first = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
     const second = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
-    expect(firstSignal?.aborted).toBe(true)
+    expect(firstSignal?.aborted).toBe(false)
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+    resolveFirst({ messages: [] })
     await Promise.all([first, second])
     expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+  })
+
+  it('aborts a superseded reload when historyMutationEpoch advances or requireApplied is set', async () => {
+    let firstSignal: AbortSignal | undefined
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockImplementationOnce((_id, options) => new Promise((_resolve, reject) => {
+        firstSignal = options?.signal
+        firstSignal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+      }))
+      .mockResolvedValueOnce({ messages: [] })
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ historyMutationEpoch: 0 }) } })
+    const first = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ historyMutationEpoch: 1 }) } })
+    const second = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    expect(firstSignal?.aborted).toBe(true)
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    await Promise.all([first, second])
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+  })
+
+  it('joins an in-flight loadHistory from reloadHistory at the same lifecycle and mutation epoch', async () => {
+    let resolveLoad!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveLoad = resolve
+    }))
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ historyMutationEpoch: 2 }) } })
+    const load = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+    resolveLoad({ messages: [] })
+    await Promise.all([load, reload])
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+  })
+
+  it('queues a post-mutation reload instead of joining loadHistory when historyMutationEpoch changed', async () => {
+    let resolveLoad!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveLoad = resolve
+      }))
+      .mockResolvedValueOnce({ messages: [] })
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ historyMutationEpoch: 0 }) } })
+    const load = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ historyMutationEpoch: 1 }) } })
+    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+    resolveLoad({ messages: [] })
+    await Promise.all([load, reload])
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not join an in-flight unguarded reload when guard is supplied', async () => {
+    let firstSignal: AbortSignal | undefined
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockImplementationOnce((_id, options) => new Promise((_resolve, reject) => {
+        firstSignal = options?.signal
+        firstSignal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+      }))
+      .mockResolvedValueOnce({ messages: [] })
+    const session = makeSession({ chatState: 'idle', messages: [] })
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: session } })
+    const first = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    const guarded = useChatStore.getState().reloadHistory(TEST_SESSION_ID, { messages: session.messages })
+    expect(firstSignal?.aborted).toBe(true)
+    await Promise.all([first, guarded])
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
   })
 
   it('applies a cold history response against the latest optimistic user turn', async () => {
@@ -17786,7 +17913,7 @@ describe('chatStore activity state survival across reload paths', () => {
     })
 
     const initialLoad = useChatStore.getState().loadHistory(TEST_SESSION_ID)
-    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID, { messages: [] })
     resolveInitial({
       messages: [{
         id: 'pending-cold-history',
@@ -17827,7 +17954,7 @@ describe('chatStore activity state survival across reload paths', () => {
     })
 
     const initialLoad = useChatStore.getState().loadHistory(TEST_SESSION_ID)
-    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID, { messages: [] })
     resolveInitial({
       messages: [
         {
@@ -17896,7 +18023,7 @@ describe('chatStore activity state survival across reload paths', () => {
     })
 
     const initialLoad = useChatStore.getState().loadHistory(TEST_SESSION_ID)
-    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID, { messages: [] })
     resolveInitial({
       messages: [{
         id: 'pending-cold-todo',

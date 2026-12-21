@@ -10,6 +10,9 @@ import { InputFile, type Bot } from 'grammy'
 import { AttachmentStore } from '../common/attachment/attachment-store.js'
 import type { LocalAttachment } from '../common/attachment/attachment-types.js'
 
+// A stalled download would otherwise block the whole inbound message.
+export const TELEGRAM_MEDIA_TIMEOUT_MS = 30_000
+
 function extOf(fileName?: string): string {
   if (!fileName) return ''
   const m = /\.([^./\\]+)$/.exec(fileName)
@@ -45,7 +48,7 @@ export class TelegramMediaService {
     }
     const token = (this.bot as unknown as { token: string }).token
     const url = `https://api.telegram.org/file/bot${token}/${file.file_path}`
-    const resp = await fetch(url)
+    const resp = await fetch(url, { signal: AbortSignal.timeout(TELEGRAM_MEDIA_TIMEOUT_MS) })
     if (!resp.ok) {
       throw new Error(`[TelegramMedia] fetch failed: ${resp.status} ${resp.statusText}`)
     }

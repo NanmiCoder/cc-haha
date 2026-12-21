@@ -4,6 +4,8 @@ import type { LocalAttachment } from '../common/attachment/attachment-types.js'
 import type { DingTalkAttachmentCandidate } from './helpers.js'
 
 const DINGTALK_API = 'https://api.dingtalk.com'
+// A stalled download would otherwise block the whole inbound message.
+export const DINGTALK_MEDIA_TIMEOUT_MS = 30_000
 
 export class DingTalkMediaService {
   constructor(private readonly store: AttachmentStore) {}
@@ -16,7 +18,7 @@ export class DingTalkMediaService {
     const downloadUrl = candidate.url || await this.resolveDownloadUrl(candidate.downloadCode, opts)
     if (!downloadUrl) throw new Error('DingTalk media item is missing a download URL')
 
-    const resp = await fetch(downloadUrl)
+    const resp = await fetch(downloadUrl, { signal: AbortSignal.timeout(DINGTALK_MEDIA_TIMEOUT_MS) })
     if (!resp.ok) {
       throw new Error(`DingTalk media download failed: ${resp.status} ${resp.statusText}`)
     }
@@ -51,6 +53,7 @@ export class DingTalkMediaService {
         downloadCode,
         robotCode: opts.clientId,
       }),
+      signal: AbortSignal.timeout(DINGTALK_MEDIA_TIMEOUT_MS),
     })
     const body = await resp.json().catch(() => null) as { downloadUrl?: string; message?: string } | null
     if (!resp.ok || !body?.downloadUrl) {

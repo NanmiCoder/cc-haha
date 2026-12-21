@@ -80,8 +80,12 @@ export function MobileSessionBrowser({
   const tabs = useTabStore((state) => state.tabs)
   const chatSessions = useChatStore((state) => state.sessions)
   const projectDisplayNameRevision = useProjectDisplayNameRevision()
+  const refreshSessionList = useCallback(async () => {
+    await fetchSessions()
+    return (useSessionStore.getState().consecutiveRefreshFailures ?? 0) === 0
+  }, [fetchSessions])
   const refresh = useSessionListAutoRefresh(
-    fetchSessions,
+    refreshSessionList,
     indexStatus?.mode === 'on' && indexStatus.state === 'building',
   )
   const {
