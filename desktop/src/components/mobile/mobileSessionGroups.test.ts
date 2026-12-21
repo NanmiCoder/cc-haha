@@ -105,4 +105,21 @@ describe('mobile session filters', () => {
     expect(filterMobileSessions(sessions, { projectKey: null, query: '  ' }).map((item) => item.id))
       .toEqual(['a', 'b', 'c'])
   })
+
+  it('merges mixed-case Windows project chips and filters across cases while keeping POSIX separate', () => {
+    const mixed = [
+      session('w-old', '2026-10-01T10:00:00', 'D:\\AI-Game2', 'Old'),
+      session('w-new', '2026-10-06T10:00:00', 'd:\\ai-game2', 'New'),
+      session('p-upper', '2026-10-05T10:00:00', '/Users/A/repo', 'Upper'),
+      session('p-lower', '2026-10-04T10:00:00', '/users/a/repo', 'Lower'),
+    ]
+
+    const filters = listMobileProjectFilters(mixed, (item) => item.projectRoot ?? '')
+    expect(filters.map((filter) => filter.key)).toEqual(['d:\\ai-game2', '/Users/A/repo', '/users/a/repo'])
+
+    expect(filterMobileSessions(mixed, { projectKey: 'D:\\AI-Game2', query: '' }).map((item) => item.id))
+      .toEqual(['w-old', 'w-new'])
+    expect(filterMobileSessions(mixed, { projectKey: '/Users/A/repo', query: '' }).map((item) => item.id))
+      .toEqual(['p-upper'])
+  })
 })

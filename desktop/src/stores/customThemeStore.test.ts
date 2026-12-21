@@ -118,6 +118,46 @@ describe('custom themes across server switches', () => {
     expect(themeStore().revision).toBe(6)
     expect(themeStore().preview).toBeNull()
   })
+
+  it('ignores BroadcastChannel theme snapshots from another server profile or without a profile', async () => {
+    const channels: FakeBroadcastChannel[] = []
+    const posted: unknown[] = []
+    class FakeBroadcastChannel {
+      onmessage: ((event: MessageEvent<unknown>) => void) | null = null
+      constructor(public name: string) { channels.push(this) }
+      postMessage(data: unknown) {
+        posted.push(data)
+        for (const ch of channels) {
+          if (ch !== this && ch.name === this.name) ch.onmessage?.({ data } as MessageEvent<unknown>)
+        }
+      }
+      close() {}
+    }
+    vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel)
+    vi.resetModules()
+    const freshServer = await import('./serverConnectionStore')
+    const freshTheme = await import('./customThemeStore')
+    const detach = freshTheme.attachThemeStateBroadcastSync()
+    const peer = new FakeBroadcastChannel(freshTheme.THEME_STATE_BROADCAST_CHANNEL)
+    try {
+      freshServer.useServerConnectionStore.setState({ activeProfileId: 'remote', switchGeneration: 1 })
+      peer.postMessage({ type: 'theme_state_snapshot', serverProfileId: 'local', snapshot: snapshot(9, draft) })
+      peer.postMessage({ type: 'theme_state_snapshot', snapshot: snapshot(10, draft) })
+      expect(freshTheme.useCustomThemeStore.getState().revision).toBe(0)
+      expect(freshTheme.useCustomThemeStore.getState().preview).toBeNull()
+
+      peer.postMessage({ type: 'theme_state_snapshot', serverProfileId: 'remote', snapshot: snapshot(2, draft) })
+      expect(freshTheme.useCustomThemeStore.getState().revision).toBe(2)
+      expect(freshTheme.useCustomThemeStore.getState().preview?.name).toBe('Night')
+      // Receiving a matching broadcast must not echo it back.
+      expect(posted).toHaveLength(3)
+    } finally {
+      peer.close()
+      detach()
+      vi.unstubAllGlobals()
+      vi.resetModules()
+    }
+  })
 })
 
 describe('custom theme preview', () => {

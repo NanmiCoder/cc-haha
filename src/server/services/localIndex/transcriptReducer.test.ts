@@ -57,6 +57,19 @@ function assistant(timestamp: string, extra: Record<string, unknown> = {}) {
 }
 
 describe('reduceTranscript', () => {
+  it('clears a previous custom title on an explicit empty string in both full and appended history', () => {
+    const entries = [
+      user('First message', birthtime),
+      { type: 'ai-title', aiTitle: 'Generated title' },
+      { type: 'custom-title', customTitle: 'Old title' },
+    ]
+    const first = reduceTranscript(completeChunks(entries), initialProjection())
+    expect(first.summary.title).toBe('Old title')
+    const clear = { type: 'custom-title', customTitle: '' }
+    expect(reduceTranscript(completeChunks([clear], first.indexedBytes), first).summary.title).toBe('Generated title')
+    expect(reduceTranscript(completeChunks([...entries, clear]), initialProjection()).summary.title).toBe('Generated title')
+  })
+
   it('preserves Fast mode across old partial metadata and applies explicit false incrementally', () => {
     const old = { type: 'session-meta', runtimeProviderId: 'openai-official', runtimeModelId: 'future-model' }
     const enabled = { type: 'session-meta', openAIFastMode: true }

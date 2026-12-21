@@ -889,4 +889,161 @@ describe('ThemeDiyStudio', () => {
 
     deleteSpy.mockRestore()
   })
+
+  it('layers the corner mascot above the main content wrapper without intercepting pointer events', () => {
+    act(() => {
+      paintCustomThemeOverlay({
+        id: 'layer-check-skin',
+        baseGround: 'dark',
+        windowBackground: '#1B1316',
+        compiledTokens: { '--cc-bg': '#1B1316' },
+        visuals: {
+          wallpaper: { source: 'starlight-study', scope: 'canvas', opacity: 0.24 },
+          mascot: { assetId: 'claude-fable', placement: 'corner', opacity: 0.36, scale: 'md' },
+        },
+      }, { persistCache: false, notifyHost: false })
+    })
+
+    const { rerender, unmount } = render(<ThemeVisualBackdrop surface="canvas" />)
+    const wallpaper = screen.getByTestId('theme-wallpaper-ambient-canvas')
+    const mascot = screen.getByTestId('theme-mascot-corner')
+    expect(wallpaper.className).toContain('z-0')
+    expect(wallpaper.className).toContain('pointer-events-none')
+    expect(mascot.className).toContain('z-[4]')
+    expect(mascot.className).not.toContain('z-[2]')
+    expect(mascot.className).toContain('pointer-events-none')
+    expect(mascot.className).toContain('hidden')
+    expect(mascot.className).toContain('sm:block')
+
+    // Intentional hideCornerMascot gating stays intact while wallpaper remains visible at z-0.
+    rerender(<ThemeVisualBackdrop surface="canvas" hideCornerMascot />)
+    expect(screen.getByTestId('theme-wallpaper-ambient-canvas').className).toContain('z-0')
+    expect(screen.queryByTestId('theme-mascot-corner')).toBeNull()
+
+    unmount()
+    act(() => {
+      paintCustomThemeOverlay(null, { persistCache: false, notifyHost: false })
+    })
+  })
+
+  it('syncs theme snapshots across isolated store instances via BroadcastChannel with monotonic revisions and no echo loop', async () => {
+    const channelsByName = new Map<string, Set<FakeBroadcastChannel>>()
+    const postedMessages: Array<{ channel: string; data: unknown }> = []
+    let closedCount = 0
+
+    class FakeBroadcastChannel {
+      name: string
+      onmessage: ((event: MessageEvent<unknown>) => void) | null = null
+      closed = false
+
+      constructor(name: string) {
+        this.name = name
+        let peers = channelsByName.get(name)
+        if (!peers) {
+          peers = new Set()
+          channelsByName.set(name, peers)
+        }
+        peers.add(this)
+      }
+
+      postMessage(data: unknown) {
+        if (this.closed) return
+        postedMessages.push({ channel: this.name, data })
+        const peers = channelsByName.get(this.name)
+        if (!peers) return
+        for (const peer of peers) {
+          if (peer === this || peer.closed) continue
+          peer.onmessage?.({ data } as MessageEvent<unknown>)
+        }
+      }
+
+      close() {
+        if (this.closed) return
+        this.closed = true
+        closedCount += 1
+        channelsByName.get(this.name)?.delete(this)
+      }
+    }
+
+    vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel)
+    try {
+      vi.resetModules()
+      const modA = await import('@/stores/customThemeStore')
+      vi.resetModules()
+      const modB = await import('@/stores/customThemeStore')
+
+      expect(modA.THEME_STATE_BROADCAST_CHANNEL).toBe('cc-haha-theme-state')
+      expect(typeof modA.attachThemeStateBroadcastSync).toBe('function')
+      expect(typeof modB.attachThemeStateBroadcastSync).toBe('function')
+
+      const detachA = modA.attachThemeStateBroadcastSync()
+      const detachB = modB.attachThemeStateBroadcastSync()
+
+      const makeSnapshot = (revision: number, previewName: string) => ({
+        themes: [],
+        state: { schemaVersion: 1 as const, activeCustomThemeId: null, lightCustomThemeId: null, darkCustomThemeId: null },
+        canUndoPreview: false,
+        revision,
+        preview: {
+          name: previewName,
+          baseGround: 'dark' as const,
+          tokens: { '--cc-bg': '#1B1316' },
+          windowBackground: '#1B1316',
+          visuals: {
+            wallpaper: { source: 'starlight-study', scope: 'canvas' as const, opacity: 0.24 },
+            mascot: { assetId: 'claude-fable', placement: 'corner' as const, opacity: 0.36, scale: 'md' as const },
+          },
+          swatch: {
+            sidebar: '#140F12',
+            background: '#1B1316',
+            surface: '#241B1F',
+            border: '#3A2D33',
+            borderStrong: '#524149',
+            text: '#F5ECEF',
+            mutedText: '#BBAAB2',
+            accent: '#D9A44F',
+          },
+          compiledTokens: { '--cc-bg': '#1B1316' },
+          contrast: { passed: true, checkedPairs: 16, issues: [] },
+          updatedAt: `2026-12-19T00:00:0${revision}.000Z`,
+        },
+      })
+
+      modA.useCustomThemeStore.getState().applySnapshot(makeSnapshot(5, 'Starlight v5'))
+      expect(modB.useCustomThemeStore.getState().revision).toBe(5)
+      expect(modB.useCustomThemeStore.getState().preview?.name).toBe('Starlight v5')
+      // Only window A should have posted; window B must not echo the received snapshot back.
+      expect(postedMessages).toHaveLength(1)
+      expect(postedMessages[0]?.channel).toBe('cc-haha-theme-state')
+
+      // Stale / equal revision snapshots delivered on the channel must not downgrade or echo.
+      const serverProfileId = (postedMessages[0]?.data as { serverProfileId?: string } | undefined)?.serverProfileId
+      expect(serverProfileId).toBeTruthy()
+      const observer = new FakeBroadcastChannel('cc-haha-theme-state')
+      observer.postMessage({
+        type: 'theme_state_snapshot',
+        serverProfileId,
+        snapshot: makeSnapshot(4, 'Stale v4'),
+      })
+      observer.postMessage({
+        type: 'theme_state_snapshot',
+        serverProfileId,
+        snapshot: makeSnapshot(5, 'Duplicate v5'),
+      })
+      expect(modA.useCustomThemeStore.getState().revision).toBe(5)
+      expect(modA.useCustomThemeStore.getState().preview?.name).toBe('Starlight v5')
+      expect(modB.useCustomThemeStore.getState().revision).toBe(5)
+      expect(modB.useCustomThemeStore.getState().preview?.name).toBe('Starlight v5')
+      expect(postedMessages).toHaveLength(3)
+
+      observer.close()
+      detachA()
+      detachB()
+      expect(closedCount).toBe(3)
+    } finally {
+      vi.unstubAllGlobals()
+      vi.resetModules()
+      paintCustomThemeOverlay(null, { persistCache: false, notifyHost: false })
+    }
+  })
 })

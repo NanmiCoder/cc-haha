@@ -40,7 +40,7 @@ export type AgentTeamsMemberInspectorProps = {
   snapshot: TeamWorkbenchSnapshot
   member: TeamMember
   isLead: boolean
-  leadIsStreaming: boolean
+  leadIsStreaming?: boolean
   /**
    * The live clock, for the time left until an automatic retry. Omitted while
    * replaying, where a countdown from the present would describe nothing.

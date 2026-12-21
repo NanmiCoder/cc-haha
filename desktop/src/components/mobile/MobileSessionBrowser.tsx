@@ -24,7 +24,11 @@ import {
   readCachedSidebarProjectPreferences,
   writeStoredProjectHidden,
 } from '../layout/sidebarProjectPreferenceStorage'
-import { getSessionProjectKey, getSessionWorkspaceLabel } from '../layout/sidebarTaskGroups'
+import {
+  getSessionProjectCompareKey,
+  getSessionWorkspaceLabel,
+  normalizePathKey,
+} from '../layout/sidebarTaskGroups'
 import { MobileSessionList } from './MobileSessionList'
 import { openMobileSession } from './mobileNavigation'
 import { resolveNewTaskWorkDir } from './mobileNewTask'
@@ -100,17 +104,23 @@ export function MobileSessionBrowser({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [projectDisplayNameRevision],
   )
+  const hiddenProjectCompareKeys = useMemo(
+    () => new Set([...hiddenProjectKeys].map(normalizePathKey)),
+    [hiddenProjectKeys],
+  )
   const visibleSessions = useMemo(
-    () => sessions.filter((session) => !session.archived && !hiddenProjectKeys.has(getSessionProjectKey(session))),
-    [hiddenProjectKeys, sessions],
+    () => sessions.filter((session) => !session.archived && !hiddenProjectCompareKeys.has(getSessionProjectCompareKey(session))),
+    [hiddenProjectCompareKeys, sessions],
   )
   const projectFilters = useMemo(
     () => listMobileProjectFilters(visibleSessions, workspaceLabelFor),
     [visibleSessions, workspaceLabelFor],
   )
-  const effectiveProjectKey = projectKey && projectFilters.some((filter) => filter.key === projectKey)
-    ? projectKey
+  const projectCompareKey = projectKey ? normalizePathKey(projectKey) : null
+  const effectiveProjectKey = projectCompareKey
+    ? projectFilters.find((filter) => normalizePathKey(filter.key) === projectCompareKey)?.key ?? null
     : null
+  const effectiveProjectCompareKey = effectiveProjectKey ? normalizePathKey(effectiveProjectKey) : null
   const filteredSessions = useMemo(
     () => filterMobileSessions(visibleSessions, { projectKey: effectiveProjectKey, query }),
     [effectiveProjectKey, query, visibleSessions],
@@ -178,13 +188,23 @@ export function MobileSessionBrowser({
 
   const filtering = Boolean(query.trim()) || effectiveProjectKey !== null
   const showInitialLoading = isLoading && sessions.length === 0
+  const projectSessionTotalsByCompareKey = useMemo(() => {
+    const totals = new Map<string, number>()
+    for (const [key, count] of Object.entries(projectSessionTotals)) {
+      const compareKey = normalizePathKey(key)
+      totals.set(compareKey, (totals.get(compareKey) ?? 0) + count)
+    }
+    return totals
+  }, [projectSessionTotals])
   const activeProjectHistory = effectiveProjectKey ? projectHistory[effectiveProjectKey] : undefined
-  const activeProjectTotal = effectiveProjectKey ? projectSessionTotals[effectiveProjectKey] : undefined
+  const activeProjectTotal = effectiveProjectCompareKey
+    ? projectSessionTotalsByCompareKey.get(effectiveProjectCompareKey)
+    : undefined
   const loadedProjectCount = useMemo(
-    () => (effectiveProjectKey
-      ? visibleSessions.filter((session) => getSessionProjectKey(session) === effectiveProjectKey).length
+    () => (effectiveProjectCompareKey
+      ? visibleSessions.filter((session) => getSessionProjectCompareKey(session) === effectiveProjectCompareKey).length
       : 0),
-    [effectiveProjectKey, visibleSessions],
+    [effectiveProjectCompareKey, visibleSessions],
   )
   const hasUnloadedProjectSessions = activeProjectTotal !== undefined && activeProjectTotal > loadedProjectCount
   const hasMore = effectiveProjectKey === null

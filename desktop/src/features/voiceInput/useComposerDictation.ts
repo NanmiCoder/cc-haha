@@ -92,8 +92,11 @@ type WrittenSpan = {
   heard: string
 }
 
+export type DictationEditor = Pick<MentionComposerHandle,
+  'focus' | 'hasFocus' | 'getSelectionOffsets' | 'insertTextAtOffsets'>
+
 type ComposerDictationOptions = {
-  composerRef: RefObject<MentionComposerHandle | null>
+  composerRef: RefObject<DictationEditor | null>
   /** The composer's current projected text; every distinct value is one revision. */
   draft: string
   /** The composer cannot take text right now (disabled, or a message is being sent). */
@@ -153,11 +156,11 @@ function fallbackFromError(error: unknown): CorrectionFallback {
 }
 
 /**
- * Dictation for a ProseMirror composer: record, transcribe, optionally let AI
+ * Dictation for a text editor: record, transcribe, optionally let AI
  * correction fix misheard terms, and write the text into the draft without
  * ever overwriting what the user did meanwhile.
  *
- * Shared by both composers (ChatInput and EmptySession) so the write-back rules
+ * Shared by chat composers and question replies so the write-back rules
  * cannot drift between them.
  */
 export function useComposerDictation({ composerRef, draft, blocked, contextKey, onSubmit }: ComposerDictationOptions) {

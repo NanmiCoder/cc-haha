@@ -51,6 +51,7 @@ export class TeamWatcher {
   private lastPlanRevisions = new Map<string, string>()
   private lastSnapshots = new Map<string, string>() // teamName -> raw config JSON
   private lastWorkbenchFingerprints = new Map<string, string>()
+  private lastStoppedWorkerIds = new Map<string, string>()
   private lastLeadSessionIds = new Map<string, string>()
   private lastTeamIdentities = new Map<string, WatchedTeamIdentity>()
   private lastAntigravitySwarms = new Map<string, { version: string; identity: WatchedTeamIdentity }>()
@@ -67,7 +68,7 @@ export class TeamWatcher {
     private readonly archive: Pick<
       TeamService,
       'getWorkbench' | 'markWorkbenchArchiveDeleted'
-    > = teamService,
+    > & Partial<Pick<TeamService, 'getStoppedWorkerIds'>> = teamService,
   ) {}
 
   /** Start polling for team changes. */
@@ -106,6 +107,7 @@ export class TeamWatcher {
     this.lastPlanRevisions.clear()
     this.lastSnapshots.clear()
     this.lastWorkbenchFingerprints.clear()
+    this.lastStoppedWorkerIds.clear()
     this.lastLeadSessionIds.clear()
     this.lastTeamIdentities.clear()
     this.lastAntigravitySwarms.clear()
@@ -187,6 +189,7 @@ export class TeamWatcher {
       this.lastPlanRevisions.clear()
     this.lastSnapshots.clear()
       this.lastWorkbenchFingerprints.clear()
+      this.lastStoppedWorkerIds.clear()
       this.lastLeadSessionIds.clear()
       this.lastTeamIdentities.clear()
       return
@@ -233,11 +236,17 @@ export class TeamWatcher {
         teamName,
         content,
       )
+      const stoppedWorkerIdsKey = this.readStoppedWorkerIdsKey(content, currentIdentity)
 
       if (lastContent === undefined) {
         // New team detected
         this.lastSnapshots.set(teamName, content)
         this.lastWorkbenchFingerprints.set(teamName, workbenchFingerprint)
+        if (stoppedWorkerIdsKey !== undefined) {
+          this.lastStoppedWorkerIds.set(teamName, stoppedWorkerIdsKey)
+        } else {
+          this.lastStoppedWorkerIds.delete(teamName)
+        }
         if (leadSessionId) this.lastLeadSessionIds.set(teamName, leadSessionId)
         if (currentIdentity) this.lastTeamIdentities.set(teamName, currentIdentity)
         this.broadcast({ type: 'team_created', teamName, ...currentIdentity }, leadSessionId)
@@ -259,6 +268,11 @@ export class TeamWatcher {
           )
           this.lastSnapshots.set(teamName, content)
           this.lastWorkbenchFingerprints.set(teamName, workbenchFingerprint)
+          if (stoppedWorkerIdsKey !== undefined) {
+            this.lastStoppedWorkerIds.set(teamName, stoppedWorkerIdsKey)
+          } else {
+            this.lastStoppedWorkerIds.delete(teamName)
+          }
           this.lastTeamIdentities.set(teamName, currentIdentity)
           if (currentIdentity.leadSessionId) {
             this.lastLeadSessionIds.set(teamName, currentIdentity.leadSessionId)
@@ -304,12 +318,19 @@ export class TeamWatcher {
         }
       }
 
-      if (
-        lastContent !== undefined &&
+      const stoppedChanged = lastContent !== undefined &&
+        stoppedWorkerIdsKey !== undefined &&
+        this.lastStoppedWorkerIds.get(teamName) !== stoppedWorkerIdsKey
+      if (stoppedWorkerIdsKey !== undefined) {
+        this.lastStoppedWorkerIds.set(teamName, stoppedWorkerIdsKey)
+      }
+      const workbenchChanged = lastContent !== undefined &&
         this.lastWorkbenchFingerprints.get(teamName) !== workbenchFingerprint
-      ) {
-        this.lastWorkbenchFingerprints.set(teamName, workbenchFingerprint)
-        await this.archive.getWorkbench(teamName).catch(() => {})
+      if (workbenchChanged || stoppedChanged) {
+        if (workbenchChanged) {
+          this.lastWorkbenchFingerprints.set(teamName, workbenchFingerprint)
+          await this.archive.getWorkbench(teamName).catch(() => {})
+        }
         this.broadcast({
           type: 'team_workbench_updated',
           teamName,
@@ -330,6 +351,7 @@ export class TeamWatcher {
         ).catch(() => {})
         this.lastSnapshots.delete(name)
         this.lastWorkbenchFingerprints.delete(name)
+        this.lastStoppedWorkerIds.delete(name)
         this.lastLeadSessionIds.delete(name)
         this.lastTeamIdentities.delete(name)
         this.broadcast({ type: 'team_deleted', teamName: name, ...identity }, leadSessionId)
@@ -381,6 +403,24 @@ export class TeamWatcher {
       } catch {
         hash.update('unreadable')
       }
+    }
+  }
+
+  private readStoppedWorkerIdsKey(
+    content: string,
+    identity: WatchedTeamIdentity | undefined,
+  ): string | undefined {
+    if (!identity || !this.archive.getStoppedWorkerIds) return undefined
+    try {
+      const config = JSON.parse(content)
+      if (!config || typeof config !== 'object') return undefined
+      return JSON.stringify([...this.archive.getStoppedWorkerIds(
+        identity.teamName,
+        identity.incarnationId,
+        config,
+      )].sort())
+    } catch {
+      return undefined
     }
   }
 

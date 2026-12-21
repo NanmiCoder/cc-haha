@@ -26,7 +26,7 @@ import { useUIStore } from '../../stores/uiStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { DRAFT_RUNTIME_SELECTION_KEY, useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
 import { useTeamStore } from '../../stores/teamStore'
-import { teamRuntimeControlKey, teamRuntimeScope, useTeamRuntimeControlStore } from '@/stores/teamRuntimeControlStore'
+import { editableTeamRuntimeMembers, teamRuntimeControlKey, teamRuntimeScope, useTeamRuntimeControlStore } from '@/stores/teamRuntimeControlStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useProviderStore } from '../../stores/providerStore'
 import { isTouchH5Document } from '../../lib/touchH5'
@@ -447,9 +447,9 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     : null, [memberTeamName, memberLeadId, memberIncarnationId])
   const memberControlKey = memberScope ? teamRuntimeControlKey(memberScope) : null
   const memberControlEntry = useTeamRuntimeControlStore(state => memberControlKey ? state.byTeam[memberControlKey] : undefined)
-  const memberRuntimeEditable = !memberRuntimeReadOnly && memberControlEntry?.control?.status === 'paused' &&
+  const memberRuntimeEditable = !memberRuntimeReadOnly && !!memberControlEntry &&
     !memberControlEntry.busy && !memberControlEntry.pauseRequested && !memberControlEntry.error &&
-    memberControlEntry.control.members.some(member => member.agentId === memberInfo?.agentId && member.sessionId === memberCliSessionId)
+    editableTeamRuntimeMembers(memberControlEntry.control).some(member => member.agentId === memberInfo?.agentId && member.sessionId === memberCliSessionId)
   useEffect(() => {
     if (!memberScope || !memberCliSessionId || memberRuntimeReadOnly) return
     void useTeamRuntimeControlStore.getState().refresh(memberScope)
@@ -500,7 +500,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     composerRef,
     draft: input,
     blocked: composerDisabled,
-    contextKey: visible ? activeTabId : null,
+    contextKey: visible && !questionPending ? activeTabId : null,
     // Called from an effect, after this render has declared `handleSubmit`;
     // it is the same path Enter takes, queueing behind a running turn.
     onSubmit: () => { void handleSubmit() },
@@ -2548,7 +2548,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                   onSelectComplete={focusComposerAfterModelSelect}
                 />
               )}
-              <VoiceInputButton dictation={dictation} blocked={composerDisabled} mobile={isMobileComposer} />
+              {!questionPending && <VoiceInputButton dictation={dictation} blocked={composerDisabled} mobile={isMobileComposer} />}
               {!isMemberSession && activeTabId && (
                 <PromptOptimizeButton
                   controller={promptOptimize}
