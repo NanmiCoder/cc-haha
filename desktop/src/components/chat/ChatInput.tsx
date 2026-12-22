@@ -1852,6 +1852,21 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     setEditingQueuedMessageText('')
   }
 
+  const guideQueuedMessage = (messageId: string) => {
+    if (!activeTabId) return
+    // A draft typed after queueing is an edit the user expects to guide the run with.
+    // Promote it to the queued message instead of sending stale content and leaving the
+    // draft behind, which would send both messages once the run becomes idle.
+    const draft = inputRef.current.trim()
+    if (draft) {
+      updateQueuedUserMessage(activeTabId, messageId, draft)
+      invalidatePendingPastes()
+      setComposerInput('', [])
+      useChatStore.getState().clearComposerDraft(activeTabId)
+    }
+    sendQueuedUserMessage(activeTabId, messageId)
+  }
+
   const insertSlashCommand = () => {
     if (isMemberSession) return
     promptHistory.resetHistory()
@@ -2162,9 +2177,9 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                         variant="ghost"
                         size="sm"
                         disabled={questionPending}
-                        onClick={() => sendQueuedUserMessage(activeTabId, message.id)}
+                        onClick={() => guideQueuedMessage(message.id)}
                         aria-label={t('chat.pendingMessageGuideNow')}
-                        title={t('chat.pendingMessageGuideNow')}
+                        title={input.trim() ? t('chat.pendingMessageGuideNowWithDraft') : t('chat.pendingMessageGuideNow')}
                         className="shrink-0"
                         icon={<CornerDownRight size={14} strokeWidth={1.75} aria-hidden="true" />}
                       >

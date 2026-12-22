@@ -1395,6 +1395,58 @@ describe('ChatInput file mentions', () => {
     expect(guidedMessages).toHaveLength(1)
   })
 
+  it('guides a queued message with the current draft instead of sending stale queued text', async () => {
+    useChatStore.setState({
+      sessions: {
+        [sessionId]: {
+          messages: [{ id: 'assistant-stream', type: 'assistant_text', content: 'working', timestamp: 1 }],
+          chatState: 'streaming',
+          connectionState: 'connected',
+          streamingText: 'still answering',
+          streamingToolInput: '',
+          activeToolUseId: null,
+          activeToolName: null,
+          activeThinkingId: null,
+          pendingPermission: null,
+          pendingComputerUsePermission: null,
+          tokenUsage: { input_tokens: 0, output_tokens: 0 },
+          streamingResponseChars: 0,
+          elapsedSeconds: 12,
+          statusVerb: '',
+          slashCommands: [],
+          agentTaskNotifications: {},
+          elapsedTimer: null,
+        },
+      },
+    })
+
+    render(<ChatInput compact />)
+
+    setComposerText('queued original', 14)
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+    expect(screen.getByTestId('pending-user-message')).toHaveTextContent('queued original')
+
+    setComposerText('replacement draft', 17)
+    act(() => {
+      useChatStore.getState().setComposerDraft(sessionId, { input: 'replacement draft', attachments: [] })
+    })
+
+    const guideButton = screen.getByRole('button', { name: /Guide now/i })
+    expect(guideButton).toHaveAttribute('title', 'Guide now (replaces queued message with draft)')
+
+    fireEvent.click(guideButton)
+
+    expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, {
+      type: 'user_message',
+      content: 'replacement draft',
+      attachments: [],
+    })
+    expect(mocks.wsSend).not.toHaveBeenCalledWith(sessionId, expect.objectContaining({ content: 'queued original' }))
+    expect(getComposerText()).toBe('')
+    expect(useChatStore.getState().sessions[sessionId]?.composerDraft).toBeNull()
+    expect(screen.queryByTestId('pending-user-message')).not.toBeInTheDocument()
+  })
+
   describe('while a question is waiting for an answer', () => {
     /**
      * The model is blocked inside the AskUserQuestion tool call, so nothing typed
