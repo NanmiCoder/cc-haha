@@ -48,6 +48,13 @@ type Props = {
    * one tool resolving and the next starting, many times inside a single run.
    */
   isLive?: boolean
+  /**
+   * This group is the last segment of a split run (a browser card or image
+   * strip rendered after it). Only the tail can still gain steps, so only it
+   * owns the waiting-for-next-step feed; earlier siblings are settled history
+   * for as long as the turn stays live.
+   */
+  isSplitTail?: boolean
   /** Stable key that survives virtualized row unmount/remount. */
   disclosureKey?: string
   /**
@@ -174,6 +181,7 @@ export const ActivityGroup = memo(function ActivityGroup({
   activeThinkingId,
   isStreaming,
   isLive = false,
+  isSplitTail = true,
   disclosureKey,
   revealToolUseId,
   awaitingToolUseIds,
@@ -203,14 +211,17 @@ export const ActivityGroup = memo(function ActivityGroup({
   const hasActiveThinking = Boolean(activeThinkingId) && steps.some(
     (step) => step.kind === 'thinking' && step.message.id === activeThinkingId,
   )
+  const hasOwnUnresolved = hasUnresolvedToolCalls(toolCalls, resultMap, childToolCallsByParent)
   const isRunning =
     Boolean(isStreaming) ||
     hasActiveThinking ||
-    hasUnresolvedToolCalls(toolCalls, resultMap, childToolCallsByParent)
+    hasOwnUnresolved
   // Only a run that is still being written to may claim to be in progress. A
   // transcript whose last call never got a result (the process died) is
-  // unresolved forever, and a spinner on it would be a lie.
-  const showsProgress = isRunning && (isLive || Boolean(isStreaming) || hasActiveThinking)
+  // unresolved forever, and a spinner on it would be a lie. Turn-level
+  // `isStreaming` alone does not count: a split sibling whose own calls have
+  // all resolved is finished, not running.
+  const showsProgress = (hasActiveThinking || hasOwnUnresolved) && (isLive || Boolean(isStreaming) || hasActiveThinking)
   const blockingFailedCount = countBlockingFailedToolCalls(
     steps,
     resultMap,
@@ -224,7 +235,7 @@ export const ActivityGroup = memo(function ActivityGroup({
   // Readers can click to pin either state on any group.
   const collapsed = revealsHere ? false : (pinnedCollapsed ?? !isDetailed)
 
-  const isLiveTiming = showsProgress || isLive
+  const isLiveTiming = showsProgress || (isLive && isSplitTail)
   const [liveNow, setLiveNow] = useState(() => Date.now())
   useEffect(() => {
     if (!isLiveTiming) return undefined
@@ -257,7 +268,7 @@ export const ActivityGroup = memo(function ActivityGroup({
   const liveElapsedMs = isLiveTiming && firstStepTimestamp !== undefined
     ? Math.max(0, liveNow - firstStepTimestamp)
     : undefined
-  const durationLabel = !isRunning && !isLive && typeof elapsed === 'number'
+  const durationLabel = !isRunning && !(isLive && isSplitTail) && typeof elapsed === 'number'
     ? formatDuration(elapsed)
     : liveElapsedMs !== undefined && liveElapsedMs >= 1000
       ? formatDuration(liveElapsedMs)
@@ -279,8 +290,14 @@ export const ActivityGroup = memo(function ActivityGroup({
       ? `${baseSummaryText} · ${mutatedSuffix}`
       : baseSummaryText
 
-  const showSheetLiveFeed = presentation === 'sheet' && isLive && !soleToolCall
-  const showInlineLiveFeed = presentation === 'inline' && isLive && collapsed && !soleToolCall
+  // A settled non-tail sibling must not claim the turn's live cascade: only
+  // the tail can still gain steps, and only genuinely running work (its own
+  // unresolved calls, or thinking streaming inside it) justifies the feed
+  // while a parallel sibling executes. Otherwise each split segment would
+  // stack its own "waiting for next step" row on the same turn.
+  const ownsLiveFeed = isSplitTail || hasActiveThinking || hasOwnUnresolved
+  const showSheetLiveFeed = presentation === 'sheet' && isLive && ownsLiveFeed && !soleToolCall
+  const showInlineLiveFeed = presentation === 'inline' && isLive && collapsed && ownsLiveFeed && !soleToolCall
   const liveFeedSnapshot = showSheetLiveFeed || showInlineLiveFeed
     ? buildLiveActivityFeedRows(steps, resultMap, childToolCallsByParent, activeThinkingId, t, { detailed: isDetailed })
     : null

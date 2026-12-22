@@ -673,6 +673,65 @@ describe('BrowserActivityCard', () => {
     expect(screen.getByTestId('browser-activity-card').querySelector('.codex-shimmer-text')).not.toBeNull()
   })
 
+  it('shows only one waiting-for-next-step feed for a live mixed split with a trailing regular segment', () => {
+    const readCall = makeCall({
+      id: 'r-gap',
+      toolUseId: 'tu-read-gap',
+      toolName: 'Read',
+      input: { file_path: 'app.ts' },
+    })
+    const grepCall = makeCall({
+      id: 'gr-gap',
+      toolUseId: 'tu-grep-gap',
+      toolName: 'Grep',
+      input: { pattern: 'split' },
+    })
+    const browserCall = makeCall({
+      id: 'b-gap',
+      toolUseId: 'tu-b-gap',
+      toolName: 'BrowserNavigate',
+      input: { url: 'https://gap.example.com' },
+    })
+    const bashCall = makeCall({
+      id: 'sh-gap',
+      toolUseId: 'tu-sh-gap',
+      toolName: 'Bash',
+      input: { command: 'bun test' },
+    })
+    const editCall = makeCall({
+      id: 'ed-gap',
+      toolUseId: 'tu-ed-gap',
+      toolName: 'Edit',
+      input: { file_path: 'app.ts' },
+    })
+    const resolved = new Map<string, ToolResult>([
+      ['tu-read-gap', { id: 'res-r-gap', type: 'tool_result', toolUseId: 'tu-read-gap', content: 'ok', isError: false, timestamp: 1500 }],
+      ['tu-grep-gap', { id: 'res-gr-gap', type: 'tool_result', toolUseId: 'tu-grep-gap', content: 'ok', isError: false, timestamp: 1600 }],
+      ['tu-b-gap', { id: 'res-b-gap', type: 'tool_result', toolUseId: 'tu-b-gap', content: 'ok', isError: false, timestamp: 2500 }],
+      ['tu-sh-gap', { id: 'res-sh-gap', type: 'tool_result', toolUseId: 'tu-sh-gap', content: 'ok', isError: false, timestamp: 3500 }],
+      ['tu-ed-gap', { id: 'res-ed-gap', type: 'tool_result', toolUseId: 'tu-ed-gap', content: 'ok', isError: false, timestamp: 3600 }],
+    ])
+
+    // Inter-step thinking gap: the turn is still live but every call has
+    // resolved, so exactly the tail segment may show "Waiting for next step…".
+    render(
+      <ToolCallGroup
+        sessionId="s1"
+        toolCalls={[readCall, grepCall, browserCall, bashCall, editCall]}
+        resultMap={resolved}
+        childToolCallsByParent={new Map()}
+        agentTaskNotifications={{}}
+        isLive
+      />,
+    )
+
+    const feeds = screen.queryAllByTestId('activity-live-feed')
+    expect(feeds).toHaveLength(1)
+    expect(feeds[0]!.querySelector('[data-activity-live-label="true"]')).toHaveTextContent(
+      'Waiting for next step…',
+    )
+  })
+
   it('styles BrowserTakeoverCard and BrowserUseEnableCard with V6C frosted glass tokens', () => {
     render(
       <>
