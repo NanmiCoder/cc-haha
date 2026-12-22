@@ -6,6 +6,7 @@
  * the failure paths a real provider cannot be made to produce on demand.
  */
 
+import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
@@ -38,6 +39,7 @@ export const MOCK_ONLY_SCENARIOS: readonly MockAgentScenario[] = [
   { id: 'mock-provider-subagent-model', title: 'Provider JSON subagent models survive save and reach real child requests in new sessions' },
   { id: 'mock-worktree-session', title: 'Enter/ExitWorktree synchronizes the same turn, reconnect, Git and persisted session without changing other sessions' },
   { id: 'mock-glob-absolute-permissions', title: 'Absolute Glob roots require approval and denied enumeration recovers on the next workspace turn' },
+  { id: 'mock-read-pagination', title: 'Repeated Read returns a pagination hint to the model before the next page' },
   { id: 'mock-notebook-read-guards', title: 'Notebook edits reject unread and concurrently modified files, then recover after a fresh read' },
   { id: 'mock-project-additional-directories', title: 'Project directory snapshots grant real CLI file access only to newly created tasks' },
   { id: 'mock-cold-permission-switch', title: 'A cold permission switch reaches the real CLI before its first tool call' },
@@ -217,6 +219,34 @@ export function createMockOnlyRunners(
     },
     'mock-worktree-session': ctx => runWorktreeSession(ctx, () => toolResultsSentUpstream(requests)),
     'mock-glob-absolute-permissions': ctx => runGlobPermissions(ctx, () => toolResultsSentUpstream(requests)),
+    'mock-read-pagination': async ctx => {
+      const socket = await ctx.openSocket(await ctx.createSession())
+      const file = join(ctx.workRoot, 'read-pagination.txt')
+      const row = (n: number) => `PAGE_ROW_${String(n).padStart(3, '0')}_END`
+      try {
+        writeFileSync(file, Array.from({ length: 1500 }, (_, i) => row(i + 1)).join('\n'))
+        ctx.pinRuntime(socket)
+        const since = requests.length
+        const start = socket.messages.length
+        socket.send({ type: 'user_message', content: `MOCK_READ_PAGINATION ${JSON.stringify(file)}` })
+        const end = await socket.waitFor(frame => ['message_complete', 'error', 'permission_request'].includes(frame.type),
+          ctx.stepTimeoutMs, 'Read pagination turn completes', start)
+        assert.equal(end.type, 'message_complete')
+        const results = toolResultsSentUpstream(requests, since)
+        assert.equal(results.length, 3)
+        assert.ok(results.every(result => !result.is_error))
+        const [first, hint, next] = results.map(result => contentText(result.content))
+        const rows = (page: string) => page.match(/PAGE_ROW_\d+_END/g)
+        assert.deepEqual(rows(first!), Array.from({ length: 80 }, (_, i) => row(i + 1)))
+        assert.match(hint!, /File unchanged since last read/)
+        assert.match(hint!, /offset=81/)
+        assert.doesNotMatch(hint!, /PAGE_ROW_/)
+        assert.deepEqual(rows(next!), Array.from({ length: 80 }, (_, i) => row(i + 81)))
+      } finally {
+        socket.close()
+        rmSync(file, { force: true })
+      }
+    },
     'mock-notebook-read-guards': ctx => runNotebookReadGuards(ctx, () => toolResultsSentUpstream(requests)),
     async 'mock-project-additional-directories'(ctx) {
       rmSync(join(ctx.artifactDir, 'project-directories.json'), { force: true })

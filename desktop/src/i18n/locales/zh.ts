@@ -3563,6 +3563,7 @@ export const zh: Record<TranslationKey, string> = {
   'chat.slashSkillPlugin': '插件',
   'chat.pendingMessageGuide': '引导',
   'chat.pendingMessageGuideNow': '立即引导',
+  'chat.pendingMessageGuideNowWithDraft': '立即引导（用输入框草稿替换排队消息）',
   'chat.pendingMessageEdit': '编辑排队消息',
   'chat.pendingMessageDelete': '删除排队消息',
   'chat.pendingMessageEditInput': '排队消息文本',

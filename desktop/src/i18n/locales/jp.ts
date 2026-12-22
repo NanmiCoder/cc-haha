@@ -3566,6 +3566,7 @@ export const jp: Record<TranslationKey, string> = {
   'chat.slashSkillPlugin': 'プラグイン',
   'chat.pendingMessageGuide': '誘導',
   'chat.pendingMessageGuideNow': '今すぐ誘導',
+  'chat.pendingMessageGuideNowWithDraft': '今すぐ誘導（入力中の下書きで待機メッセージを置き換え）',
   'chat.pendingMessageEdit': 'キュー中のメッセージを編集',
   'chat.pendingMessageDelete': 'キュー中のメッセージを削除',
   'chat.pendingMessageEditInput': 'キュー中のメッセージ本文',

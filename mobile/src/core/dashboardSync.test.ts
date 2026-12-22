@@ -196,19 +196,55 @@ test('moving offset rows are deduplicated and missing active IDs use metadata-on
   expect(paths.some((path) => path.includes('/messages'))).toBe(false)
 })
 
-test('failed active-summary reads reject the snapshot instead of presenting a complete fresh dashboard', async () => {
-  await expect(
-    loadDashboardSnapshot(
-      client((path) => {
-        if (path === '/api/sessions/mobile-status')
-          return { sessions: [{ id: 'missing', activityState: 'running' }] }
-        if (path.endsWith('/summary'))
-          throw new ApiError('Task unavailable', 404)
-        return { sessions: [], total: 0 }
-      }),
-      new AbortController().signal
-    )
-  ).rejects.toThrow('Task unavailable')
+test('404 on a missing active-summary drops the ghost session without failing the snapshot', async () => {
+  const result = await loadDashboardSnapshot(
+    client((path) => {
+      if (path === '/api/sessions/mobile-status')
+        return {
+          sessions: [
+            { id: 'ghost', activityState: 'waiting', decision: 'team_plan' },
+            { id: 'live-older', activityState: 'running' },
+            { id: 'paged', activityState: 'running' },
+            { id: 'ghost', activityState: 'waiting' },
+          ],
+        }
+      if (path === '/api/sessions/ghost/summary')
+        throw new ApiError('Session not found: ghost', 404, 'NOT_FOUND')
+      if (path === '/api/sessions/live-older/summary')
+        return session('live-older')
+      return { sessions: [session('paged')], total: 501 }
+    }),
+    new AbortController().signal
+  )
+  expect(result.sessions.map((row) => row.id)).toEqual(['paged', 'live-older'])
+  expect(result.activity.map((row) => row.id)).toEqual(['live-older', 'paged'])
+  expect(result.total).toBe(501)
+  const grouped = groupDashboard(result.sessions, result.activity)
+  expect(grouped.waiting).toEqual([])
+  expect(grouped.running.map((item) => item.session.id)).toEqual([
+    'paged',
+    'live-older',
+  ])
+})
+
+test('non-404 active-summary errors still reject the snapshot', async () => {
+  for (const failure of [
+    new ApiError('Server error', 500),
+    new ApiError('Unauthorized', 401),
+    new ApiError('无法连接服务器', 0, 'NETWORK_ERROR'),
+  ]) {
+    await expect(
+      loadDashboardSnapshot(
+        client((path) => {
+          if (path === '/api/sessions/mobile-status')
+            return { sessions: [{ id: 'missing', activityState: 'running' }] }
+          if (path.endsWith('/summary')) throw failure
+          return { sessions: [], total: 0 }
+        }),
+        new AbortController().signal
+      )
+    ).rejects.toThrow(failure.message)
+  }
 })
 
 test('all page requests carry cancellation and an invalid total cannot create an unbounded scan', async () => {

@@ -129,24 +129,106 @@ export type AdapterPlatformConfig =
   | QQConfig
   | SlackConfig
 
-function getConfigPath(): string {
-  const configDir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude')
-  return path.join(configDir, 'adapters.json')
+export type AdapterPlatform =
+  | 'telegram'
+  | 'feishu'
+  | 'wechat'
+  | 'dingtalk'
+  | 'whatsapp'
+  | 'wecom'
+  | 'qq'
+  | 'slack'
+
+export const ADAPTER_PLATFORMS: readonly AdapterPlatform[] = [
+  'feishu',
+  'telegram',
+  'wechat',
+  'dingtalk',
+  'whatsapp',
+  'wecom',
+  'qq',
+  'slack',
+]
+
+const WHATSAPP_CREDS_FILE = 'creds.json'
+
+/**
+ * Whether a QR-linked WhatsApp account exists on disk.
+ *
+ * Lives here rather than in adapters/whatsapp/session.ts so callers that only
+ * need the check (the Electron host, the sidecar arg gate) do not pull in the
+ * Baileys runtime. session.ts re-exports it as hasWhatsAppAuth.
+ */
+export function hasWhatsAppCreds(authDir: string): boolean {
+  if (!authDir) return false
+  return fs.existsSync(path.join(path.resolve(authDir), WHATSAPP_CREDS_FILE))
 }
 
-function loadFile(): Record<string, any> {
+/**
+ * Whether an adapter has enough credentials to actually start.
+ *
+ * Mirrors the per-adapter guards in desktop/sidecars/claude-sidecar.ts. The
+ * sidecar still enforces these at import time; this lets callers ask the same
+ * question before spawning a process that would only exit(1).
+ */
+export function isAdapterConfigured(config: AdapterConfig, platform: AdapterPlatform): boolean {
+  switch (platform) {
+    case 'telegram':
+      return Boolean(config.telegram.botToken)
+    case 'feishu':
+      return Boolean(config.feishu.appId && config.feishu.appSecret)
+    case 'wechat':
+      return Boolean(config.wechat.accountId && config.wechat.botToken)
+    case 'dingtalk':
+      return Boolean(config.dingtalk.clientId && config.dingtalk.clientSecret)
+    case 'whatsapp':
+      return hasWhatsAppCreds(config.whatsapp.authDir)
+    case 'wecom':
+      return Boolean(config.wecom.botId && config.wecom.secret)
+    case 'qq':
+      return Boolean(config.qq.appId && config.qq.appSecret)
+    case 'slack':
+      return Boolean(config.slack.botToken && config.slack.appToken)
+  }
+}
+
+function getConfigPath(configDir?: string): string {
+  const dir = configDir || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude')
+  return path.join(dir, 'adapters.json')
+}
+
+function loadFile(configDir?: string, strict = false): Record<string, any> {
   try {
-    return JSON.parse(fs.readFileSync(getConfigPath(), 'utf-8'))
+    return JSON.parse(fs.readFileSync(getConfigPath(configDir), 'utf-8'))
   } catch (err: any) {
-    if (err?.code !== 'ENOENT') {
-      console.warn(`[Config] Failed to parse ${getConfigPath()}, using defaults`)
-    }
+    // A missing file is a valid state — nothing is configured yet — and stays
+    // silent in both modes. A malformed file is a real error, which strict
+    // callers need to tell apart from "no adapters configured" before acting
+    // on the difference.
+    if (err?.code === 'ENOENT') return {}
+    if (strict) throw err
+    console.warn(`[Config] Failed to parse ${getConfigPath(configDir)}, using defaults`)
     return {}
   }
 }
 
-export function loadConfig(): AdapterConfig {
-  const file = loadFile()
+export type LoadConfigOptions = {
+  /**
+   * Config root to read adapters.json from. Defaults to CLAUDE_CONFIG_DIR in
+   * the ambient process env. Callers that carry their own env (the Electron
+   * host injects one) should pass it explicitly rather than rely on
+   * process.env matching.
+   */
+  configDir?: string
+  /**
+   * Throw instead of falling back to defaults when adapters.json exists but
+   * cannot be parsed. A missing file is still an empty config, not an error.
+   */
+  strict?: boolean
+}
+
+export function loadConfig(options?: LoadConfigOptions): AdapterConfig {
+  const file = loadFile(options?.configDir, options?.strict)
   const tg = file.telegram ?? {}
   const fs_ = file.feishu ?? {}
   const wc = file.wechat ?? {}
@@ -158,7 +240,8 @@ export function loadConfig(): AdapterConfig {
   const pairing = file.pairing ?? {}
   const fallbackWorkDir = resolveUserDefaultWorkDir()
   const whatsappAuthDir = resolveConfiguredPath(
-    process.env.WHATSAPP_AUTH_DIR || wa.authDir || defaultWhatsAppAuthDir(),
+    process.env.WHATSAPP_AUTH_DIR || wa.authDir || defaultWhatsAppAuthDir(options?.configDir),
+    options?.configDir,
   )
 
   return {
@@ -435,14 +518,14 @@ function resolveExistingDirectory(value: string | undefined): string | null {
   }
 }
 
-function defaultWhatsAppAuthDir(): string {
-  const configDir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude')
-  return path.join(configDir, 'whatsapp-auth', 'default')
+function defaultWhatsAppAuthDir(configDir?: string): string {
+  const resolvedConfigDir = configDir || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude')
+  return path.join(resolvedConfigDir, 'whatsapp-auth', 'default')
 }
 
-function resolveConfiguredPath(value: string): string {
+function resolveConfiguredPath(value: string, configDir?: string): string {
   const trimmed = value.trim()
-  if (!trimmed) return defaultWhatsAppAuthDir()
+  if (!trimmed) return defaultWhatsAppAuthDir(configDir)
   const expanded = trimmed === '~'
     ? os.homedir()
     : trimmed.startsWith('~/')

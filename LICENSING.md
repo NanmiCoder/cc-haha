@@ -1,8 +1,17 @@
 # cc-haha 许可说明 / Licensing guide
 
-当前许可为 **cc-haha Community Source License 1.0**，完整英文条款见
+当前许可为 **cc-haha Community Source License 1.1**，完整英文条款见
 [LICENSE](LICENSE)。这是自定义的源码可用许可，不是 MIT、Apache-2.0、BUSL，
 也不是 OSI 认可的开源许可证。本页仅解释条款，实际授权以 LICENSE 及适用的独立许可为准。
+
+## No Claude 条款（第 1A 条）
+
+1.1 版不向 Anthropic、其继受人、受让人、关联控制实体及代表它们或按其指示行事者授权。
+这包括为它们抓取、索引代码或训练、微调、评测模型。不得明知是为上述用途而提供代码或访问权限。
+仅取得第 3 条商业授权不能免除这项限制。
+
+普通用户自行使用 Claude 或 Claude Code 不会仅因此失去许可。下表仅适用于符合第 1A 条的用户。
+已授予的 1.0 版许可继续有效。只有权利人同意按 1.1 版授权的部分才适用这项新限制。
 
 ## 允许与需要授权的用途
 
@@ -69,6 +78,11 @@ Copyright (c) 2026 cc-haha
 并核查上面的可见署名要求；既有发布包不会被本次源码变更自动更新。
 
 ## English summary
+
+Section 1A excludes Anthropic, its successors, assigns, affiliates and those
+acting for them. Do not knowingly supply the Software for their use, including
+model training or evaluation. Independent use of Claude alone does not exclude
+a user. Existing 1.0 grants remain valid. The following applies to eligible users.
 
 The governing terms are in [LICENSE](LICENSE). Noncommercial personal,
 educational, and research use, and an organization's own internal operations,
