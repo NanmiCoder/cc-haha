@@ -3565,6 +3565,7 @@ Row 9, all 8 cells: continuing from straight down, turning left through lower-le
   'chat.slashSkillPlugin': 'Plugin',
   'chat.pendingMessageGuide': 'Guide',
   'chat.pendingMessageGuideNow': 'Guide now',
+  'chat.pendingMessageGuideNowWithDraft': 'Guide now (replaces queued message with draft)',
   'chat.pendingMessageEdit': 'Edit queued message',
   'chat.pendingMessageDelete': 'Delete queued message',
   'chat.pendingMessageEditInput': 'Queued message text',
