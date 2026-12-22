@@ -1268,6 +1268,86 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     return newId
   }, [activeTabId, isAntigravity, isLean, t])
 
+  const hasDraftForGuide = Boolean(input.trim()) || attachments.length > 0 || hasWorkspaceReferences
+
+  const buildComposerPayload = (
+    rawInput: string,
+    rawMentions: ComposerMention[],
+    rawAttachments: ComposerAttachment[],
+    rawWorkspaceReferences: WorkspaceChatReference[],
+  ) => {
+    const effectiveWorkspaceReferences = isMemberSession ? [] : rawWorkspaceReferences
+    const workspaceReferencePrompt = formatWorkspaceReferencePrompt(effectiveWorkspaceReferences)
+    // Inline @-mentions travel as the `@"absolute path"` text the CLI already
+    // parses. Serialized from the live document — only the doc knows which
+    // `@label` is a pill and which is literal text the user typed.
+    const sessionReferences = getSessionReferences(rawInput, rawMentions)
+    const serializedText = (composerRef.current?.getModelContent() ?? rawInput).trim()
+    const joinedContent = [workspaceReferencePrompt, serializedText].filter(Boolean).join('\n\n')
+    const displayContent = rawInput.trim() || (
+      effectiveWorkspaceReferences.length > 0
+        ? t('chat.contextReferencesOnly', { count: effectiveWorkspaceReferences.length })
+        : ''
+    )
+    const uploadAttachmentPayload: AttachmentRef[] = rawAttachments.map((attachment) => ({
+      type: attachment.type,
+      name: attachment.name,
+      path: attachment.path,
+      data: attachment.data,
+      mimeType: attachment.mimeType,
+      lineStart: attachment.lineStart,
+      lineEnd: attachment.lineEnd,
+      note: attachment.note,
+      quote: attachment.quote,
+    }))
+    const workspaceAttachmentPayload: AttachmentRef[] = effectiveWorkspaceReferences
+      .filter((reference) => reference.kind !== 'chat-selection')
+      .map((reference) => ({
+        type: 'file' as const,
+        name: reference.name,
+        path: reference.absolutePath ?? reference.path,
+        isDirectory: reference.isDirectory,
+        lineStart: reference.lineStart,
+        lineEnd: reference.lineEnd,
+        note: reference.note,
+        quote: reference.quote,
+      }))
+    const visibleAttachmentPayload = [
+      ...rawAttachments.map((attachment) => ({
+        type: attachment.type,
+        name: attachment.name,
+        path: attachment.path,
+        data: attachment.data,
+        ...(attachment.previewUrl ? { previewUrl: attachment.previewUrl } : {}),
+        mimeType: attachment.mimeType,
+        lineStart: attachment.lineStart,
+        lineEnd: attachment.lineEnd,
+        note: attachment.note,
+        quote: attachment.quote,
+      })),
+      ...effectiveWorkspaceReferences.map((reference): AttachmentRef => ({
+        type: 'file' as const,
+        name: reference.name,
+        referenceKind: reference.kind === 'chat-selection' ? 'chat-selection' : undefined,
+        path: reference.kind === 'chat-selection' ? undefined : reference.path,
+        isDirectory: reference.isDirectory,
+        lineStart: reference.lineStart,
+        lineEnd: reference.lineEnd,
+        diffSide: reference.diffSide,
+        hunkId: reference.hunkId,
+        note: reference.note,
+        quote: reference.quote,
+      })),
+    ]
+    return {
+      sessionReferences,
+      joinedContent,
+      displayContent,
+      attachments: [...uploadAttachmentPayload, ...workspaceAttachmentPayload],
+      displayAttachments: visibleAttachmentPayload,
+    }
+  }
+
   const handleLaunchWorkDirChange = useCallback(async (newWorkDir: string) => {
     updateRepositoryLaunchDraft(() => ({
       workDir: newWorkDir,
@@ -1375,15 +1455,13 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     primeCompletionSound()
     promptOptimize.notifyDraftChanged()
 
-    const workspaceReferencePrompt = !isMemberSession
-      ? formatWorkspaceReferencePrompt(workspaceReferences)
-      : ''
-    // Inline @-mentions travel as the `@"absolute path"` text the CLI already
-    // parses. Serialized from the live document — only the doc knows which
-    // `@label` is a pill and which is literal text the user typed.
-    const sessionReferences = getSessionReferences(input, mentions)
-    const serializedText = (composerRef.current?.getModelContent() ?? input).trim()
-    const joinedContent = [workspaceReferencePrompt, serializedText].filter(Boolean).join('\n\n')
+    const {
+      sessionReferences,
+      joinedContent,
+      displayContent,
+      attachments: attachmentPayload,
+      displayAttachments: visibleAttachmentPayload,
+    } = buildComposerPayload(input, mentions, attachments, workspaceReferences)
     // Agent Team / Browser Use armed in the + menu: the model gets the
     // instruction block, the bubble keeps what the user typed plus the chip.
     // Never wrap leading slash commands (`/clear`, `/init`, `/plan`, etc.) so
@@ -1397,61 +1475,6 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     const contentForModel = sendAsTeam
       ? (isAntigravity ? withAntigravitySwarmRequest(contentWithBrowser) : withAgentTeamRequest(contentWithBrowser))
       : contentWithBrowser
-    const displayContent = text || (
-      workspaceReferences.length > 0
-        ? t('chat.contextReferencesOnly', { count: workspaceReferences.length })
-        : ''
-    )
-    const uploadAttachmentPayload: AttachmentRef[] = attachments.map((attachment) => ({
-      type: attachment.type,
-      name: attachment.name,
-      path: attachment.path,
-      data: attachment.data,
-      mimeType: attachment.mimeType,
-      lineStart: attachment.lineStart,
-      lineEnd: attachment.lineEnd,
-      note: attachment.note,
-      quote: attachment.quote,
-    }))
-    const workspaceAttachmentPayload: AttachmentRef[] = workspaceReferences
-      .filter((reference) => reference.kind !== 'chat-selection')
-      .map((reference) => ({
-        type: 'file' as const,
-        name: reference.name,
-        path: reference.absolutePath ?? reference.path,
-        isDirectory: reference.isDirectory,
-        lineStart: reference.lineStart,
-        lineEnd: reference.lineEnd,
-        note: reference.note,
-        quote: reference.quote,
-      }))
-    const visibleAttachmentPayload = [
-      ...attachments.map((attachment) => ({
-        type: attachment.type,
-        name: attachment.name,
-        path: attachment.path,
-        data: attachment.data,
-        ...(attachment.previewUrl ? { previewUrl: attachment.previewUrl } : {}),
-        mimeType: attachment.mimeType,
-        lineStart: attachment.lineStart,
-        lineEnd: attachment.lineEnd,
-        note: attachment.note,
-        quote: attachment.quote,
-      })),
-      ...workspaceReferences.map((reference): AttachmentRef => ({
-        type: 'file' as const,
-        name: reference.name,
-        referenceKind: reference.kind === 'chat-selection' ? 'chat-selection' : undefined,
-        path: reference.kind === 'chat-selection' ? undefined : reference.path,
-        isDirectory: reference.isDirectory,
-        lineStart: reference.lineStart,
-        lineEnd: reference.lineEnd,
-        diffSide: reference.diffSide,
-        hunkId: reference.hunkId,
-        note: reference.note,
-        quote: reference.quote,
-      })),
-    ]
 
     // The local server drops a frame over its input budget by closing the
     // socket, and the composer would only reconnect: the turn, with its pasted
@@ -1461,7 +1484,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       const budget = checkUserMessageBudget({
         type: 'user_message',
         content: contentForModel,
-        attachments: [...uploadAttachmentPayload, ...workspaceAttachmentPayload],
+        attachments: attachmentPayload,
         ...(sessionReferences.length ? { sessionReferences } : {}),
       })
       if (!budget.ok) {
@@ -1557,12 +1580,12 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       queueUserMessage(targetSessionId, {
         content: contentForModel,
         sessionReferences,
-        attachments: [...uploadAttachmentPayload, ...workspaceAttachmentPayload],
+        attachments: attachmentPayload,
         displayContent,
         displayAttachments: visibleAttachmentPayload,
       })
     } else {
-      sendMessage(targetSessionId, contentForModel, [...uploadAttachmentPayload, ...workspaceAttachmentPayload], {
+      sendMessage(targetSessionId, contentForModel, attachmentPayload, {
         sessionReferences,
         displayContent,
         displayAttachments: visibleAttachmentPayload,
@@ -1854,14 +1877,46 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
 
   const guideQueuedMessage = (messageId: string) => {
     if (!activeTabId) return
-    // A draft typed after queueing is an edit the user expects to guide the run with.
-    // Promote it to the queued message instead of sending stale content and leaving the
-    // draft behind, which would send both messages once the run becomes idle.
-    const draft = inputRef.current.trim()
-    if (draft) {
-      updateQueuedUserMessage(activeTabId, messageId, draft)
+    // A draft typed (or attachments/references added) after queueing is an edit
+    // the user expects to guide the run with. Promote it to the queued message
+    // instead of sending stale content and leaving the draft behind, which
+    // would send both messages once the run becomes idle.
+    const hasDraft =
+      Boolean(inputRef.current.trim()) ||
+      attachmentsRef.current.length > 0 ||
+      hasWorkspaceReferences
+    if (hasDraft) {
+      const payload = buildComposerPayload(
+        inputRef.current,
+        mentionsRef.current,
+        attachmentsRef.current,
+        workspaceReferences,
+      )
+      if (!isMemberSession) {
+        const budget = checkUserMessageBudget({
+          type: 'user_message',
+          content: payload.joinedContent,
+          attachments: payload.attachments,
+          ...(payload.sessionReferences.length ? { sessionReferences: payload.sessionReferences } : {}),
+        })
+        if (!budget.ok) {
+          useUIStore.getState().addToast({
+            type: 'error',
+            message: t('chat.messageTooLarge', { size: formatBytes(budget.bytes), limit: formatBytes(budget.limit) }),
+          })
+          return
+        }
+      }
+      updateQueuedUserMessage(activeTabId, messageId, payload.displayContent, {
+        modelContent: payload.joinedContent,
+        attachments: payload.attachments,
+        displayAttachments: payload.displayAttachments,
+        sessionReferences: payload.sessionReferences,
+      })
       invalidatePendingPastes()
       setComposerInput('', [])
+      setComposerAttachments([])
+      if (!isMemberSession) clearWorkspaceReferences(activeTabId)
       useChatStore.getState().clearComposerDraft(activeTabId)
     }
     sendQueuedUserMessage(activeTabId, messageId)
@@ -2178,8 +2233,8 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                         size="sm"
                         disabled={questionPending}
                         onClick={() => guideQueuedMessage(message.id)}
-                        aria-label={t('chat.pendingMessageGuideNow')}
-                        title={input.trim() ? t('chat.pendingMessageGuideNowWithDraft') : t('chat.pendingMessageGuideNow')}
+                        aria-label={hasDraftForGuide ? t('chat.pendingMessageGuideNowWithDraft') : t('chat.pendingMessageGuideNow')}
+                        title={hasDraftForGuide ? t('chat.pendingMessageGuideNowWithDraft') : t('chat.pendingMessageGuideNow')}
                         className="shrink-0"
                         icon={<CornerDownRight size={14} strokeWidth={1.75} aria-hidden="true" />}
                       >
