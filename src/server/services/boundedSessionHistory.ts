@@ -138,6 +138,59 @@ export function displayPreview(entry: Record<string, unknown>): Record<string, u
   return truncated ? { ...result, bodyTruncated: true } : result
 }
 
+/** File-body keys inside `toolUseResult.file` that repeat a body the transcript
+ * already carries elsewhere. */
+const HISTORY_DUPLICATED_FILE_BODY_KEYS = ['content', 'base64'] as const
+
+/**
+ * Drop the file bodies a `toolUseResult` stores a second time.
+ *
+ * `Read` keeps the file text in `toolUseResult.file.content` (and an image in
+ * `toolUseResult.file.base64`) in addition to the tool_result content the model
+ * and the timeline actually read; `Edit`/`Write` keep the pre-edit body again as
+ * `toolUseResult.originalFile` on top of the tool_use input. The desktop reads
+ * none of them — diffs come from the tool_use input, images from the
+ * tool_result blocks, and history only needs the small structured fields
+ * (answers, annotations, scheduled-task results, background task ids, stdout,
+ * patches). Over the largest local transcripts (~15-195 MB) this removes
+ * 32-59% of a full-history response.
+ *
+ * This is a transport projection, not a transcript edit: the JSONL, `/trajectory`
+ * and every service consumer keep the original record.
+ */
+export function projectHistoryToolUseResult(value: unknown): unknown {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value
+  const record = value as Record<string, unknown>
+  let projected = record
+  const file = record.file
+  if (file && typeof file === 'object' && !Array.isArray(file)) {
+    const fileRecord = file as Record<string, unknown>
+    const bodyKeys = HISTORY_DUPLICATED_FILE_BODY_KEYS.filter(key => typeof fileRecord[key] === 'string')
+    if (bodyKeys.length > 0) {
+      const nextFile = { ...fileRecord }
+      for (const key of bodyKeys) delete nextFile[key]
+      projected = { ...projected, file: nextFile }
+    }
+  }
+  if (typeof projected.originalFile === 'string') {
+    const next = { ...projected }
+    delete next.originalFile
+    projected = next
+  }
+  return projected
+}
+
+/** A history message without the duplicated `toolUseResult` file bodies. Returns
+ * the original object when there is nothing to drop, so callers pay nothing for
+ * the common case. */
+export function projectHistoryMessageForTransport<T extends { toolUseResult?: unknown }>(message: T): T {
+  const current = message.toolUseResult
+  if (current === undefined) return message
+  const projected = projectHistoryToolUseResult(current)
+  if (projected === current) return message
+  return { ...message, toolUseResult: projected }
+}
+
 /** Ceilings for a caller-supplied page budget (e.g. the trajectory ledger,
  * whose rows are far more compact than chat messages). */
 export const HISTORY_PAGE_BUDGET_MAX = { records: 1000, bytes: 2 * 1024 * 1024, rows: 2000 } as const
