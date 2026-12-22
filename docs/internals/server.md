@@ -48,6 +48,8 @@ curl http://127.0.0.1:3456/health
 
 索引重建是可续跑的：每份 transcript 单独提交事务，进程重启后已提交的部分不会重做。首次启动遇到 parser 版本升级（例如 v12 → v13）会全量重投影，耗时随数据量线性增长。启动后的第一轮全量扫描会打印 `[local-index]` 前缀的分阶段日志：`opening`、`opened`、`ready to reconcile`、`rebuilding <n> sources`、`discovery start`、最多每 5 秒一行的 `reprojected <n> sources (<checked>/<known> checked)`、`discovery complete`、`activity backfill start/complete`。进度只统计真正重新读取的文件。之后定期的兜底扫描保持安静，只有确实重新读取了文件时才打印一行 `discovery complete`。日志写 stdout，桌面端会把它记进诊断日志，也会放进启动失败弹窗的 `Recent server logs`。
 
+索引也是 Server 之外写者的读模型：同一台机器上的终端 `claude` 只往 JSONL 追加，不经过这个 Server。监听器把这类变更定向重投影后，`localIndexCoordinator` 会在这一批提交结束后回调一次 `setSourceChangeListener`，由 `src/server/services/transcriptChangeNotifier.ts` 按会话合并成 `session_transcript_changed` 提示帧，只发给订阅该会话的 WebSocket。提示不含消息体，渲染仍以 REST 历史为准；该会话正在由本 Server 出回合时（`hasLiveUserTurnForClient`）不推送，避免客户端重读自己正在流的回合。
+
 ## 启动参数
 
 | 参数 | 环境变量 | 默认值 | 说明 |

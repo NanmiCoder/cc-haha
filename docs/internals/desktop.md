@@ -153,6 +153,12 @@ ws://<server>/ws/<sessionId>
 
 这让手机锁屏、Renderer 刷新或短暂网络切换不会直接中断正在运行的任务。
 
+### 外部进程写入的会话
+
+同一台机器上的终端 `claude` 是这条连接的盲区：它只往 transcript JSONL 追加，不经过本 Server。Server 的本地索引会在约 1 秒内发现该写入，并向订阅该会话的连接发一帧 `session_transcript_changed`（只有 `sessionId`、`modifiedAt`、`messageCount`，不含消息体）。
+
+Renderer 收到提示后先刷新侧边栏列表，再用已有的 follow 游标（`GET /api/sessions/:id/messages?cursor=<tailCursor>`）探一下有没有新增：无新增就结束，有新增才在会话空闲时走 `reloadHistory`。正在运行的回合不刷新，因为它本来就在流式传输；`ActiveSession` 还额外每 15 秒做一次同样的探测，用于索引关闭、监听失效或对端是不发该帧的旧 Server 的情形。
+
 ## CLI 与 Provider 代理
 
 Server 按会话启动 CLI，并通过内部协议转发输出、权限请求、工具结果和后台任务状态。会话的 Provider、模型、effort 和权限模式由 Server/CLI 共同维护，Renderer 不是唯一真相来源。

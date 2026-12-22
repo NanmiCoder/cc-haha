@@ -6229,7 +6229,11 @@ function hasPendingOrActiveUserTurn(sessionId: string): boolean {
   return activeUserTurns.has(sessionId)
 }
 
-function hasLiveUserTurnForClient(sessionId: string): boolean {
+/**
+ * True while this server is streaming a turn for the session. Used by services
+ * that must not push a competing update for output the socket already carries.
+ */
+export function hasLiveUserTurnForClient(sessionId: string): boolean {
   const activeTurn = activeUserTurns.get(sessionId)
   if (activeTurn && !activeTurn.cancelled) return true
   if (sessionStopRequested.has(sessionId) || interruptedSessionChats.has(sessionId)) return false

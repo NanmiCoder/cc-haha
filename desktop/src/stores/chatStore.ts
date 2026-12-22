@@ -2649,7 +2649,7 @@ function refreshCompletedTranscriptHistory(
 }
 
 const collaborationHistoryRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>()
-const refreshCollaborationSessionList = createAsyncRefreshCoalescer(
+const refreshSessionListCoalesced = createAsyncRefreshCoalescer(
   () => useSessionStore.getState().fetchSessions(),
 )
 
@@ -2671,6 +2671,117 @@ function scheduleCollaborationHistoryRefresh(sessionId: string): void {
       { preserveLiveMessages: true },
     )
   }, 1200))
+}
+
+// ─── Transcripts written by another process (a terminal CLI run) ─────────────
+
+/** Collapses a CLI append burst into one refresh; 4s is a floor, not a delay. */
+export const EXTERNAL_TRANSCRIPT_REFRESH_DEBOUNCE_MS = 1_200
+export const EXTERNAL_TRANSCRIPT_REFRESH_MIN_INTERVAL_MS = 4_000
+
+const externalTranscriptRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>()
+const externalTranscriptRefreshStartedAt = new Map<string, number>()
+const externalTranscriptProbes = new Map<string, AbortController>()
+
+type TranscriptProbeResult = 'changed' | 'unchanged' | 'unknown'
+
+/**
+ * Reads only what was appended since the loaded tail. The server's follow
+ * cursor is the cheap probe: anchored hashes plus the new records, instead of
+ * the whole transcript a full reload would re-read.
+ */
+async function probeExternalTranscriptTail(
+  sessionId: string,
+  signal: AbortSignal,
+): Promise<TranscriptProbeResult> {
+  const cursor = useChatStore.getState().sessions[sessionId]?.historyPage?.tailCursor
+  if (!cursor) return 'unknown'
+  try {
+    const page = await sessionsApi.getHistoryPage(sessionId, { cursor }, { signal })
+    // A server that predates the follow cursor answers without a new tail
+    // cursor: the records are not trustworthy, so fall back to a full reload.
+    if (!page.page?.tailCursor) return 'changed'
+    if (page.messages.length > 0) return 'changed'
+    return page.page.tailComplete === false ? 'unknown' : 'unchanged'
+  } catch (error) {
+    if (signal.aborted) return 'unknown'
+    // The transcript was rewritten (compaction, rewind): reload the newest page.
+    if (error instanceof ApiError && error.status === 409) return 'changed'
+    return 'unknown'
+  }
+}
+
+/**
+ * Refetches a session whose transcript another process appended to. The WS
+ * hint and the visible-tab poll both land here; only an idle session with a
+ * live socket is refreshed, because a running turn owns the timeline and its
+ * own completion path already reloads.
+ */
+async function runExternalTranscriptRefresh(
+  sessionId: string,
+  probeFailure: 'reload' | 'wait',
+): Promise<void> {
+  const session = useChatStore.getState().sessions[sessionId]
+  if (!session || isSideChatSession(sessionId)) return
+  if (session.historyBootstrapDisabled === true || session.awaitingReconnectSync === true) return
+  if (session.chatState !== 'idle') return
+
+  const since = Date.now() - (externalTranscriptRefreshStartedAt.get(sessionId) ?? 0)
+  if (since < EXTERNAL_TRANSCRIPT_REFRESH_MIN_INTERVAL_MS) {
+    // Trailing call so the last append of a burst still lands.
+    if (!externalTranscriptRefreshTimers.has(sessionId)) {
+      externalTranscriptRefreshTimers.set(sessionId, setTimeout(() => {
+        externalTranscriptRefreshTimers.delete(sessionId)
+        void runExternalTranscriptRefresh(sessionId, probeFailure)
+      }, EXTERNAL_TRANSCRIPT_REFRESH_MIN_INTERVAL_MS - since))
+    }
+    return
+  }
+  externalTranscriptRefreshStartedAt.set(sessionId, Date.now())
+
+  const controller = new AbortController()
+  externalTranscriptProbes.get(sessionId)?.abort()
+  externalTranscriptProbes.set(sessionId, controller)
+  try {
+    const probe = await probeExternalTranscriptTail(sessionId, controller.signal)
+    if (controller.signal.aborted || probe === 'unchanged') return
+    if (probe === 'unknown' && probeFailure === 'wait') return
+    const current = useChatStore.getState().sessions[sessionId]
+    if (!current || current.chatState !== 'idle') return
+    if (current.historyBootstrapDisabled === true || current.awaitingReconnectSync === true) return
+    await useChatStore.getState().reloadHistory(
+      sessionId,
+      {
+        messages: current.messages,
+        backgroundAgentTasks: current.backgroundAgentTasks,
+      },
+      { preserveLiveMessages: true },
+    )
+  } catch {
+    // Leave the loaded transcript in place; the next hint or poll retries.
+  } finally {
+    if (externalTranscriptProbes.get(sessionId) === controller) {
+      externalTranscriptProbes.delete(sessionId)
+    }
+  }
+}
+
+/** Entry point for the server's `session_transcript_changed` hint. */
+export function scheduleExternalTranscriptRefresh(sessionId: string): void {
+  if (externalTranscriptRefreshTimers.has(sessionId)) return
+  externalTranscriptRefreshTimers.set(sessionId, setTimeout(() => {
+    externalTranscriptRefreshTimers.delete(sessionId)
+    void runExternalTranscriptRefresh(sessionId, 'reload')
+  }, EXTERNAL_TRANSCRIPT_REFRESH_DEBOUNCE_MS))
+}
+
+/**
+ * Entry point for the visible-tab fallback poll. It exists because the hint is
+ * best effort: the index can be off, its watcher can fail on a network volume,
+ * and an older server never sends the frame at all.
+ */
+export function pollExternalTranscript(sessionId: string): void {
+  void runExternalTranscriptRefresh(sessionId, 'wait')
 }
 
 function reconcileCompletedTranscriptHistory(
@@ -7298,6 +7409,14 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         useSessionStore.getState().updateSessionTitle(msg.sessionId, msg.title)
         useTabStore.getState().updateTabTitle(msg.sessionId, msg.title)
         break
+      case 'session_transcript_changed': {
+        // Another process wrote this transcript. Refresh the list row from the
+        // server (titles/counts/order) and refetch the open transcript only if
+        // it is idle; a running turn already streams from this server.
+        void refreshSessionListCoalesced()
+        scheduleExternalTranscriptRefresh(sessionId)
+        break
+      }
       case 'system_notification':
         if (msg.subtype === 'init') {
           const cwd = (msg.data as { cwd?: unknown } | undefined)?.cwd
@@ -7350,7 +7469,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           // refetch is only the idle fallback — a busy session already receives
           // the delivery through the live replay stream, and refetching mid-turn
           // on every lifecycle event would churn the streaming view.
-          void refreshCollaborationSessionList()
+          void refreshSessionListCoalesced()
           const target = (msg.data as { sessionId?: unknown } | undefined)?.sessionId
           const affectedId = typeof target === 'string' ? target : sessionId
           const affected = get().sessions[affectedId]

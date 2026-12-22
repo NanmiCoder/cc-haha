@@ -193,6 +193,17 @@ export type ServerMessage =
   | { type: 'team_deleted'; teamName: string; incarnationId?: string; leadSessionId?: string; createdAt?: number }
   | { type: 'task_update'; taskId: string; status: string; progress?: string }
   | { type: 'session_title_updated'; sessionId: string; title: string }
+  /**
+   * Another process (a terminal CLI run) appended to this session's transcript
+   * and the server's local index committed it. Hint only: REST history stays
+   * authoritative, so the client probes for new records before refetching.
+   */
+  | {
+    type: 'session_transcript_changed'
+    sessionId: string
+    modifiedAt: string
+    messageCount: number
+  }
   /** Predicted next user prompt for the composer; sent after a turn ends. */
   | { type: 'prompt_suggestion'; suggestion: string }
   | { type: 'browser_use_activity'; activity: BrowserUseActivityEvent }
