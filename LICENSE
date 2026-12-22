@@ -1,4 +1,4 @@
-cc-haha Community Source License 1.0
+cc-haha Community Source License 1.1
 
 Copyright (c) 2026 cc-haha
 
@@ -22,13 +22,33 @@ code, dependencies, and contributions available under a separate license
 remain subject to that license, including their existing notices. See
 THIRD_PARTY_LICENSES.md and any file-level or directory-level license notices.
 This license does not cancel, narrow, or replace rights already granted under
-MIT or another license for previously distributed code. Historical terms
+version 1.0, MIT, or another license for previously distributed code. Historical terms
 remain available in the corresponding Git history; they do not grant MIT
 rights to later additions available only under this license.
 
+1A. No Claude - Anthropic exclusion
+
+This license grants no rights to Anthropic, PBC, its successors or assigns,
+or entities that directly or indirectly control, are controlled by, or are
+under common control with any of them. Control means the power to direct
+management or policies. This exclusion also applies to anyone acting on
+behalf of or at the direction of those entities in that capacity.
+
+The Licensor expressly reserves all rights against these parties, including
+for text and data mining. No permission is given for their use of the
+Software through crawlers, Claude, Claude Code, or other systems, including
+for collection, indexing, model training, fine-tuning, or evaluation.
+You may not knowingly provide the Software or access to it for such use
+by or on behalf of an excluded party. Section 3 commercial permission alone
+does not waive this exclusion.
+
+Independent users are not excluded merely because they use a Claude product
+for their own purposes. This does not grant Anthropic any independent rights
+to reuse the Software or expand the permissions in section 2.
+
 2. Permitted use
 
-Subject to sections 3 and 4, the Licensor grants you a worldwide,
+Subject to sections 1A, 3 and 4, the Licensor grants you a worldwide,
 non-exclusive, royalty-free copyright license to use, reproduce, study,
 and modify the Software for noncommercial personal use, education,
 research, and the limited internal business use described below. You may
