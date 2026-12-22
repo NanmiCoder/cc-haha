@@ -8,7 +8,11 @@ import { FileReadTool } from './FileReadTool.js'
 
 test('a repeated Read explains how to continue without replaying the page', async () => {
   const root = await mkdtemp(join(tmpdir(), 'read-pagination-'))
+  const home = process.env.HOME
+  const config = process.env.CLAUDE_CONFIG_DIR
   try {
+    process.env.HOME = root
+    process.env.CLAUDE_CONFIG_DIR = join(root, '.claude')
     const path = join(root, 'big.txt')
     await writeFile(path, Array.from({ length: 1500 }, (_, i) => `row ${i + 1}`).join('\n'))
     const ctx = {
@@ -31,6 +35,10 @@ test('a repeated Read explains how to continue without replaying the page', asyn
       expect(result.content).not.toContain('row ')
     }
   } finally {
+    if (home === undefined) delete process.env.HOME
+    else process.env.HOME = home
+    if (config === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = config
     await rm(root, { recursive: true, force: true })
   }
 })
