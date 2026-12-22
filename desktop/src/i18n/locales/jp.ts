@@ -985,6 +985,8 @@ export const jp: Record<TranslationKey, string> = {
   'sidebar.openInFileManagerUnavailable': '利用できるファイルマネージャーがありません。',
   'sidebar.hideProjectFromSidebar': 'サイドバーから非表示',
   'sidebar.restoreProjectToSidebar': 'サイドバーに復元',
+  'sidebar.restoreAllProjects': 'すべて復元',
+  'sidebar.confirmRestoreAllProjects': '非表示のプロジェクト {count} 件をすべて復元しますか？',
   'sidebar.restoreHiddenProjects': '非表示のプロジェクトを復元 ({count})',
   'sidebar.projectHidden': '{project} をサイドバーから非表示にしました。既存のセッションは削除されていません。',
   'sidebar.newSessionInProject': '{project} で新しいセッション',

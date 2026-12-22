@@ -984,6 +984,8 @@ export const zh: Record<TranslationKey, string> = {
   'sidebar.openInFileManagerUnavailable': '没有可用的文件管理器。',
   'sidebar.hideProjectFromSidebar': '从侧边栏隐藏',
   'sidebar.restoreProjectToSidebar': '恢复到侧边栏',
+  'sidebar.restoreAllProjects': '全部恢复',
+  'sidebar.confirmRestoreAllProjects': '确认恢复全部 {count} 个隐藏项目？',
   'sidebar.restoreHiddenProjects': '恢复隐藏项目（{count}）',
   'sidebar.projectHidden': '已从侧边栏隐藏 {project}，已有会话不会被删除。',
   'sidebar.newSessionInProject': '在 {project} 中新建会话',

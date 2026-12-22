@@ -987,6 +987,8 @@ export const kr: Record<TranslationKey, string> = {
   'sidebar.openInFileManagerUnavailable': '사용할 수 있는 파일 관리자가 없습니다.',
   'sidebar.hideProjectFromSidebar': '사이드바에서 숨기기',
   'sidebar.restoreProjectToSidebar': '사이드바로 복원',
+  'sidebar.restoreAllProjects': '모두 복원',
+  'sidebar.confirmRestoreAllProjects': '숨긴 프로젝트 {count}개를 모두 복원하시겠습니까?',
   'sidebar.restoreHiddenProjects': '숨긴 프로젝트 복원 ({count})',
   'sidebar.projectHidden': '{project}을(를) 사이드바에서 숨겼습니다. 기존 세션은 삭제되지 않았습니다.',
   'sidebar.newSessionInProject': '{project}에서 새 세션',
