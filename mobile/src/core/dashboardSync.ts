@@ -70,21 +70,35 @@ export async function loadDashboardSnapshot(
         .map((item) => item.id)
     ),
   ]
+  const deleted = new Set<string>()
   for (const id of missing) {
     // A session can move between offset pages while its task is running. The
     // summary endpoint resolves its real metadata without loading its transcript.
-    const session = await client.get<Session>(
-      `/api/sessions/${encodeURIComponent(id)}/summary`,
-      { signal }
-    )
+    let session: Session
+    try {
+      session = await client.get<Session>(
+        `/api/sessions/${encodeURIComponent(id)}/summary`,
+        { signal }
+      )
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) {
+        deleted.add(id)
+        continue
+      }
+      throw error
+    }
     if (session.id !== id)
       throw new ApiError('电脑返回的任务信息不匹配', 0, 'INVALID_RESPONSE')
     sessions.set(id, session)
   }
+  const activity =
+    deleted.size > 0
+      ? status.sessions.filter((item) => !deleted.has(item.id))
+      : status.sessions
   return {
     hostId: client.host.id,
     sessions: [...sessions.values()],
-    activity: status.sessions,
+    activity,
     total: Math.max(total, sessions.size),
     checkedAt,
   }

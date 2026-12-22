@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, mock, spyOn, test } from 'bun:test'
+import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { loadMobileSessionActivity, projectMobileSessionActivity } from './mobileSessionActivity.js'
+import { getMobileSessionActivity } from './mobileSessionActivityRuntime.js'
+import { cronScheduler } from './cronScheduler.js'
+import * as sessionCollaborationHost from './sessionCollaborationHost.js'
+import { sessionService } from './sessionService.js'
 import { getBrowserUseService, resetBrowserUseServiceForTests } from './browserUseService.js'
 import { getSessionChatActivityState, listLiveSessionActivity, listMobileSessionActivity } from '../ws/handler.js'
 import type { TaskRun } from './cronScheduler.js'
@@ -43,6 +51,63 @@ describe('team plans waiting for review', () => {
       now: () => now,
     })
     expect(rows).toEqual([{ id: 'lead', activityState: 'waiting', decision: 'team_plan', preview: '团队组好了，等你确认' }])
+  })
+
+  test('runtime drops missing and failing team review summaries while preserving live entries', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'mobile-activity-runtime-'))
+    const previous = process.env.CLAUDE_CONFIG_DIR
+    try {
+      process.env.CLAUDE_CONFIG_DIR = directory
+      async function seedTeamReview(teamName: string, sessionId: string, planId: string, parentPlanId?: string) {
+        const teamDir = join(directory, 'teams', teamName)
+        await mkdir(teamDir, { recursive: true })
+        const createdAt = now
+        const incarnationId = createHash('sha256').update(JSON.stringify([teamName, sessionId, createdAt])).digest('hex')
+        await writeFile(join(teamDir, 'config.json'), JSON.stringify({
+          name: teamName, createdAt, leadAgentId: 'lead', leadSessionId: sessionId, members: [],
+        }))
+        await writeFile(join(teamDir, 'plan.json'), JSON.stringify({
+          schemaVersion: 1,
+          planId,
+          sessionId,
+          teamName,
+          incarnationId,
+          revision: 1,
+          state: 'review_pending',
+          ...(parentPlanId ? { parentPlanId } : {}),
+          workDir: directory,
+          leaderRuntime: { providerId: 'fake', modelId: 'fixture' },
+          members: [],
+          tasks: [],
+          createdAt,
+          updatedAt: createdAt,
+        }))
+      }
+      await seedTeamReview('live-team', 'live-session', '22480000-0000-4000-8000-000000000011', '22480000-0000-4000-8000-000000000010')
+      await seedTeamReview('ghost-team', 'ghost-session', '22480000-0000-4000-8000-000000000012')
+      await seedTeamReview('error-team', 'error-session', '22480000-0000-4000-8000-000000000013')
+
+      spyOn(cronScheduler, 'getRunsPage').mockResolvedValue({ runs: [], revisionToken: 'stable' })
+      spyOn(sessionCollaborationHost, 'getSessionCollaborationService').mockResolvedValue({
+        listCompletionStates: async () => [],
+      } as never)
+      const summarySpy = spyOn(sessionService, 'getSessionSummary').mockImplementation(async id => {
+        if (id === 'live-session') return { id } as never
+        if (id === 'error-session') throw new Error('disk read failure')
+        return null
+      })
+
+      const rows = await getMobileSessionActivity()
+      expect(summarySpy).toHaveBeenCalledTimes(3)
+      expect(rows).toEqual([
+        { id: 'live-session', activityState: 'waiting', decision: 'team_plan', preview: '要追加的成员等你确认' },
+      ])
+    } finally {
+      mock.restore()
+      if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
+      else process.env.CLAUDE_CONFIG_DIR = previous
+      await rm(directory, { recursive: true, force: true })
+    }
   })
 })
 
