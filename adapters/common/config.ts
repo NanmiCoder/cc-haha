@@ -240,7 +240,8 @@ export function loadConfig(options?: LoadConfigOptions): AdapterConfig {
   const pairing = file.pairing ?? {}
   const fallbackWorkDir = resolveUserDefaultWorkDir()
   const whatsappAuthDir = resolveConfiguredPath(
-    process.env.WHATSAPP_AUTH_DIR || wa.authDir || defaultWhatsAppAuthDir(),
+    process.env.WHATSAPP_AUTH_DIR || wa.authDir || defaultWhatsAppAuthDir(options?.configDir),
+    options?.configDir,
   )
 
   return {
@@ -517,14 +518,14 @@ function resolveExistingDirectory(value: string | undefined): string | null {
   }
 }
 
-function defaultWhatsAppAuthDir(): string {
-  const configDir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude')
-  return path.join(configDir, 'whatsapp-auth', 'default')
+function defaultWhatsAppAuthDir(configDir?: string): string {
+  const resolvedConfigDir = configDir || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude')
+  return path.join(resolvedConfigDir, 'whatsapp-auth', 'default')
 }
 
-function resolveConfiguredPath(value: string): string {
+function resolveConfiguredPath(value: string, configDir?: string): string {
   const trimmed = value.trim()
-  if (!trimmed) return defaultWhatsAppAuthDir()
+  if (!trimmed) return defaultWhatsAppAuthDir(configDir)
   const expanded = trimmed === '~'
     ? os.homedir()
     : trimmed.startsWith('~/')
