@@ -1086,6 +1086,7 @@ export const en = {
   'openWith.revealIn.win32': 'Reveal in File Explorer',
   'openWith.revealIn.linux': 'Reveal in File Manager',
   'openWith.revealIn.default': 'Reveal in File Manager',
+  'openWith.copyLink': 'Copy link',
   'openWith.copyPath': 'Copy path',
   'openWith.copyFileContent': 'Copy file contents',
   'openWith.fileType.document': 'Document',

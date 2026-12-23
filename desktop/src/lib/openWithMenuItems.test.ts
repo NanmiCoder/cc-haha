@@ -12,6 +12,9 @@ vi.mock('./desktopRuntime', async (orig) => ({
   getServerBaseUrl: () => 'http://127.0.0.1:4321',
 }))
 
+const copyTextToClipboard = vi.hoisted(() => vi.fn())
+vi.mock('./clipboard', () => ({ copyTextToClipboard }))
+
 import { buildOpenWithMenuItemsForHref } from './openWithMenuItems'
 import { registerSideChatSession, unregisterSideChatSession } from './sideChatSessions'
 import { workspaceOpen } from './workspace/openTarget'
@@ -24,6 +27,7 @@ const t = (key: string, vars?: Record<string, string>) => (
 describe('buildOpenWithMenuItemsForHref', () => {
   beforeEach(() => {
     getTargetsForPath.mockReset()
+    copyTextToClipboard.mockReset().mockResolvedValue(true)
     useUIStore.setState({ toasts: [] })
   })
 
@@ -75,9 +79,21 @@ describe('buildOpenWithMenuItemsForHref', () => {
       t,
     })
 
-    expect(items.map((item) => item.id)).toEqual(['in-app', 'system'])
+    expect(items.map((item) => item.id)).toEqual(['in-app', 'system', 'copy-link'])
     expect(getTargetsForPath).not.toHaveBeenCalled()
     expect(useUIStore.getState().toasts).toEqual([])
+  })
+
+  it('reports a failed clipboard write without exposing the URL', async () => {
+    const href = 'http://localhost:5173/?mode=preview#result'
+    copyTextToClipboard.mockResolvedValue(false)
+    const items = await buildOpenWithMenuItemsForHref(href, { sessionId: 's1', t })
+
+    items.find((item) => item.id === 'copy-link')!.onSelect()
+    expect(copyTextToClipboard).toHaveBeenCalledWith(href)
+    await vi.waitFor(() => expect(useUIStore.getState().toasts).toMatchObject([
+      { type: 'error', message: 'common.copyFailed' },
+    ]))
   })
 
   it('resolves side chat links against the parent workspace session and registered workDir', async () => {
