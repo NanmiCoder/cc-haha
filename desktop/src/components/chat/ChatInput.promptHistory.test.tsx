@@ -338,7 +338,7 @@ describe('ChatInput prompt history navigation', () => {
   })
 
   it('leaves arrows to the editor when history is disabled and honors re-enabling without remounting', () => {
-    useSettingsStore.setState({ promptHistoryNavigationEnabled: false })
+    useUIStore.setState({ promptHistoryNavigationEnabled: false })
     render(<ChatInput />)
     const draft = 'line one\nline two'
     setComposerText(draft, 0)
@@ -347,7 +347,7 @@ describe('ChatInput prompt history navigation', () => {
     expect(getComposerText()).toBe(draft)
     expect(promptHistoryApi.list).not.toHaveBeenCalled()
 
-    act(() => useSettingsStore.setState({ promptHistoryNavigationEnabled: true }))
+    act(() => useUIStore.setState({ promptHistoryNavigationEnabled: true }))
     dispatchEditorKeyDown({ key: 'ArrowUp' })
     expect(getComposerText()).toBe('/compact')
     dispatchEditorKeyDown({ key: 'ArrowDown' })
@@ -415,7 +415,7 @@ describe('EmptySession prompt history navigation', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
-    useSettingsStore.setState({ promptHistoryNavigationEnabled: true })
+    useUIStore.setState({ promptHistoryNavigationEnabled: true })
     clearComposerPromptHistoryCacheForTesting()
     restoreRangeGeometry = stubRangeGeometry()
 
@@ -440,7 +440,7 @@ describe('EmptySession prompt history navigation', () => {
   })
 
   it('only fetches project history after arrow navigation is re-enabled', async () => {
-    useSettingsStore.setState({ promptHistoryNavigationEnabled: false })
+    useUIStore.setState({ promptHistoryNavigationEnabled: false })
     render(<EmptySession initialWorkDir="/repo/app" visible />)
     setComposerText('new task draft')
 
@@ -448,7 +448,7 @@ describe('EmptySession prompt history navigation', () => {
     expect(promptHistoryApi.list).not.toHaveBeenCalled()
     expect(getComposerText()).toBe('new task draft')
 
-    act(() => useSettingsStore.setState({ promptHistoryNavigationEnabled: true }))
+    act(() => useUIStore.setState({ promptHistoryNavigationEnabled: true }))
     dispatchEditorKeyDown({ key: 'ArrowUp' })
     await waitFor(() => expect(getComposerText()).toBe('empty session latest prompt'))
   })

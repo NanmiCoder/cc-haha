@@ -196,7 +196,6 @@ export type UserSettings = {
   permissionMode?: PermissionMode
   theme?: ThemeMode
   chatSendBehavior?: ChatSendBehavior
-  promptHistoryNavigationEnabled?: boolean
   outputStyle?: string
   skipWebFetchPreflight?: boolean
   desktopNotificationsEnabled?: boolean

@@ -3178,7 +3178,6 @@ export const zh: Record<TranslationKey, string> = {
   'settings.general.autoDreamConfirmEnable': '啟用自動做夢',
   'settings.general.promptHistoryNavigation': '方向鍵翻閱歷史提示詞',
   'settings.general.promptHistoryNavigationDescription': '在首行按 ↑、末行按 ↓ 翻閱歷史提示詞。關閉後，方向鍵僅移動游標。',
-  'settings.general.promptHistoryNavigationSaveFailed': '無法儲存歷史提示詞翻閱設定。',
   'settings.general.promptSuggestionsEnabled': '輸入建議',
   'settings.general.promptSuggestionsDescription': '回覆結束後預測你可能要發的下一句，按 Tab 填入輸入框。',
   'settings.general.promptSuggestionsConfirmTitle': '開啟輸入建議？',

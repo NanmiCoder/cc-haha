@@ -143,8 +143,6 @@ export function GeneralSettings({ initialCategory = 'appearance' }: { initialCat
     setTheme,
     chatSendBehavior,
     setChatSendBehavior,
-    promptHistoryNavigationEnabled,
-    setPromptHistoryNavigationEnabled,
     outputStyle,
     outputStyles,
     outputStyleScope,
@@ -183,6 +181,8 @@ export function GeneralSettings({ initialCategory = 'appearance' }: { initialCat
   const lightTheme = useUIStore((s) => s.lightTheme)
   const darkTheme = useUIStore((s) => s.darkTheme)
   const setFollowSystemTheme = useUIStore((s) => s.setFollowSystemTheme)
+  const promptHistoryNavigationEnabled = useUIStore((s) => s.promptHistoryNavigationEnabled)
+  const setPromptHistoryNavigationEnabled = useUIStore((s) => s.setPromptHistoryNavigationEnabled)
   const sidebarPosition = useUIStore((s) => s.sidebarPosition)
   const setSidebarPosition = useUIStore((s) => s.setSidebarPosition)
   const pendingGeneralSettingsCategory = useUIStore((s) => s.pendingGeneralSettingsCategory)
@@ -229,7 +229,6 @@ export function GeneralSettings({ initialCategory = 'appearance' }: { initialCat
   const [autoDreamConfirmOpen, setAutoDreamConfirmOpen] = useState(false)
   const [promptSuggestionsConfirmOpen, setPromptSuggestionsConfirmOpen] = useState(false)
   const [promptSuggestionsSaving, setPromptSuggestionsSaving] = useState(false)
-  const [historySaving, setHistorySaving] = useState(false)
   const [autoDreamActionRunning, setAutoDreamActionRunning] = useState(false)
   const [agentTeamsSaving, setAgentTeamsSaving] = useState(false)
   const [agentTeamsDefaultSaving, setAgentTeamsDefaultSaving] = useState(false)
@@ -1740,17 +1739,7 @@ export function GeneralSettings({ initialCategory = 'appearance' }: { initialCat
               title={t('settings.general.promptHistoryNavigation')}
               description={t('settings.general.promptHistoryNavigationDescription')}
               checked={promptHistoryNavigationEnabled}
-              disabled={historySaving}
-              onChange={async (enabled) => {
-                setHistorySaving(true)
-                try {
-                  await setPromptHistoryNavigationEnabled(enabled)
-                } catch {
-                  addToast({ type: 'error', message: t('settings.general.promptHistoryNavigationSaveFailed') })
-                } finally {
-                  setHistorySaving(false)
-                }
-              }}
+              onChange={setPromptHistoryNavigationEnabled}
             />
           )}
           {/* The touch composer has no Tab key and never asks for suggestions. */}

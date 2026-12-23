@@ -338,7 +338,6 @@ describe('EmptySession', () => {
     useSettingsStore.setState({
       locale: 'en',
       activeProviderName: null,
-      promptHistoryNavigationEnabled: true,
       permissionMode: 'default',
       leanModeEnabled: false,
       agentTeamsEnabled: true,
@@ -1003,10 +1002,8 @@ describe('EmptySession', () => {
   })
 
   it.each([false, true])('selects a highlighted /agent entry with history navigation %s', async (enabled) => {
-    useSettingsStore.setState({
-      chatSendBehavior: 'enter',
-      promptHistoryNavigationEnabled: enabled,
-    })
+    useUIStore.setState({ promptHistoryNavigationEnabled: enabled })
+    useSettingsStore.setState({ chatSendBehavior: 'enter' })
     mocks.listAgents.mockResolvedValue({
       activeAgents: [
         {

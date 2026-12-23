@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef } from 'react'
 import { promptHistoryApi, type PromptHistoryItem } from '@/api/promptHistory'
 import { createUserMessageEditDraft } from '@/components/chat/userMessageEdit'
 import type { ComposerMention } from '@/lib/composerMentions'
-import { useSettingsStore } from '@/stores/settingsStore'
+import { useUIStore } from '@/stores/uiStore'
 import type { UIMessage } from '@/types/chat'
 
 export const MAX_PROMPT_HISTORY_ITEMS = 100
@@ -364,7 +364,7 @@ export function useComposerPromptHistory({
   getCurrentDraft,
   applyEntry,
 }: UseComposerPromptHistoryOptions): ComposerPromptHistoryController {
-  const navigationEnabled = useSettingsStore((state) => state.promptHistoryNavigationEnabled !== false)
+  const navigationEnabled = useUIStore((state) => state.promptHistoryNavigationEnabled !== false)
   const normalizedSessionId = sessionId?.trim() || null
   const normalizedProjectPath = normalizeProjectKey(projectPath)
   const normalizedProjectRoot = normalizeProjectKey(projectRoot)

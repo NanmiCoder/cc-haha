@@ -3179,7 +3179,6 @@ export const jp: Record<TranslationKey, string> = {
   'settings.general.autoDreamConfirmEnable': 'Auto-dream を有効にする',
   'settings.general.promptHistoryNavigation': '矢印キーでプロンプト履歴を表示',
   'settings.general.promptHistoryNavigationDescription': '先頭行で ↑、最終行で ↓ を押すと履歴をたどれます。オフにするとカーソルのみ移動します。',
-  'settings.general.promptHistoryNavigationSaveFailed': 'プロンプト履歴の設定を保存できませんでした。',
   'settings.general.promptSuggestionsEnabled': '入力候補',
   'settings.general.promptSuggestionsDescription': '返信が終わったあと、次に送りそうなメッセージを予測します。Tab で入力欄に挿入します。',
   'settings.general.promptSuggestionsConfirmTitle': '入力候補をオンにしますか？',

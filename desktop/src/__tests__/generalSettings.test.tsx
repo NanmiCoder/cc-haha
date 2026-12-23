@@ -290,10 +290,6 @@ describe('Settings > General tab', () => {
       desktopNotificationsEnabled: true,
       traceCapture: { enabled: true, storageDir: '/Users/test/.claude/cc-haha/traces' },
       chatSendBehavior: 'enter',
-      promptHistoryNavigationEnabled: true,
-      setPromptHistoryNavigationEnabled: vi.fn(async (enabled: boolean) => {
-        useSettingsStore.setState({ promptHistoryNavigationEnabled: enabled })
-      }),
       responseLanguage: '',
       proxyManagedSettingsWarning: false,
       uiZoom: 1,
@@ -435,6 +431,7 @@ describe('Settings > General tab', () => {
     })
 
     useUIStore.setState({
+      promptHistoryNavigationEnabled: true,
       activeSettingsTab: 'providers',
       pendingSettingsTab: null,
       toasts: [],
@@ -724,7 +721,7 @@ describe('Settings > General tab', () => {
     await act(async () => {
       fireEvent.click(toggle)
     })
-    expect(useSettingsStore.getState().setPromptHistoryNavigationEnabled).toHaveBeenCalledWith(false)
+    expect(useUIStore.getState().promptHistoryNavigationEnabled).toBe(false)
     expect(toggle).not.toBeChecked()
   })
 

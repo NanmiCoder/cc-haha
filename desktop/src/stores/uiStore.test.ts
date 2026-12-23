@@ -554,6 +554,30 @@ describe('uiStore new-session draft navigation', () => {
   })
 })
 
+describe('uiStore prompt history navigation', () => {
+  beforeEach(() => {
+    vi.resetModules()
+    window.localStorage.clear()
+  })
+
+  it('defaults to enabled for existing installations and persists both choices locally', async () => {
+    const first = await import('./uiStore')
+    expect(first.useUIStore.getState().promptHistoryNavigationEnabled).toBe(true)
+    first.useUIStore.getState().setPromptHistoryNavigationEnabled(false)
+    vi.resetModules()
+    const reloaded = await import('./uiStore')
+    expect(reloaded.useUIStore.getState().promptHistoryNavigationEnabled).toBe(false)
+    reloaded.useUIStore.getState().setPromptHistoryNavigationEnabled(true)
+    vi.resetModules()
+    expect((await import('./uiStore')).useUIStore.getState().promptHistoryNavigationEnabled).toBe(true)
+  })
+
+  it('ignores an unknown stored value', async () => {
+    window.localStorage.setItem('cc-haha-prompt-history-navigation', 'bad')
+    expect((await import('./uiStore')).useUIStore.getState().promptHistoryNavigationEnabled).toBe(true)
+  })
+})
+
 describe('uiStore primary sidebar position persistence', () => {
   beforeEach(() => {
     vi.resetModules()

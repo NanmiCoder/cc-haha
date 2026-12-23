@@ -2,7 +2,7 @@ import { act, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { promptHistoryApi, type PromptHistoryItem } from '@/api/promptHistory'
 import type { ComposerMention } from '@/lib/composerMentions'
-import { useSettingsStore } from '@/stores/settingsStore'
+import { useUIStore } from '@/stores/uiStore'
 import type { UIMessage } from '@/types/chat'
 import {
   clearComposerPromptHistoryCacheForTesting,
@@ -161,12 +161,12 @@ describe('useComposerPromptHistory', () => {
   })
 
   afterEach(() => {
-    act(() => useSettingsStore.setState({ promptHistoryNavigationEnabled: true }))
+    act(() => useUIStore.setState({ promptHistoryNavigationEnabled: true }))
     clearComposerPromptHistoryCacheForTesting()
   })
 
   it('leaves arrow keys alone while disabled but still records submissions for later recall', () => {
-    useSettingsStore.setState({ promptHistoryNavigationEnabled: false })
+    useUIStore.setState({ promptHistoryNavigationEnabled: false })
     const applyEntry = vi.fn()
     const { result } = renderHook(() => useComposerPromptHistory({
       sessionId: 'sess-1',
@@ -181,15 +181,15 @@ describe('useComposerPromptHistory', () => {
     expect(listMock).not.toHaveBeenCalled()
     expect(applyEntry).not.toHaveBeenCalled()
 
-    act(() => useSettingsStore.setState({ promptHistoryNavigationEnabled: true }))
+    act(() => useUIStore.setState({ promptHistoryNavigationEnabled: true }))
     expect(result.current.onHistoryUp()).toBe(true)
     expect(applyEntry).toHaveBeenCalledWith(expect.objectContaining({ text: 'sent while disabled' }), 'start')
-    act(() => useSettingsStore.setState({ promptHistoryNavigationEnabled: false }))
+    act(() => useUIStore.setState({ promptHistoryNavigationEnabled: false }))
     expect(result.current.isNavigating()).toBe(false)
     expect(result.current.onHistoryDown()).toBe(false)
     expect(applyEntry).toHaveBeenCalledTimes(1)
 
-    act(() => useSettingsStore.setState({ promptHistoryNavigationEnabled: true }))
+    act(() => useUIStore.setState({ promptHistoryNavigationEnabled: true }))
     expect(result.current.onHistoryDown()).toBe(true)
     expect(applyEntry).toHaveBeenLastCalledWith(expect.objectContaining({ text: 'draft' }), 'end')
   })
@@ -206,8 +206,8 @@ describe('useComposerPromptHistory', () => {
     }))
 
     expect(result.current.onHistoryUp()).toBe(true)
-    act(() => useSettingsStore.setState({ promptHistoryNavigationEnabled: false }))
-    act(() => useSettingsStore.setState({ promptHistoryNavigationEnabled: true }))
+    act(() => useUIStore.setState({ promptHistoryNavigationEnabled: false }))
+    act(() => useUIStore.setState({ promptHistoryNavigationEnabled: true }))
     await act(async () => {
       resolveServer({ entries: [{ display: 'stale', timestamp: 10, sessionId: 'other' }] })
     })
