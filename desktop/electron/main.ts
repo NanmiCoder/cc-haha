@@ -143,6 +143,7 @@ import {
   getPetPackageErrorCode,
   loadCustomPets,
   readCustomPetSourceImage,
+  removeCustomPet,
 } from './services/pets'
 import {
   installFullScreenKey,
@@ -1363,6 +1364,15 @@ function registerIpcHandlers() {
           inspectImageSize: ({ data }) => nativeImage.createFromBuffer(data).getSize(),
         }))
       return { id: pet.id }
+    } catch (error) {
+      return { errorCode: getPetPackageErrorCode(error) }
+    }
+  })
+  registerHandler(ELECTRON_IPC_CHANNELS.petsRemove, async (_event, payload) => {
+    const id = String(payload)
+    try {
+      await loadCustomPetCatalog.invalidateAfter(() => removeCustomPet(id))
+      return { id }
     } catch (error) {
       return { errorCode: getPetPackageErrorCode(error) }
     }

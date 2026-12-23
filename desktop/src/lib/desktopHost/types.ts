@@ -420,6 +420,10 @@ export type DesktopPetCreateResult =
   | { id: string }
   | { errorCode: string }
 
+export type DesktopPetRemoveResult =
+  | { id: string }
+  | { errorCode: string }
+
 export type DesktopPetSheetPickInput = {
   dialogTitle?: string
   dialogFilterName?: string
@@ -854,6 +858,7 @@ export type DesktopHost = {
     createFromAtlasBytes(
       input: DesktopPetCreateFromAtlasBytesInput,
     ): Promise<DesktopPetCreateResult | null>
+    remove(id: string): Promise<DesktopPetRemoveResult>
     openFolder(): Promise<void>
     show(): Promise<void>
     hide(): Promise<void>

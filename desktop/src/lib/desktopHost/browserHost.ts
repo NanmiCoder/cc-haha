@@ -176,6 +176,9 @@ export const browserHost: DesktopHost = {
     async createFromAtlasBytes() {
       unsupported('Creating custom pets')
     },
+    async remove() {
+      unsupported('Deleting custom pets')
+    },
     async openFolder() {
       unsupported('Opening the custom pets folder')
     },
