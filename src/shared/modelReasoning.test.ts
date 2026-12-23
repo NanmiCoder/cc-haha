@@ -74,6 +74,18 @@ describe('model reasoning capability pass-through', () => {
     expect(resolveModelReasoningProfile('glm-5.30', 'anthropic')?.family).toBe('generic')
   })
 
+  test('requires adaptive thinking for MiniMax M4 and exposes all five efforts', () => {
+    for (const id of ['MiniMax-M4', 'minimax/MiniMax-M4[1m]']) {
+      expect(resolveModelReasoningProfile(id, 'anthropic')).toMatchObject({
+        family: 'minimax',
+        supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+        defaultReasoningEffort: 'max',
+      })
+      expect(getClaudeCodeModelCapabilities(id, 'anthropic')).toContain('required_thinking')
+    }
+    expect(resolveModelReasoningProfile('MiniMax-M40', 'anthropic')?.family).toBe('generic')
+  })
+
   test('narrows standard API effort without disabling Coding Plan aliases', () => {
     expect(resolveModelReasoningProfile(
       'glm-5.3-flash',
