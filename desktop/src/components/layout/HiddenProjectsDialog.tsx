@@ -1,8 +1,8 @@
 import { useState } from 'react'
-import { useTranslation } from '../../i18n'
-import { Button } from '../ui/Button'
-import { ConfirmDialog } from '../ui/ConfirmDialog'
-import { Modal } from '../ui/Modal'
+import { useTranslation } from '@/i18n'
+import { Button } from '@/components/ui/Button'
+import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
+import { Modal } from '@/components/ui/Modal'
 
 type Props = {
   paths: ReadonlySet<string>
