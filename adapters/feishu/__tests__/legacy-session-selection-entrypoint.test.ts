@@ -627,7 +627,7 @@ for (const platform of platforms) {
       expect(await adapter.sessionSelectionController.handleInput(chatId, '1')).toBe(false)
     })
 
-    it('surfaces out-of-scope projects in /projects and /new without hiding them silently', async () => {
+    it('surfaces out-of-scope projects in /projects, /sessions, and /new without hiding them silently', async () => {
       const chatId = chatFor(platform)
       const inScopeProject = {
         projectName: 'Fixture', realPath: temporaryRoot, projectPath: 'fixture', isGit: false,
@@ -657,6 +657,13 @@ for (const platform of platforms) {
           expect(notices.at(-1)).toContain('另有 1 个项目在 IM 允许的项目范围之外，未显示。')
         }
 
+        // Mixed list on /sessions projects also carries the scope footer.
+        notices.length = 0
+        await send(platform, '/sessions projects')
+        expect(notices.at(-1)).toContain('Fixture')
+        expect(notices.at(-1)).toContain('另有 1 个项目在 IM 允许的项目范围之外，未显示。')
+        await send(platform, '/cancel')
+
         // All projects out of scope: explain the boundary instead of claiming none exist.
         recentProjectsOverride = [outOfScopeProject]
         notices.length = 0
@@ -673,6 +680,7 @@ for (const platform of platforms) {
         recentProjectsOverride = undefined
         failFeishuInteractiveCard = false
         errSpy?.mockRestore()
+        adapterFor(platform).sessionSelectionController.clear(chatId)
       }
       adapterFor(platform).clearTransientChatState(chatId)
     })
