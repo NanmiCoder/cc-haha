@@ -223,10 +223,24 @@ describe('Telegram command controller helpers', () => {
       page: 0,
       expiresAt: Date.now() + 1000,
     })
-    expect(view.text).toContain('1. Model')
+    expect(view.text).toBe('Pick\n\n1. Model')
     expect(view.replyMarkup.inline_keyboard[0][0]).toEqual({
       text: 'Model',
       callback_data: 'tgsel:model:pick:0',
+    })
+
+    const viewWithFooter = renderSelectionView({
+      kind: 'resume_project',
+      title: '选择要恢复的项目：',
+      items: [{ label: 'repo (main)', value: '/work/repo', description: '/work/repo · 2 个会话' }],
+      page: 0,
+      footer: '\n\n另有 2 个项目在 IM 允许的项目范围之外，未显示。',
+      expiresAt: Date.now() + 1000,
+    })
+    expect(viewWithFooter.text).toEndWith('\n\n另有 2 个项目在 IM 允许的项目范围之外，未显示。')
+    expect(viewWithFooter.replyMarkup.inline_keyboard[0][0]).toEqual({
+      text: 'repo (main)',
+      callback_data: 'tgsel:resume_project:pick:0',
     })
   })
 
@@ -618,6 +632,65 @@ describe('Telegram command controller helpers', () => {
       .toBeGreaterThan(bridgeEvents.indexOf('connect:42:session-123456789'))
     expect(deps.httpClient.sessionExists).toHaveBeenCalledWith('session-123456789')
     expect(sessionCallback.edits[0]).toContain('已恢复会话')
+  })
+
+  it('appends the out-of-scope footer to Telegram /resume mixed project pickers across pagination', async () => {
+    const projects = Array.from({ length: 10 }, (_, index) => ({
+      projectName: `repo-${index + 1}`,
+      realPath: index === 0 ? '/work/repo' : `/work/repo-${index + 1}`,
+      branch: 'main',
+      sessionCount: index + 1,
+    }))
+    const { controller, deps, sent } = createController()
+
+    // Zero out-of-scope projects keeps the exact original output without a scope footer.
+    await controller.handleResumeCommand(createCommandContext().ctx)
+    expect(sent.at(-1)?.text).toContain('选择要恢复的项目：')
+    expect(sent.at(-1)?.text).not.toContain('在 IM 允许的项目范围之外')
+
+    // Mixed in-scope + out-of-scope list appends the scope footer and keeps inline keyboard intact.
+    deps.httpClient.listRecentProjectsWithScope.mockResolvedValueOnce({ projects, outOfScopeCount: 2 })
+    await controller.handleResumeCommand(createCommandContext().ctx)
+    const firstPage = sent.at(-1)!
+    expect(firstPage.text).toContain('1. repo-1 (main)')
+    expect(firstPage.text).toContain('第 1/2 页')
+    expect(firstPage.text).toEndWith('\n\n另有 2 个项目在 IM 允许的项目范围之外，未显示。')
+    const firstKeyboard = (firstPage.options as any).reply_markup.inline_keyboard
+    expect(firstKeyboard[0][0]).toEqual({
+      text: 'repo-1 (main)',
+      callback_data: 'tgsel:resume_project:pick:0',
+    })
+    expect(firstKeyboard.at(-1)).toEqual([
+      { text: '1/2', callback_data: 'tgsel:resume_project:noop:0' },
+      { text: 'Next', callback_data: 'tgsel:resume_project:page:1' },
+    ])
+
+    // Pagination preserves the footer across pages.
+    const nextPage = createCommandContext()
+    await controller.handleSelectionCallback(nextPage.ctx, {
+      kind: 'resume_project',
+      action: 'page',
+      index: 1,
+    })
+    expect(nextPage.edits[0]).toContain('1. repo-9 (main)')
+    expect(nextPage.edits[0]).toContain('第 2/2 页')
+    expect(nextPage.edits[0]).toEndWith('\n\n另有 2 个项目在 IM 允许的项目范围之外，未显示。')
+
+    // Transitioning to the session picker clears the project scope footer.
+    const pickProject = createCommandContext()
+    await controller.handleSelectionCallback(pickProject.ctx, {
+      kind: 'resume_project',
+      action: 'pick',
+      index: 0,
+    })
+    expect(pickProject.edits[0]).toContain('选择要恢复的会话')
+    expect(pickProject.edits[0]).not.toContain('在 IM 允许的项目范围之外')
+
+    // All projects out of scope preserves the existing empty-list explanation.
+    deps.httpClient.listRecentProjectsWithScope.mockResolvedValueOnce({ projects: [], outOfScopeCount: 3 })
+    await controller.handleResumeCommand(createCommandContext().ctx)
+    expect(sent.at(-1)?.text).toContain('找到 3 个项目，但都在 IM 允许的项目范围之外。')
+    expect(sent.at(-1)?.text).not.toContain('另有 3 个项目')
   })
 
   it('keeps the current binding when a selected historical session has been deleted', async () => {
