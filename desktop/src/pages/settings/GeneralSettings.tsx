@@ -181,6 +181,8 @@ export function GeneralSettings({ initialCategory = 'appearance' }: { initialCat
   const lightTheme = useUIStore((s) => s.lightTheme)
   const darkTheme = useUIStore((s) => s.darkTheme)
   const setFollowSystemTheme = useUIStore((s) => s.setFollowSystemTheme)
+  const promptHistoryNavigationEnabled = useUIStore((s) => s.promptHistoryNavigationEnabled)
+  const setPromptHistoryNavigationEnabled = useUIStore((s) => s.setPromptHistoryNavigationEnabled)
   const sidebarPosition = useUIStore((s) => s.sidebarPosition)
   const setSidebarPosition = useUIStore((s) => s.setSidebarPosition)
   const pendingGeneralSettingsCategory = useUIStore((s) => s.pendingGeneralSettingsCategory)
@@ -1174,6 +1176,8 @@ export function GeneralSettings({ initialCategory = 'appearance' }: { initialCat
         t('settings.general.chatSendBehaviorDescription'),
         ...CHAT_SEND_BEHAVIORS.flatMap((item) => [item.label, item.description]),
         ...(isTouchH5 ? [] : [
+          t('settings.general.promptHistoryNavigation'),
+          t('settings.general.promptHistoryNavigationDescription'),
           t('settings.general.promptSuggestionsEnabled'),
           t('settings.general.promptSuggestionsDescription'),
         ]),
@@ -1730,6 +1734,14 @@ export function GeneralSettings({ initialCategory = 'appearance' }: { initialCat
               items={CHAT_SEND_BEHAVIORS.map(({ value, label }) => ({ value, label }))}
             />
           </SettingsRow>
+          {!isTouchH5 && (
+            <SettingsSwitchRow
+              title={t('settings.general.promptHistoryNavigation')}
+              description={t('settings.general.promptHistoryNavigationDescription')}
+              checked={promptHistoryNavigationEnabled}
+              onChange={setPromptHistoryNavigationEnabled}
+            />
+          )}
           {/* The touch composer has no Tab key and never asks for suggestions. */}
           {!isTouchH5 && (
             <SettingsSwitchRow

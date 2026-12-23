@@ -3177,6 +3177,8 @@ export const jp: Record<TranslationKey, string> = {
   'settings.general.autoDreamConfirmKeepRunning': '対象セッションの終了後にバックグラウンドの記憶整理を開始できるよう、デスクトップアプリを起動したままにしてください。',
   'settings.general.autoDreamConfirmTokenCost': 'Auto-dream は記憶ファイルの確認と書き換え時に追加のモデル Token を使用します。',
   'settings.general.autoDreamConfirmEnable': 'Auto-dream を有効にする',
+  'settings.general.promptHistoryNavigation': '矢印キーでプロンプト履歴を表示',
+  'settings.general.promptHistoryNavigationDescription': '先頭行で ↑、最終行で ↓ を押すと履歴をたどれます。オフにするとカーソルのみ移動します。',
   'settings.general.promptSuggestionsEnabled': '入力候補',
   'settings.general.promptSuggestionsDescription': '返信が終わったあと、次に送りそうなメッセージを予測します。Tab で入力欄に挿入します。',
   'settings.general.promptSuggestionsConfirmTitle': '入力候補をオンにしますか？',

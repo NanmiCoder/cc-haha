@@ -3179,6 +3179,8 @@ export const kr: Record<TranslationKey, string> = {
   'settings.general.autoDreamConfirmKeepRunning': '대상 세션이 끝난 후 백그라운드 메모리 정리를 시작할 수 있도록 데스크톱 앱을 계속 실행해 두세요.',
   'settings.general.autoDreamConfirmTokenCost': 'Auto-dream은 메모리 파일을 검토하고 다시 쓸 때 추가 모델 Token을 사용합니다.',
   'settings.general.autoDreamConfirmEnable': 'Auto-dream 사용',
+  'settings.general.promptHistoryNavigation': '방향키로 프롬프트 기록 탐색',
+  'settings.general.promptHistoryNavigationDescription': '첫 줄에서 ↑, 마지막 줄에서 ↓ 키를 눌러 이전 프롬프트를 탐색합니다. 끄면 커서만 이동합니다.',
   'settings.general.promptSuggestionsEnabled': '입력 제안',
   'settings.general.promptSuggestionsDescription': '응답이 끝나면 다음에 보낼 만한 메시지를 예측합니다. Tab을 누르면 입력창에 채워집니다.',
   'settings.general.promptSuggestionsConfirmTitle': '입력 제안을 켤까요?',

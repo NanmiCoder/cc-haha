@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef } from 'react'
 import { promptHistoryApi, type PromptHistoryItem } from '@/api/promptHistory'
 import { createUserMessageEditDraft } from '@/components/chat/userMessageEdit'
 import type { ComposerMention } from '@/lib/composerMentions'
+import { useUIStore } from '@/stores/uiStore'
 import type { UIMessage } from '@/types/chat'
 
 export const MAX_PROMPT_HISTORY_ITEMS = 100
@@ -363,6 +364,7 @@ export function useComposerPromptHistory({
   getCurrentDraft,
   applyEntry,
 }: UseComposerPromptHistoryOptions): ComposerPromptHistoryController {
+  const navigationEnabled = useUIStore((state) => state.promptHistoryNavigationEnabled !== false)
   const normalizedSessionId = sessionId?.trim() || null
   const normalizedProjectPath = normalizeProjectKey(projectPath)
   const normalizedProjectRoot = normalizeProjectKey(projectRoot)
@@ -379,6 +381,7 @@ export function useComposerPromptHistory({
 
   // Keep latest props accessible from stable callbacks without stale closures.
   const latestRef = useRef({
+    navigationEnabled,
     sessionId: normalizedSessionId,
     projectPath: projectPath?.trim() || null,
     projectRoot: projectRoot?.trim() || null,
@@ -389,6 +392,7 @@ export function useComposerPromptHistory({
     applyEntry,
   })
   latestRef.current = {
+    navigationEnabled,
     sessionId: normalizedSessionId,
     projectPath: projectPath?.trim() || null,
     projectRoot: projectRoot?.trim() || null,
@@ -405,6 +409,14 @@ export function useComposerPromptHistory({
     draftRef.current = null
     snapshotEntriesRef.current = null
   }, [])
+
+  // Cancel pending steps, but keep the draft behind an already visible entry.
+  // Editing while disabled still resets navigation through the normal edit path.
+  useLayoutEffect(() => {
+    if (navigationEnabled) return
+    navigationGenerationRef.current += 1
+    historyIndexRef.current = Math.min(historyIndexRef.current, snapshotEntriesRef.current?.length ?? 0)
+  }, [navigationEnabled])
 
   // Reset navigation and invalidate per-context server cache when switching
   // sessions or changing the target project directory.
@@ -513,9 +525,10 @@ export function useComposerPromptHistory({
     snapshotEntriesRef.current = extended
   }, [buildMergedEntries])
 
-  const isNavigating = useCallback(() => historyIndexRef.current > 0, [])
+  const isNavigating = useCallback(() => latestRef.current.navigationEnabled && historyIndexRef.current > 0, [])
 
   const onHistoryUp = useCallback((): boolean => {
+    if (!latestRef.current.navigationEnabled) return false
     const currentIndex = historyIndexRef.current
     const targetIndex = currentIndex
 
@@ -574,6 +587,7 @@ export function useComposerPromptHistory({
   }, [buildMergedEntries, ensureServerHistoryLoaded, extendActiveSnapshot, shouldFetchServerHistory])
 
   const onHistoryDown = useCallback((): boolean => {
+    if (!latestRef.current.navigationEnabled) return false
     const currentIndex = historyIndexRef.current
     if (currentIndex <= 0) return false
 

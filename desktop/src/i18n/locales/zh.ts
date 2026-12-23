@@ -3174,6 +3174,8 @@ export const zh: Record<TranslationKey, string> = {
   'settings.general.autoDreamConfirmKeepRunning': '请保持桌面端处于启用状态，这样符合条件的会话结束后才能启动后台记忆整理。',
   'settings.general.autoDreamConfirmTokenCost': '自动做梦会在审查和改写记忆文件时额外消耗模型 Token。',
   'settings.general.autoDreamConfirmEnable': '启用自动做梦',
+  'settings.general.promptHistoryNavigation': '方向键翻阅历史提示词',
+  'settings.general.promptHistoryNavigationDescription': '在首行按 ↑、末行按 ↓ 翻阅历史提示词。关闭后，方向键仅移动光标。',
   'settings.general.promptSuggestionsEnabled': '输入建议',
   'settings.general.promptSuggestionsDescription': '回复结束后预测你可能要发的下一句，按 Tab 填入输入框。',
   'settings.general.promptSuggestionsConfirmTitle': '开启输入建议？',

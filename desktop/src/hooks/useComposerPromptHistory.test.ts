@@ -2,6 +2,7 @@ import { act, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { promptHistoryApi, type PromptHistoryItem } from '@/api/promptHistory'
 import type { ComposerMention } from '@/lib/composerMentions'
+import { useUIStore } from '@/stores/uiStore'
 import type { UIMessage } from '@/types/chat'
 import {
   clearComposerPromptHistoryCacheForTesting,
@@ -160,7 +161,58 @@ describe('useComposerPromptHistory', () => {
   })
 
   afterEach(() => {
+    act(() => useUIStore.setState({ promptHistoryNavigationEnabled: true }))
     clearComposerPromptHistoryCacheForTesting()
+  })
+
+  it('leaves arrow keys alone while disabled but still records submissions for later recall', () => {
+    useUIStore.setState({ promptHistoryNavigationEnabled: false })
+    const applyEntry = vi.fn()
+    const { result } = renderHook(() => useComposerPromptHistory({
+      sessionId: 'sess-1',
+      getCurrentDraft: () => ({ text: 'draft' }),
+      applyEntry,
+    }))
+
+    result.current.recordSubmission({ text: 'sent while disabled' })
+    expect(appendMock).toHaveBeenCalledWith({ display: 'sent while disabled', sessionId: 'sess-1' })
+    expect(result.current.onHistoryUp()).toBe(false)
+    expect(result.current.onHistoryDown()).toBe(false)
+    expect(listMock).not.toHaveBeenCalled()
+    expect(applyEntry).not.toHaveBeenCalled()
+
+    act(() => useUIStore.setState({ promptHistoryNavigationEnabled: true }))
+    expect(result.current.onHistoryUp()).toBe(true)
+    expect(applyEntry).toHaveBeenCalledWith(expect.objectContaining({ text: 'sent while disabled' }), 'start')
+    act(() => useUIStore.setState({ promptHistoryNavigationEnabled: false }))
+    expect(result.current.isNavigating()).toBe(false)
+    expect(result.current.onHistoryDown()).toBe(false)
+    expect(applyEntry).toHaveBeenCalledTimes(1)
+
+    act(() => useUIStore.setState({ promptHistoryNavigationEnabled: true }))
+    expect(result.current.onHistoryDown()).toBe(true)
+    expect(applyEntry).toHaveBeenLastCalledWith(expect.objectContaining({ text: 'draft' }), 'end')
+  })
+
+  it('discards pending recall even if navigation is re-enabled before history loads', async () => {
+    let resolveServer!: (value: { entries: PromptHistoryItem[] }) => void
+    listMock.mockImplementationOnce(() => new Promise((resolve) => { resolveServer = resolve }))
+    const applyEntry = vi.fn()
+    const { result } = renderHook(() => useComposerPromptHistory({
+      sessionId: null,
+      projectPath: '/repo',
+      getCurrentDraft: () => ({ text: 'draft' }),
+      applyEntry,
+    }))
+
+    expect(result.current.onHistoryUp()).toBe(true)
+    act(() => useUIStore.setState({ promptHistoryNavigationEnabled: false }))
+    act(() => useUIStore.setState({ promptHistoryNavigationEnabled: true }))
+    await act(async () => {
+      resolveServer({ entries: [{ display: 'stale', timestamp: 10, sessionId: 'other' }] })
+    })
+    expect(applyEntry).not.toHaveBeenCalled()
+    expect(result.current.isNavigating()).toBe(false)
   })
 
   it('cycles Up/Down through session history, preserves draft with mentions, and places caret at start on Up and end on Down', () => {
