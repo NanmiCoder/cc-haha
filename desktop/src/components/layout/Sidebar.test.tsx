@@ -129,6 +129,8 @@ vi.mock('../../i18n', () => ({
       'sidebar.openInFileManagerUnavailable': 'No file manager is available.',
       'sidebar.hideProjectFromSidebar': 'Hide from Sidebar',
       'sidebar.restoreProjectToSidebar': 'Restore to Sidebar',
+      'sidebar.restoreAllProjects': 'Restore all',
+      'sidebar.confirmRestoreAllProjects': 'Restore all {count} hidden projects?',
       'sidebar.restoreHiddenProjects': 'Restore hidden projects ({count})',
       'sidebar.projectHidden': '{project} was hidden from the sidebar. Existing sessions were not deleted.',
       'sidebar.newSessionInProject': 'New session in {project}',
@@ -2800,6 +2802,7 @@ describe('Sidebar', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Project menu' }))
     fireEvent.click(screen.getByRole('menuitem', { name: 'Restore hidden projects (1)' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Restore to Sidebar /workspace/beta' }))
 
     await waitFor(() => {
       expect(screen.getByText('beta')).toBeInTheDocument()
@@ -2812,6 +2815,54 @@ describe('Sidebar', () => {
       projectOrganization: 'recentProject',
       projectSortBy: 'updatedAt',
     })
+  })
+
+  it('does not reopen the dialog after preference sync clears the hidden list', async () => {
+    window.localStorage.setItem(PROJECT_HIDDEN_STORAGE_KEY, JSON.stringify(['/workspace/beta']))
+    useSessionStore.setState({ sessions: [
+      makeSession('alpha-1', 'Alpha Session', '/workspace/alpha', new Date().toISOString()),
+      makeSession('beta-1', 'Beta Session', '/workspace/beta', new Date().toISOString()),
+    ] })
+    const request = createDeferred<DesktopUiPreferencesResponse>()
+    render(<Sidebar desktopUiPreferencesRequest={request.promise} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Project menu' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Restore hidden projects (1)' }))
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    await act(async () => request.resolve(makeDesktopUiPreferencesResponse()))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Project actions for beta' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Hide from Sidebar' }))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('lists orphan paths, restores only the selected path and confirms bulk restore', async () => {
+    const paths = ['/workspace/beta', '/workspace/beta/sub', '/other/beta']
+    window.localStorage.setItem(PROJECT_HIDDEN_STORAGE_KEY, JSON.stringify(paths))
+    useSessionStore.setState({ sessions: [
+      makeSession('alpha-1', 'Alpha Session', '/workspace/alpha', new Date().toISOString()),
+    ] })
+    const stored = () => JSON.parse(window.localStorage.getItem(PROJECT_HIDDEN_STORAGE_KEY) ?? '[]')
+    render(<Sidebar />)
+    fireEvent.click(screen.getByRole('button', { name: 'Project menu' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Restore hidden projects (3)' }))
+    for (const path of paths) expect(screen.getByText(path)).toBeInTheDocument()
+    expect(stored()).toEqual(paths)
+    fireEvent.click(screen.getByRole('button', { name: 'Restore to Sidebar /workspace/beta' }))
+    await waitFor(() => expect(stored()).toEqual(paths.slice(1)))
+    expect(desktopUiPreferencesApiMock.updateSidebarPreferences).toHaveBeenCalledWith(
+      expect.objectContaining({ hiddenProjects: paths.slice(1) }),
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Restore all' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(stored()).toEqual(paths.slice(1))
+    fireEvent.click(screen.getByRole('button', { name: 'Restore all' }))
+    const confirmation = screen.getByText('Restore all 2 hidden projects?').closest('[role="dialog"]')
+    fireEvent.click(within(confirmation as HTMLElement).getByRole('button', { name: 'Restore all' }))
+    await waitFor(() => expect(stored()).toEqual([]))
+    expect(desktopUiPreferencesApiMock.updateSidebarPreferences).toHaveBeenLastCalledWith(
+      expect.objectContaining({ hiddenProjects: [] }),
+    )
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 
   it('restores a hidden project when a new session is created in that project', async () => {
@@ -4838,6 +4889,7 @@ describe('Sidebar', () => {
       // Restoring hidden projects reveals the previously hidden pinned session in its original pin order.
       fireEvent.click(screen.getByRole('button', { name: 'Project menu' }))
       fireEvent.click(screen.getByRole('menuitem', { name: 'Restore hidden projects (1)' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Restore to Sidebar /workspace/beta' }))
       await waitFor(() => {
         const pinnedSection = screen.getByTestId('sidebar-pinned-sessions-section')
         const ids = [...pinnedSection.querySelectorAll<HTMLElement>('[data-sidebar-session-id]')]
