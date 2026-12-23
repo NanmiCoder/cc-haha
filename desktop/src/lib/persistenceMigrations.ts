@@ -33,7 +33,7 @@ import {
   migrateOpenTargetPreferences,
 } from './openTargetPreferences'
 
-export const CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION = 13
+export const CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION = 14
 export const DESKTOP_PERSISTENCE_VERSION_KEY = 'cc-haha.persistence.schemaVersion'
 
 type DesktopMigrationReport = {
@@ -50,6 +50,7 @@ const FOLLOW_SYSTEM_THEME_STORAGE_KEY = 'cc-haha-follow-system-theme'
 const LIGHT_THEME_STORAGE_KEY = 'cc-haha-light-theme'
 const DARK_THEME_STORAGE_KEY = 'cc-haha-dark-theme'
 const LOCALE_STORAGE_KEY = 'cc-haha-locale'
+const PROMPT_HISTORY_NAVIGATION_KEY = 'cc-haha-prompt-history-navigation'
 const ACTIVE_SETTINGS_TAB_STORAGE_KEY = 'cc-haha-active-settings-tab'
 // Schema 6 retired the standalone Trace page: its list tab, its per-session
 // tabs and its Settings rail entry. Per-session traces now live in the chat's
@@ -496,6 +497,9 @@ export function runDesktopPersistenceMigrations(storage: StorageLike | null = ge
       report.migratedKeys.push(OPEN_TARGET_PREFERENCES_STORAGE_KEY)
     }
   })
+  // Schema 14: an absent preference keeps prompt history navigation enabled.
+  runMigrationStep(report, PROMPT_HISTORY_NAVIGATION_KEY, () =>
+    normalizeEnumKey(storage, PROMPT_HISTORY_NAVIGATION_KEY, ['0', '1'], report))
   try {
     storage.setItem(DESKTOP_PERSISTENCE_VERSION_KEY, String(CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION))
   } catch {
