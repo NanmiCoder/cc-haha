@@ -20,6 +20,11 @@ import {
   isModelReasoningEffort,
   isSchemaEffortLevel,
 } from '../../shared/modelReasoning.js'
+import {
+  CUSTOM_SYSTEM_PROMPT_MODES,
+  normalizeCustomSystemPromptSettings,
+  type CustomSystemPromptMode,
+} from '../../shared/customSystemPromptSettings.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import { addFileGlobRuleToGitignore } from '../../utils/git/gitignore.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
@@ -311,6 +316,24 @@ export class SettingsService {
         throw ApiError.badRequest('fastMode must be a boolean or null')
       }
     }
+    if (Object.hasOwn(settings, 'customSystemPrompt')) {
+      const value = settings.customSystemPrompt
+      if (value !== undefined && value !== null) {
+        if (typeof value !== 'object' || Array.isArray(value)) {
+          throw ApiError.badRequest('customSystemPrompt must be an object with mode and text')
+        }
+        const { mode, text } = value as { mode?: unknown; text?: unknown }
+        if (
+          mode !== undefined &&
+          !CUSTOM_SYSTEM_PROMPT_MODES.includes(mode as CustomSystemPromptMode)
+        ) {
+          throw ApiError.badRequest('customSystemPrompt.mode must be off, append, or replace')
+        }
+        if (text !== undefined && typeof text !== 'string') {
+          throw ApiError.badRequest('customSystemPrompt.text must be a string')
+        }
+      }
+    }
     const filePath = this.getUserSettingsPath()
     await this.withWriteLock(filePath, async () => {
       const current = await this.readJsonFile(filePath)
@@ -329,6 +352,19 @@ export class SettingsService {
         (settings.fastMode === undefined || settings.fastMode === null)
       ) {
         delete merged.fastMode
+      }
+
+      if (Object.hasOwn(settings, 'customSystemPrompt')) {
+        if (
+          settings.customSystemPrompt === undefined ||
+          settings.customSystemPrompt === null
+        ) {
+          delete merged.customSystemPrompt
+        } else {
+          merged.customSystemPrompt = normalizeCustomSystemPromptSettings(
+            settings.customSystemPrompt,
+          )
+        }
       }
 
       const hasEffort = Object.hasOwn(settings, 'effort')

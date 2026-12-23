@@ -33,6 +33,7 @@ import { runContextUsageScenario } from './contextUsage'
 import { runOutputTokensRecoveryScenario } from './outputTokensRecovery'
 import { runBackgroundNotificationScenario } from './backgroundNotifications'
 import { runPlanModeModelSwitchScenario } from './planModeModelSwitch'
+import { runSystemPromptSettingsScenario } from './systemPromptSettings'
 import { createMockOnlyRunners, describeRequests, MOCK_AGENT_SCENARIOS } from './scenarios'
 
 const MOCK_MODEL = 'mock-model'
@@ -51,6 +52,7 @@ const CONTEXT_SUMMARY_SCENARIO = 'mock-context-summary'
 const OUTPUT_TOKENS_SCENARIO = 'mock-output-tokens-recovery'
 const BACKGROUND_NOTIFICATIONS_SCENARIO = 'mock-background-notifications'
 const PLAN_MODE_MODEL_SWITCH_SCENARIO = 'mock-plan-mode-model-switch'
+const SYSTEM_PROMPT_SETTINGS_SCENARIO = 'mock-system-prompt-settings'
 
 function listArg(argv: string[], name: string) {
   const index = argv.indexOf(name)
@@ -64,6 +66,7 @@ async function main() {
   if (argv.includes('--list')) {
     console.log(`  ${BACKGROUND_NOTIFICATIONS_SCENARIO.padEnd(32)} Settled background agents receive one internal-update instruction while preserving transcript and SDK facts`)
     console.log(`  ${PLAN_MODE_MODEL_SWITCH_SCENARIO.padEnd(32)} ExitPlanMode switches models in-process on Keep planning and across providers on Approve`)
+    console.log(`  ${SYSTEM_PROMPT_SETTINGS_SCENARIO.padEnd(32)} Settings-level append/replace reaches the real CLI system prompt and an explicit flag still wins`)
     console.log(`  ${OUTPUT_TOKENS_SCENARIO.padEnd(32)} Bounded output escalation, clean replay and continuation preserve native and explicit budgets`)
     console.log(`  ${CONTEXT_SUMMARY_SCENARIO.padEnd(32)} Resumed Qwen/DeepSeek context summary, full details and fast repeat controls without model requests`)
     console.log(`  ${CONNECTOR_PROXY_SCENARIO.padEnd(32)} Proxied connector save, persisted plugin reload and real old/new CLI tool calls`)
@@ -98,13 +101,18 @@ async function main() {
   const runOutputTokens = only.length === 0 || only.includes(OUTPUT_TOKENS_SCENARIO)
   const runBackgroundNotifications = only.length === 0 || only.includes(BACKGROUND_NOTIFICATIONS_SCENARIO)
   const runPlanModeModelSwitch = only.length === 0 || only.includes(PLAN_MODE_MODEL_SWITCH_SCENARIO)
-  if (scenarios.length === 0 && !runLean && !runModelRouting && !runProviderRouting && !runProviderMedia && !runComputerUse && !runBrowserUse && !runAgentDesktop && !runConnectorProxy && !runTeamReview && !runTeamRuntime && !runContextSummary && !runOutputTokens && !runBackgroundNotifications && !runPlanModeModelSwitch) {
+  const runSystemPromptSettings = only.length === 0 || only.includes(SYSTEM_PROMPT_SETTINGS_SCENARIO)
+  if (scenarios.length === 0 && !runLean && !runModelRouting && !runProviderRouting && !runProviderMedia && !runComputerUse && !runBrowserUse && !runAgentDesktop && !runConnectorProxy && !runTeamReview && !runTeamRuntime && !runContextSummary && !runOutputTokens && !runBackgroundNotifications && !runPlanModeModelSwitch && !runSystemPromptSettings) {
     throw new Error(`--only ${only.join(',')} matches no scenario. Use --list.`)
   }
 
   const rootDir = resolve(import.meta.dir, '../../..')
   const artifactDir = join(rootDir, 'artifacts', 'agent-e2e')
   mkdirSync(artifactDir, { recursive: true })
+  if (runSystemPromptSettings) {
+    await runSystemPromptSettingsScenario(rootDir, join(artifactDir, 'system-prompt-settings'))
+    console.log(`[agent-e2e] PASS ${SYSTEM_PROMPT_SETTINGS_SCENARIO}`)
+  }
   if (runPlanModeModelSwitch) {
     await runPlanModeModelSwitchScenario(rootDir, join(artifactDir, 'plan-mode-model-switch'))
     console.log(`[agent-e2e] PASS ${PLAN_MODE_MODEL_SWITCH_SCENARIO}`)
