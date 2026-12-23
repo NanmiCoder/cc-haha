@@ -1,5 +1,5 @@
 import { formatImHelp } from '../common/format.js'
-import { formatProjectScopeHint } from '../common/project-scope.js'
+import { formatProjectListScopeFooter, formatProjectScopeHint } from '../common/project-scope.js'
 import { listProjectSessionHistory, restoreSelectedSession } from '../common/session-selection.js'
 import { SESSION_RECONNECT_NOTICE, type SessionRestoreResult } from '../common/session-recovery.js'
 import type { SessionEntry } from '../common/session-store.js'
@@ -60,6 +60,7 @@ type PendingTelegramSelection = {
   title: string
   items: TelegramSelectionItem[]
   page: number
+  footer?: string
   expiresAt: number
 }
 
@@ -611,6 +612,7 @@ export function createTelegramCommandController(deps: TelegramCommandControllerD
         return
       }
 
+      const footer = formatProjectListScopeFooter(outOfScopeCount) ?? undefined
       await sendSelection(chatId, {
         kind: 'resume_project',
         title: '选择要恢复的项目：',
@@ -620,6 +622,7 @@ export function createTelegramCommandController(deps: TelegramCommandControllerD
           description: `${project.realPath} · ${project.sessionCount} 个会话`,
         })),
         page: 0,
+        ...(footer ? { footer } : {}),
       })
     } catch (err) {
       await sendError(deps.api, chatId, '无法获取项目列表', err)
@@ -856,8 +859,9 @@ export function renderSelectionView(selection: PendingTelegramSelection): {
       : `${number}. ${item.label}`
   })
   const pageSuffix = page.totalPages > 1 ? `\n\n第 ${page.page + 1}/${page.totalPages} 页` : ''
+  const footer = selection.footer ?? ''
   return {
-    text: `${selection.title}\n\n${lines.join('\n\n')}${pageSuffix}`,
+    text: `${selection.title}\n\n${lines.join('\n\n')}${pageSuffix}${footer}`,
     replyMarkup: {
       inline_keyboard: page.rows.map((row) => row.map((button) => ({
         text: button.text,
