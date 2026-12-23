@@ -21,10 +21,8 @@ type ProgressCallback = (
 /**
  * Single source of truth for a shell command's output.
  *
- * For bash commands (file mode): both stdout and stderr go directly to
- * a file via stdio fds — neither enters JS. Progress is extracted by
- * polling the file tail. getStderr() returns '' since stderr is
- * interleaved in the output file.
+ * File mode: the parent merges stdout and stderr into one capped log,
+ * polls the file tail for progress, and getStderr() returns an empty string.
  *
  * For hooks (pipe mode): data flows through writeStdout()/writeStderr()
  * and is buffered in memory, spilling to disk if it exceeds the limit.
@@ -32,7 +30,7 @@ type ProgressCallback = (
 export class TaskOutput {
   readonly taskId: string
   readonly path: string
-  /** True when stdout goes to a file fd (bypassing JS). False for pipe mode (hooks). */
+  /** Shell writes to the merged log; hooks keep a separate in-memory buffer. */
   readonly stdoutToFile: boolean
   #stdoutBuffer = ''
   #stderrBuffer = ''
@@ -163,6 +161,16 @@ export class TaskOutput {
     }
   }
 
+  // Both pipes share one write queue and byte budget; backgrounding does not reset it.
+  startFileCapture(maxBytes: number): DiskTaskOutput {
+    this.#disk = new DiskTaskOutput(this.taskId, maxBytes)
+    return this.#disk
+  }
+
+  get outputCapped(): boolean {
+    return this.#disk?.capped ?? false
+  }
+
   /** Write stdout data (pipe mode only — used by hooks). */
   writeStdout(data: string): void {
     this.#writeBuffered(data, false)
@@ -288,7 +296,8 @@ export class TaskOutput {
       const recent = this.#recentLines.getRecent(5)
       const tail = safeJoinLines(recent, '\n')
       const sizeKB = Math.round(this.#totalBytes / 1024)
-      const notice = `\nOutput truncated (${sizeKB}KB total). Full output saved to: ${this.path}`
+      const saved = this.#disk.capped ? 'Partial output' : 'Full output'
+      const notice = `\nOutput truncated (${sizeKB}KB total). ${saved} saved to: ${this.path}`
       return tail ? tail + notice : notice.trimStart()
     }
     return this.#stdoutBuffer
@@ -383,7 +392,8 @@ export class TaskOutput {
     this.#stderrBuffer = ''
     this.#recentLines.clear()
     this.#onProgress = null
-    this.#disk?.cancel()
+    // cleanup may run right after kill; data already accepted must still flush before settling.
+    if (!this.stdoutToFile) this.#disk?.cancel()
     TaskOutput.stopPolling(this.taskId)
     TaskOutput.#registry.delete(this.taskId)
   }
