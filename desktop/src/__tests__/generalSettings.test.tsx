@@ -290,6 +290,10 @@ describe('Settings > General tab', () => {
       desktopNotificationsEnabled: true,
       traceCapture: { enabled: true, storageDir: '/Users/test/.claude/cc-haha/traces' },
       chatSendBehavior: 'enter',
+      promptHistoryNavigationEnabled: true,
+      setPromptHistoryNavigationEnabled: vi.fn(async (enabled: boolean) => {
+        useSettingsStore.setState({ promptHistoryNavigationEnabled: enabled })
+      }),
       responseLanguage: '',
       proxyManagedSettingsWarning: false,
       uiZoom: 1,
@@ -710,6 +714,18 @@ describe('Settings > General tab', () => {
     const networkSection = screen.getByRole('heading', { name: 'Network' }).closest('section')!
     expect(within(networkSection).getByRole('switch', { name: 'Skip WebFetch domain preflight' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Data Storage Location' })).toHaveAttribute('aria-expanded', 'false')
+  })
+
+  it('lets users disable arrow key prompt history in the input settings', async () => {
+    render(<Settings />)
+    openGeneralCategory('Workflow')
+    const toggle = screen.getByRole('switch', { name: 'Browse prompt history with arrow keys' })
+    expect(toggle).toBeChecked()
+    await act(async () => {
+      fireEvent.click(toggle)
+    })
+    expect(useSettingsStore.getState().setPromptHistoryNavigationEnabled).toHaveBeenCalledWith(false)
+    expect(toggle).not.toBeChecked()
   })
 
   it('lets users choose Ctrl or Command Enter as the chat send shortcut', async () => {

@@ -143,6 +143,8 @@ export function GeneralSettings({ initialCategory = 'appearance' }: { initialCat
     setTheme,
     chatSendBehavior,
     setChatSendBehavior,
+    promptHistoryNavigationEnabled,
+    setPromptHistoryNavigationEnabled,
     outputStyle,
     outputStyles,
     outputStyleScope,
@@ -227,6 +229,7 @@ export function GeneralSettings({ initialCategory = 'appearance' }: { initialCat
   const [autoDreamConfirmOpen, setAutoDreamConfirmOpen] = useState(false)
   const [promptSuggestionsConfirmOpen, setPromptSuggestionsConfirmOpen] = useState(false)
   const [promptSuggestionsSaving, setPromptSuggestionsSaving] = useState(false)
+  const [historySaving, setHistorySaving] = useState(false)
   const [autoDreamActionRunning, setAutoDreamActionRunning] = useState(false)
   const [agentTeamsSaving, setAgentTeamsSaving] = useState(false)
   const [agentTeamsDefaultSaving, setAgentTeamsDefaultSaving] = useState(false)
@@ -1174,6 +1177,8 @@ export function GeneralSettings({ initialCategory = 'appearance' }: { initialCat
         t('settings.general.chatSendBehaviorDescription'),
         ...CHAT_SEND_BEHAVIORS.flatMap((item) => [item.label, item.description]),
         ...(isTouchH5 ? [] : [
+          t('settings.general.promptHistoryNavigation'),
+          t('settings.general.promptHistoryNavigationDescription'),
           t('settings.general.promptSuggestionsEnabled'),
           t('settings.general.promptSuggestionsDescription'),
         ]),
@@ -1730,6 +1735,24 @@ export function GeneralSettings({ initialCategory = 'appearance' }: { initialCat
               items={CHAT_SEND_BEHAVIORS.map(({ value, label }) => ({ value, label }))}
             />
           </SettingsRow>
+          {!isTouchH5 && (
+            <SettingsSwitchRow
+              title={t('settings.general.promptHistoryNavigation')}
+              description={t('settings.general.promptHistoryNavigationDescription')}
+              checked={promptHistoryNavigationEnabled}
+              disabled={historySaving}
+              onChange={async (enabled) => {
+                setHistorySaving(true)
+                try {
+                  await setPromptHistoryNavigationEnabled(enabled)
+                } catch {
+                  addToast({ type: 'error', message: t('settings.general.promptHistoryNavigationSaveFailed') })
+                } finally {
+                  setHistorySaving(false)
+                }
+              }}
+            />
+          )}
           {/* The touch composer has no Tab key and never asks for suggestions. */}
           {!isTouchH5 && (
             <SettingsSwitchRow

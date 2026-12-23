@@ -87,6 +87,7 @@ type SettingsStore = {
   // setTheme, and the Settings picker highlighted a theme that was no longer
   // on screen. Read `useUIStore(s => s.theme)` instead.
   chatSendBehavior: ChatSendBehavior
+  promptHistoryNavigationEnabled: boolean
   outputStyle: string
   outputStyles: OutputStyleOption[]
   outputStyleScope: OutputStylesResponse['scope']
@@ -137,6 +138,7 @@ type SettingsStore = {
   setLocale: (locale: Locale) => void
   setTheme: (theme: ThemeMode) => Promise<void>
   setChatSendBehavior: (behavior: ChatSendBehavior) => Promise<void>
+  setPromptHistoryNavigationEnabled: (enabled: boolean) => Promise<void>
   fetchOutputStyles: (workDir?: string | null) => Promise<void>
   setOutputStyle: (outputStyle: string, workDir?: string | null) => Promise<void>
   setSkipWebFetchPreflight: (enabled: boolean) => Promise<void>
@@ -266,6 +268,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   activeProviderName: null,
   locale: initialLocale,
   chatSendBehavior: 'enter',
+  promptHistoryNavigationEnabled: true,
   outputStyle: DEFAULT_OUTPUT_STYLE,
   outputStyles: DEFAULT_OUTPUT_STYLE_OPTIONS,
   outputStyleScope: 'userSettings',
@@ -399,6 +402,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         autoQuestion: normalizeAutoQuestionSettings(userSettings.autoQuestion),
         autoModeOptInAccepted: userSettings.skipAutoPermissionPrompt === true,
         chatSendBehavior: normalizeChatSendBehavior(userSettings.chatSendBehavior),
+        promptHistoryNavigationEnabled: userSettings.promptHistoryNavigationEnabled !== false,
         outputStyle: normalizeOutputStyle(userSettings.outputStyle),
         skipWebFetchPreflight: userSettings.skipWebFetchPreflight !== false,
         desktopNotificationsEnabled: userSettings.desktopNotificationsEnabled === true,
@@ -694,6 +698,17 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   // Kept as the Settings page's entry point; uiStore owns the state.
   setTheme: async (theme) => {
     useUIStore.getState().setTheme(theme)
+  },
+
+  setPromptHistoryNavigationEnabled: async (enabled) => {
+    const previous = get().promptHistoryNavigationEnabled
+    set({ promptHistoryNavigationEnabled: enabled })
+    try {
+      await settingsApi.updateUser({ promptHistoryNavigationEnabled: enabled })
+    } catch (error) {
+      set({ promptHistoryNavigationEnabled: previous })
+      throw error
+    }
   },
 
   setChatSendBehavior: async (behavior) => {

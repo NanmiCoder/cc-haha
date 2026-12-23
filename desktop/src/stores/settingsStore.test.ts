@@ -804,7 +804,7 @@ describe('settingsStore network persistence', () => {
     })
   })
 
-  it('persists the chat send behavior preference and normalizes invalid values', async () => {
+  it('persists chat send behavior and prompt history preferences with legacy defaults', async () => {
     const updateUser = vi.fn().mockResolvedValue({})
     vi.doMock('../api/settings', () => ({
       settingsApi: {
@@ -852,6 +852,21 @@ describe('settingsStore network persistence', () => {
 
     expect(useSettingsStore.getState().chatSendBehavior).toBe('modifierEnter')
     expect(updateUser).toHaveBeenCalledWith({ chatSendBehavior: 'modifierEnter' })
+
+    expect(useSettingsStore.getState().promptHistoryNavigationEnabled).toBe(true)
+    await useSettingsStore.getState().setPromptHistoryNavigationEnabled(false)
+    expect(updateUser).toHaveBeenCalledWith({ promptHistoryNavigationEnabled: false })
+    expect(useSettingsStore.getState().promptHistoryNavigationEnabled).toBe(false)
+
+    const { settingsApi } = await import('../api/settings')
+    vi.mocked(settingsApi.getUser).mockResolvedValueOnce({ promptHistoryNavigationEnabled: false })
+    useSettingsStore.setState({ promptHistoryNavigationEnabled: true })
+    await useSettingsStore.getState().fetchAll()
+    expect(useSettingsStore.getState().promptHistoryNavigationEnabled).toBe(false)
+
+    updateUser.mockRejectedValueOnce(new Error('offline'))
+    await expect(useSettingsStore.getState().setPromptHistoryNavigationEnabled(true)).rejects.toThrow('offline')
+    expect(useSettingsStore.getState().promptHistoryNavigationEnabled).toBe(false)
   })
 })
 
