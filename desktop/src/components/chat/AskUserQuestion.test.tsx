@@ -2477,3 +2477,187 @@ describe('AskUserQuestion', () => {
     })
   })
 })
+
+describe('AskUserQuestion keyboard flow', () => {
+  beforeEach(() => {
+    sendMock.mockReset()
+    useSettingsStore.setState({ locale: 'en' })
+    useUIStore.setState({ toasts: [] })
+    useTabStore.setState({
+      activeTabId: ACTIVE_TAB,
+      tabs: [{ sessionId: ACTIVE_TAB, title: 'Test', type: 'session', status: 'idle' }],
+    })
+    useChatStore.setState({
+      askUserQuestionDrafts: {},
+      sessions: {
+        [ACTIVE_TAB]: {
+          messages: [],
+          chatState: 'permission_pending',
+          connectionState: 'connected',
+          streamingText: '',
+          streamingToolInput: '',
+          activeToolUseId: null,
+          activeToolName: null,
+          activeThinkingId: null,
+          pendingPermission: {
+            requestId: 'perm-1',
+            toolName: 'AskUserQuestion',
+            toolUseId: 'tool-1',
+            input: {
+              questions: [
+                {
+                  question: 'Should we persist data?',
+                  options: [{ label: 'No' }, { label: 'Yes' }],
+                },
+              ],
+            },
+          },
+          pendingComputerUsePermission: null,
+          tokenUsage: { input_tokens: 0, output_tokens: 0 },
+          streamingResponseChars: 0,
+          elapsedSeconds: 0,
+          statusVerb: '',
+          slashCommands: [],
+          agentTaskNotifications: {},
+          elapsedTimer: null,
+        },
+      },
+    })
+  })
+
+  function renderQuestion() {
+    render(
+      <AskUserQuestion
+        toolUseId="tool-1"
+        input={{
+          questions: [
+            {
+              question: 'Should we persist data?',
+              options: [{ label: 'No' }, { label: 'Yes' }],
+            },
+          ],
+        }}
+      />,
+    )
+    return {
+      no: screen.getByRole('button', { name: /^No$/ }),
+      yes: screen.getByRole('button', { name: /^Yes$/ }),
+      textarea: screen.getByPlaceholderText('Type your answer...') as HTMLTextAreaElement,
+    }
+  }
+
+  it('moves between option cards with the arrow keys and does not wrap', () => {
+    const { no, yes } = renderQuestion()
+
+    no.focus()
+    fireEvent.keyDown(no, { key: 'ArrowDown' })
+    expect(document.activeElement).toBe(yes)
+
+    fireEvent.keyDown(yes, { key: 'ArrowUp' })
+    expect(document.activeElement).toBe(no)
+
+    // At the edges the key is swallowed rather than wrapping around.
+    fireEvent.keyDown(no, { key: 'ArrowUp' })
+    expect(document.activeElement).toBe(no)
+  })
+
+  it('steps from the last option into the answer field and back out from its first line', () => {
+    const { yes, textarea } = renderQuestion()
+
+    yes.focus()
+    fireEvent.keyDown(yes, { key: 'ArrowDown' })
+    expect(document.activeElement).toBe(textarea)
+
+    fireEvent.keyDown(textarea, { key: 'ArrowUp' })
+    expect(document.activeElement).toBe(yes)
+  })
+
+  it('keeps caret movement inside a multi-line answer', () => {
+    const { textarea } = renderQuestion()
+    fireEvent.change(textarea, { target: { value: 'line one\nline two' } })
+    // Caret at the end of the second line: ArrowUp belongs to the textarea, so
+    // the handler must leave the event alone rather than jump to the cards.
+    textarea.setSelectionRange(textarea.value.length, textarea.value.length)
+
+    expect(fireEvent.keyDown(textarea, { key: 'ArrowUp' })).toBe(true)
+  })
+
+  it('leaves Enter alone so the native button activation still fires', () => {
+    const { no } = renderQuestion()
+
+    no.focus()
+    // Not prevented: the browser turns this into a click, which selects the
+    // option through the existing onClick path.
+    expect(fireEvent.keyDown(no, { key: 'Enter' })).toBe(true)
+  })
+})
+
+// Regression: option refs are positional and keep slots from a previously
+// shown question. The last-card check must use the visible question's option
+// count, not the ref array length, or a shorter tab strands the arrows.
+describe('AskUserQuestion keyboard flow across questions', () => {
+  beforeEach(() => {
+    sendMock.mockReset()
+    useSettingsStore.setState({ locale: 'en' })
+    useUIStore.setState({ toasts: [] })
+    useTabStore.setState({
+      activeTabId: ACTIVE_TAB,
+      tabs: [{ sessionId: ACTIVE_TAB, title: 'Test', type: 'session', status: 'idle' }],
+    })
+    useChatStore.setState({
+      askUserQuestionDrafts: {},
+      sessions: {
+        [ACTIVE_TAB]: {
+          messages: [],
+          chatState: 'permission_pending',
+          connectionState: 'connected',
+          streamingText: '',
+          streamingToolInput: '',
+          activeToolUseId: null,
+          activeToolName: null,
+          activeThinkingId: null,
+          pendingPermission: null,
+          pendingComputerUsePermission: null,
+          tokenUsage: { input_tokens: 0, output_tokens: 0 },
+          streamingResponseChars: 0,
+          elapsedSeconds: 0,
+          statusVerb: '',
+          slashCommands: [],
+          agentTaskNotifications: {},
+          elapsedTimer: null,
+        },
+      },
+    })
+  })
+
+  const twoQuestions = {
+    questions: [
+      { question: 'Q one?', header: 'Q1', options: [{ label: 'A1' }, { label: 'B1' }, { label: 'C1' }] },
+      { question: 'Q two?', header: 'Q2', options: [{ label: 'A2' }, { label: 'B2' }] },
+    ],
+  }
+
+  it('still steps from the last card into the answer field after a longer question', () => {
+    render(<AskUserQuestion toolUseId="tool-1" input={twoQuestions} />)
+
+    fireEvent.click(screen.getByRole('button', { name: /Q2/ }))
+    const b2 = screen.getByRole('button', { name: /^B2$/ })
+    const textarea = screen.getByPlaceholderText('Type your answer...')
+    b2.focus()
+    fireEvent.keyDown(b2, { key: 'ArrowDown' })
+
+    expect(document.activeElement).toBe(textarea)
+  })
+
+  it('still returns from the answer field to the last card after a longer question', () => {
+    render(<AskUserQuestion toolUseId="tool-1" input={twoQuestions} />)
+
+    fireEvent.click(screen.getByRole('button', { name: /Q2/ }))
+    const b2 = screen.getByRole('button', { name: /^B2$/ })
+    const textarea = screen.getByPlaceholderText('Type your answer...')
+    textarea.focus()
+    fireEvent.keyDown(textarea, { key: 'ArrowUp' })
+
+    expect(document.activeElement).toBe(b2)
+  })
+})
