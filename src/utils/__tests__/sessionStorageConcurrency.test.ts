@@ -268,4 +268,62 @@ describe('concurrent transcript recording', () => {
       await flushSessionStorage()
     }
   })
+
+  it('waits for an in-flight recordTranscript suspended before insertMessageChain when flushing', async () => {
+    const prompt = createUserMessage({ content: 'Turn 1 prompt' })
+    const turn1Reply = createAssistantMessage({ content: 'Turn 1 reply' })
+    await recordTranscript([prompt, turn1Reply])
+    await flushSessionStorage()
+
+    const transcriptPath = getTranscriptPathForSession(sessionId)
+
+    // Warm-cache path: recordTranscript suspends on getSessionMessages microtask
+    // and discardDeletedTranscriptHistory's stat(filePath) before insertMessageChain.
+    const turn2Prompt = createUserMessage({ content: 'Turn 2 prompt' })
+    await recordTranscript([prompt, turn1Reply, turn2Prompt])
+    await flushSessionStorage()
+
+    const turn2Reply = createAssistantMessage({ content: 'Turn 2 reply' })
+    const warmWrite = recordTranscript([prompt, turn1Reply, turn2Prompt, turn2Reply])
+    await flushSessionStorage()
+    expect(await transcriptUuids(transcriptPath))
+      .toEqual([prompt.uuid, turn1Reply.uuid, turn2Prompt.uuid, turn2Reply.uuid])
+    await warmWrite
+
+    // Cold-cache path: getSessionMessages reads the transcript from disk before
+    // discardDeletedTranscriptHistory and insertMessageChain run.
+    clearSessionMessagesCache()
+    const turn3Reply = createAssistantMessage({ content: 'Turn 3 reply' })
+    const coldWrite = recordTranscript([prompt, turn1Reply, turn2Prompt, turn2Reply, turn3Reply])
+    await flushSessionStorage()
+    expect(await transcriptUuids(transcriptPath))
+      .toEqual([prompt.uuid, turn1Reply.uuid, turn2Prompt.uuid, turn2Reply.uuid, turn3Reply.uuid])
+    await coldWrite
+  })
+
+  it('persists overlapping fire-and-forget recordTranscript calls without drops or duplicates on immediate flush', async () => {
+    const prompt = createUserMessage({ content: 'Batched final turn' })
+    await recordTranscript([prompt])
+    await flushSessionStorage()
+
+    const thinking = createAssistantMessage({
+      content: [{ type: 'thinking', thinking: 'brief reasoning', signature: 'sig-1' } as never],
+    })
+    const text = createAssistantMessage({ content: 'FINAL_TURN_ACK' })
+
+    const first = recordTranscript([prompt, thinking])
+    const second = recordTranscript([prompt, thinking, text])
+    await flushSessionStorage()
+
+    const entries = (await readFile(getTranscriptPathForSession(sessionId), 'utf8'))
+      .split('\n')
+      .filter(Boolean)
+      .map(line => JSON.parse(line) as { uuid?: string; parentUuid?: string | null; type?: string })
+      .filter(entry => entry.uuid)
+
+    expect(entries.map(entry => entry.uuid)).toEqual([prompt.uuid, thinking.uuid, text.uuid])
+    expect(entries[1]?.parentUuid).toBe(prompt.uuid)
+    expect(entries[2]?.parentUuid).toBe(thinking.uuid)
+    await Promise.all([first, second])
+  })
 })
