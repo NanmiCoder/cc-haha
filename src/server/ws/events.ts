@@ -183,6 +183,18 @@ export type ServerMessage =
   | { type: 'team_deleted'; teamName: string; incarnationId?: string; leadSessionId?: string; createdAt?: number }
   | { type: 'task_update'; taskId: string; status: string; progress?: string }
   | { type: 'session_title_updated'; sessionId: string; title: string }
+  /**
+   * A transcript this server did not write (a terminal CLI run on the same
+   * machine) was appended to and the local index has committed it. The frame is
+   * a hint only: the client decides whether to refetch, because REST history
+   * stays the single source of truth for rendered rows.
+   */
+  | {
+    type: 'session_transcript_changed'
+    sessionId: string
+    modifiedAt: string
+    messageCount: number
+  }
   /** Predicted next user prompt for the composer; sent after a turn ends. */
   | { type: 'prompt_suggestion'; suggestion: string }
   | { type: 'browser_use_activity'; activity: BrowserUseActivityEvent }

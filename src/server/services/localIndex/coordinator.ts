@@ -60,6 +60,13 @@ export interface LocalIndexCoordinator extends LocalIndexGateway {
   getSchedulingMetrics(): LocalIndexSchedulingMetrics
   isActivityScopeReady(): boolean
   getActivityStats(range: StatsDateRange, now?: Date): ClaudeCodeStats | null
+  /**
+   * Called after a watched transcript is re-projected from disk. The index is a
+   * read model for writers it does not own (a terminal CLI run), so this is the
+   * only place that knows a session changed without this server running a turn.
+   * The listener must stay synchronous and must not touch the database.
+   */
+  setSourceChangeListener(listener: SourceChangeListener | null): void
 }
 
 export type SourceDiscoveryResult = {
@@ -78,6 +85,15 @@ export type ActivitySourceDiscoveryResult = SourceDiscoveryResult & {
 export type SourceDiscoveryEmitter = (
   candidates: SessionSourceCandidate[],
 ) => Promise<void>
+
+/** One top-level transcript the reconciler re-projected because it changed. */
+export type SourceChange = {
+  sessionId: string
+  modifiedAt: string
+  messageCount: number
+}
+
+export type SourceChangeListener = (changes: readonly SourceChange[]) => void
 
 export type LocalIndexCoordinatorDependencies = {
   resolveMode?: () => LocalIndexModeResolution
@@ -548,6 +564,7 @@ export function createLocalIndexCoordinator(
   let watcher: ReconciliationWatcher | undefined
   let watcherHealthy = true
   let storageLimited = false
+  let sourceChangeListener: SourceChangeListener | null = null
   // Only the first full sweep after start() narrates itself. Later sweeps run
   // every few minutes and stay silent unless they actually re-project files,
   // so lifecycle lines cannot crowd the host's bounded diagnostics log.
@@ -1260,6 +1277,10 @@ export function createLocalIndexCoordinator(
       }
     }
 
+    // Re-projected top-level transcripts, reported once per batch. Subagent
+    // records are deliberately excluded: they change the parent's activity but
+    // not its transcript, so a hint would only make clients reload nothing.
+    const changedSessions: SourceChange[] = []
     for (const path of paths) {
       if (!isActiveGeneration()) return
       const normalizedPath = resolve(path)
@@ -1365,6 +1386,16 @@ export function createLocalIndexCoordinator(
             : 'LOCAL_INDEX_TRANSIENT_IO' }
         }
         failedPaths.delete(normalizedPath)
+        if (projected.kind === 'indexed' && projected.action !== 'unchanged') {
+          const row = activeIndex.getSession(candidate.sessionId)
+          if (row) {
+            changedSessions.push({
+              sessionId: row.id,
+              modifiedAt: row.modifiedAt,
+              messageCount: row.messageCount,
+            })
+          }
+        }
       } catch (error) {
         if (!isActiveGeneration()) return
         failedPaths.set(
@@ -1374,6 +1405,15 @@ export function createLocalIndexCoordinator(
       }
     }
     if (!isActiveGeneration()) return
+    if (changedSessions.length > 0) {
+      // The batch already coalesced a watcher burst; consumers throttle further.
+      // A listener throwing must not fail the reconciliation that already committed.
+      try {
+        sourceChangeListener?.(changedSessions)
+      } catch {
+        // Listener errors are advisory only.
+      }
+    }
     const count = activeIndex.countSources()
     const outstandingFailures = outstandingReconciliationFailures()
     indexScopedFailureCode = null
@@ -1973,6 +2013,10 @@ export function createLocalIndexCoordinator(
 
     getSchedulingMetrics(): LocalIndexSchedulingMetrics {
       return { ...scheduling }
+    },
+
+    setSourceChangeListener(listener: SourceChangeListener | null): void {
+      sourceChangeListener = listener
     },
   }
 

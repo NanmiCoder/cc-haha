@@ -42,6 +42,7 @@ const {
   updateSessionMessageCountMock,
   updateSessionPermissionModeMock,
   clearLocallyCreatedEmptySessionMock,
+  fetchSessionsMock,
   sessionStoreSnapshot,
   cliTaskStoreSnapshot,
   connectionStateHandlers,
@@ -76,6 +77,7 @@ const {
   updateSessionMessageCountMock: vi.fn(),
   updateSessionPermissionModeMock: vi.fn(),
   clearLocallyCreatedEmptySessionMock: vi.fn(),
+  fetchSessionsMock: vi.fn(async () => {}),
   sessionStoreSnapshot: {
     sessions: [] as Array<{
       id: string
@@ -181,6 +183,7 @@ vi.mock('./sessionStore', () => ({
       updateSessionMessageCount: updateSessionMessageCountMock,
       updateSessionPermissionMode: updateSessionPermissionModeMock,
       clearLocallyCreatedEmptySession: clearLocallyCreatedEmptySessionMock,
+      fetchSessions: fetchSessionsMock,
     }),
   },
 }))
@@ -204,7 +207,7 @@ vi.mock('./cliTaskStore', () => ({
 }))
 
 import { sessionsApi } from '../api/sessions'
-import { ApiResponseParseError } from '../api/client'
+import { ApiError, ApiResponseParseError } from '../api/client'
 import { t } from '../i18n'
 import type { ServerMessage } from '../types/chat'
 import { useSettingsStore } from './settingsStore'
@@ -218,6 +221,10 @@ import {
   reconstructAgentNotifications,
   reconstructRunActivityFromTranscript,
   stripGeneratedImageMetadataLines,
+  createDefaultSessionState,
+  pollExternalTranscript,
+  EXTERNAL_TRANSCRIPT_REFRESH_DEBOUNCE_MS,
+  EXTERNAL_TRANSCRIPT_REFRESH_MIN_INTERVAL_MS,
   type PerSessionState,
   useChatStore,
 } from './chatStore'
@@ -19150,5 +19157,194 @@ describe('chatStore background-continue notice (#1674)', () => {
     await vi.waitFor(() => expect(useChatStore.getState().sessions[sessionId]?.historyHydrated).toBe(true))
 
     expect(notices()).toMatchObject([{ id: 'durable-notification', transcriptMessageId: 'durable-notification' }])
+  })
+})
+
+describe('external transcript sync', () => {
+  // The refresh throttle is keyed per session and lives for the module's
+  // lifetime, so every test gets its own session instead of a reset hook.
+  let externalSessionId = ''
+
+  function seedExternalSession(overrides: Record<string, unknown> = {}) {
+    useChatStore.setState({
+      sessions: {
+        [externalSessionId]: {
+          ...createDefaultSessionState(),
+          connectionState: 'connected',
+          historyHydrated: true,
+          historyPage: {
+            nextCursor: null,
+            hasMore: false,
+            historyComplete: true,
+            sourceVersion: 'v1',
+            scannedBytes: 1024,
+            omittedOversizedEntries: 0,
+            tailCursor: 'tail-1',
+          },
+          messages: [
+            { id: 'm1', type: 'user_text', content: 'run it in the terminal', timestamp: 1 },
+          ],
+          ...overrides,
+        },
+      },
+    })
+  }
+
+  let sessionCounter = 0
+  beforeEach(() => {
+    vi.useFakeTimers()
+    sessionCounter += 1
+    externalSessionId = `cli-runs-here-${sessionCounter}`
+    vi.mocked(sessionsApi.getHistoryPage).mockReset()
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValue({ messages: [] })
+    vi.mocked(sessionsApi.getHistoryPage).mockResolvedValue({
+      messages: [],
+      page: {
+        nextCursor: null,
+        hasMore: false,
+        historyComplete: true,
+        sourceVersion: 'v1',
+        scannedBytes: 0,
+        omittedOversizedEntries: 0,
+        tailCursor: 'tail-1',
+        tailComplete: true,
+      },
+    })
+    fetchSessionsMock.mockClear()
+  })
+
+  afterEach(() => {
+    vi.clearAllTimers()
+    vi.useRealTimers()
+    vi.mocked(sessionsApi.getHistoryPage).mockReset()
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    useChatStore.setState({ sessions: {} })
+  })
+
+  const pageWith = (
+    pageOverrides: Partial<NonNullable<SessionHistoryPage['page']>> = {},
+    messages: MessageEntry[] = [],
+  ) => ({
+    messages,
+    page: {
+      nextCursor: null,
+      hasMore: false,
+      historyComplete: true,
+      sourceVersion: 'v1',
+      scannedBytes: 0,
+      omittedOversizedEntries: 0,
+      tailCursor: 'tail-2',
+      tailComplete: true,
+      ...pageOverrides,
+    },
+  })
+
+  const hint = () => useChatStore.getState().handleServerMessage(externalSessionId, {
+    type: 'session_transcript_changed',
+    sessionId: externalSessionId,
+    modifiedAt: '2026-01-01T00:00:05.000Z',
+    messageCount: 2,
+  })
+
+  it('probes the follow cursor after the debounce and refetches only when records were appended', async () => {
+    seedExternalSession()
+    vi.mocked(sessionsApi.getHistoryPage).mockResolvedValueOnce(pageWith(
+      {},
+      [{ id: 'm2', type: 'assistant', timestamp: '2026-01-01T00:00:05.000Z', content: [{ type: 'text', text: 'from CLI' }] }],
+    ))
+
+    hint()
+    expect(sessionsApi.getHistoryPage).not.toHaveBeenCalled()
+    expect(sessionsApi.getFullHistory).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(EXTERNAL_TRANSCRIPT_REFRESH_DEBOUNCE_MS)
+
+    // The probe reads only the appended tail and asks for the loaded cursor.
+    expect(sessionsApi.getHistoryPage).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(sessionsApi.getHistoryPage).mock.calls[0]![1]).toMatchObject({ cursor: 'tail-1' })
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+  })
+
+  it('leaves the transcript alone when the follow cursor reports nothing new', async () => {
+    seedExternalSession()
+    hint()
+    await vi.advanceTimersByTimeAsync(EXTERNAL_TRANSCRIPT_REFRESH_DEBOUNCE_MS)
+
+    expect(sessionsApi.getHistoryPage).toHaveBeenCalledTimes(1)
+    expect(sessionsApi.getFullHistory).not.toHaveBeenCalled()
+  })
+
+  it('coalesces a burst of hints into a single probe and one refetch', async () => {
+    seedExternalSession()
+    vi.mocked(sessionsApi.getHistoryPage).mockResolvedValue(pageWith(
+      {},
+      [{ id: 'm2', type: 'assistant', timestamp: '2026-01-01T00:00:05.000Z', content: [{ type: 'text', text: 'from CLI' }] }],
+    ))
+
+    hint()
+    hint()
+    hint()
+    await vi.advanceTimersByTimeAsync(EXTERNAL_TRANSCRIPT_REFRESH_DEBOUNCE_MS)
+
+    expect(sessionsApi.getHistoryPage).toHaveBeenCalledTimes(1)
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+  })
+
+  it('ignores the hint while the session has a turn of its own in flight', async () => {
+    seedExternalSession({ chatState: 'streaming' })
+    hint()
+    await vi.advanceTimersByTimeAsync(EXTERNAL_TRANSCRIPT_REFRESH_DEBOUNCE_MS)
+
+    expect(sessionsApi.getHistoryPage).not.toHaveBeenCalled()
+    expect(sessionsApi.getFullHistory).not.toHaveBeenCalled()
+  })
+
+  it('does not resume a session whose history bootstrap is disabled', async () => {
+    seedExternalSession({ historyBootstrapDisabled: true })
+    hint()
+    await vi.advanceTimersByTimeAsync(EXTERNAL_TRANSCRIPT_REFRESH_DEBOUNCE_MS)
+
+    expect(sessionsApi.getHistoryPage).not.toHaveBeenCalled()
+  })
+
+  it('refreshes the session list without waiting for the debounce', async () => {
+    seedExternalSession()
+    hint()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fetchSessionsMock).toHaveBeenCalled()
+  })
+
+  it('falls back to a full reload when the transcript was rewritten under the cursor', async () => {
+    seedExternalSession()
+    vi.mocked(sessionsApi.getHistoryPage).mockRejectedValueOnce(new ApiError(409, 'HISTORY_CHANGED'))
+
+    hint()
+    await vi.advanceTimersByTimeAsync(EXTERNAL_TRANSCRIPT_REFRESH_DEBOUNCE_MS)
+
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+  })
+
+  it('stays quiet on a probe failure when polling, and retries on the next hint', async () => {
+    seedExternalSession()
+    vi.mocked(sessionsApi.getHistoryPage).mockRejectedValueOnce(new ApiError(503, 'UNAVAILABLE'))
+
+    pollExternalTranscript(externalSessionId)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(sessionsApi.getFullHistory).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(EXTERNAL_TRANSCRIPT_REFRESH_MIN_INTERVAL_MS)
+    hint()
+    await vi.advanceTimersByTimeAsync(EXTERNAL_TRANSCRIPT_REFRESH_DEBOUNCE_MS)
+    expect(sessionsApi.getHistoryPage).toHaveBeenCalledTimes(2)
+  })
+
+  it('polls a visible tab without refetching when nothing changed', async () => {
+    seedExternalSession()
+    pollExternalTranscript(externalSessionId)
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(sessionsApi.getHistoryPage).toHaveBeenCalledTimes(1)
+    expect(sessionsApi.getFullHistory).not.toHaveBeenCalled()
   })
 })

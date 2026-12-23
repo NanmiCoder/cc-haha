@@ -48,6 +48,8 @@ Binding first does not make `/health` answer sooner, because HTTP still waits fo
 
 Index rebuilds are resumable: every transcript commits its own transaction, so work already committed survives a restart. The first launch after a parser version bump (for example v12 → v13) re-projects every transcript, which scales with transcript volume. The first full sweep after startup logs `[local-index]` phase lines: `opening`, `opened`, `ready to reconcile`, `rebuilding <n> sources`, `discovery start`, `reprojected <n> sources (<checked>/<known> checked)` at most every 5 s, `discovery complete`, and `activity backfill start/complete`. Progress counts only files that were actually re-read. The periodic safety sweeps that follow stay silent unless they re-read files, and then log a single `discovery complete` line. The lines go to stdout, which the desktop host keeps in its diagnostics log and in the `Recent server logs` section of the startup-failure dialog.
 
+The index is also the read model for writers outside this server: a terminal `claude` on the same machine only appends to the JSONL. After a watcher-directed re-projection commits, `localIndexCoordinator` calls `setSourceChangeListener` once per batch, and `src/server/services/transcriptChangeNotifier.ts` folds those into a `session_transcript_changed` hint frame sent only to WebSocket clients subscribed to that session. The frame carries no message body — REST history stays authoritative — and is suppressed while this server is streaming a turn for the session (`hasLiveUserTurnForClient`), since the client would only reload output it is already receiving.
+
 ## Startup options
 
 | Option | Environment variable | Default | Description |

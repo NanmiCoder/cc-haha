@@ -27,6 +27,7 @@ import { ManagedSettingsService } from './services/managedSettingsService.js'
 import { resolveCors, withCors, type CorsResolution } from './middleware/cors.js'
 import { requireAuth, requireH5Token } from './middleware/auth.js'
 import { teamWatcher } from './services/teamWatcher.js'
+import { transcriptChangeNotifier } from './services/transcriptChangeNotifier.js'
 import { cronScheduler } from './services/cronScheduler.js'
 import { handleProxyRequest } from './proxy/handler.js'
 import { ProviderService } from './services/providerService.js'
@@ -594,6 +595,7 @@ export function startServer(port = PORT, host = HOST) {
               }
               beginBackgroundIndexStartup()
               teamWatcher.start()
+              installTranscriptChangeNotifier()
               cronScheduler.start()
             },
           })
@@ -1204,6 +1206,10 @@ export function startServer(port = PORT, host = HOST) {
   // Start watching ~/.claude/teams/ for real-time WebSocket push
   if (!migrationMaintenance.isActive) teamWatcher.start()
 
+  // A terminal CLI writes this server's transcripts without telling it. The
+  // index already reconciles them; forward that fact to connected clients.
+  if (!migrationMaintenance.isActive) installTranscriptChangeNotifier()
+
   // Start the cron scheduler to execute scheduled tasks
   if (!migrationMaintenance.isActive) cronScheduler.start()
 
@@ -1216,6 +1222,25 @@ export function startServer(port = PORT, host = HOST) {
 
   console.log(`[Server] Claude Code API server running at http://${host}:${serverPort}`)
   return server
+}
+
+/**
+ * Route local-index transcript changes to the clients watching those sessions.
+ * Idempotent: the migration-activation path can install it a second time.
+ */
+let transcriptChangeNotifierInstalled = false
+
+export function installTranscriptChangeNotifier(): void {
+  if (transcriptChangeNotifierInstalled) return
+  transcriptChangeNotifierInstalled = true
+  localIndexCoordinator.setSourceChangeListener(changes => transcriptChangeNotifier.notify(changes))
+}
+
+export function uninstallTranscriptChangeNotifier(): void {
+  if (!transcriptChangeNotifierInstalled) return
+  transcriptChangeNotifierInstalled = false
+  localIndexCoordinator.setSourceChangeListener(null)
+  transcriptChangeNotifier.dispose()
 }
 
 // ─── Graceful shutdown: kill all CLI subprocesses on exit ────────────────────
@@ -1274,6 +1299,7 @@ export async function stopServerRuntimeForShutdown(
   for (const remote of publicAccessServers) remote.disable()
   publicAccessServers.clear()
   teamWatcher.stop()
+  uninstallTranscriptChangeNotifier()
   cronScheduler.stop()
   cancelAntigravityLogin()
   backgroundIndexStartupController?.abort()
