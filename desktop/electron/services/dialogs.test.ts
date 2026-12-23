@@ -17,6 +17,19 @@ describe('Electron dialog service', () => {
     })
   })
 
+  it('allows creating a folder only for single-directory selection on macOS', () => {
+    expect(toElectronOpenDialogOptions({ directory: true, multiple: false }, 'darwin').properties)
+      .toEqual(['openDirectory', 'createDirectory'])
+    expect(toElectronOpenDialogOptions({ directory: true }, 'darwin').properties)
+      .toEqual(['openDirectory', 'createDirectory'])
+    expect(toElectronOpenDialogOptions({ directory: true, multiple: true }, 'darwin').properties)
+      .toEqual(['openDirectory', 'multiSelections'])
+    expect(toElectronOpenDialogOptions({}, 'darwin').properties).toEqual(['openFile'])
+    for (const platform of ['win32', 'linux'] as const) {
+      expect(toElectronOpenDialogOptions({ directory: true }, platform).properties).toEqual(['openDirectory'])
+    }
+  })
+
   it('defaults open dialogs to single-file selection', () => {
     expect(toElectronOpenDialogOptions()).toEqual({
       properties: ['openFile'],
