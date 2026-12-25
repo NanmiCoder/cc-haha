@@ -45,7 +45,7 @@ With an API key in hand, this is the fastest route. Click "Add Provider", pick s
 The built-in presets, as they appear in the dialog:
 
 - **DeepSeek** · **Zhipu GLM** · **Kimi** · **MiniMax** — major Chinese model vendors; the base URLs point at each one's Anthropic-compatible endpoint.
-- **AruHub** · **Modelflare** · **ModelGo** · **Code Duo** · **OpenCode Go** · **OpenRouter** — aggregators and routing services: one key reaches multiple vendors, with some routing protocols per model.
+- **AruHub** · **Modelflare** · **ModelGo** · **Code Duo** · **OpenCode Go** · **OpenRouter** · **MartLLM** — aggregators and routing services: one key reaches multiple vendors, with some routing protocols per model.
 - **Magpie** — local multi-model gateway; see the "Magpie" section below.
 - **LM Studio** · **Ollama** — local models; see the next section.
 - **Custom** — anything not listed above.
@@ -63,6 +63,14 @@ Three things to know:
 - **Model IDs carry an `author/slug` namespace**, e.g. `anthropic/claude-sonnet-5.5` or `deepseek/deepseek-v4-pro`. All four prefilled slots are Claude 5.5; for anything else, click "Fetch models" and pick from the live list instead of copying a name from elsewhere — with a catalogue this size, a hand-typed ID is easy to get wrong.
 - **Claude Code only guarantees full compatibility with Anthropic first-party providers.** Reaching another vendor's model through OpenRouter can hit differences in tool calling, thinking, or parameter shape. On a 400, check "Disable experimental beta headers" first, then try another model.
 - **To use `/fast`**, pin the slot to a specific Opus ID (`~…-latest` aliases don't carry the fast parameter) and add `CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK=1` to `env` in "Settings JSON".
+
+### MartLLM
+
+MartLLM is an aggregator with an Anthropic Messages endpoint: one prepaid key reaches DeepSeek, GLM, Kimi, Qwen and more. MartLLM does not sell Claude or OpenAI's GPT chat models; Claude Code runs on its tool-calling chat models once every model variable names one, which the preset does. It fills in `https://api.martllm.com`; the app connects directly and Claude Code appends `/v1/messages`, so don't add `/v1` yourself.
+
+- **Model IDs use `vendor/model`**, e.g. `z-ai/glm-5.3` or `deepseek/deepseek-v4.1-flash`. The slots are prefilled with `z-ai/glm-5.3` (main and Sonnet), `moonshotai/kimi-k3` (Opus) and `deepseek/deepseek-v4.1-flash` (Haiku); for anything else, click "Fetch models" and pick from the live list.
+- **The same compatibility note as OpenRouter applies**: non-Anthropic models reached over the Messages endpoint can differ in tool calling or thinking. On a 400, check "Disable experimental beta headers" first, then try another model.
+- Per-model prices: https://martllm.com/models?ref=agent:cc-haha. Remaining credit: `GET https://api.martllm.com/v1/balance` with the same key.
 
 ## Local models
 

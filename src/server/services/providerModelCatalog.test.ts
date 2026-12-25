@@ -443,6 +443,30 @@ describe('fetchProviderModels', () => {
     expect(authHeaderOf(calls[0])).toBe('Bearer sk-codeduo-offline-fixture')
   })
 
+  test('keeps the vendor/model namespace of MartLLM model ids', async () => {
+    const preset = PROVIDER_PRESETS.find((candidate) => candidate.id === 'martllm')!
+    stubFetchSequence([() => jsonResponse({
+      object: 'list',
+      data: [
+        { id: 'z-ai/glm-5.3', owned_by: 'Z.ai' },
+        { id: 'deepseek/deepseek-v4.1-flash', owned_by: 'DeepSeek' },
+      ],
+    })])
+
+    const result = await fetchProviderModels({ baseUrl: preset.baseUrl, apiKey: 'mart_offline_fixture' })
+
+    expect(result).toEqual({
+      ok: true,
+      models: [
+        { id: 'deepseek/deepseek-v4.1-flash', ownedBy: 'DeepSeek' },
+        { id: 'z-ai/glm-5.3', ownedBy: 'Z.ai' },
+      ],
+      endpoint: 'https://api.martllm.com/v1/models',
+    })
+    expect(calls[0].url).toBe('https://api.martllm.com/v1/models')
+    expect(authHeaderOf(calls[0])).toBe('Bearer mart_offline_fixture')
+  })
+
   test('accepts models[]/items[]/bare arrays and string entries', async () => {
     const payloads: unknown[] = [
       { models: ['b-model', 'a-model'] },

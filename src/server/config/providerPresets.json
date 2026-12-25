@@ -533,6 +533,30 @@
     }
   },
   {
+    "id": "martllm",
+    "name": "MartLLM",
+    "baseUrl": "https://api.martllm.com",
+    "apiFormat": "anthropic",
+    "defaultModels": {
+      "main": "z-ai/glm-5.3",
+      "haiku": "deepseek/deepseek-v4.1-flash",
+      "sonnet": "z-ai/glm-5.3",
+      "opus": "moonshotai/kimi-k3"
+    },
+    "needsApiKey": true,
+    "websiteUrl": "https://martllm.com",
+    "apiKeyUrl": "https://martllm.com/signup?ref=agent:cc-haha&next=/dashboard/keys",
+    "authStrategy": "auth_token",
+    "defaultEnv": {},
+    "modelContextWindows": {
+      "deepseek/deepseek-v4-pro": 1000000,
+      "deepseek/deepseek-v4.1-flash": 1048576,
+      "moonshotai/kimi-k3": 1000000,
+      "x-ai/grok-4.7": 500000,
+      "z-ai/glm-5.3": 1000000
+    }
+  },
+  {
     "id": "magpie",
     "name": "Magpie",
     "baseUrl": "http://127.0.0.1:3425",
