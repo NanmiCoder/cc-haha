@@ -1,3 +1,4 @@
+import { hasUnsentComposerDraft } from '../lib/composerDraft'
 import { useChatStore } from './chatStore'
 import { hasForegroundWork, isCliStillWorking } from './hiddenSessionRelease'
 import { closeTabsWithPolicy, getRunningSessionIds, isSessionTab } from './tabClose'
@@ -13,12 +14,11 @@ export function isProtectedSessionTab(tab: Tab, tabs: Tab[]): boolean {
   const sessionId = tab.sessionId
   const session = useChatStore.getState().sessions[sessionId]
   if (session) {
-    const draft = session.composerDraft
     if (
       hasForegroundWork(session) ||
       isCliStillWorking(session) ||
       getRunningSessionIds([tab]).length > 0 ||
-      (draft && (draft.input.trim() !== '' || draft.attachments.length > 0 || (draft.mentions?.length ?? 0) > 0))
+      hasUnsentComposerDraft(session.composerDraft)
     ) return true
   }
   if (useTeamStore.getState().teamNameBySession[sessionId]) return true

@@ -4670,6 +4670,7 @@ Row 9, all 8 cells: continuing from straight down, turning left through lower-le
   'tabs.closeOthers': 'Close Others',
   'tabs.closeLeft': 'Close to the Left',
   'tabs.closeRight': 'Close to the Right',
+  'tabs.closeNonRunning': 'Close Idle Tabs',
   'tabs.closeAll': 'Close All',
   'tabs.reopenClosed': 'Reopen Closed Tab',
   'settings.tabs.title': 'Tabs',

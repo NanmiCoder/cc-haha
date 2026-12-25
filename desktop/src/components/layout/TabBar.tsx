@@ -8,6 +8,7 @@ import {
 } from '../../stores/tabStore'
 import {
   closeTabsWithPolicy,
+  getNonRunningSessionTabs,
   getRunningSessionIds,
   isSessionTab,
   isSessionTabId,
@@ -556,6 +557,14 @@ export function TabBar() {
     requestCloseTabs(tabs)
   }
 
+  // Closes the conversations that hold no work, and keeps the ones that do:
+  // the set is decided by `getNonRunningSessionTabs`, next to the close policy
+  // that stops and disconnects tabs.
+  const handleCloseNonRunning = () => {
+    setContextMenu(null)
+    requestCloseTabs(getNonRunningSessionTabs(tabs))
+  }
+
   const getTargetIndexFromClientX = useCallback((clientX: number) => {
     for (let index = 0; index < dragTabCentersRef.current.length; index++) {
       const center = dragTabCentersRef.current[index]
@@ -911,6 +920,14 @@ export function TabBar() {
             className="flex h-8 w-full items-center rounded-[var(--radius-control)] px-2.5 text-left text-[13px] text-[var(--color-text-primary)] transition-colors hover:bg-[var(--color-surface-hover)] focus-visible:outline-none focus-visible:bg-[var(--color-surface-hover)] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]"
           >
             {t('tabs.closeRight')}
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={handleCloseNonRunning}
+            className="flex h-8 w-full items-center rounded-[var(--radius-control)] px-2.5 text-left text-[13px] text-[var(--color-text-primary)] transition-colors hover:bg-[var(--color-surface-hover)] focus-visible:outline-none focus-visible:bg-[var(--color-surface-hover)] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]"
+          >
+            {t('tabs.closeNonRunning')}
           </button>
           <div className="mx-1 my-1 border-t border-[var(--color-border)]" />
           <button

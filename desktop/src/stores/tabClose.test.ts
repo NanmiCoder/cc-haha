@@ -16,8 +16,8 @@ vi.mock('../api/teams', () => ({ teamsApi: teamsApiMock }))
 import { ApiError } from '../api/client'
 import { createDefaultSessionState, useChatStore } from './chatStore'
 import { useSessionStore } from './sessionStore'
-import { closeTabsWithPolicy, getRunningSessionIds, reopenClosedSessionTab } from './tabClose'
-import { useTabStore } from './tabStore'
+import { closeTabsWithPolicy, getNonRunningSessionTabs, getRunningSessionIds, reopenClosedSessionTab } from './tabClose'
+import { useTabStore, type Tab } from './tabStore'
 import { useTeamPlanStore } from './teamPlanStore'
 import { memberSessionId, teamIdentityKey, useTeamStore } from './teamStore'
 import { useUIStore } from './uiStore'
@@ -627,5 +627,78 @@ describe('team running state on tab close (#2111)', () => {
       { sessionId: 'connected-idle', title: 'Idle', type: 'session', status: 'idle' },
     ])
     expect(running).toEqual(['cli-running', 'preparing-turn'])
+  })
+})
+
+describe('Close Non-Running', () => {
+  const backgroundTask = {
+    taskId: 'task-1',
+    toolUseId: 'tool-1',
+    status: 'running',
+    taskType: 'local_bash',
+    description: 'bun test',
+    startedAt: 1,
+    updatedAt: 2,
+  }
+  const pendingPermission = {
+    requestId: 'r1',
+    toolName: 'Bash',
+    toolUseId: 'tu-1',
+    input: {},
+  }
+
+  function seedSessions() {
+    useChatStore.setState({
+      sessions: {
+        idle: { ...createDefaultSessionState(), connectionState: 'connected' },
+        streaming: { ...createDefaultSessionState(), connectionState: 'connected', chatState: 'streaming' },
+        background: {
+          ...createDefaultSessionState(),
+          connectionState: 'connected',
+          backgroundAgentTasks: { [backgroundTask.taskId]: backgroundTask },
+        },
+        waiting: {
+          ...createDefaultSessionState(),
+          connectionState: 'connected',
+          pendingPermission,
+          pendingPermissions: { [pendingPermission.requestId]: pendingPermission },
+        },
+        queued: {
+          ...createDefaultSessionState(),
+          connectionState: 'connected',
+          queuedUserMessages: [{ id: 'q1', content: 'next' }],
+        },
+        draft: {
+          ...createDefaultSessionState(),
+          connectionState: 'connected',
+          composerDraft: { input: 'half written', attachments: [], mentions: [] },
+        },
+      },
+    } as never)
+  }
+
+  it('takes only the chats that hold no work, and never a non-chat tab', () => {
+    seedSessions()
+    const tabs: Tab[] = [
+      { sessionId: 'idle', title: 'Idle', type: 'session', status: 'idle' },
+      { sessionId: 'streaming', title: 'Streaming', type: 'session', status: 'idle' },
+      { sessionId: 'background', title: 'Background', type: 'session', status: 'idle' },
+      { sessionId: 'waiting', title: 'Waiting', type: 'session', status: 'idle' },
+      { sessionId: 'queued', title: 'Queued', type: 'session', status: 'idle' },
+      { sessionId: 'draft', title: 'Draft', type: 'session', status: 'idle' },
+      { sessionId: '__settings__', title: 'Settings', type: 'settings', status: 'idle' },
+    ]
+
+    expect(getNonRunningSessionTabs(tabs).map((tab) => tab.sessionId)).toEqual(['idle'])
+  })
+
+  it('keeps a tab the strip marks running even when its chat state already says idle', () => {
+    seedSessions()
+    const tabs: Tab[] = [
+      { sessionId: 'idle', title: 'Idle', type: 'session', status: 'idle' },
+      { sessionId: 'marked-running', title: 'Marked running', type: 'session', status: 'running' },
+    ]
+
+    expect(getNonRunningSessionTabs(tabs).map((tab) => tab.sessionId)).toEqual(['idle'])
   })
 })

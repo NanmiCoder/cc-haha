@@ -4670,6 +4670,7 @@ export const zh: Record<TranslationKey, string> = {
   'tabs.closeOthers': '關閉其他',
   'tabs.closeLeft': '關閉左側',
   'tabs.closeRight': '關閉右側',
+  'tabs.closeNonRunning': '關閉非執行中',
   'tabs.closeAll': '關閉所有',
   'tabs.reopenClosed': '重新開啟已關閉的分頁',
   'settings.tabs.title': '分頁',

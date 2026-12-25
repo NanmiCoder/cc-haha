@@ -4673,6 +4673,7 @@ export const kr: Record<TranslationKey, string> = {
   'tabs.closeOthers': '다른 탭 닫기',
   'tabs.closeLeft': '왼쪽 탭 닫기',
   'tabs.closeRight': '오른쪽 탭 닫기',
+  'tabs.closeNonRunning': '실행 중이 아닌 탭 닫기',
   'tabs.closeAll': '모두 닫기',
   'tabs.reopenClosed': '닫은 탭 다시 열기',
   'settings.tabs.title': '탭',
