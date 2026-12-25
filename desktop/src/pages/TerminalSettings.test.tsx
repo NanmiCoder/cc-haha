@@ -436,31 +436,49 @@ describe('TerminalSettings', () => {
     expect(help).toHaveTextContent('claude-haha plugin install')
   })
 
-  it('lets the settings page keep scrolling when the terminal is not focused', async () => {
+  it('uses native page scrolling over the settings terminal until the terminal takes focus', async () => {
     terminalMocks.available = true
-    const container = document.createElement('div')
-    container.style.overflowY = 'auto'
-    let scrollTop = 0
-    Object.defineProperty(container, 'clientHeight', { configurable: true, value: 100 })
-    Object.defineProperty(container, 'scrollHeight', { configurable: true, value: 300 })
-    Object.defineProperty(container, 'scrollTop', {
-      configurable: true,
-      get: () => scrollTop,
-      set: (value) => { scrollTop = value },
-    })
-    const scrollBy = vi.fn(({ top }: ScrollToOptions) => {
-      scrollTop += Number(top ?? 0)
-    })
-    Object.defineProperty(container, 'scrollBy', { configurable: true, value: scrollBy })
-    document.body.appendChild(container)
-
-    render(<TerminalSettings />, { container })
+    const { container } = render(<TerminalSettings showPreferences />)
     await waitFor(() => expect(terminalMocks.spawn).toHaveBeenCalled())
+    container.style.overflowY = 'auto'
+    Object.defineProperty(container, 'clientHeight', { value: 100 })
+    Object.defineProperty(container, 'scrollHeight', { value: 300 })
+    container.scrollTop = 50
+    const scrollBy = vi.fn()
+    Object.defineProperty(container, 'scrollBy', { value: scrollBy })
 
-    fireEvent.wheel(screen.getByTestId('settings-terminal-frame'), { deltaY: 48 })
+    // xterm registers a native wheel listener below the React capture handler.
+    const host = screen.getByTestId('settings-terminal-host')
+    const editor = document.createElement('textarea')
+    host.appendChild(editor)
+    const terminalWheel = vi.fn()
+    host.addEventListener('wheel', terminalWheel)
 
-    expect(scrollBy).toHaveBeenCalledWith({ top: 48, left: 0 })
-    expect(scrollTop).toBe(48)
+    for (const deltaMode of [0, 1, 2]) {
+      expect(fireEvent.wheel(editor, { deltaY: 1.25, deltaMode })).toBe(true)
+    }
+    expect(terminalWheel).not.toHaveBeenCalled()
+    expect(scrollBy).not.toHaveBeenCalled()
+
+    editor.focus()
+    fireEvent.wheel(editor, { deltaY: -48 })
+    expect(terminalWheel).toHaveBeenCalledTimes(1)
+
+    editor.blur()
+    expect(fireEvent.wheel(host, { deltaY: -48 })).toBe(true)
+    expect(terminalWheel).toHaveBeenCalledTimes(1)
+    expect(scrollBy).not.toHaveBeenCalled()
+  })
+
+  it.each([{ workspace: true }, { docked: true }])('leaves wheel input to xterm in %j', async props => {
+    terminalMocks.available = true
+    render(<TerminalSettings {...props} />)
+    await waitFor(() => expect(terminalMocks.spawn).toHaveBeenCalled())
+    const host = screen.getByTestId('settings-terminal-host')
+    const terminalWheel = vi.fn()
+    host.addEventListener('wheel', terminalWheel)
+    fireEvent.wheel(host, { deltaY: 36 })
+    expect(terminalWheel).toHaveBeenCalledTimes(1)
   })
 
   it('starts in the provided cwd when embedded in a project session', async () => {
