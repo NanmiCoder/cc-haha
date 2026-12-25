@@ -320,6 +320,8 @@ export function installWindowsDragHitTestRefresh(
 ) {
   if (platform !== 'win32') return
 
+  // A focus or restore from minimized does not change the frame. Nudging the
+  // bounds on those events visibly resizes the renderer twice on Alt+Tab.
   // Windows caches the native drag hit-test map for frameless windows, so the
   // title bar stops responding to drags after any frame change (#1370). One
   // state change emits several of these events back to back; cancelling the
@@ -331,10 +333,8 @@ export function installWindowsDragHitTestRefresh(
   }
   window.on('maximize', rearm)
   window.on('unmaximize', rearm)
-  window.on('restore', rearm)
   window.on('enter-full-screen', rearm)
   window.on('leave-full-screen', rearm)
-  window.on('focus', rearm)
 }
 
 export function installWindowLifecycle({
