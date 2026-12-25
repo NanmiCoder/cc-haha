@@ -1933,8 +1933,8 @@ describe('Google Gemini API format in ProviderSettings', () => {
 
 /**
  * MartLLM is a one-key gateway with an Anthropic Messages endpoint: the user
- * pastes a key and the preset supplies the endpoint, the Bearer header and the
- * Claude 5.5 defaults.
+ * pastes a key and the preset supplies the endpoint, the Bearer header and
+ * tool-calling chat models MartLLM sells in every slot.
  */
 describe('MartLLM provider', () => {
   beforeEach(() => {
@@ -1950,7 +1950,7 @@ describe('MartLLM provider', () => {
     vi.restoreAllMocks()
   })
 
-  it('is added with an API key alone, prefilled with the root endpoint and Claude 5.5 slots', async () => {
+  it('is added with an API key alone, prefilled with the root endpoint and MartLLM chat model slots', async () => {
     const create = vi.spyOn(providersApi, 'create').mockImplementation(async (input) => ({
       provider: { ...input, id: 'saved-martllm', apiFormat: input.apiFormat ?? 'anthropic' },
     }))
@@ -1961,9 +1961,9 @@ describe('MartLLM provider', () => {
 
     // The root, not /v1 — the CLI appends /v1/messages itself.
     expect(dialog.getByDisplayValue('https://api.martllm.com')).toBeInTheDocument()
-    expect(dialog.getAllByDisplayValue('anthropic/claude-sonnet-5.5')).toHaveLength(2)
-    expect(dialog.getByDisplayValue('anthropic/claude-haiku-5.5')).toBeInTheDocument()
-    expect(dialog.getByDisplayValue('anthropic/claude-opus-5.5')).toBeInTheDocument()
+    expect(dialog.getAllByDisplayValue('z-ai/glm-5.3')).toHaveLength(2)
+    expect(dialog.getByDisplayValue('deepseek/deepseek-v4.1-flash')).toBeInTheDocument()
+    expect(dialog.getByDisplayValue('moonshotai/kimi-k3')).toBeInTheDocument()
 
     fireEvent.change(dialog.getAllByPlaceholderText('sk-...')[0]!, { target: { value: 'mart_fake' } })
     fireEvent.click(dialog.getByRole('button', { name: 'Add' }))
@@ -1974,10 +1974,10 @@ describe('MartLLM provider', () => {
       authStrategy: 'auth_token',
       apiKey: 'mart_fake',
       models: {
-        main: 'anthropic/claude-sonnet-5.5',
-        haiku: 'anthropic/claude-haiku-5.5',
-        sonnet: 'anthropic/claude-sonnet-5.5',
-        opus: 'anthropic/claude-opus-5.5',
+        main: 'z-ai/glm-5.3',
+        haiku: 'deepseek/deepseek-v4.1-flash',
+        sonnet: 'z-ai/glm-5.3',
+        opus: 'moonshotai/kimi-k3',
       },
     })))
   })

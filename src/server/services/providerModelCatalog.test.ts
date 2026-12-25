@@ -448,8 +448,8 @@ describe('fetchProviderModels', () => {
     stubFetchSequence([() => jsonResponse({
       object: 'list',
       data: [
+        { id: 'z-ai/glm-5.3', owned_by: 'Z.ai' },
         { id: 'deepseek/deepseek-v4.1-flash', owned_by: 'DeepSeek' },
-        { id: 'anthropic/claude-sonnet-5.5', owned_by: 'Anthropic' },
       ],
     })])
 
@@ -458,8 +458,8 @@ describe('fetchProviderModels', () => {
     expect(result).toEqual({
       ok: true,
       models: [
-        { id: 'anthropic/claude-sonnet-5.5', ownedBy: 'Anthropic' },
         { id: 'deepseek/deepseek-v4.1-flash', ownedBy: 'DeepSeek' },
+        { id: 'z-ai/glm-5.3', ownedBy: 'Z.ai' },
       ],
       endpoint: 'https://api.martllm.com/v1/models',
     })

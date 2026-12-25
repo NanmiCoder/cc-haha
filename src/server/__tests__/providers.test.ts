@@ -5143,8 +5143,8 @@ describe('MartLLM preset request contract (offline fixtures)', () => {
     expect(env.ANTHROPIC_AUTH_TOKEN).toBe(apiKey)
     expect(env.ANTHROPIC_API_KEY).toBe('')
     expect(JSON.parse(env.CLAUDE_CODE_MODEL_CONTEXT_WINDOWS)).toMatchObject({
-      'anthropic/claude-sonnet-5.5': 1000000,
-      'anthropic/claude-opus-5.5': 1000000,
+      'z-ai/glm-5.3': 1000000,
+      'moonshotai/kimi-k3': 1000000,
     })
   })
 
@@ -5174,14 +5174,14 @@ describe('MartLLM preset request contract (offline fixtures)', () => {
         authStrategy: preset.authStrategy,
       })
       expect(result.connectivity.success).toBe(true)
-      expect(result.connectivity.modelUsed).toBe('anthropic/claude-sonnet-5.5')
+      expect(result.connectivity.modelUsed).toBe('z-ai/glm-5.3')
       expect(result.proxy).toBeUndefined()
       expect(calls).toHaveLength(1)
       expect(calls[0].url).toBe('https://api.martllm.com/v1/messages')
       expect(calls[0].headers.get('authorization')).toBe(`Bearer ${apiKey}`)
       expect(calls[0].headers.get('x-api-key')).toBeNull()
       expect(calls[0].headers.get('anthropic-version')).toBe('2023-06-01')
-      expect(calls[0].body).toMatchObject({ model: 'anthropic/claude-sonnet-5.5', max_tokens: 16 })
+      expect(calls[0].body).toMatchObject({ model: 'z-ai/glm-5.3', max_tokens: 16 })
     } finally {
       globalThis.fetch = originalFetch
     }

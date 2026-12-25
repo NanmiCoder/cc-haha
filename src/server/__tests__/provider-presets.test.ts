@@ -813,14 +813,14 @@ describe('provider presets API', () => {
       expect(env.ANTHROPIC_BASE_URL).not.toContain('127.0.0.1')
       expect(env.ANTHROPIC_AUTH_TOKEN).toBe('mart_offline_fixture')
       expect(env.ANTHROPIC_API_KEY).toBe('')
-      expect(env.ANTHROPIC_MODEL).toBe('anthropic/claude-sonnet-5.5')
-      expect(env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe('anthropic/claude-opus-5.5')
-      expect(env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe('anthropic/claude-sonnet-5.5')
-      expect(env.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe('anthropic/claude-haiku-5.5')
+      expect(env.ANTHROPIC_MODEL).toBe('z-ai/glm-5.3')
+      expect(env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe('moonshotai/kimi-k3')
+      expect(env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe('z-ai/glm-5.3')
+      expect(env.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe('deepseek/deepseek-v4.1-flash')
       expect(JSON.parse(env.CLAUDE_CODE_MODEL_CONTEXT_WINDOWS!)).toMatchObject({
-        'anthropic/claude-sonnet-5.5': 1000000,
-        'anthropic/claude-opus-5.5': 1000000,
-        'anthropic/claude-haiku-5.5': 1000000,
+        'z-ai/glm-5.3': 1000000,
+        'moonshotai/kimi-k3': 1000000,
+        'deepseek/deepseek-v4.1-flash': 1048576,
       })
       expect(env.API_TIMEOUT_MS).toBeUndefined()
       expect(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBeUndefined()

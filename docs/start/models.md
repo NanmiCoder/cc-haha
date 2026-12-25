@@ -66,9 +66,9 @@ OpenRouter 是聚合平台，一个密钥就能调 Claude、DeepSeek、GLM、Kim
 
 ### MartLLM
 
-MartLLM 是带 Anthropic Messages 接口的聚合平台，一个预付费密钥就能调 Claude、DeepSeek、GLM、Kimi、通义等多家模型。预设把接口地址填成 `https://api.martllm.com`，应用直连，Claude Code 会自己补上 `/v1/messages`，地址后面不要再加 `/v1`。
+MartLLM 是带 Anthropic Messages 接口的聚合平台，一个预付费密钥就能调 DeepSeek、GLM、Kimi、通义等多家模型。MartLLM 不提供 Claude 和 OpenAI 的 GPT 对话模型；只要每个模型变量都填上它能调用工具的对话模型（预设已经填好），Claude Code 就能在上面运行。预设把接口地址填成 `https://api.martllm.com`，应用直连，Claude Code 会自己补上 `/v1/messages`，地址后面不要再加 `/v1`。
 
-- **模型 ID 是 `vendor/model` 格式**，例如 `anthropic/claude-sonnet-5.5`、`deepseek/deepseek-v4.1-flash`。四个槽位预填 Claude 5.5；想换别的模型就点「拉取模型」从实时列表里挑。
+- **模型 ID 是 `vendor/model` 格式**，例如 `z-ai/glm-5.3`、`deepseek/deepseek-v4.1-flash`。槽位预填 `z-ai/glm-5.3`（主模型和 Sonnet）、`moonshotai/kimi-k3`（Opus）、`deepseek/deepseek-v4.1-flash`（Haiku）；想换别的模型就点「拉取模型」从实时列表里挑。
 - **和 OpenRouter 一样**，经 Messages 接口调非 Anthropic 模型时，工具调用或 thinking 可能对不上；报 400 时先勾「关闭实验性 Beta 头」，再考虑换模型。
 - 各模型价格见 https://martllm.com/models?ref=agent:cc-haha；剩余额度可用同一个密钥请求 `GET https://api.martllm.com/v1/balance`。
 

@@ -66,9 +66,9 @@ Three things to know:
 
 ### MartLLM
 
-MartLLM is an aggregator with an Anthropic Messages endpoint: one prepaid key reaches Claude, DeepSeek, GLM, Kimi, Qwen and more. The preset fills in `https://api.martllm.com`; the app connects directly and Claude Code appends `/v1/messages`, so don't add `/v1` yourself.
+MartLLM is an aggregator with an Anthropic Messages endpoint: one prepaid key reaches DeepSeek, GLM, Kimi, Qwen and more. MartLLM does not sell Claude or OpenAI's GPT chat models; Claude Code runs on its tool-calling chat models once every model variable names one, which the preset does. It fills in `https://api.martllm.com`; the app connects directly and Claude Code appends `/v1/messages`, so don't add `/v1` yourself.
 
-- **Model IDs use `vendor/model`**, e.g. `anthropic/claude-sonnet-5.5` or `deepseek/deepseek-v4.1-flash`. The four slots are prefilled with Claude 5.5; for anything else, click "Fetch models" and pick from the live list.
+- **Model IDs use `vendor/model`**, e.g. `z-ai/glm-5.3` or `deepseek/deepseek-v4.1-flash`. The slots are prefilled with `z-ai/glm-5.3` (main and Sonnet), `moonshotai/kimi-k3` (Opus) and `deepseek/deepseek-v4.1-flash` (Haiku); for anything else, click "Fetch models" and pick from the live list.
 - **The same compatibility note as OpenRouter applies**: non-Anthropic models reached over the Messages endpoint can differ in tool calling or thinking. On a 400, check "Disable experimental beta headers" first, then try another model.
 - Per-model prices: https://martllm.com/models?ref=agent:cc-haha. Remaining credit: `GET https://api.martllm.com/v1/balance` with the same key.
 

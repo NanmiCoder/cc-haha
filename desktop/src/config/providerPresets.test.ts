@@ -323,10 +323,10 @@ describe('bundled provider presets', () => {
       websiteUrl: 'https://martllm.com',
       apiKeyUrl: 'https://martllm.com/signup?ref=agent:cc-haha&next=/dashboard/keys',
       defaultModels: {
-        main: 'anthropic/claude-sonnet-5.5',
-        haiku: 'anthropic/claude-haiku-5.5',
-        sonnet: 'anthropic/claude-sonnet-5.5',
-        opus: 'anthropic/claude-opus-5.5',
+        main: 'z-ai/glm-5.3',
+        haiku: 'deepseek/deepseek-v4.1-flash',
+        sonnet: 'z-ai/glm-5.3',
+        opus: 'moonshotai/kimi-k3',
       },
     })
     expect(preset?.deprecated).toBeUndefined()
