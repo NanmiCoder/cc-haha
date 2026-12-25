@@ -1860,7 +1860,14 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   return (
     <div
       data-testid="model-selector-shell"
-      className={`relative min-w-0 ${appearance === 'field' ? 'flex-1' : (fluid || compact) ? 'shrink' : 'shrink-0'}`}
+      // Shrinkable at every toolbar width, not only once `compact` kicks in.
+      // The toolbar is `justify-end`; when its fixed controls (a named
+      // permission chip, the context ring, voice/optimize, the run key) outgrow
+      // a narrow column, a non-shrinkable selector cannot give up name width.
+      // The whole trailing group then overflows left, painting over the leading
+      // "+" and outside the composer card. `min-w-0` plus the trigger's
+      // truncated name span turn that overflow into an ellipsis instead.
+      className={`relative min-w-0 ${appearance === 'field' ? 'flex-1' : 'shrink'}`}
     >
       {/* No fill at rest: on the composer row the model name is type, not a
           control chip — the handoff reserves filled pills for the permission

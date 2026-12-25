@@ -73,6 +73,20 @@ beforeEach(() => {
 })
 
 describe('ModelSelector', () => {
+  // The composer toolbar is `justify-end`. If the selector cannot shrink, a
+  // narrow column makes the fixed controls (named permission chip, context
+  // ring, voice/optimize, run key) push the whole trailing group left, over the
+  // leading "+" and outside the composer card. The selector must be the one
+  // item that gives up model-name width, ellipsizing its truncated span.
+  it('keeps the toolbar selector shrinkable so a narrow row ellipsizes instead of overflowing', () => {
+    useSettingsStore.setState({ locale: 'en', availableModels: MODELS, currentModel: MODELS[0] })
+    render(<ModelSelector value="alpha" />)
+
+    const shell = screen.getByTestId('model-selector-shell')
+    expect(shell).toHaveClass('min-w-0', 'shrink')
+    expect(shell).not.toHaveClass('shrink-0')
+  })
+
   it('navigates filtered models from the search field and selects with Enter (#2106)', async () => {
     useSettingsStore.setState({ locale: 'en', availableModels: MODELS, currentModel: MODELS[0] })
     const onChange = vi.fn()
