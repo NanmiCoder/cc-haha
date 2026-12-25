@@ -4671,6 +4671,7 @@ export const jp: Record<TranslationKey, string> = {
   'tabs.closeOthers': '他を閉じる',
   'tabs.closeLeft': '左側を閉じる',
   'tabs.closeRight': '右側を閉じる',
+  'tabs.closeNonRunning': '実行中以外を閉じる',
   'tabs.closeAll': 'すべて閉じる',
   'tabs.reopenClosed': '閉じたタブを再度開く',
   'settings.tabs.title': 'タブ',

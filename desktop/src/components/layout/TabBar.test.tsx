@@ -175,6 +175,7 @@ vi.mock('../../i18n', () => ({
       'tabs.closeOthers': 'Close Others',
       'tabs.closeLeft': 'Close Left',
       'tabs.closeRight': 'Close Right',
+      'tabs.closeNonRunning': 'Close Non-Running Tabs',
       'tabs.closeAll': 'Close All',
       'tabs.reopenClosed': 'Reopen Closed Tab',
       'tabs.closeConfirmTitle': 'Session Running',
@@ -3182,6 +3183,105 @@ describe('TabBar', () => {
     expect(useTabStore.getState().tabs).toEqual([])
   })
 
+  it('closes the idle conversations and keeps every tab that still has work or content', async () => {
+    const { TabBar } = await import('./TabBar')
+    const { SETTINGS_TAB_ID, useTabStore } = await import('../../stores/tabStore')
+    const { useChatStore } = await import('../../stores/chatStore')
+
+    const disconnectSession = vi.fn()
+    const stopGeneration = vi.fn()
+    const pendingPermission = {
+      requestId: 'r1',
+      toolName: 'Bash',
+      toolUseId: 'tu-1',
+      input: {},
+    }
+
+    useTabStore.setState({
+      tabs: [
+        { sessionId: 'tab-running', title: 'Running Session', type: 'session', status: 'running' },
+        { sessionId: 'tab-background', title: 'Background Session', type: 'session', status: 'idle' },
+        { sessionId: 'tab-waiting', title: 'Waiting Session', type: 'session', status: 'idle' },
+        { sessionId: 'tab-draft', title: 'Draft Session', type: 'session', status: 'idle' },
+        { sessionId: 'tab-idle', title: 'Idle Session', type: 'session', status: 'idle' },
+        { sessionId: SETTINGS_TAB_ID, title: 'Settings', type: 'settings', status: 'idle' },
+      ],
+      activeTabId: 'tab-idle',
+    })
+    useChatStore.setState({
+      sessions: {
+        'tab-running': makeChatSession('streaming'),
+        'tab-background': makeSessionWithTasks('idle', [makeBackgroundTask('shell-1')]),
+        'tab-waiting': {
+          ...makeChatSession('idle'),
+          pendingPermission,
+          pendingPermissions: { [pendingPermission.requestId]: pendingPermission },
+        },
+        'tab-draft': {
+          ...makeChatSession('idle'),
+          composerDraft: { input: 'half a message', attachments: [], mentions: [] },
+        },
+        'tab-idle': makeChatSession('idle'),
+      },
+      disconnectSession,
+      stopGeneration,
+    } as Partial<ReturnType<typeof useChatStore.getState>>)
+
+    await act(async () => {
+      render(<TabBar />)
+    })
+
+    fireEvent.contextMenu(screen.getByText('Idle Session'))
+    fireEvent.click(screen.getByText('Close Non-Running Tabs'))
+
+    // Nothing was stopped, and no confirmation was needed: only idle work was listed.
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(stopGeneration).not.toHaveBeenCalled()
+    expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual([
+      'tab-running',
+      'tab-background',
+      'tab-waiting',
+      'tab-draft',
+      SETTINGS_TAB_ID,
+    ])
+    expect(disconnectSession).toHaveBeenCalledTimes(1)
+    expect(disconnectSession).toHaveBeenCalledWith('tab-idle')
+    expect(useTabStore.getState().activeTabId).toBe(SETTINGS_TAB_ID)
+  })
+
+  it('leaves every tab open when each conversation still has work', async () => {
+    const { TabBar } = await import('./TabBar')
+    const { useTabStore } = await import('../../stores/tabStore')
+    const { useChatStore } = await import('../../stores/chatStore')
+
+    const disconnectSession = vi.fn()
+
+    useTabStore.setState({
+      tabs: [
+        { sessionId: 'tab-running', title: 'Running Session', type: 'session', status: 'running' },
+        { sessionId: 'tab-thinking', title: 'Thinking Session', type: 'session', status: 'idle' },
+      ],
+      activeTabId: 'tab-running',
+    })
+    useChatStore.setState({
+      sessions: {
+        'tab-running': makeChatSession('idle'),
+        'tab-thinking': makeChatSession('thinking'),
+      },
+      disconnectSession,
+    } as Partial<ReturnType<typeof useChatStore.getState>>)
+
+    await act(async () => {
+      render(<TabBar />)
+    })
+
+    fireEvent.contextMenu(screen.getByText('Running Session'))
+    fireEvent.click(screen.getByText('Close Non-Running Tabs'))
+
+    expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual(['tab-running', 'tab-thinking'])
+    expect(disconnectSession).not.toHaveBeenCalled()
+  })
+
   // The "Session running" dialog counts background tasks as work in progress, so
   // its Stop & Close has to stop them. `stopGeneration` alone does not: the server
   // only interrupts the foreground turn and Agent tasks, which left a background
@@ -4108,7 +4208,7 @@ describe('TabBar', () => {
       expect(document.body).toContainElement(menu)
 
       const items = within(menu).getAllByRole('menuitem')
-      expect(items).toHaveLength(6)
+      expect(items).toHaveLength(7)
       for (const item of items) {
         expect(item).toHaveAttribute('type', 'button')
         expect(item).toHaveClass(

@@ -3,11 +3,13 @@ import { t } from '../i18n'
 import { useUIStore } from './uiStore'
 import { sessionsApi } from '../api/sessions'
 import { hasRunningBackgroundTasks, listRunningBackgroundTasks } from '../lib/backgroundTasks'
+import { hasUnsentComposerDraft } from '../lib/composerDraft'
 import { getLiveSessionActivitySnapshot } from '../hooks/useLiveSessionActivity'
 import { isPlaceholderSessionTitle } from '../lib/sessionTitle'
 import { isTeamRunning } from '../lib/teamRunning'
 import { releaseWorkspaceSession } from '../lib/workspace/releaseSession'
 import { useChatStore } from './chatStore'
+import { hasForegroundWork } from './hiddenSessionRelease'
 import { useSessionStore } from './sessionStore'
 import { useTeamPlanStore } from './teamPlanStore'
 import { useTeamRuntimeControlStore } from './teamRuntimeControlStore'
@@ -182,6 +184,29 @@ export function getRunningSessionIds(targetTabs: Tab[]): string[] {
       return isTeamRunning(teamPlans[tab.sessionId]?.plan, teamWorkbenches[tab.sessionId]?.snapshots.at(-1))
     })
     .map((tab) => tab.sessionId)
+}
+
+/**
+ * Chat tabs "Close Non-Running" may take away: no turn, queued message,
+ * background task, live activity, Agent Team, pending approval, or unsent
+ * composer content, and no running dot on the tab itself. Every rule here is
+ * one that would otherwise keep the session alive elsewhere in the app, so the
+ * command can never stop work it was meant to leave running.
+ *
+ * Non-chat tabs are deliberately left alone: a terminal or the Settings page is
+ * not a conversation.
+ */
+export function getNonRunningSessionTabs(targetTabs: Tab[]): Tab[] {
+  const sessions = useChatStore.getState().sessions
+  const runningIds = new Set(getRunningSessionIds(targetTabs))
+  return targetTabs.filter((tab) => {
+    if (!isSessionTab(tab)) return false
+    // The dot on the strip says running, so this action must not disagree.
+    if (tab.status === 'running' || runningIds.has(tab.sessionId)) return false
+    const session = sessions[tab.sessionId]
+    if (!session) return true
+    return !hasForegroundWork(session) && !hasUnsentComposerDraft(session.composerDraft)
+  })
 }
 
 function hasRemainingTabReferencingSession(
