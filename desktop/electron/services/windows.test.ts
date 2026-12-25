@@ -493,7 +493,26 @@ describe('Electron window service', () => {
     return { window, handlers, bounds }
   }
 
-  it('re-arms the Windows drag hit test on every window state change', () => {
+  it('does not nudge the frame when switching apps or restoring a minimized window', () => {
+    vi.useFakeTimers()
+    try {
+      const { window, handlers } = fakeDragHitTestWindow()
+      installWindowsDragHitTestRefresh(window as never, 'win32', 100)
+
+      handlers.get('focus')?.()
+      vi.advanceTimersByTime(100)
+      expect(window.setBounds).not.toHaveBeenCalled()
+
+      handlers.get('restore')?.()
+      handlers.get('focus')?.()
+      vi.advanceTimersByTime(100)
+      expect(window.setBounds).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('re-arms the Windows drag hit test on frame transitions', () => {
     vi.useFakeTimers()
     try {
       const { window, handlers, bounds } = fakeDragHitTestWindow()
@@ -502,10 +521,8 @@ describe('Electron window service', () => {
 
       expect([...handlers.keys()].sort()).toEqual([
         'enter-full-screen',
-        'focus',
         'leave-full-screen',
         'maximize',
-        'restore',
         'unmaximize',
       ])
 
@@ -527,15 +544,15 @@ describe('Electron window service', () => {
 
       installWindowsDragHitTestRefresh(window as never, 'win32', 100)
 
-      // Unmaximizing emits unmaximize, restore and focus back to back.
-      handlers.get('unmaximize')?.()
-      handlers.get('restore')?.()
+      handlers.get('leave-full-screen')?.()
       vi.advanceTimersByTime(60)
-      handlers.get('focus')?.()
+      handlers.get('unmaximize')?.()
       vi.advanceTimersByTime(60)
       // The cancelled timers must not fire; only the last one is still pending.
       expect(window.getBounds).not.toHaveBeenCalled()
 
+      // Returning focus must not delay the pending frame refresh.
+      handlers.get('focus')?.()
       vi.advanceTimersByTime(40)
       expect(window.getBounds).toHaveBeenCalledTimes(1)
       expect(window.setBounds).toHaveBeenCalledTimes(2)
