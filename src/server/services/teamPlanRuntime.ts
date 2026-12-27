@@ -101,6 +101,10 @@ export type WorkerRuntime = {
   shutdownTurnPending?: boolean
   /** The turn in flight is a slash command the user ran in this member's conversation. */
   commandTurnPending?: boolean
+  /** A turn has been admitted to this worker process and its result has not finished settling yet. */
+  turnInFlight?: boolean
+  /** Message keys already accepted by sendMessage while their mailbox read-mark is still settling. */
+  deliveredMessageKeys?: Set<string>
 }
 
 export type TeamLaunch = {
@@ -380,6 +384,10 @@ function workerSdkUrl(sessionId: string): string {
 
 async function startWorkerProcess(launch: TeamLaunch, worker: WorkerRuntime, resume: boolean): Promise<void> {
   const generation = worker.processGeneration = (worker.processGeneration ?? 0) + 1
+  worker.turnInFlight = false
+  worker.powerTurnPending = false
+  worker.commandTurnPending = false
+  worker.shutdownTurnPending = false
   const { member } = worker
   const snapshot = member.agentSnapshot
   if (!snapshot) throw new Error(`Missing approved preset for ${member.name}`)
@@ -448,8 +456,8 @@ async function startWorkerProcess(launch: TeamLaunch, worker: WorkerRuntime, res
     const completed = worker.powerTurnPending && message.is_error === false && (!message.subtype || message.subtype === 'success')
     worker.powerTurnPending = false
     void migrationMaintenance.track(trackWorkerPowerOperation(worker, async () => {
-      await handleWorkerResult(launch, worker, message)
-      if (completed && !launch.stopped && !launch.pausedAt && !worker.stoppedByUser) powerActivityClock.completed()
+      const continued = await handleWorkerResult(launch, worker, message)
+      if (!continued && completed && !launch.stopped && !launch.pausedAt && !worker.stoppedByUser) powerActivityClock.completed()
     })).catch(error => console.error(`[TeamPlanRuntime] cannot record ${member.name}'s turn`, error))
   })
 }
@@ -519,17 +527,22 @@ function cancelAutoContinue(worker: WorkerRuntime): void {
 }
 
 async function autoContinueWorker(launch: TeamLaunch, worker: WorkerRuntime, retry: WorkerAutoContinue, fresh: () => boolean): Promise<void> {
+  let sent = false
+  let claimed = false
   try {
-    if (!fresh()) return
+    if (!fresh() || worker.turnInFlight) return
     // Queued mail resumes the member anyway, with the newer context.
-    if ((await readUnreadMessages(worker.member.name, launch.plan.teamName)).length > 0 || !fresh()) return
+    if ((await readPendingWorkerMessages(worker, launch.plan.teamName)).length > 0 || !fresh() || worker.turnInFlight) return
+    worker.turnInFlight = true
+    claimed = true
     const started = await updateWorkerEntry(launch, worker, entry =>
       fresh() && !entry.isActive ? { ...entry, isActive: true } : entry)
     if (!started || !fresh()) return
     worker.powerTurnPending = true
     const { reason, metadata: { attempt, max } } = retry
-    const sent = await conversationService.sendMessage(worker.sessionId, formatTeammateAutoContinuePrompt(reason, attempt, max), undefined, { canSend: fresh })
+    sent = await conversationService.sendMessage(worker.sessionId, formatTeammateAutoContinuePrompt(reason, attempt, max), undefined, { canSend: fresh })
     if (sent || !fresh()) return
+    worker.powerTurnPending = false
     // No retry is scheduled any more: report the failure instead of leaving a
     // stale countdown that also keeps a /goal lead waiting on this member.
     const recorded = await updateWorkerEntry(launch, worker, current => {
@@ -539,110 +552,144 @@ async function autoContinueWorker(launch: TeamLaunch, worker: WorkerRuntime, ret
     })
     if (recorded && fresh()) await notifyFailure(launch, worker, `${reason} (could not continue automatically; message ${worker.member.name} to retry)`)
   } finally {
+    if (claimed && !sent && fresh()) {
+      worker.turnInFlight = false
+      worker.powerTurnPending = false
+    }
     if (worker.autoContinue === retry) worker.autoContinue = undefined
   }
 }
 
-async function handleWorkerResult(launch: TeamLaunch, worker: WorkerRuntime, message: { is_error?: boolean; result?: unknown }): Promise<void> {
-  if (launch.stopped) return
+async function handleWorkerResult(launch: TeamLaunch, worker: WorkerRuntime, message: { is_error?: boolean; result?: unknown }): Promise<boolean> {
   const expected = { sequence: launch.controlSequence ?? 0, generation: worker.processGeneration ?? 0 }
   const fresh = () => (launch.controlSequence ?? 0) === expected.sequence && (worker.processGeneration ?? 0) === expected.generation
-  const updateEntry = (update: (entry: MemberEntry) => MemberEntry) => updateWorkerEntry(launch, worker, update, expected)
-  cancelAutoContinue(worker)
-  const resultAt = Date.now()
-  worker.lastResultAt = resultAt
-  const alive = conversationService.hasSession(worker.sessionId)
-  const text = typeof message.result === 'string' ? message.result : ''
-  const failed = !alive || message.is_error === true
-  const answeredShutdown = worker.shutdownTurnPending === true
-  worker.shutdownTurnPending = false
-  if (worker.commandTurnPending && alive) {
-    // A command the user ran here (/compact, a skill) is not work the lead
-    // waits on, so the lead is not told. A command that worked resolves the
-    // failure it was run for; the member then waits for its next message.
+  let turnReleased = false
+  const releaseTurn = () => {
+    if (turnReleased) return
+    turnReleased = true
+    if (fresh()) worker.turnInFlight = false
+  }
+  try {
+    if (launch.stopped) return false
+    const updateEntry = (update: (entry: MemberEntry) => MemberEntry) => updateWorkerEntry(launch, worker, update, expected)
+    cancelAutoContinue(worker)
+    const resultAt = Date.now()
+    worker.lastResultAt = resultAt
+    const alive = conversationService.hasSession(worker.sessionId)
+    const text = typeof message.result === 'string' ? message.result : ''
+    const failed = !alive || message.is_error === true
+    const answeredShutdown = worker.shutdownTurnPending === true
+    worker.shutdownTurnPending = false
+    if (worker.commandTurnPending && alive) {
+      // A command the user ran here (/compact, a skill) is not work the lead
+      // waits on, so the lead is not told. A command that worked resolves the
+      // failure it was run for; the member then waits for its next message.
+      worker.commandTurnPending = false
+      if (failed) {
+        await updateEntry(entry => ({ ...entry, isActive: false, lastError: firstLine(text || 'The command failed') }))
+        releaseTurn()
+        return false
+      }
+      worker.autoContinueAttempts = 0
+      // The command made room or ran a skill; it did not resume the member's
+      // work. Whatever stopped it (an error, the user's Stop, a restart) stays
+      // on record, so the lead still hears with the user's next message that
+      // this member waits to be woken.
+      await updateEntry(entry => withoutFailure({ ...entry, isActive: false }))
+      releaseTurn()
+      return false
+    }
     worker.commandTurnPending = false
-    if (failed) {
-      await updateEntry(entry => ({ ...entry, isActive: false, lastError: firstLine(text || 'The command failed') }))
-      return
+    if (launch.pausedAt) {
+      // The user's Stop already accounted for this turn; a burst of failure
+      // notices would only make the lead restart members the user just halted.
+      await updateEntry(entry => ({ ...entry, isActive: false, ...(alive ? {} : { terminated: true }) }))
+      releaseTurn()
+      return false
     }
-    worker.autoContinueAttempts = 0
-    // The command made room or ran a skill; it did not resume the member's
-    // work. Whatever stopped it (an error, the user's Stop, a restart) stays
-    // on record, so the lead still hears with the user's next message that
-    // this member waits to be woken.
-    await updateEntry(entry => withoutFailure({ ...entry, isActive: false }))
-    return
-  }
-  worker.commandTurnPending = false
-  if (launch.pausedAt) {
-    // The user's Stop already accounted for this turn; a burst of failure
-    // notices would only make the lead restart members the user just halted.
-    await updateEntry(entry => ({ ...entry, isActive: false, ...(alive ? {} : { terminated: true }) }))
-    return
-  }
-  if (!failed) {
-    worker.autoContinueAttempts = 0
-    clearFailure(worker)
-    await updateEntry(entry => withoutFailure({ ...entry, isActive: false }))
-    if (!fresh()) return
-    await notifyLead(launch, worker, { idleReason: 'available', ...(text ? { result: text } : {}) })
-    return
-  }
-  const shutdownApproved = !alive && await approvedShutdown(launch, worker)
-  if (!fresh()) return
-  if (shutdownApproved) {
-    // It left because the lead asked it to and it agreed. Every process exit
-    // arrives here as an error result; recording this one as a failure showed
-    // a finished team as broken and told the lead its members had crashed.
-    worker.autoContinueAttempts = 0
-    clearFailure(worker)
-    await updateEntry(entry => withoutFailure({ ...entry, isActive: false, terminated: true }))
-    return
-  }
-  const reason = firstLine(text || 'The member process exited')
-  if (alive && answeredShutdown && !isTransientWorkerFailure(text)) {
-    // Asked to shut down, it could not even take the turn to answer (its
-    // context or its account no longer allows one), and a retry would fail
-    // the same way. Do what its approval would have done, so the lead can end
-    // the team instead of waiting on a member that can never reply.
-    worker.shutdownRequestedAt = undefined
-    await conversationService.stopSessionAndWait(worker.sessionId, undefined, { requireExit: true })
-    await updateEntry(entry => ({ ...entry, isActive: false, terminated: true, lastError: reason }))
-    if (!fresh()) return
-    await notifyFailure(launch, worker, `${worker.member.name} could not answer the shutdown request (${reason}), so the team runtime stopped it. Its conversation is kept.`)
-    return
-  }
-  if (alive && isTransientWorkerFailure(text) && worker.autoContinueAttempts < timing.autoContinueDelaysMs.length) {
-    const attempt = ++worker.autoContinueAttempts
-    const nextAt = resultAt + timing.autoContinueDelaysMs[attempt - 1]!
-    const retry: WorkerAutoContinue = { reason, metadata: { attempt, max: timing.autoContinueDelaysMs.length, nextAt } }
-    worker.autoContinue = retry
-    const canContinue = () => worker.autoContinue === retry && fresh() && admissionOpen(launch, expected.sequence)
-      && !launch.controlResuming && !launch.pausePending && !migrationMaintenance.isActive && conversationService.hasSession(worker.sessionId)
-    // A retry checks the roster for idleness. Publish it before arming, even
-    // when lock contention means the backoff has already elapsed.
-    const published = await updateEntry(entry => canContinue()
-      ? { ...entry, isActive: false, lastError: reason, autoRetry: retry.metadata }
-      : entry)
-    if (!published || !canContinue()) {
-      if (worker.autoContinue === retry) cancelAutoContinue(worker)
-      return
+    if (!failed) {
+      worker.autoContinueAttempts = 0
+      clearFailure(worker)
+      // Keep the worker active and defer idle_notification while queued mail is
+      // immediately handed off into the next turn.
+      const handedOff = await deliverQueuedMessagesAfterTurn(launch, worker, expected)
+      if (handedOff) {
+        turnReleased = true
+        return true
+      }
+      if (!fresh()) return false
+      await updateEntry(entry => withoutFailure({ ...entry, isActive: false }))
+      releaseTurn()
+      if (!fresh()) return false
+      await notifyLead(launch, worker, { idleReason: 'available', ...(text ? { result: text } : {}) })
+      return false
     }
-    retry.timer = setTimeout(() => {
-      void migrationMaintenance.track(trackWorkerPowerOperation(worker, () => autoContinueWorker(launch, worker, retry, canContinue))).catch(error => console.error(`[TeamPlanRuntime] cannot continue ${worker.member.name}`, error))
-    }, Math.max(0, nextAt - Date.now()))
-    retry.timer.unref?.()
-    return
+    const shutdownApproved = !alive && await approvedShutdown(launch, worker)
+    if (!fresh()) return false
+    if (shutdownApproved) {
+      // It left because the lead asked it to and it agreed. Every process exit
+      // arrives here as an error result; recording this one as a failure showed
+      // a finished team as broken and told the lead its members had crashed.
+      worker.autoContinueAttempts = 0
+      clearFailure(worker)
+      await updateEntry(entry => withoutFailure({ ...entry, isActive: false, terminated: true }))
+      releaseTurn()
+      return false
+    }
+    const reason = firstLine(text || 'The member process exited')
+    if (alive && answeredShutdown && !isTransientWorkerFailure(text)) {
+      // Asked to shut down, it could not even take the turn to answer (its
+      // context or its account no longer allows one), and a retry would fail
+      // the same way. Do what its approval would have done, so the lead can end
+      // the team instead of waiting on a member that can never reply.
+      worker.shutdownRequestedAt = undefined
+      await conversationService.stopSessionAndWait(worker.sessionId, undefined, { requireExit: true })
+      await updateEntry(entry => ({ ...entry, isActive: false, terminated: true, lastError: reason }))
+      releaseTurn()
+      if (!fresh()) return false
+      await notifyFailure(launch, worker, `${worker.member.name} could not answer the shutdown request (${reason}), so the team runtime stopped it. Its conversation is kept.`)
+      return false
+    }
+    if (alive && isTransientWorkerFailure(text) && worker.autoContinueAttempts < timing.autoContinueDelaysMs.length) {
+      const attempt = ++worker.autoContinueAttempts
+      const nextAt = resultAt + timing.autoContinueDelaysMs[attempt - 1]!
+      const retry: WorkerAutoContinue = { reason, metadata: { attempt, max: timing.autoContinueDelaysMs.length, nextAt } }
+      worker.autoContinue = retry
+      const canContinue = () => worker.autoContinue === retry && fresh() && admissionOpen(launch, expected.sequence)
+        && !launch.controlResuming && !launch.pausePending && !migrationMaintenance.isActive && conversationService.hasSession(worker.sessionId)
+      // Release turn ownership before the roster write so a newer message can
+      // supersede this retry even if the team file lock is contended; the
+      // `canContinue()` guard prevents this write from clobbering that turn.
+      releaseTurn()
+      // A retry checks the roster for idleness. Publish it before arming, even
+      // when lock contention means the backoff has already elapsed.
+      const published = await updateEntry(entry => canContinue()
+        ? { ...entry, isActive: false, lastError: reason, autoRetry: retry.metadata }
+        : entry)
+      if (!published || !canContinue()) {
+        if (worker.autoContinue === retry) cancelAutoContinue(worker)
+        return false
+      }
+      retry.timer = setTimeout(() => {
+        void migrationMaintenance.track(trackWorkerPowerOperation(worker, () => autoContinueWorker(launch, worker, retry, canContinue))).catch(error => console.error(`[TeamPlanRuntime] cannot continue ${worker.member.name}`, error))
+      }, Math.max(0, nextAt - Date.now()))
+      retry.timer.unref?.()
+      return false
+    }
+    const exhausted = alive && isTransientWorkerFailure(text)
+    await updateEntry(entry => {
+      const { autoRetry: _autoRetry, ...rest } = entry as MemberEntry & { autoRetry?: unknown }
+      return { ...rest, isActive: false, lastError: reason, ...(alive ? {} : { terminated: true }) }
+    })
+    releaseTurn()
+    if (!fresh()) return false
+    await notifyFailure(launch, worker, alive
+      ? exhausted ? `${reason} (automatic retries exhausted; message ${worker.member.name} to continue)` : reason
+      : `${worker.member.name}'s process exited (${reason}). Messaging it restarts it from its saved conversation.`)
+    return false
+  } finally {
+    releaseTurn()
   }
-  const exhausted = alive && isTransientWorkerFailure(text)
-  await updateEntry(entry => {
-    const { autoRetry: _autoRetry, ...rest } = entry as MemberEntry & { autoRetry?: unknown }
-    return { ...rest, isActive: false, lastError: reason, ...(alive ? {} : { terminated: true }) }
-  })
-  if (!fresh()) return
-  await notifyFailure(launch, worker, alive
-    ? exhausted ? `${reason} (automatic retries exhausted; message ${worker.member.name} to continue)` : reason
-    : `${worker.member.name}'s process exited (${reason}). Messaging it restarts it from its saved conversation.`)
 }
 
 /**
@@ -691,13 +738,64 @@ function clearFailure(worker: WorkerRuntime): void {
 
 // ── Supervisor ──────────────────────────────────────────────────────────────
 
+function teammateMessageKey(message: TeammateMessage): string {
+  return message.id || JSON.stringify([message.from, message.timestamp, message.text])
+}
+
+async function readPendingWorkerMessages(worker: WorkerRuntime, teamName: string): Promise<TeammateMessage[]> {
+  const unread = await readUnreadMessages(worker.member.name, teamName)
+  const delivered = worker.deliveredMessageKeys
+  if (!delivered || delivered.size === 0) return unread
+  return unread.filter(message => !delivered.has(teammateMessageKey(message)))
+}
+
+async function deliverQueuedMessagesAfterTurn(
+  launch: TeamLaunch,
+  worker: WorkerRuntime,
+  expected: { sequence: number; generation: number },
+): Promise<boolean> {
+  const canDeliver = () => !migrationMaintenance.isActive && !launch.pausePending && !launch.controlResuming
+    && admissionOpen(launch, expected.sequence)
+    && (worker.processGeneration ?? 0) === expected.generation
+    && worker.released && !worker.starting && !worker.commandTurnPending
+    && conversationService.hasSession(worker.sessionId)
+  if (!canDeliver()) return false
+  const team = readTeamFile(launch.plan.teamName)
+  if (!team || incarnationOf(team) !== launch.plan.incarnationId) return false
+  const unread = await readPendingWorkerMessages(worker, launch.plan.teamName)
+  if (!canDeliver() || unread.length === 0) return false
+  const commandAt = unread.findIndex(message => isUserCommand(message))
+  if (commandAt === 0) return false
+  const messages = commandAt === -1 ? unread : unread.slice(0, commandAt)
+  if (worker.controlHoldAt) {
+    const freshInstruction = messages.some(message => {
+      const at = Date.parse(message.timestamp)
+      return message.from === 'user' ? at >= worker.controlHoldAt! : message.from === TEAM_LEAD_NAME && (launch.lastUserIntentAt ?? 0) > worker.controlHoldAt! && at >= launch.lastUserIntentAt!
+    })
+    if (!freshInstruction) return false
+    worker.controlHoldAt = undefined
+    worker.controlHoldError = false
+  }
+  const held = worker.brief !== undefined && !messages.some(message => message.from === 'user' || isShutdownRequest(message.text))
+  if (held) return false
+  return deliverToWorkerOnce(launch, worker, messages, { alreadyInFlight: true })
+}
+
 async function deliverToWorker(launch: TeamLaunch, worker: WorkerRuntime, messages: TeammateMessage[]): Promise<boolean> {
   return trackWorkerPowerOperation(worker, () => deliverToWorkerOnce(launch, worker, messages))
 }
 
-async function deliverToWorkerOnce(launch: TeamLaunch, worker: WorkerRuntime, messages: TeammateMessage[]): Promise<boolean> {
+async function deliverToWorkerOnce(
+  launch: TeamLaunch,
+  worker: WorkerRuntime,
+  messages: TeammateMessage[],
+  options?: { alreadyInFlight?: boolean },
+): Promise<boolean> {
   const sequence = launch.controlSequence ?? 0
-  if (!admissionOpen(launch, sequence)) return false
+  const generation = worker.processGeneration ?? 0
+  const stillCurrent = () => admissionOpen(launch, sequence) && (worker.processGeneration ?? 0) === generation
+  if (!stillCurrent()) return false
+  if (!options?.alreadyInFlight && worker.turnInFlight) return false
   cancelAutoContinue(worker)
   // A new instruction starts a fresh retry budget: the lead or the user has
   // looked at the failure and decided the member should go on.
@@ -705,32 +803,61 @@ async function deliverToWorkerOnce(launch: TeamLaunch, worker: WorkerRuntime, me
   // The message replaces any scheduled retry and answers the last failure;
   // the turn it starts records its own outcome.
   worker.stoppedByUser = false
-  await updateWorkerEntry(launch, worker, entry => withoutFailure({ ...entry, isActive: true, terminated: false }))
-  if (!admissionOpen(launch, sequence)) return false
-  // A member that has not started yet gets its approved instructions with the
-  // first thing it is told, unless that is only to shut down.
-  const starts = worker.brief !== undefined && !messages.every(message => isShutdownRequest(message.text))
-  if (messages.some(message => isShutdownRequest(message.text))) {
-    worker.shutdownRequestedAt = Date.now()
-    worker.shutdownTurnPending = true
+  worker.turnInFlight = true
+  let sent = false
+  const keys = messages.map(teammateMessageKey)
+  const delivered = worker.deliveredMessageKeys ??= new Set()
+  let trackedDelivery = false
+  try {
+    await updateWorkerEntry(launch, worker, entry => withoutFailure({ ...entry, isActive: true, terminated: false }), { sequence, generation })
+    if (!stillCurrent()) return false
+    // A member that has not started yet gets its approved instructions with the
+    // first thing it is told, unless that is only to shut down.
+    const starts = worker.brief !== undefined && !messages.every(message => isShutdownRequest(message.text))
+    const isShutdown = messages.some(message => isShutdownRequest(message.text))
+    const previousShutdownRequestedAt = worker.shutdownRequestedAt
+    if (isShutdown) {
+      worker.shutdownRequestedAt = Date.now()
+      worker.shutdownTurnPending = true
+    }
+    const text = formatTeammateMessages(messages)
+    worker.powerTurnPending = true
+    const accepted = await conversationService.sendMessage(worker.sessionId, starts ? `${worker.brief}\n\n${text}` : text, undefined, {
+      canSend: stillCurrent,
+      onCommitted: () => {
+        trackedDelivery = true
+        for (const key of keys) delivered.add(key)
+      },
+    })
+    if (!accepted) {
+      if (stillCurrent()) {
+        worker.powerTurnPending = false
+        if (isShutdown) {
+          worker.shutdownTurnPending = false
+          worker.shutdownRequestedAt = previousShutdownRequestedAt
+        }
+        if (!options?.alreadyInFlight) await updateWorkerEntry(launch, worker, entry => ({ ...entry, isActive: false }), { sequence, generation })
+      }
+      return false
+    }
+    sent = true
+    if (!stillCurrent()) return true
+    clearFailure(worker)
+    if (starts) {
+      worker.brief = undefined
+      await updateWorkerEntry(launch, worker, ({ awaitingDependencies: _awaiting, ...entry }) => entry, { sequence, generation })
+    }
+    const ids = new Set(messages.map(message => message.id).filter(Boolean))
+    const legacy = new Set(messages.filter(message => !message.id).map(message => JSON.stringify([message.from, message.timestamp, message.text])))
+    await markMessagesAsReadByPredicate(worker.member.name, message => message.id ? ids.has(message.id) : legacy.has(JSON.stringify([message.from, message.timestamp, message.text])), launch.plan.teamName)
+    return true
+  } finally {
+    if (trackedDelivery) for (const key of keys) delivered.delete(key)
+    if (!sent && !options?.alreadyInFlight && stillCurrent()) {
+      worker.turnInFlight = false
+      worker.powerTurnPending = false
+    }
   }
-  const text = formatTeammateMessages(messages)
-  worker.powerTurnPending = true
-  const accepted = await conversationService.sendMessage(worker.sessionId, starts ? `${worker.brief}\n\n${text}` : text, undefined, { canSend: () => admissionOpen(launch, sequence) })
-  if (!accepted) {
-    if (admissionOpen(launch, sequence)) await updateWorkerEntry(launch, worker, entry => ({ ...entry, isActive: false }))
-    return false
-  }
-  if (!admissionOpen(launch, sequence)) return true
-  clearFailure(worker)
-  if (starts) {
-    worker.brief = undefined
-    await updateWorkerEntry(launch, worker, ({ awaitingDependencies: _awaiting, ...entry }) => entry)
-  }
-  const ids = new Set(messages.map(message => message.id).filter(Boolean))
-  const legacy = new Set(messages.filter(message => !message.id).map(message => JSON.stringify([message.from, message.timestamp, message.text])))
-  await markMessagesAsReadByPredicate(worker.member.name, message => message.id ? ids.has(message.id) : legacy.has(JSON.stringify([message.from, message.timestamp, message.text])), launch.plan.teamName)
-  return true
 }
 
 /**
@@ -739,7 +866,7 @@ async function deliverToWorkerOnce(launch: TeamLaunch, worker: WorkerRuntime, me
  * a dependency chain stalls until the lead happens to notice.
  */
 async function wakeForReadyTask(launch: TeamLaunch, worker: WorkerRuntime, entry: MemberEntry | undefined, tasks: Task[]): Promise<void> {
-  if (!entry || entry.isActive || worker.autoContinue || !conversationService.hasSession(worker.sessionId)) return
+  if (!entry || entry.isActive || worker.turnInFlight || worker.autoContinue || !conversationService.hasSession(worker.sessionId)) return
   if (worker.lastResultAt === undefined || Date.now() - worker.lastResultAt < timing.unblockedTaskWakeDelayMs) return
   const unresolved = unresolvedTaskIds(tasks)
   const ready = tasks.find(task => task.owner === worker.member.name && task.status === 'pending' && !worker.wokenForTaskIds.has(task.id)
@@ -757,8 +884,11 @@ async function wakeForReadyTask(launch: TeamLaunch, worker: WorkerRuntime, entry
 /** The user's slash command, sent as typed so the member's own CLI runs it. */
 async function deliverCommandToWorker(launch: TeamLaunch, worker: WorkerRuntime, command: TeammateMessage): Promise<void> {
   const sequence = launch.controlSequence ?? 0
-  const fresh = () => !launch.stopped && !launch.pausePending && (launch.controlSequence ?? 0) === sequence
+  const generation = worker.processGeneration ?? 0
+  const fresh = () => !launch.stopped && !launch.pausePending && (launch.controlSequence ?? 0) === sequence && (worker.processGeneration ?? 0) === generation
+  if (!fresh() || worker.turnInFlight) return
   return trackWorkerPowerOperation(worker, async () => {
+    if (!fresh() || worker.turnInFlight) return
     if (worker.autoContinue) {
       // A retry was pending; the command takes that turn instead. Like any
       // stopped member it then waits to be woken, and the lead is told so.
@@ -766,19 +896,41 @@ async function deliverCommandToWorker(launch: TeamLaunch, worker: WorkerRuntime,
       worker.wakeNoticePending = true
     }
     cancelAutoContinue(worker)
-    await updateWorkerEntry(launch, worker, entry => ({ ...entry, isActive: true, terminated: false }))
-    if (!fresh()) return
+    worker.turnInFlight = true
     worker.commandTurnPending = true
-    const accepted = await conversationService.sendMessage(worker.sessionId, command.text.trim(), undefined, { canSend: fresh })
-    if (!fresh()) return
-    if (!accepted) {
-      worker.commandTurnPending = false
-      await updateWorkerEntry(launch, worker, entry => ({ ...entry, isActive: false }))
-      return
+    let sent = false
+    const key = teammateMessageKey(command)
+    const delivered = worker.deliveredMessageKeys ??= new Set()
+    let trackedDelivery = false
+    try {
+      await updateWorkerEntry(launch, worker, entry => ({ ...entry, isActive: true, terminated: false }), { sequence, generation })
+      if (!fresh()) return
+      const accepted = await conversationService.sendMessage(worker.sessionId, command.text.trim(), undefined, {
+        canSend: fresh,
+        onCommitted: () => {
+          trackedDelivery = true
+          delivered.add(key)
+        },
+      })
+      if (!accepted) {
+        if (fresh()) {
+          worker.commandTurnPending = false
+          await updateWorkerEntry(launch, worker, entry => ({ ...entry, isActive: false }), { sequence, generation })
+        }
+        return
+      }
+      sent = true
+      if (!fresh()) return
+      await markMessagesAsReadByPredicate(worker.member.name, message => command.id
+        ? message.id === command.id
+        : message.from === command.from && message.timestamp === command.timestamp && message.text === command.text, launch.plan.teamName)
+    } finally {
+      if (trackedDelivery) delivered.delete(key)
+      if (!sent && fresh()) {
+        worker.commandTurnPending = false
+        worker.turnInFlight = false
+      }
     }
-    await markMessagesAsReadByPredicate(worker.member.name, message => command.id
-      ? message.id === command.id
-      : message.from === command.from && message.timestamp === command.timestamp && message.text === command.text, launch.plan.teamName)
   })
 }
 
@@ -881,8 +1033,14 @@ async function superviseLaunch(launch: TeamLaunch): Promise<void> {
     // A worker can be stopped without a result (its lead's session was closed
     // or reaped); keep the roster honest so the UI shows it as stopped.
     const entry = team.members.find(member => member.sessionId === worker.sessionId)
-    if (entry && entry.terminated !== true && !conversationService.hasSession(worker.sessionId)) {
-      await updateWorkerEntry(launch, worker, current => ({ ...current, isActive: false, terminated: true }))
+    if (!conversationService.hasSession(worker.sessionId)) {
+      worker.turnInFlight = false
+      worker.powerTurnPending = false
+      worker.commandTurnPending = false
+      worker.shutdownTurnPending = false
+      if (entry && entry.terminated !== true) {
+        await updateWorkerEntry(launch, worker, current => ({ ...current, isActive: false, terminated: true }))
+      }
     }
     // A command the user typed in this member's conversation has the member
     // to itself: nothing else reaches it until the command's turn ends, or the
@@ -890,7 +1048,7 @@ async function superviseLaunch(launch: TeamLaunch): Promise<void> {
     // would never reach the lead.
     if (worker.commandTurnPending) continue
     const pausedAt = launch.pausedAt
-    const unread = (await readUnreadMessages(worker.member.name, launch.plan.teamName)).filter(message =>
+    const unread = (await readPendingWorkerMessages(worker, launch.plan.teamName)).filter(message =>
       pausedAt === undefined || !isObsoleteUserCommand(message, pausedAt),
     )
     if ((launch.controlSequence ?? 0) !== passSequence || launch.pausePending || launch.controlResuming) return
@@ -905,7 +1063,7 @@ async function superviseLaunch(launch: TeamLaunch): Promise<void> {
         void migrationMaintenance.track(restartForCommand(launch, worker))
         continue
       }
-      if (entry?.isActive) continue
+      if (worker.turnInFlight || entry?.isActive) continue
       await deliverCommandToWorker(launch, worker, unread[commandAt]!)
       continue
     }
@@ -923,7 +1081,7 @@ async function superviseLaunch(launch: TeamLaunch): Promise<void> {
     if (launch.explicitResumeAt && worker.explicitResumeDeliveredAt !== launch.explicitResumeAt && !worker.controlHoldError && leadAlive) {
       tasks ??= await listTasks(getCanonicalTeamTaskListId(launch.plan.teamName)).catch(() => [])
       if (readyTasksOf(worker.member.name, tasks).length > 0) {
-        if (entry?.isActive) continue
+        if (worker.turnInFlight || entry?.isActive) continue
         await resumeDeferredTeamMember(launch, worker, passSequence)
         continue
       }
@@ -957,6 +1115,7 @@ async function superviseLaunch(launch: TeamLaunch): Promise<void> {
       void migrationMaintenance.track(restartWorker(launch, worker, fromUser ? 'user' : 'message'))
       continue
     }
+    if (worker.turnInFlight) continue
     await deliverToWorker(launch, worker, messages)
   }
 }
@@ -1142,6 +1301,7 @@ export function holdTeamRuntimeLaunch(launch: TeamLaunch): void {
     worker.shutdownTurnPending = false
     worker.shutdownRequestedAt = undefined
     worker.powerTurnPending = false
+    worker.turnInFlight = false
   }
   powerActivityClock.changed()
 }
@@ -1159,8 +1319,8 @@ export async function resumeTeamRuntimeMember(launch: TeamLaunch, worker: Worker
   if (!fresh()) throw new TeamPlanError('Team control changed before member resume')
   if (ready.length === 0) return false
   const entry = readTeamFile(launch.plan.teamName)?.members.find(member => member.sessionId === worker.sessionId)
-  if (entry?.isActive && conversationService.hasSession(worker.sessionId)) return false
-  const held = await readUnreadMessages(worker.member.name, launch.plan.teamName)
+  if ((entry?.isActive || worker.turnInFlight) && conversationService.hasSession(worker.sessionId)) return false
+  const held = await readPendingWorkerMessages(worker, launch.plan.teamName)
   if (worker.commandTurnPending || held.some(isUserCommand)) throw new TeamPlanError(`${worker.member.name} has a command waiting; let it finish before resuming work`)
   if (!conversationService.hasSession(worker.sessionId) && !await restartWorker(launch, worker, 'user', fresh)) throw new TeamPlanError(`${worker.member.name} could not restart`)
   if (!fresh()) throw new TeamPlanError('Team control changed during member startup')
@@ -1316,7 +1476,11 @@ async function stopTeamPlanRuntimeOnce(planId: string, expectedLifecycle?: TaskL
   launch.stopped = true
   powerActivityClock.changed()
   if (launch.timer) clearInterval(launch.timer)
-  for (const worker of launch.workers.values()) cancelAutoContinue(worker)
+  for (const worker of launch.workers.values()) {
+    cancelAutoContinue(worker)
+    worker.turnInFlight = false
+    worker.powerTurnPending = false
+  }
   launches.delete(planId)
   if (expectedLifecycle) {
     await Promise.all(launch.children.map(id => conversationService.stopSessionAndWait(id, undefined, { keepTeamWorkers: true, requireExit: true })))
@@ -1447,9 +1611,18 @@ export async function launchTeamPlanRuntime(plan: TeamPlanRecord): Promise<{ mem
           }
           return
         }
-        if (worker) worker.powerTurnPending = true
+        if (worker) {
+          worker.powerTurnPending = true
+          worker.turnInFlight = true
+        }
         const sent = await conversationService.sendMessage(id, brief, undefined, { canSend: () => !launch.stopped })
-        if (!sent) throw new Error(`Failed to release ${member.name}`)
+        if (!sent) {
+          if (worker) {
+            worker.powerTurnPending = false
+            worker.turnInFlight = false
+          }
+          throw new Error(`Failed to release ${member.name}`)
+        }
         if (worker) worker.released = true
       })
     }, id => conversationService.stopSessionAndWait(id))
@@ -1808,7 +1981,7 @@ export function hasActiveTeamWorkForParent(parentSessionId: string): boolean {
     if (!launch.running) return true
     const team = readTeamFile(launch.plan.teamName)
     for (const worker of launch.workers.values()) {
-      if (worker.autoContinue || worker.starting || worker.powerOperations) return true
+      if (worker.autoContinue || worker.starting || worker.powerOperations || worker.turnInFlight) return true
       if (!conversationService.hasSession(worker.sessionId)) continue
       if (team?.members.find(entry => entry.sessionId === worker.sessionId)?.isActive) return true
     }
