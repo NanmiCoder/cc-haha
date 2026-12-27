@@ -526,17 +526,26 @@ function cancelAutoContinue(worker: WorkerRuntime): void {
   worker.autoContinue = undefined
 }
 
-async function autoContinueWorker(launch: TeamLaunch, worker: WorkerRuntime, retry: WorkerAutoContinue, fresh: () => boolean): Promise<void> {
+async function autoContinueWorker(
+  launch: TeamLaunch,
+  worker: WorkerRuntime,
+  retry: WorkerAutoContinue,
+  fresh: () => boolean,
+  expected: { sequence: number; generation: number },
+): Promise<void> {
+  const sameEpoch = () => (launch.controlSequence ?? 0) === expected.sequence && (worker.processGeneration ?? 0) === expected.generation
   let sent = false
   let claimed = false
+  let started = false
+  let rosterRolledBack = false
   try {
     if (!fresh() || worker.turnInFlight) return
     // Queued mail resumes the member anyway, with the newer context.
     if ((await readPendingWorkerMessages(worker, launch.plan.teamName)).length > 0 || !fresh() || worker.turnInFlight) return
     worker.turnInFlight = true
     claimed = true
-    const started = await updateWorkerEntry(launch, worker, entry =>
-      fresh() && !entry.isActive ? { ...entry, isActive: true } : entry)
+    started = await updateWorkerEntry(launch, worker, entry =>
+      fresh() && !entry.isActive ? { ...entry, isActive: true } : entry, expected)
     if (!started || !fresh()) return
     worker.powerTurnPending = true
     const { reason, metadata: { attempt, max } } = retry
@@ -549,14 +558,21 @@ async function autoContinueWorker(launch: TeamLaunch, worker: WorkerRuntime, ret
       if (!fresh()) return current
       const { autoRetry: _autoRetry, ...rest } = current
       return { ...rest, isActive: false, lastError: reason }
-    })
+    }, expected)
+    if (recorded) rosterRolledBack = true
     if (recorded && fresh()) await notifyFailure(launch, worker, `${reason} (could not continue automatically; message ${worker.member.name} to retry)`)
   } finally {
-    if (claimed && !sent && fresh()) {
-      worker.turnInFlight = false
-      worker.powerTurnPending = false
+    try {
+      if (started && !sent && !rosterRolledBack && sameEpoch() && !launch.stopped && !launch.pausedAt) {
+        await updateWorkerEntry(launch, worker, entry => entry.isActive ? { ...entry, isActive: false } : entry, expected)
+      }
+    } finally {
+      if (claimed && !sent && sameEpoch()) {
+        worker.turnInFlight = false
+        worker.powerTurnPending = false
+      }
+      if (worker.autoContinue === retry) worker.autoContinue = undefined
     }
-    if (worker.autoContinue === retry) worker.autoContinue = undefined
   }
 }
 
@@ -671,7 +687,7 @@ async function handleWorkerResult(launch: TeamLaunch, worker: WorkerRuntime, mes
         return false
       }
       retry.timer = setTimeout(() => {
-        void migrationMaintenance.track(trackWorkerPowerOperation(worker, () => autoContinueWorker(launch, worker, retry, canContinue))).catch(error => console.error(`[TeamPlanRuntime] cannot continue ${worker.member.name}`, error))
+        void migrationMaintenance.track(trackWorkerPowerOperation(worker, () => autoContinueWorker(launch, worker, retry, canContinue, expected))).catch(error => console.error(`[TeamPlanRuntime] cannot continue ${worker.member.name}`, error))
       }, Math.max(0, nextAt - Date.now()))
       retry.timer.unref?.()
       return false
@@ -739,7 +755,7 @@ function clearFailure(worker: WorkerRuntime): void {
 // ── Supervisor ──────────────────────────────────────────────────────────────
 
 function teammateMessageKey(message: TeammateMessage): string {
-  return message.id || JSON.stringify([message.from, message.timestamp, message.text])
+  return message.id ? `id:${message.id}` : `legacy:${JSON.stringify([message.from, message.timestamp, message.text])}`
 }
 
 async function readPendingWorkerMessages(worker: WorkerRuntime, teamName: string): Promise<TeammateMessage[]> {
@@ -754,31 +770,36 @@ async function deliverQueuedMessagesAfterTurn(
   worker: WorkerRuntime,
   expected: { sequence: number; generation: number },
 ): Promise<boolean> {
-  const canDeliver = () => !migrationMaintenance.isActive && !launch.pausePending && !launch.controlResuming
-    && admissionOpen(launch, expected.sequence)
-    && (worker.processGeneration ?? 0) === expected.generation
-    && worker.released && !worker.starting && !worker.commandTurnPending
-    && conversationService.hasSession(worker.sessionId)
-  if (!canDeliver()) return false
-  const team = readTeamFile(launch.plan.teamName)
-  if (!team || incarnationOf(team) !== launch.plan.incarnationId) return false
-  const unread = await readPendingWorkerMessages(worker, launch.plan.teamName)
-  if (!canDeliver() || unread.length === 0) return false
-  const commandAt = unread.findIndex(message => isUserCommand(message))
-  if (commandAt === 0) return false
-  const messages = commandAt === -1 ? unread : unread.slice(0, commandAt)
-  if (worker.controlHoldAt) {
-    const freshInstruction = messages.some(message => {
-      const at = Date.parse(message.timestamp)
-      return message.from === 'user' ? at >= worker.controlHoldAt! : message.from === TEAM_LEAD_NAME && (launch.lastUserIntentAt ?? 0) > worker.controlHoldAt! && at >= launch.lastUserIntentAt!
-    })
-    if (!freshInstruction) return false
-    worker.controlHoldAt = undefined
-    worker.controlHoldError = false
+  try {
+    const canDeliver = () => !migrationMaintenance.isActive && !launch.pausePending && !launch.controlResuming
+      && admissionOpen(launch, expected.sequence)
+      && (worker.processGeneration ?? 0) === expected.generation
+      && worker.released && !worker.starting && !worker.commandTurnPending
+      && conversationService.hasSession(worker.sessionId)
+    if (!canDeliver()) return false
+    const team = readTeamFile(launch.plan.teamName)
+    if (!team || incarnationOf(team) !== launch.plan.incarnationId) return false
+    const unread = await readPendingWorkerMessages(worker, launch.plan.teamName)
+    if (!canDeliver() || unread.length === 0) return false
+    const commandAt = unread.findIndex(message => isUserCommand(message))
+    if (commandAt === 0) return false
+    const messages = commandAt === -1 ? unread : unread.slice(0, commandAt)
+    if (worker.controlHoldAt) {
+      const freshInstruction = messages.some(message => {
+        const at = Date.parse(message.timestamp)
+        return message.from === 'user' ? at >= worker.controlHoldAt! : message.from === TEAM_LEAD_NAME && (launch.lastUserIntentAt ?? 0) > worker.controlHoldAt! && at >= launch.lastUserIntentAt!
+      })
+      if (!freshInstruction) return false
+      worker.controlHoldAt = undefined
+      worker.controlHoldError = false
+    }
+    const held = worker.brief !== undefined && !messages.some(message => message.from === 'user' || isShutdownRequest(message.text))
+    if (held) return false
+    return await deliverToWorkerOnce(launch, worker, messages, { alreadyInFlight: true })
+  } catch (error) {
+    console.error(`[TeamPlanRuntime] failed to hand off queued messages to ${worker.member.name}:`, error)
+    return false
   }
-  const held = worker.brief !== undefined && !messages.some(message => message.from === 'user' || isShutdownRequest(message.text))
-  if (held) return false
-  return deliverToWorkerOnce(launch, worker, messages, { alreadyInFlight: true })
 }
 
 async function deliverToWorker(launch: TeamLaunch, worker: WorkerRuntime, messages: TeammateMessage[]): Promise<boolean> {
@@ -805,41 +826,40 @@ async function deliverToWorkerOnce(
   worker.stoppedByUser = false
   worker.turnInFlight = true
   let sent = false
+  let rosterActivated = false
   const keys = messages.map(teammateMessageKey)
   const delivered = worker.deliveredMessageKeys ??= new Set()
   let trackedDelivery = false
+  const isShutdown = messages.some(message => isShutdownRequest(message.text))
+  const previousShutdownRequestedAt = worker.shutdownRequestedAt
+  let shutdownArmed = false
   try {
-    await updateWorkerEntry(launch, worker, entry => withoutFailure({ ...entry, isActive: true, terminated: false }), { sequence, generation })
+    rosterActivated = await updateWorkerEntry(launch, worker, entry => withoutFailure({ ...entry, isActive: true, terminated: false }), { sequence, generation })
     if (!stillCurrent()) return false
     // A member that has not started yet gets its approved instructions with the
     // first thing it is told, unless that is only to shut down.
     const starts = worker.brief !== undefined && !messages.every(message => isShutdownRequest(message.text))
-    const isShutdown = messages.some(message => isShutdownRequest(message.text))
-    const previousShutdownRequestedAt = worker.shutdownRequestedAt
     if (isShutdown) {
       worker.shutdownRequestedAt = Date.now()
       worker.shutdownTurnPending = true
+      shutdownArmed = true
     }
     const text = formatTeammateMessages(messages)
     worker.powerTurnPending = true
-    const accepted = await conversationService.sendMessage(worker.sessionId, starts ? `${worker.brief}\n\n${text}` : text, undefined, {
-      canSend: stillCurrent,
-      onCommitted: () => {
-        trackedDelivery = true
-        for (const key of keys) delivered.add(key)
-      },
-    })
-    if (!accepted) {
-      if (stillCurrent()) {
-        worker.powerTurnPending = false
-        if (isShutdown) {
-          worker.shutdownTurnPending = false
-          worker.shutdownRequestedAt = previousShutdownRequestedAt
-        }
-        if (!options?.alreadyInFlight) await updateWorkerEntry(launch, worker, entry => ({ ...entry, isActive: false }), { sequence, generation })
-      }
-      return false
+    let accepted = false
+    try {
+      accepted = await conversationService.sendMessage(worker.sessionId, starts ? `${worker.brief}\n\n${text}` : text, undefined, {
+        canSend: stillCurrent,
+        onCommitted: () => {
+          trackedDelivery = true
+          for (const key of keys) delivered.add(key)
+        },
+      })
+    } catch (error) {
+      console.error(`[TeamPlanRuntime] failed to deliver message to ${worker.member.name}:`, error)
+      accepted = false
     }
+    if (!accepted) return false
     sent = true
     if (!stillCurrent()) return true
     clearFailure(worker)
@@ -850,12 +870,23 @@ async function deliverToWorkerOnce(
     const ids = new Set(messages.map(message => message.id).filter(Boolean))
     const legacy = new Set(messages.filter(message => !message.id).map(message => JSON.stringify([message.from, message.timestamp, message.text])))
     await markMessagesAsReadByPredicate(worker.member.name, message => message.id ? ids.has(message.id) : legacy.has(JSON.stringify([message.from, message.timestamp, message.text])), launch.plan.teamName)
+      .catch(error => console.error(`[TeamPlanRuntime] failed to mark delivered messages as read for ${worker.member.name}:`, error))
     return true
   } finally {
-    if (trackedDelivery) for (const key of keys) delivered.delete(key)
-    if (!sent && !options?.alreadyInFlight && stillCurrent()) {
-      worker.turnInFlight = false
-      worker.powerTurnPending = false
+    try {
+      if (!sent && !options?.alreadyInFlight && rosterActivated && stillCurrent()) {
+        await updateWorkerEntry(launch, worker, entry => entry.isActive ? { ...entry, isActive: false } : entry, { sequence, generation })
+      }
+    } finally {
+      if (trackedDelivery) for (const key of keys) delivered.delete(key)
+      if (!sent && stillCurrent()) {
+        worker.powerTurnPending = false
+        if (shutdownArmed) {
+          worker.shutdownTurnPending = false
+          worker.shutdownRequestedAt = previousShutdownRequestedAt
+        }
+        if (!options?.alreadyInFlight) worker.turnInFlight = false
+      }
     }
   }
 }
@@ -899,36 +930,44 @@ async function deliverCommandToWorker(launch: TeamLaunch, worker: WorkerRuntime,
     worker.turnInFlight = true
     worker.commandTurnPending = true
     let sent = false
+    let rosterActivated = false
     const key = teammateMessageKey(command)
     const delivered = worker.deliveredMessageKeys ??= new Set()
     let trackedDelivery = false
     try {
-      await updateWorkerEntry(launch, worker, entry => ({ ...entry, isActive: true, terminated: false }), { sequence, generation })
+      rosterActivated = await updateWorkerEntry(launch, worker, entry => ({ ...entry, isActive: true, terminated: false }), { sequence, generation })
       if (!fresh()) return
-      const accepted = await conversationService.sendMessage(worker.sessionId, command.text.trim(), undefined, {
-        canSend: fresh,
-        onCommitted: () => {
-          trackedDelivery = true
-          delivered.add(key)
-        },
-      })
-      if (!accepted) {
-        if (fresh()) {
-          worker.commandTurnPending = false
-          await updateWorkerEntry(launch, worker, entry => ({ ...entry, isActive: false }), { sequence, generation })
-        }
-        return
+      let accepted = false
+      try {
+        accepted = await conversationService.sendMessage(worker.sessionId, command.text.trim(), undefined, {
+          canSend: fresh,
+          onCommitted: () => {
+            trackedDelivery = true
+            delivered.add(key)
+          },
+        })
+      } catch (error) {
+        console.error(`[TeamPlanRuntime] failed to deliver command to ${worker.member.name}:`, error)
+        accepted = false
       }
+      if (!accepted) return
       sent = true
       if (!fresh()) return
       await markMessagesAsReadByPredicate(worker.member.name, message => command.id
         ? message.id === command.id
         : message.from === command.from && message.timestamp === command.timestamp && message.text === command.text, launch.plan.teamName)
+        .catch(error => console.error(`[TeamPlanRuntime] failed to mark command as read for ${worker.member.name}:`, error))
     } finally {
-      if (trackedDelivery) delivered.delete(key)
-      if (!sent && fresh()) {
-        worker.commandTurnPending = false
-        worker.turnInFlight = false
+      try {
+        if (!sent && rosterActivated && fresh()) {
+          await updateWorkerEntry(launch, worker, entry => entry.isActive ? { ...entry, isActive: false } : entry, { sequence, generation })
+        }
+      } finally {
+        if (trackedDelivery) delivered.delete(key)
+        if (!sent && fresh()) {
+          worker.commandTurnPending = false
+          worker.turnInFlight = false
+        }
       }
     }
   })
@@ -979,6 +1018,7 @@ async function restartForCommand(launch: TeamLaunch, worker: WorkerRuntime): Pro
  * starts again for this, as it would for a message.
  */
 async function startWhenReady(launch: TeamLaunch, worker: WorkerRuntime, tasks: Task[], held: TeammateMessage[]): Promise<void> {
+  if (worker.turnInFlight) return
   const ready = readyTasksOf(worker.member.name, tasks)
   if (ready.length === 0) return
   if (!conversationService.hasSession(worker.sessionId)) {
@@ -1034,10 +1074,12 @@ async function superviseLaunch(launch: TeamLaunch): Promise<void> {
     // or reaped); keep the roster honest so the UI shows it as stopped.
     const entry = team.members.find(member => member.sessionId === worker.sessionId)
     if (!conversationService.hasSession(worker.sessionId)) {
+      const hadTurnInFlight = worker.turnInFlight === true
       worker.turnInFlight = false
       worker.powerTurnPending = false
       worker.commandTurnPending = false
       worker.shutdownTurnPending = false
+      if (hadTurnInFlight) powerActivityClock.changed()
       if (entry && entry.terminated !== true) {
         await updateWorkerEntry(launch, worker, current => ({ ...current, isActive: false, terminated: true }))
       }
