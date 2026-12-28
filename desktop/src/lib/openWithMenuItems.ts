@@ -1,4 +1,5 @@
 import {
+  buildInstallerMenuItems,
   buildOpenWithItems,
   type OpenWithContext,
   type OpenWithDeps,
@@ -8,13 +9,14 @@ import { openWithContextForHref } from './openWithContextForHref'
 import { getServerBaseUrl } from './desktopRuntime'
 import { getDesktopHost } from './desktopHost'
 import { copyTextToClipboard } from './clipboard'
+import { useUIStore } from '../stores/uiStore'
 import { sessionsApi } from '../api/sessions'
 import type { OpenTarget } from '../stores/openTargetStore'
 import { workspaceOpen } from './workspace/openTarget'
 import { useOpenTargetStore } from '../stores/openTargetStore'
-import { reportOpenFailure } from './systemFileOpen'
+import { reportOpenFailure, resolveAbsoluteOpenPath } from './systemFileOpen'
 import { getSideChatWorkDir, resolveWorkspaceSessionId } from './sideChatSessions'
-import type { PreviewLinkTarget } from './previewLinkRouter'
+import { installerMenuPath, type PreviewLinkTarget } from './previewLinkRouter'
 
 type Translate = (key: string, vars?: Record<string, string>) => string
 
@@ -102,14 +104,59 @@ export function buildOpenWithMenuItems(
  */
 export async function buildOpenWithMenuItemsForHref(
   href: PreviewLinkTarget,
-  opts: OpenWithMenuOptions & { workDir?: string },
+  opts: OpenWithMenuOptions & { workDir?: string; installerOnly?: boolean },
 ): Promise<OpenWithItem[]> {
   const workspaceSessionId = resolveWorkspaceSessionId(opts.sessionId)
-  const ctx = openWithContextForHref(href, {
-    sessionId: workspaceSessionId,
-    serverBaseUrl: getServerBaseUrl(),
-    workDir: opts.workDir ?? getSideChatWorkDir(opts.sessionId),
-  })
+  const workDir = opts.workDir ?? getSideChatWorkDir(opts.sessionId)
+  let ctx: OpenWithContext | null
+  if (opts.installerOnly) {
+    // 不信任 DOM 属性，重新检查路径，且不经过普通文件的打开逻辑。
+    const path = typeof href === 'string' && installerMenuPath(href)
+    if (!path) return []
+    const absolutePath = resolveAbsoluteOpenPath(path, workDir)
+    const local = absolutePath.startsWith('/') ? absolutePath.slice(1) : absolutePath
+    if (!/^(?:[a-z]:[\\/]|\/(?![\\/]))/i.test(absolutePath) || installerMenuPath(local) !== local) {
+      reportOpenFailure(path)
+      return []
+    }
+    // 只把经当前工作区确认的普通文件交给资源管理器。状态未知时仍可复制文字。
+    const isFile = async () => {
+      const { files } = await sessionsApi.statWorkspaceFiles(workspaceSessionId, [absolutePath])
+      return files[0]?.path === absolutePath && files[0].state === 'file'
+    }
+    const deps = {
+      t: opts.t,
+      async openTarget(id: string, target: string) {
+        try {
+          if (!await isFile()) return reportOpenFailure(absolutePath)
+          await useOpenTargetStore.getState().openTarget(id, target)
+        } catch {
+          reportOpenFailure(target)
+        }
+      },
+      async copyPath(text: string) {
+        if (!await copyTextToClipboard(text).catch(() => false)) {
+          useUIStore.getState().addToast({ type: 'error', message: opts.t('common.copyFailed') })
+        }
+      },
+    }
+    try {
+      if (await isFile()) {
+        const targets = await useOpenTargetStore.getState().getTargetsForPath(absolutePath)
+        return buildInstallerMenuItems(absolutePath, workDir, targets, deps)
+      }
+    } catch {
+      // 查询失败和文件已移走均不允许发起系统操作。
+    }
+    reportOpenFailure(absolutePath)
+    return buildInstallerMenuItems(absolutePath, undefined, [], deps)
+  } else {
+    ctx = openWithContextForHref(href, {
+      sessionId: workspaceSessionId,
+      serverBaseUrl: getServerBaseUrl(),
+      workDir,
+    })
+  }
   if (!ctx) return []
 
   if (ctx.kind !== 'file') return buildOpenWithMenuItems(ctx, [], opts)

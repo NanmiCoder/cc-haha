@@ -1,9 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+const stat = vi.hoisted(() => vi.fn())
+const copy = vi.hoisted(() => vi.fn())
+const open = vi.hoisted(() => vi.fn())
+vi.mock('../api/sessions', () => ({ sessionsApi: { statWorkspaceFiles: stat } }))
+vi.mock('./clipboard', () => ({ copyTextToClipboard: copy }))
+
 const getTargetsForPath = vi.hoisted(() => vi.fn())
 vi.mock('../stores/openTargetStore', () => ({
   useOpenTargetStore: {
-    getState: () => ({ getTargetsForPath, openTarget: vi.fn(), editorTargetId: null }),
+    getState: () => ({ getTargetsForPath, openTarget: open, editorTargetId: null }),
   },
 }))
 
@@ -29,6 +35,53 @@ describe('buildOpenWithMenuItemsForHref', () => {
 
   afterEach(() => {
     useUIStore.setState({ toasts: [] })
+  })
+
+  const options = { sessionId: 's1', workDir: 'D:/lab', installerOnly: true, t }
+  const path = 'D:/lab/dist/a.exe'
+
+  it.each(['', 'relative', '//host/share', 'D:/lab/../other'])('拒绝无法安全解析的根目录 %s 并提示', async workDir => {
+    expect(await buildOpenWithMenuItemsForHref('dist/a.exe', { ...options, workDir })).toEqual([])
+    expect(getTargetsForPath).not.toHaveBeenCalled()
+    expect(useUIStore.getState().toasts).toHaveLength(1)
+  })
+
+  it.each(['missing', 'unavailable'])('无法确认普通文件时不调用系统 %s', async state => {
+    stat.mockResolvedValue({ files: [{ path, state }] })
+    const items = await buildOpenWithMenuItemsForHref(path, options)
+    expect(items.map(item => item.id)).toEqual(['copy-path', 'copy-name'])
+    expect(getTargetsForPath).not.toHaveBeenCalled()
+    expect(useUIStore.getState().toasts).toHaveLength(1)
+  })
+
+  it('菜单显示后文件被移动则不再发起定位', async () => {
+    stat.mockResolvedValueOnce({ files: [{ path, state: 'file' }] })
+      .mockResolvedValueOnce({ files: [{ path, state: 'missing' }] })
+    getTargetsForPath.mockResolvedValue([{ id: 'explorer', kind: 'file_manager', platform: 'win32' }])
+    const items = await buildOpenWithMenuItemsForHref(path, options)
+    await items.find(item => item.id === 'fm:explorer')!.onSelect()
+    expect(open).not.toHaveBeenCalled()
+    expect(useUIStore.getState().toasts).toHaveLength(1)
+  })
+
+  it('工作区查询异常时只保留文本操作', async () => {
+    stat.mockRejectedValueOnce(new Error('工作区不可用'))
+    const items = await buildOpenWithMenuItemsForHref(path, options)
+    expect(items.map(item => item.id)).toEqual(['copy-path', 'copy-name'])
+    expect(getTargetsForPath).not.toHaveBeenCalled()
+    expect(useUIStore.getState().toasts).toHaveLength(1)
+  })
+
+  it('资源管理器拒绝和复制失败均显示错误', async () => {
+    stat.mockResolvedValue({ files: [{ path, state: 'file' }] })
+    getTargetsForPath.mockResolvedValue([{ id: 'explorer', kind: 'file_manager', platform: 'win32' }])
+    const items = await buildOpenWithMenuItemsForHref(path, options)
+    open.mockRejectedValue(new Error('已移动'))
+    copy.mockResolvedValueOnce(false).mockRejectedValueOnce(new Error('权限'))
+    for (const id of ['fm:explorer', 'copy-path', 'copy-name']) {
+      await items.find(item => item.id === id)!.onSelect()
+    }
+    expect(useUIStore.getState().toasts.map(item => item.type)).toEqual(['error', 'error', 'error'])
   })
 
   it('says which file could not be opened instead of quietly not opening a menu', async () => {

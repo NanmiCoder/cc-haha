@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { classifyPreviewLink } from './previewLinkRouter'
+import { classifyPreviewLink, installerMenuPath } from './previewLinkRouter'
 
 describe('classifyPreviewLink for a document the workspace can draw', () => {
   it('opens a listed document in the workspace, not the system application', () => {
@@ -147,5 +147,30 @@ describe('classifyPreviewLink', () => {
   it('exposes a normalized path for file kinds', () => {
     expect(classifyPreviewLink('file:///Users/x/index.html').path).toBe('/Users/x/index.html')
     expect(classifyPreviewLink('docs/report.md').path).toBe('docs/report.md')
+  })
+})
+
+describe('installerMenuPath', () => {
+  it.each([
+    ['D:\\lab\\Setup.exe', 'D:\\lab\\Setup.exe'],
+    ['./dist/Setup.exe', 'dist/Setup.exe'],
+    ['.\\dist\\Setup.exe', 'dist\\Setup.exe'],
+    ['dist/Setup.exe', 'dist/Setup.exe'],
+    ['file:///D:/lab/Setup.EXE', 'D:/lab/Setup.EXE'],
+    ['D:/发布%20目录/安装.exe', 'D:/发布 目录/安装.exe'],
+  ])('只向右键菜单提供 %s 的路径', (href, path) => {
+    expect(installerMenuPath(href)).toBe(path)
+    expect(classifyPreviewLink(href).kind).toBe('ignored')
+    expect(classifyPreviewLink({ path }).kind).toBe('ignored')
+  })
+
+  it.each([
+    'https://host/a.exe', 'file://host/a.exe', '//host/a.exe', '\\\\host\\a.exe',
+    'javascript:a.exe', 'dist/a.exe?x.exe', '../a.exe', 'a/%2e%2e/b.exe',
+    'a%2fb.exe', 'a%255cb.exe', 'a%00b.exe', 'a%ZZ.exe', 'D:app.exe',
+    './D:/a.exe', './/host/a.exe', './%2e%2e/a.exe', 'NUL.exe', 'dist/COM1.exe',
+    'a.exe.cmd', 'a.exe:payload.exe', 'a.md', '~/a.exe',
+  ])('拒绝 %s', href => {
+    expect(installerMenuPath(href)).toBeUndefined()
   })
 })

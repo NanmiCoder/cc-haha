@@ -21,7 +21,7 @@ import {
   type FileLinkVerifier,
 } from '@/lib/markdownAutolink'
 import { useFileLinkVerification } from '@/hooks/useFileLinkVerification'
-import { classifyPreviewLink, type PreviewLinkTarget } from '@/lib/previewLinkRouter'
+import { classifyPreviewLink, installerMenuPath, type PreviewLinkTarget } from '@/lib/previewLinkRouter'
 import {
   isMarkdownAudioDestination,
   isSafeMarkdownAudioSource,
@@ -40,6 +40,7 @@ type Props = {
   className?: string
   cache?: boolean
   streaming?: boolean
+  installerMenu?: boolean
   onLinkClick?: (href: PreviewLinkTarget, event: ReactMouseEvent<HTMLDivElement>) => boolean | void
   /**
    * Resolve every image source through a policy owned by the calling surface.
@@ -174,6 +175,9 @@ renderer.link = function (token: Tokens.Link) {
   const target = classifyPreviewLink(token.href)
   if (target.path) {
     return `<a class="${FILE_LINK_CLASS}" ${AUTHORED_FILE_LINK_ATTRIBUTE} ${fileLinkAttributes({ raw: token.href, path: target.path, line: target.line, column: target.column })}>${this.parser.parseInline(token.tokens)}</a>`
+  }
+  if ('installerMenu' in this.options && this.options.installerMenu === true && installerMenuPath(token.href)) {
+    return `<a role="link" data-installer-href="${escapeHtmlAttribute(token.href)}">${this.parser.parseInline(token.tokens)}</a>`
   }
   return renderDefaultLink.call(this, token)
 }
@@ -551,10 +555,11 @@ function filterGuessedFileLinks(part: HtmlPart, keep: (path: string) => boolean)
   return { ...part, content: template.innerHTML }
 }
 
-function parseMarkdown(content: string): { html: string; codeBlocks: CodeBlock[]; mathBlocks: MathBlock[] } {
+function parseMarkdown(content: string, installerMenu = false): { html: string; codeBlocks: CodeBlock[]; mathBlocks: MathBlock[] } {
   pendingCodeBlocks = []
   const { markdown, mathBlocks } = extractMath(content)
-  const html = marked.parse(markdown) as string
+  const options = { async: false as const, installerMenu }
+  const html = marked.parse(markdown, options)
   const codeBlocks = [...pendingCodeBlocks]
   pendingCodeBlocks = []
   return { html, codeBlocks, mathBlocks }
@@ -609,9 +614,9 @@ function evictStreamingMarkdownEntries(): void {
   }
 }
 
-function getCachedMarkdownParse(content: string, streaming: boolean): MarkdownParseResult {
+function getCachedMarkdownParse(content: string, streaming: boolean, installerMenu = false): MarkdownParseResult {
   const cache = streaming ? streamingMarkdownCache : finalizedMarkdownCache
-  const key = buildMarkdownCacheKey(content)
+  const key = (installerMenu ? 'installer:' : '') + buildMarkdownCacheKey(content)
   const cached = cache.get(key)
   if (cached) {
     cache.delete(key)
@@ -619,7 +624,7 @@ function getCachedMarkdownParse(content: string, streaming: boolean): MarkdownPa
     return cached.parsed
   }
 
-  const parsed = parseMarkdown(content)
+  const parsed = parseMarkdown(content, installerMenu)
   const entry: CacheEntry = { parsed, chars: content.length }
   cache.set(key, entry)
 
@@ -761,10 +766,10 @@ function reportImageClick(
   })
 }
 
-export const MarkdownRenderer = memo(function MarkdownRenderer({ content, variant = 'default', className, cache = true, streaming = false, onLinkClick, resolveImageSrc, resolveAudioSrc, onImageClick, fileLinkVerifier }: Props) {
+export const MarkdownRenderer = memo(function MarkdownRenderer({ content, variant = 'default', className, cache = true, streaming = false, installerMenu = false, onLinkClick, resolveImageSrc, resolveAudioSrc, onImageClick, fileLinkVerifier }: Props) {
   const { html, codeBlocks, mathBlocks } = useMemo(
-    () => cache ? getCachedMarkdownParse(content, streaming) : parseMarkdown(content),
-    [cache, content, streaming],
+    () => cache ? getCachedMarkdownParse(content, streaming, installerMenu) : parseMarkdown(content, installerMenu),
+    [cache, content, streaming, installerMenu],
   )
   const proseClasses = useMemo(
     () => getProseClasses(variant, className, Boolean(onImageClick)),

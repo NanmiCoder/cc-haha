@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { buildOpenWithItems, describeFileType, isPreviewableChangedFile, type OpenWithContext, type OpenWithDeps } from './openWithItems'
+import { buildInstallerMenuItems, buildOpenWithItems, describeFileType, isPreviewableChangedFile, type OpenWithContext, type OpenWithDeps } from './openWithItems'
 import type { OpenTarget } from '../stores/openTargetStore'
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -366,5 +366,47 @@ describe('buildOpenWithItems – file context with inAppBrowserUrl (no previewab
     const items = buildOpenWithItems(ctx, [], deps)
     items.find((i) => i.id === 'in-app')!.onSelect()
     expect(deps.openInAppBrowser).toHaveBeenCalledWith(inAppBrowserUrl)
+  })
+})
+
+describe('buildInstallerMenuItems', () => {
+  it('区分文件定位与项目目录，复制三种文本且不调用打开程序', () => {
+    const deps = makeDeps({ copyPath: vi.fn(), copyFileContent: vi.fn() })
+    const path = 'D:\\Lab\\发布 目录\\Setup.EXE'
+    const items = buildInstallerMenuItems(path, 'D:/Lab/', [fmTarget, ideTarget, appTarget, systemTarget], deps)
+    expect(items.map(item => item.id)).toEqual(['fm:finder', 'open-project', 'copy-path', 'copy-relative', 'copy-name'])
+    for (const item of items) item.onSelect()
+    expect(vi.mocked(deps.openTarget).mock.calls).toEqual([['finder', path], ['finder', 'D:/Lab/']])
+    expect(vi.mocked(deps.copyPath!).mock.calls).toEqual([[path], ['发布 目录/Setup.EXE'], ['Setup.EXE']])
+    expect(deps.openSystem).not.toHaveBeenCalled()
+    expect(deps.copyFileContent).not.toHaveBeenCalled()
+  })
+
+  it.each(['D:/labor/dist/a.exe', 'C:/lab/dist/a.exe', 'D:/lab/a.exe'])('不显示重复或不适用的操作 %s', path => {
+    const items = buildInstallerMenuItems(path, 'D:/lab', [fmTarget], makeDeps({ copyPath: vi.fn() }))
+    expect(items.map(item => item.id)).toEqual(['fm:finder', 'copy-path', 'copy-name'])
+  })
+
+  it('盘符和目录大小写不同也保留原始文件名', () => {
+    const deps = makeDeps({ copyPath: vi.fn() })
+    const items = buildInstallerMenuItems('d:/LAB/Bin/A.EXE', 'D:/lab', [fmTarget], deps)
+    items.find(item => item.id === 'copy-relative')!.onSelect()
+    expect(deps.copyPath).toHaveBeenCalledWith('Bin/A.EXE')
+    expect(items.map(item => item.id)).toContain('open-project')
+  })
+
+  it.each(['/WORK', '/work2'])('区分大小写和目录边界 %s', root => {
+    const items = buildInstallerMenuItems('/work/bin/a.exe', root, [fmTarget], makeDeps({ copyPath: vi.fn() }))
+    expect(items.map(item => item.id)).toEqual(['fm:finder', 'copy-path', 'copy-name'])
+  })
+
+  it.each(['D:/a&b', 'D:/%TEMP%', 'D:/a^b', 'D:/a!b'])('不把特殊目录 %s 交给命令解释器', root => {
+    const items = buildInstallerMenuItems(root + '/bin/a.exe', root, [fmTarget], makeDeps({ copyPath: vi.fn() }))
+    expect(items.map(item => item.id)).not.toContain('open-project')
+  })
+
+  it('无文件管理器时保留文本操作', () => {
+    const items = buildInstallerMenuItems('/work/bin/a.exe', '/work', [], makeDeps({ copyPath: vi.fn() }))
+    expect(items.map(item => item.id)).toEqual(['copy-path', 'copy-relative', 'copy-name'])
   })
 })

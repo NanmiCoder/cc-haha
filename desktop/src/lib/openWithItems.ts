@@ -117,6 +117,54 @@ function pushGroup(items: OpenWithItem[], group: OpenWithItem[]): void {
   items.push(...rest)
 }
 
+// 只给安装包提供定位与文本操作，不构造系统打开、编辑器或读取内容的回调。
+export function buildInstallerMenuItems(
+  path: string,
+  workDir: string | undefined,
+  targets: OpenTarget[],
+  deps: Pick<OpenWithDeps, 't' | 'openTarget' | 'copyPath'>,
+): OpenWithItem[] {
+  const items: OpenWithItem[] = []
+  const file = path.replaceAll('\\', '/')
+  const name = file.slice(file.lastIndexOf('/') + 1)
+  const root = workDir?.replaceAll('\\', '/').replace(/\/+$/, '')
+  // 仅按完整目录边界匹配。文件直接位于项目根时，定位和文件名已覆盖另外两项。
+  const prefix = root ? root + '/' : ''
+  const windows = /^[a-z]:\//i.test(prefix)
+  const inside = windows
+    ? file.slice(0, prefix.length).toLowerCase() === prefix.toLowerCase()
+    : file.startsWith(prefix)
+  const relative = prefix && inside ? file.slice(prefix.length) : ''
+  const nested = relative.includes('/')
+  const manager = targets.find(target => target.kind === 'file_manager')
+  if (manager) {
+    items.push({
+      id: 'fm:' + manager.id, label: deps.t(revealKeyForPlatform(manager.platform)),
+      icon: 'file-manager', target: manager, onSelect: () => deps.openTarget(manager.id, path),
+    })
+    // Windows 目录目标由命令解释器处理，仅接受无特殊字符的本地项目路径。
+    const safeRoot = windows ? !/[&|^<>%!"()\p{Cc}]/u.test(prefix) : prefix.startsWith('/')
+    if (nested && workDir && safeRoot) {
+      items.push({
+        id: 'open-project', label: deps.t('openWith.openProjectFolder'),
+        icon: 'file-manager', onSelect: () => deps.openTarget(manager.id, workDir),
+      })
+    }
+  }
+  const copy = deps.copyPath
+  if (copy) {
+    const group: OpenWithItem[] = [
+      { id: 'copy-path', label: deps.t('openWith.copyFullPath'), icon: 'copy', onSelect: () => copy(path) },
+    ]
+    if (nested) {
+      group.push({ id: 'copy-relative', label: deps.t('openWith.copyRelativePath'), icon: 'copy', onSelect: () => copy(relative) })
+    }
+    group.push({ id: 'copy-name', label: deps.t('openWith.copyFileName'), icon: 'copy', onSelect: () => copy(name) })
+    pushGroup(items, group)
+  }
+  return items
+}
+
 export function buildOpenWithItems(ctx: OpenWithContext, targets: OpenTarget[], deps: OpenWithDeps): OpenWithItem[] {
   const items: OpenWithItem[] = []
   if (ctx.kind === 'url') {

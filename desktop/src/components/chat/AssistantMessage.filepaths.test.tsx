@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 const { openBrowser } = vi.hoisted(() => ({ openBrowser: vi.fn() }))
@@ -216,6 +216,47 @@ describe('AssistantMessage file references', () => {
       expect(openPreviewFn).toHaveBeenCalledWith('s1', `/work/QA%20root/${path}`, { line: 9, column: 3 })
     },
   )
+
+  it.each([
+    ['D:\\lab\\Setup.exe', 'D:\\lab\\Setup.exe'],
+    ['./dist/Setup.exe', '/work/dist/Setup.exe'],
+    ['dist/Setup.exe', '/work/dist/Setup.exe'],
+  ])('安装包 %s 按项目范围提供定位和复制操作', async (href, path) => {
+    render(<AssistantMessage sessionId="s1" content={'[安装包](' + href + ')'} />)
+    const link = screen.getByRole('link', { name: '安装包' })
+    expect(link).not.toHaveAttribute('href')
+    fireEvent.click(link)
+    expect(openPreviewFn).not.toHaveBeenCalled()
+    fireEvent.contextMenu(link)
+    await waitFor(() => expect(getTargetsForPath).toHaveBeenCalledWith(path))
+    const items = await screen.findAllByRole('menuitem')
+    expect(items.map(item => item.textContent)).toEqual(path.startsWith('/work/')
+      ? ['openWith.revealIn.darwin', 'openWith.openProjectFolder', 'openWith.copyFullPath', 'openWith.copyRelativePath', 'openWith.copyFileName']
+      : ['openWith.revealIn.darwin', 'openWith.copyFullPath', 'openWith.copyFileName'])
+    fireEvent.click(screen.getByRole('menuitem', { name: 'openWith.copyFullPath' }))
+    expect(copyTextToClipboard).toHaveBeenCalledWith(path)
+  })
+
+  it('流式或无会话的消息不接管安装包链接', () => {
+    const content = '[安装包](dist/a.exe)'
+    const view = render(<AssistantMessage content={content} sessionId="s1" isStreaming />)
+    expect(view.container.querySelector('[data-installer-href]')).toBeNull()
+    view.rerender(<AssistantMessage content={content} />)
+    expect(view.container.querySelector('[data-installer-href]')).toBeNull()
+  })
+
+  it('较慢的首次右键响应不能覆盖后一次菜单', async () => {
+    let finish!: (items: typeof openTargets) => void
+    getTargetsForPath.mockReturnValueOnce(new Promise<typeof openTargets>(resolve => { finish = resolve }))
+    render(<AssistantMessage sessionId="s1" content="[甲](dist/a.exe) [乙](dist/b.exe)" />)
+    fireEvent.contextMenu(screen.getByRole('link', { name: '甲' }))
+    await waitFor(() => expect(getTargetsForPath).toHaveBeenCalledWith('/work/dist/a.exe'))
+    fireEvent.contextMenu(screen.getByRole('link', { name: '乙' }))
+    await screen.findByRole('menu')
+    await act(async () => { finish(openTargets) })
+    fireEvent.click(screen.getByRole('menuitem', { name: 'openWith.copyFileName' }))
+    expect(copyTextToClipboard).toHaveBeenCalledWith('b.exe')
+  })
 
   it('uses the same literal percent filename in a Markdown context menu', async () => {
     render(<AssistantMessage sessionId="s1" content={'[open](docs/literal%2520name.md:7)'} />)

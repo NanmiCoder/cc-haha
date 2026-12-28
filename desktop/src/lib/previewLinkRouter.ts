@@ -26,6 +26,27 @@ export type PreviewLinkTarget = string | PreviewFileRef
 /** POSIX absolute (`/…`) or Windows drive (`X:\` / `X:/`). */
 const DRIVE_PATH_RE = /^[a-zA-Z]:[\\/]/
 
+// 仅用于显式安装包链接的右键菜单，不能授予预览或系统打开权限。
+export function installerMenuPath(href: string): string | undefined {
+  if (!/\.exe$/i.test(href) || /%2f|%5c/i.test(href)) return
+  const raw = href.replace(/^file:\/\/\/(?=[a-z]:\/)/i, '')
+  let path: string
+  try {
+    path = decodeURIComponent(raw)
+  } catch {
+    return
+  }
+  if (/^\.[\\/]/.test(path)) {
+    path = path.slice(2)
+    if (DRIVE_PATH_RE.test(path)) return
+  }
+  const local = path.replace(DRIVE_PATH_RE, '')
+  if (/^[\\/~]|[:%?#*"<>|]|\p{Cc}/u.test(local)) return
+  if (local.split(/[\\/]/).some(part => !part || /[. ]$/.test(part) ||
+    /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/i.test(part))) return
+  return path
+}
+
 function extOf(p: string): string {
   const m = /\.([a-z0-9]+)(?:[?#].*)?$/i.exec(p)
   const g = m?.[1]

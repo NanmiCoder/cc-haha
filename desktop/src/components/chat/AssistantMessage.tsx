@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useState } from 'react'
+import { memo, useCallback, useMemo, useRef, useState } from 'react'
 import type { MouseEvent as ReactMouseEvent } from 'react'
 import { MarkdownRenderer } from '../markdown/MarkdownRenderer'
 import { OpenWithMenu } from '@/components/composite/OpenWithMenu'
@@ -119,6 +119,7 @@ export const AssistantMessage = memo(function AssistantMessage({
     [aliases, mentions, pending, workDir],
   )
 
+  const menuRequest = useRef(0)
   const [openWith, setOpenWith] = useState<{ items: OpenWithItem[]; anchor: DOMRect } | null>(null)
   const [viewer, setViewer] = useState<{ images: Array<{ src: string; name: string; path?: string }>; index: number } | null>(null)
 
@@ -148,22 +149,26 @@ export const AssistantMessage = memo(function AssistantMessage({
   const handleContextMenu = useCallback(
     (event: ReactMouseEvent<HTMLDivElement>) => {
       if (!sessionId) return
+      const request = ++menuRequest.current
+      setOpenWith(null)
       const target = event.target as HTMLElement | null
-      const link = target?.closest<HTMLAnchorElement>('a[data-file-path], a[href]')
-      const href = fileRefFromElement(link) ?? link?.getAttribute('href')
+      const link = target?.closest<HTMLAnchorElement>('a[data-file-path], a[href], a[data-installer-href]')
+      const installer = link?.getAttribute('data-installer-href')
+      const href = installer ?? fileRefFromElement(link) ?? link?.getAttribute('href')
       if (!href) return
 
       event.preventDefault()
       const anchor = link!.getBoundingClientRect()
       void (async () => {
-        const items = await buildOpenWithMenuItemsForHref(resolveAssistantFileHref(href, content, aliases), {
+        const items = await buildOpenWithMenuItemsForHref(installer ?? resolveAssistantFileHref(href, content, aliases), {
+          installerOnly: !!installer,
           sessionId,
           workDir,
           // Cast t: useTranslation takes TranslationKey, the builder takes string.
           // Every key it looks up is a valid TranslationKey, so this is safe.
           t: (key, vars) => t(key as TranslationKey, vars),
         })
-        if (items.length > 0) setOpenWith({ items, anchor })
+        if (request === menuRequest.current && link?.isConnected && items.length > 0) setOpenWith({ items, anchor })
       })()
     },
     [aliases, content, sessionId, t, workDir],
@@ -306,6 +311,7 @@ export const AssistantMessage = memo(function AssistantMessage({
             className="chat-reading-markdown"
             content={content}
             variant={documentLayout ? 'document' : 'default'}
+            installerMenu={!!sessionId && !actionMenu.enabled && !isStreaming}
             streaming={isStreaming}
             onLinkClick={sessionId ? handleLinkClick : undefined}
             resolveImageSrc={resolveAssistantImageSrc}

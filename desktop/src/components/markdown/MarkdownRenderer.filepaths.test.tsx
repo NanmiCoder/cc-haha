@@ -1,3 +1,4 @@
+import '@testing-library/jest-dom'
 import { describe, expect, it, vi } from 'vitest'
 import { render } from '@testing-library/react'
 import { MarkdownRenderer } from './MarkdownRenderer'
@@ -28,6 +29,17 @@ function fileLinks(container: HTMLElement) {
 }
 
 describe('MarkdownRenderer file references', () => {
+  it('同一内容在助手和普通页面之间切换时不复用安装包锚点', () => {
+    const content = '[下载](dist/Setup.exe) [官网](https://example.org/a.exe)'
+    const view = render(<MarkdownRenderer content={content} />)
+    expect(view.container.querySelector('a')).toHaveAttribute('href', 'dist/Setup.exe')
+    view.rerender(<MarkdownRenderer content={content} installerMenu />)
+    expect(view.container.querySelector('a')).toHaveAttribute('data-installer-href', 'dist/Setup.exe')
+    expect(view.container.querySelectorAll('a')[1]).toHaveAttribute('href', 'https://example.org/a.exe')
+    view.rerender(<MarkdownRenderer content={content} />)
+    expect(view.container.querySelector('a')).toHaveAttribute('href', 'dist/Setup.exe')
+  })
+
   it('links the shape our system prompt asks the model to produce', () => {
     const links = fileLinks(renderMarkdown('已修复 desktop/src/lib/foo.ts:42 的越界。'))
     expect(links).toHaveLength(1)
