@@ -7,7 +7,9 @@ import { getLiveSessionActivitySnapshot } from '../hooks/useLiveSessionActivity'
 import { isPlaceholderSessionTitle } from '../lib/sessionTitle'
 import { isTeamRunning } from '../lib/teamRunning'
 import { releaseWorkspaceSession } from '../lib/workspace/releaseSession'
+import type { RuntimeSelection } from '../types/runtime'
 import { useChatStore } from './chatStore'
+import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSessionStore } from './sessionStore'
 import { useTeamPlanStore } from './teamPlanStore'
 import { useTeamRuntimeControlStore } from './teamRuntimeControlStore'
@@ -305,7 +307,9 @@ export async function reopenClosedSessionTab(): Promise<boolean> {
     if (useTabStore.getState().tabs.some((tab) => tab.sessionId === closed.sessionId)) continue
 
     let session = useSessionStore.getState().sessions.find((s) => s.id === closed.sessionId)
+    let runtimeSelections: Record<string, RuntimeSelection> | undefined
     if (!session) {
+      runtimeSelections = useSessionRuntimeStore.getState().selections
       try {
         session = await sessionsApi.getSummary(closed.sessionId)
       } catch (error) {
@@ -316,7 +320,7 @@ export async function reopenClosedSessionTab(): Promise<boolean> {
       }
     }
     untrackStoppedReferencedLead(session.id)
-    useSessionStore.getState().openHistoricalSession(session)
+    useSessionStore.getState().openHistoricalSession(session, runtimeSelections)
     useChatStore.getState().connectToSession(session.id)
     return true
   }
