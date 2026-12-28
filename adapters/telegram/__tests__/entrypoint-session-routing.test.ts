@@ -370,12 +370,21 @@ describe('Telegram entrypoint session routing', () => {
     expect(store.get('704')?.workDir).toBe(project)
   })
 
-  it('surfaces out-of-scope projects in /projects and /new', async () => {
+  it('surfaces out-of-scope projects in /projects, /sessions, /resume, and /new', async () => {
     const inScope = { projectName: 'repo', realPath: project, projectPath: '-fixture-repo', branch: 'main', sessionCount: 3 }
     const outOfScope = { projectName: 'outside', realPath: outsideProject, projectPath: '-outside', branch: 'main', sessionCount: 1 }
     try {
       recentProjectsOverride = [inScope, outOfScope]
       await text(706, '/projects')
+      expect(texts(706).at(-1)).toContain('repo')
+      expect(texts(706).at(-1)).toContain('另有 1 个项目在 IM 允许的项目范围之外，未显示。')
+
+      await text(706, '/sessions projects')
+      expect(texts(706).at(-1)).toContain('repo')
+      expect(texts(706).at(-1)).toContain('另有 1 个项目在 IM 允许的项目范围之外，未显示。')
+      await text(706, '/cancel')
+
+      await text(706, '/resume')
       expect(texts(706).at(-1)).toContain('repo')
       expect(texts(706).at(-1)).toContain('另有 1 个项目在 IM 允许的项目范围之外，未显示。')
 

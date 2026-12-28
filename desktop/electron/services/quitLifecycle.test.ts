@@ -57,6 +57,10 @@ function quitFixture(failingStep?: string, rejectServer = false, rejectPublicAcc
       cleanup('server')()
       return { stopAllAndWait: () => serverDone }
     },
+    killOrphanSidecars: vi.fn(() => 0),
+    unpackedRoot: () => '/fixture/desktop',
+    appendHostDiagnostic: vi.fn(),
+    electronHostDiagnosticsFile: () => '/fixture/electron-host.log',
     console: { error: vi.fn() },
   }
   runInNewContext(source.slice(start), context)
@@ -99,6 +103,7 @@ describe('Electron quit lifecycle', () => {
     await settle()
     expect(fixture.app.quit).toHaveBeenCalledOnce()
     expect(fixture.exit).toHaveBeenCalledOnce()
+    expect(fixture.context.killOrphanSidecars).toHaveBeenCalledOnce()
   })
 
   it.each(['idlePower', 'window', 'tray', 'terminal', 'preview', 'pet', 'p2p', 'publicAccess'])(

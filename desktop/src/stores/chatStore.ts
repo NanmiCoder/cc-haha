@@ -761,7 +761,17 @@ type ChatStore = {
     sessionId: string,
     message: Omit<QueuedUserMessage, 'id' | 'createdAt'>,
   ) => string
-  updateQueuedUserMessage: (sessionId: string, messageId: string, content: string) => void
+  updateQueuedUserMessage: (
+    sessionId: string,
+    messageId: string,
+    content: string,
+    patch?: {
+      modelContent?: string
+      attachments?: AttachmentRef[]
+      displayAttachments?: DisplayAttachmentRef[]
+      sessionReferences?: Array<{ sessionId: string }>
+    },
+  ) => void
   removeQueuedUserMessage: (sessionId: string, messageId: string) => void
   sendQueuedUserMessage: (sessionId: string, messageId: string) => void
   clearMessages: (sessionId: string) => void
@@ -5512,19 +5522,34 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     return id
   },
 
-  updateQueuedUserMessage: (sessionId, messageId, content) => {
-    const nextContent = content.trim()
-    if (!nextContent) return
+  updateQueuedUserMessage: (sessionId, messageId, content, patch) => {
+    const nextDisplayContent = content.trim()
+    if (
+      !nextDisplayContent &&
+      !patch?.modelContent?.trim() &&
+      !patch?.attachments?.length &&
+      !patch?.displayAttachments?.length
+    ) return
     set((state) => ({
       sessions: updateSessionIn(state.sessions, sessionId, (session) => ({
-        queuedUserMessages: (session.queuedUserMessages ?? []).map((message) =>
-          message.id === messageId
-            ? {
-                ...message,
-                content: replaceQueuedMessageDisplayContent(message, nextContent),
-                displayContent: nextContent,
-              }
-            : message),
+        queuedUserMessages: (session.queuedUserMessages ?? []).map((message) => {
+          if (message.id !== messageId) return message
+          if (!patch) {
+            return {
+              ...message,
+              content: replaceQueuedMessageDisplayContent(message, nextDisplayContent),
+              displayContent: nextDisplayContent,
+            }
+          }
+          return {
+            ...message,
+            content: patch.modelContent ?? nextDisplayContent,
+            displayContent: nextDisplayContent,
+            attachments: patch.attachments,
+            displayAttachments: patch.displayAttachments,
+            sessionReferences: patch.sessionReferences,
+          }
+        }),
       })),
     }))
   },

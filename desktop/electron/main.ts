@@ -43,7 +43,7 @@ import { OAuthLocalRelayManager } from './services/oauthLocalRelay'
 import { DataMigration } from './services/dataMigration'
 import { areStorageWritesFrozen, setStorageWritesFrozen } from './services/storageMaintenance'
 import { resolveRelocatedAttachmentPath } from '../../src/utils/storageRelocations'
-import { appendHostDiagnostic, electronHostDiagnosticsFile, sanitizeHostDiagnostic } from './services/sidecarManager'
+import { appendHostDiagnostic, electronHostDiagnosticsFile, killOrphanSidecars, sanitizeHostDiagnostic } from './services/sidecarManager'
 import { openDialog, saveDialog } from './services/dialogs'
 import { openExternalUrl, openSystemPath, openSystemSettingsUrl, showSystemItemInFolder } from './services/shell'
 import {
@@ -1889,6 +1889,19 @@ app.whenReady().then(async () => {
     console.log(`[desktop] starting in remote server mode (${startupRemoteConnection.serverUrl}); skipping local sidecar`)
   } else {
     try {
+      // A sidecar orphaned by an earlier crash/exit can keep the fixed server
+      // port (and the public-access gateway port) bound; sweep our own
+      // leftover binaries before reserving the port. Best effort: a cleanup
+      // failure must never block server startup.
+      try {
+        const swept = killOrphanSidecars(unpackedRoot())
+        if (swept > 0) {
+          console.log(`[desktop] terminated ${swept} orphaned sidecar process(es) before server start`)
+          appendHostDiagnostic(electronHostDiagnosticsFile(process.env), `[desktop] terminated ${swept} orphaned sidecar process(es) before server start`)
+        }
+      } catch (cleanupError) {
+        console.error('[desktop] orphan sidecar cleanup failed before server start', cleanupError)
+      }
       await getServerRuntime().startServer()
       if (validation) {
         await getServerRuntime().validateMigrationStartup()
@@ -2056,6 +2069,18 @@ app.on('before-quit', event => {
     } catch (error) {
       console.error('[desktop] graceful server shutdown failed', error)
     } finally {
+      // Never leave a sidecar behind to keep the fixed server port or the
+      // public-access gateway port bound for the next launch. Best effort:
+      // the quit must complete even if the sweep fails.
+      try {
+        const swept = killOrphanSidecars(unpackedRoot())
+        if (swept > 0) {
+          console.log(`[desktop] terminated ${swept} orphaned sidecar process(es) during quit`)
+          appendHostDiagnostic(electronHostDiagnosticsFile(process.env), `[desktop] terminated ${swept} orphaned sidecar process(es) during quit`)
+        }
+      } catch (cleanupError) {
+        console.error('[desktop] orphan sidecar cleanup failed during quit', cleanupError)
+      }
       quitCleanupFinished = true
       app.quit()
     }

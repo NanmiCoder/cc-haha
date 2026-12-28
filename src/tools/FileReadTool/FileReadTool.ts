@@ -699,7 +699,7 @@ export const FileReadTool = buildTool({
         return {
           tool_use_id: toolUseID,
           type: 'tool_result',
-          content: FILE_UNCHANGED_STUB,
+          content: `${FILE_UNCHANGED_STUB} If more lines remain, call Read with offset set to the last line number shown + 1 (e.g. after lines 1–80, use offset=81).`,
         }
       case 'text': {
         let content: string

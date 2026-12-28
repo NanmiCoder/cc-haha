@@ -30,6 +30,7 @@ export type MockReply =
   | { kind: 'error'; status: number; errorType: string; message: string }
 
 type RequestBlock = {
+  name?: string
   type?: string
   text?: string
   content?: unknown
@@ -207,6 +208,16 @@ export function decideReply(request: MockRequest): MockReply {
       if (hasTool(request, tool)) return toolUse(tool, input)
       if (hasTool(request, 'ToolSearch')) return toolUse('ToolSearch', { query: `select:${tool}` })
     }
+  }
+  if (prompt.startsWith('MOCK_READ_PAGINATION ')) {
+    const file_path = JSON.parse(prompt.slice('MOCK_READ_PAGINATION '.length)) as string
+    const input = { file_path, limit: 80 }
+    const result = results.map(toolResultText).join('\n')
+    const reads = messages.filter(message => message.role === 'assistant' &&
+      blocksOf(message).some(block => block.type === 'tool_use' && block.name === 'Read')).length
+    if (reads === 0 || (reads === 1 && result.includes('PAGE_ROW_080_END'))) return toolUse('Read', input)
+    if (reads === 2 && result.includes('offset=81')) return toolUse('Read', { ...input, offset: 81 })
+    return text('Pagination finished')
   }
   // Several writes in one turn, one per request, so a scenario can act between them.
   if (prompt.startsWith('MOCK_WRITE_SEQUENCE ') && hasTool(request, 'Write')) {

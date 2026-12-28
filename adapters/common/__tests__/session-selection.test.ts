@@ -28,7 +28,7 @@ function harness() {
   const events: ServerMessage[] = []
   const fetches: number[] = []
   const state = {
-    sessions: [session('old', tmp)], projects: [project('demo', tmp)],
+    sessions: [session('old', tmp)], projects: [project('demo', tmp)], outOfScopeCount: 0,
     exists: true, open: true, busy: false, now: 0, clears: 0, projectClears: 0,
     preflightError: false, fetchError: false, busyDuringPreflight: false,
     handler: undefined as ((message: ServerMessage) => void) | undefined,
@@ -42,7 +42,7 @@ function harness() {
         fetches.push(offset)
         return { sessions: state.sessions.slice(offset, offset + (options?.limit ?? 20)), total: state.sessions.length }
       },
-      async listRecentProjectsWithScope() { return { projects: state.projects, outOfScopeCount: 0 } },
+      async listRecentProjectsWithScope() { return { projects: state.projects, outOfScopeCount: state.outOfScopeCount } },
       async matchProject(query) {
         const matches = state.projects.filter((p) => p.projectName === query || p.realPath === query)
         return matches.length === 1 ? { project: matches[0] } : matches.length ? { ambiguous: matches } : {}
@@ -211,5 +211,51 @@ describe('IM history selection (#1286)', () => {
     expect(h.notices.at(-1)).toContain('offline')
     expect(h.store.get('chat')?.sessionId).toBe('current')
     expect(h.resets).toEqual([])
+  })
+
+  it('appends the out-of-scope footer to mixed project pickers across pagination and omits it when not applicable', async () => {
+    const h = harness()
+    h.store.delete('chat')
+
+    // Zero out-of-scope projects: exact original output with no scope footer.
+    await h.controller.handleInput('chat', '/sessions')
+    expect(h.notices.at(-1)).toContain('选择历史会话所在的项目：')
+    expect(h.notices.at(-1)).not.toContain('在 IM 允许的项目范围之外')
+
+    // Mixed in-scope + out-of-scope projects on unbound /sessions and across pagination.
+    h.state.projects = Array.from({ length: 10 }, (_, i) => project(`demo-${i + 1}`, path.join(tmp, `demo-${i + 1}`)))
+    h.state.projects[0] = project('demo-1', tmp)
+    h.state.outOfScopeCount = 2
+    await h.controller.handleInput('chat', '/sessions')
+    expect(h.notices.at(-1)).toContain('1. demo-1')
+    expect(h.notices.at(-1)).toEndWith('\n\n另有 2 个项目在 IM 允许的项目范围之外，未显示。')
+
+    await h.controller.handleInput('chat', '/sessions next')
+    expect(h.notices.at(-1)).toContain('第 2/2 页')
+    expect(h.notices.at(-1)).toContain('9. demo-9')
+    expect(h.notices.at(-1)).toEndWith('\n\n另有 2 个项目在 IM 允许的项目范围之外，未显示。')
+
+    await h.controller.handleInput('chat', '/sessions prev')
+    expect(h.notices.at(-1)).toContain('第 1/2 页')
+    expect(h.notices.at(-1)).toEndWith('\n\n另有 2 个项目在 IM 允许的项目范围之外，未显示。')
+
+    // Selecting a project switches to the session list, which must not carry the project scope footer.
+    await h.controller.handleInput('chat', '1')
+    expect(h.notices.at(-1)).toContain('历史 old')
+    expect(h.notices.at(-1)).not.toContain('在 IM 允许的项目范围之外')
+
+    // Bound chat requesting /sessions projects also gets the mixed scope footer.
+    h.store.set('chat', 'current', tmp)
+    h.state.outOfScopeCount = 3
+    await h.controller.handleInput('chat', '/sessions projects')
+    expect(h.notices.at(-1)).toContain('选择历史会话所在的项目：')
+    expect(h.notices.at(-1)).toEndWith('\n\n另有 3 个项目在 IM 允许的项目范围之外，未显示。')
+
+    // All projects out of scope keeps the existing empty-list explanation.
+    h.state.projects = []
+    h.state.outOfScopeCount = 2
+    await h.controller.handleInput('chat', '/sessions projects')
+    expect(h.notices.at(-1)).toContain('找到 2 个项目，但都在 IM 允许的项目范围之外。')
+    expect(h.notices.at(-1)).not.toContain('另有 2 个项目')
   })
 })

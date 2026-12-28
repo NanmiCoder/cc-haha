@@ -421,6 +421,48 @@ describe('isAdapterConfigured', () => {
     })
   })
 
+  it('resolves the default WhatsApp auth dir from the explicit configDir instead of ambient CLAUDE_CONFIG_DIR', () => {
+    const originalWhatsAppAuthDir = process.env.WHATSAPP_AUTH_DIR
+    try {
+      delete process.env.WHATSAPP_AUTH_DIR
+      withConfigDir({}, (ambientDir) => {
+        withConfigDir({}, (explicitDir) => {
+          const ambientAuthDir = path.join(ambientDir, 'whatsapp-auth', 'default')
+          fs.mkdirSync(ambientAuthDir, { recursive: true })
+          fs.writeFileSync(path.join(ambientAuthDir, 'creds.json'), '{}')
+          process.env.CLAUDE_CONFIG_DIR = ambientDir
+
+          const cfg = loadConfig({ configDir: explicitDir, strict: true })
+          expect(cfg.whatsapp.authDir).toBe(path.join(explicitDir, 'whatsapp-auth', 'default'))
+          expect(isAdapterConfigured(cfg, 'whatsapp')).toBe(false)
+        })
+      })
+    } finally {
+      restoreEnv('WHATSAPP_AUTH_DIR', originalWhatsAppAuthDir)
+    }
+  })
+
+  it('also resolves a blank configured WhatsApp authDir from the explicit configDir', () => {
+    const originalWhatsAppAuthDir = process.env.WHATSAPP_AUTH_DIR
+    try {
+      delete process.env.WHATSAPP_AUTH_DIR
+      withConfigDir({}, (ambientDir) => {
+        withConfigDir({ whatsapp: { authDir: '   ' } }, (explicitDir) => {
+          const ambientAuthDir = path.join(ambientDir, 'whatsapp-auth', 'default')
+          fs.mkdirSync(ambientAuthDir, { recursive: true })
+          fs.writeFileSync(path.join(ambientAuthDir, 'creds.json'), '{}')
+          process.env.CLAUDE_CONFIG_DIR = ambientDir
+
+          const cfg = loadConfig({ configDir: explicitDir, strict: true })
+          expect(cfg.whatsapp.authDir).toBe(path.join(explicitDir, 'whatsapp-auth', 'default'))
+          expect(isAdapterConfigured(cfg, 'whatsapp')).toBe(false)
+        })
+      })
+    } finally {
+      restoreEnv('WHATSAPP_AUTH_DIR', originalWhatsAppAuthDir)
+    }
+  })
+
   it('treats a blank authDir as unconfigured rather than resolving to cwd', () => {
     expect(hasWhatsAppCreds('')).toBe(false)
   })

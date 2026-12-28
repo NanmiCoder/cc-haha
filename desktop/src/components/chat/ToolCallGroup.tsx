@@ -133,6 +133,11 @@ type Props = {
   isStreaming?: boolean
   /** This run is the tail of a turn that is still producing into it. */
   isLive?: boolean
+  /**
+   * This content block is the last segment of its split run; see
+   * ActivityGroup. Only forwarded between split levels, never set by callers.
+   */
+  isSplitTail?: boolean
   /** Stable key that survives virtualized row unmount/remount. */
   disclosureKey?: string
   /** A "locate in chat" jump targets this call: open its run and mark its row. */
@@ -250,6 +255,7 @@ function ToolCallGroupContent({
   showOpenRun = true,
   isStreaming,
   isLive = false,
+  isSplitTail = true,
   disclosureKey,
   revealToolUseId,
   activityPresentation = 'inline',
@@ -314,6 +320,7 @@ function ToolCallGroupContent({
             showOpenRun={showOpenRun}
             isStreaming={isStreaming}
             isLive={isLive}
+            isSplitTail={isSplitTail && index === segments.length - 1}
             revealToolUseId={revealToolUseId}
             activityPresentation={activityPresentation}
           />
@@ -470,6 +477,7 @@ function ToolCallGroupContent({
             showOpenRun={showOpenRun}
             isStreaming={isStreaming}
             isLive={isLive}
+            isSplitTail={isSplitTail && index === segments.length - 1}
             disclosureKey={disclosureKey ? `${disclosureKey}:regular:${index}` : undefined}
             revealToolUseId={revealToolUseId}
             activityPresentation={activityPresentation}
@@ -489,6 +497,7 @@ function ToolCallGroupContent({
       activeThinkingId={activeThinkingId}
       isStreaming={isStreaming}
       isLive={isLive}
+      isSplitTail={isSplitTail}
       disclosureKey={disclosureKey}
       revealToolUseId={revealToolUseId}
       awaitingToolUseIds={awaitingToolUseIds}

@@ -42,6 +42,7 @@ function startupFixture(
     p2pTerminator: { refresh: vi.fn(async () => {}) },
     screen: { on: vi.fn() }, mainWindow: null, workspaceBrowserService: null,
     getServerRuntime: () => runtime, serverRuntime: runtime as typeof runtime | null,
+    killOrphanSidecars: vi.fn(() => 0), unpackedRoot: () => '/fixture/desktop',
     getPublicAccessManager: vi.fn(() => ({ restore: async () => { step('publicAccess'); await options.restore } })),
     installApplicationMenu: vi.fn(async () => {}), shouldInstallTray: () => options.tray ?? false,
     installTray: vi.fn(async () => ({ dispose: vi.fn() })), trayController: null,
@@ -61,6 +62,7 @@ describe('migration startup admission boundary', () => {
     expect(f.calls).toEqual(['clearEnv', 'recover', 'applyRoot', 'start', 'validate', 'complete', 'activate', 'window', 'publicAccess'])
     expect(f.env.CC_HAHA_MIGRATION_VALIDATION).toBeUndefined()
     expect(f.context.setStorageWritesFrozen).not.toHaveBeenCalled()
+    expect(f.context.killOrphanSidecars).toHaveBeenCalledOnce()
   })
 
   it('stops the validating runtime before rolling back and restarting the old root', async () => {

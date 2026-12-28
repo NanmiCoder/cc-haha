@@ -743,7 +743,7 @@ class Project {
     }
   }
 
-  private async trackWrite<T>(fn: () => Promise<T>): Promise<T> {
+  async trackWrite<T>(fn: () => Promise<T>): Promise<T> {
     this.incrementPendingWrites()
     try {
       return await fn()
@@ -1714,45 +1714,47 @@ export async function recordTranscript(
   )
   if (cleanedMessages.length === 0) return null
   const sessionId = getSessionId() as UUID
-  const messageSet = await getSessionMessages(sessionId)
-  await project.discardDeletedTranscriptHistory(messageSet, sessionId)
-  const newMessages: typeof cleanedMessages = []
-  let startingParentUuid: UUID | undefined = startingParentUuidHint &&
-    !project.isMessageExcluded(startingParentUuidHint) && messageSet.has(startingParentUuidHint)
-    ? startingParentUuidHint : undefined
-  let seenNewMessage = false
-  for (const m of cleanedMessages) {
-    if (project.isMessageExcluded(m.uuid)) continue
-    if (messageSet.has(m.uuid as UUID)) {
-      // Only track skipped messages that form a prefix. After compaction,
-      // messagesToKeep appear AFTER new CB/summary, so this skips them.
-      if (!seenNewMessage && isChainParticipant(m)) {
-        startingParentUuid = m.uuid as UUID
+  return project.trackWrite(async () => {
+    const messageSet = await getSessionMessages(sessionId)
+    await project.discardDeletedTranscriptHistory(messageSet, sessionId)
+    const newMessages: typeof cleanedMessages = []
+    let startingParentUuid: UUID | undefined = startingParentUuidHint &&
+      !project.isMessageExcluded(startingParentUuidHint) && messageSet.has(startingParentUuidHint)
+      ? startingParentUuidHint : undefined
+    let seenNewMessage = false
+    for (const m of cleanedMessages) {
+      if (project.isMessageExcluded(m.uuid)) continue
+      if (messageSet.has(m.uuid as UUID)) {
+        // Only track skipped messages that form a prefix. After compaction,
+        // messagesToKeep appear AFTER new CB/summary, so this skips them.
+        if (!seenNewMessage && isChainParticipant(m)) {
+          startingParentUuid = m.uuid as UUID
+        }
+      } else {
+        newMessages.push(m)
+        seenNewMessage = true
       }
-    } else {
-      newMessages.push(m)
-      seenNewMessage = true
     }
-  }
-  if (newMessages.length > 0) {
-    await getProject().insertMessageChain(
-      newMessages,
-      false,
-      undefined,
-      startingParentUuid,
-      teamInfo,
+    if (newMessages.length > 0) {
+      await project.insertMessageChain(
+        newMessages,
+        false,
+        undefined,
+        startingParentUuid,
+        teamInfo,
+      )
+    }
+    // Return the last ACTUALLY recorded chain-participant's UUID, OR the
+    // prefix-tracked UUID if no new chain participants were recorded. This lets
+    // callers (useLogMessages) maintain the correct parent chain even when the
+    // slice is all-recorded (rewind, /resume scenarios where every message is
+    // already in messageSet). Progress is skipped — it's written to the JSONL
+    // but nothing chains TO it (see isChainParticipant).
+    const lastRecorded = newMessages.findLast(m =>
+      isChainParticipant(m) && !project.isMessageExcluded(m.uuid),
     )
-  }
-  // Return the last ACTUALLY recorded chain-participant's UUID, OR the
-  // prefix-tracked UUID if no new chain participants were recorded. This lets
-  // callers (useLogMessages) maintain the correct parent chain even when the
-  // slice is all-recorded (rewind, /resume scenarios where every message is
-  // already in messageSet). Progress is skipped — it's written to the JSONL
-  // but nothing chains TO it (see isChainParticipant).
-  const lastRecorded = newMessages.findLast(m =>
-    isChainParticipant(m) && !project.isMessageExcluded(m.uuid),
-  )
-  return (lastRecorded?.uuid as UUID | undefined) ?? startingParentUuid ?? null
+    return (lastRecorded?.uuid as UUID | undefined) ?? startingParentUuid ?? null
+  })
 }
 
 export async function recordSidechainTranscript(

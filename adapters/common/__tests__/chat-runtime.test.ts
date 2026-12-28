@@ -1024,7 +1024,7 @@ describe('ImChatRuntime historical sessions', () => {
     expect(bridge.sent.at(-1)?.content).toBe('/sessions demo')
   })
 
-  it('surfaces out-of-scope projects in /projects empty reply, partial footer, and /new', async () => {
+  it('surfaces out-of-scope projects in /projects empty reply, partial footer, /sessions, and /new', async () => {
     const { runtime, httpClient, notices } = createRuntime()
     httpClient.projects = []
     httpClient.outOfScopeCount = 2
@@ -1036,6 +1036,11 @@ describe('ImChatRuntime historical sessions', () => {
     await inbound(runtime, '/projects')
     expect(notices.at(-1)).toContain('allowed')
     expect(notices.at(-1)).toContain('另有 1 个项目在 IM 允许的项目范围之外，未显示。')
+
+    await inbound(runtime, '/sessions projects')
+    expect(notices.at(-1)).toContain('allowed')
+    expect(notices.at(-1)).toContain('另有 1 个项目在 IM 允许的项目范围之外，未显示。')
+    await inbound(runtime, '/cancel')
 
     httpClient.outOfScopePath = '/outside/project'
     await inbound(runtime, '/new /outside/project')

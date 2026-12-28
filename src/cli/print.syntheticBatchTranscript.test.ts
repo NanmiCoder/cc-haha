@@ -211,7 +211,10 @@ test('unbatched synthetic notice writes top-level isSynthetic: true and stays hi
   expect(replays[0]!.uuid).toBe(noticeUuid)
   expect(replays[0]!.isSynthetic).toBe(true)
 
-  expect(entriesToMessages(readTranscriptEntries(sessionId))).toEqual([])
+  expect(entriesToMessages(userEntries)).toEqual([])
+  const restored = entriesToMessages(readTranscriptEntries(sessionId))
+  expect(restored).toHaveLength(1)
+  expect(textOf(restored[0]!.content)).toBe('ack')
 })
 
 test('mixed batch [human, syntheticNotice] runs one turn, persists separate records, and hides only the notice', async () => {

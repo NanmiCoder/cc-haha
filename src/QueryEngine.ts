@@ -314,6 +314,21 @@ export class QueryEngine {
     this.discoveredSkillNames.clear()
     const persistSession = !isSessionPersistenceDisabled()
     const startTime = Date.now()
+    const pendingTranscriptRecords = new Set<Promise<unknown>>()
+    const trackTranscriptRecord = (recordPromise: Promise<unknown>): void => {
+      const tracked = Promise.resolve(recordPromise)
+        .catch(logError)
+        .finally(() => {
+          pendingTranscriptRecords.delete(tracked)
+        })
+      pendingTranscriptRecords.add(tracked)
+    }
+    const flushPendingTranscript = async (): Promise<void> => {
+      while (pendingTranscriptRecords.size > 0) {
+        await Promise.allSettled([...pendingTranscriptRecords])
+      }
+      await flushSessionStorage()
+    }
 
     // A reset-only tool is not a usable desktop action. Stop before hooks,
     // skill expansion or model sampling when the requested method is absent.
@@ -658,7 +673,7 @@ export class QueryEngine {
     if (persistSession && messagesFromUserInput.length > 0) {
       const transcriptPromise = recordTranscript(messages)
       if (isBareMode() && !isSessionMessage) {
-        void transcriptPromise
+        trackTranscriptRecord(transcriptPromise)
       } else {
         await transcriptPromise
         if (
@@ -666,7 +681,7 @@ export class QueryEngine {
           isEnvTruthy(process.env.CLAUDE_CODE_EAGER_FLUSH) ||
           isEnvTruthy(process.env.CLAUDE_CODE_IS_COWORK)
         ) {
-          await flushSessionStorage()
+          await flushPendingTranscript()
         }
       }
     }
@@ -851,7 +866,7 @@ export class QueryEngine {
           isEnvTruthy(process.env.CLAUDE_CODE_EAGER_FLUSH) ||
           isEnvTruthy(process.env.CLAUDE_CODE_IS_COWORK)
         ) {
-          await flushSessionStorage()
+          await flushPendingTranscript()
         }
       }
 
@@ -897,7 +912,7 @@ export class QueryEngine {
       const checkpointMessage = checkpointMessages.at(-1)
       if (persistSession && checkpointMessage) {
         await fileHistoryCompleteSnapshot(updater => setAppState(prev => ({ ...prev, fileHistory: updater(prev.fileHistory) })), checkpointMessage.uuid).catch(logError)
-        await flushSessionStorage()
+        await flushPendingTranscript()
       }
     }
 
@@ -961,7 +976,7 @@ export class QueryEngine {
         // Enter/ExitWorktree changes cwd inside this turn. Publish it before
         // the tool result, after its worktree-state record is visible to Git/UI
         // readers, rather than waiting for the next user message's init.
-        await flushSessionStorage()
+        await flushPendingTranscript()
         reportedWorktree = currentWorktree
         yield buildSystemInitMessage(systemInitInputs)
       }
@@ -1006,7 +1021,7 @@ export class QueryEngine {
           // useLogMessages.ts fire-and-forgets. enqueueWrite is
           // order-preserving so fire-and-forget here is safe.
           if (message.type === 'assistant') {
-            void recordTranscript(messages)
+            trackTranscriptRecord(recordTranscript(messages))
           } else {
             await recordTranscript(messages)
           }
@@ -1066,7 +1081,7 @@ export class QueryEngine {
           // forking the chain and orphaning the conversation on resume.
           if (persistSession) {
             messages.push(message)
-            void recordTranscript(messages)
+            trackTranscriptRecord(recordTranscript(messages))
           }
           yield* normalizeMessage(message)
           break
@@ -1153,9 +1168,9 @@ export class QueryEngine {
             messages.push(message)
             if (message.attachment.type === 'queued_command' && isPendingSessionMessage(message.attachment.source_uuid)) {
               await recordTranscript(messages)
-              await flushSessionStorage()
+              await flushPendingTranscript()
             } else {
-              void recordTranscript(messages)
+              trackTranscriptRecord(recordTranscript(messages))
             }
           }
           if (message.attachment.type === 'queued_command' && message.attachment.source_uuid) {
@@ -1173,7 +1188,7 @@ export class QueryEngine {
                 isEnvTruthy(process.env.CLAUDE_CODE_EAGER_FLUSH) ||
                 isEnvTruthy(process.env.CLAUDE_CODE_IS_COWORK)
               ) {
-                await flushSessionStorage()
+                await flushPendingTranscript()
               }
             }
             await completeCheckpoint()
@@ -1331,7 +1346,7 @@ export class QueryEngine {
             isEnvTruthy(process.env.CLAUDE_CODE_EAGER_FLUSH) ||
             isEnvTruthy(process.env.CLAUDE_CODE_IS_COWORK)
           ) {
-            await flushSessionStorage()
+            await flushPendingTranscript()
           }
         }
         await completeCheckpoint()
@@ -1378,7 +1393,7 @@ export class QueryEngine {
               isEnvTruthy(process.env.CLAUDE_CODE_EAGER_FLUSH) ||
               isEnvTruthy(process.env.CLAUDE_CODE_IS_COWORK)
             ) {
-              await flushSessionStorage()
+              await flushPendingTranscript()
             }
           }
           await completeCheckpoint()
@@ -1445,7 +1460,7 @@ export class QueryEngine {
         isEnvTruthy(process.env.CLAUDE_CODE_EAGER_FLUSH) ||
         isEnvTruthy(process.env.CLAUDE_CODE_IS_COWORK)
       ) {
-        await flushSessionStorage()
+        await flushPendingTranscript()
       }
     }
 

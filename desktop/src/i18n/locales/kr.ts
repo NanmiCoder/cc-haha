@@ -3568,6 +3568,7 @@ export const kr: Record<TranslationKey, string> = {
   'chat.slashSkillPlugin': '플러그인',
   'chat.pendingMessageGuide': '가이드',
   'chat.pendingMessageGuideNow': '지금 가이드',
+  'chat.pendingMessageGuideNowWithDraft': '지금 가이드 (입력 중인 초안으로 대기 메시지 대체)',
   'chat.pendingMessageEdit': '대기 메시지 편집',
   'chat.pendingMessageDelete': '대기 메시지 삭제',
   'chat.pendingMessageEditInput': '대기 메시지 텍스트',

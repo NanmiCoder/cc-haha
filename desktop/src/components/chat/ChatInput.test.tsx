@@ -1395,6 +1395,263 @@ describe('ChatInput file mentions', () => {
     expect(guidedMessages).toHaveLength(1)
   })
 
+  it('guides a queued message with the current draft instead of sending stale queued text', async () => {
+    useChatStore.setState({
+      sessions: {
+        [sessionId]: {
+          messages: [{ id: 'assistant-stream', type: 'assistant_text', content: 'working', timestamp: 1 }],
+          chatState: 'streaming',
+          connectionState: 'connected',
+          streamingText: 'still answering',
+          streamingToolInput: '',
+          activeToolUseId: null,
+          activeToolName: null,
+          activeThinkingId: null,
+          pendingPermission: null,
+          pendingComputerUsePermission: null,
+          tokenUsage: { input_tokens: 0, output_tokens: 0 },
+          streamingResponseChars: 0,
+          elapsedSeconds: 12,
+          statusVerb: '',
+          slashCommands: [],
+          agentTaskNotifications: {},
+          elapsedTimer: null,
+        },
+      },
+    })
+
+    render(<ChatInput compact />)
+
+    setComposerText('queued original', 14)
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+    expect(screen.getByTestId('pending-user-message')).toHaveTextContent('queued original')
+
+    setComposerText('replacement draft', 17)
+    act(() => {
+      useChatStore.getState().setComposerDraft(sessionId, { input: 'replacement draft', attachments: [] })
+    })
+
+    const guideButton = screen.getByRole('button', { name: /Guide now/i })
+    expect(guideButton).toHaveAttribute('aria-label', 'Guide now (replaces queued message with draft)')
+    expect(guideButton).toHaveAttribute('title', 'Guide now (replaces queued message with draft)')
+
+    fireEvent.click(guideButton)
+
+    expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, {
+      type: 'user_message',
+      content: 'replacement draft',
+      attachments: [],
+    })
+    expect(mocks.wsSend).not.toHaveBeenCalledWith(sessionId, expect.objectContaining({ content: 'queued original' }))
+    expect(getComposerText()).toBe('')
+    expect(useChatStore.getState().sessions[sessionId]?.composerDraft).toBeNull()
+    expect(screen.queryByTestId('pending-user-message')).not.toBeInTheDocument()
+  })
+
+  it('preserves @file mentions when guiding a queued message with a draft', async () => {
+    mocks.search.mockResolvedValue({
+      currentPath: '/repo',
+      parentPath: null,
+      query: 'README',
+      entries: [{ name: 'README.md', path: '/repo/README.md', relativePath: 'README.md', isDirectory: false }],
+    })
+    useChatStore.setState({
+      sessions: {
+        [sessionId]: {
+          ...useChatStore.getState().sessions[sessionId]!,
+          messages: [{ id: 'assistant-stream', type: 'assistant_text', content: 'working', timestamp: 1 }],
+          chatState: 'streaming',
+          connectionState: 'connected',
+          streamingText: 'still answering',
+        },
+      },
+    })
+
+    render(<ChatInput compact />)
+
+    setComposerText('queued original', 15)
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+    expect(screen.getByTestId('pending-user-message')).toHaveTextContent('queued original')
+
+    setComposerText('Please review ', 14)
+    fireEvent.click(screen.getByLabelText('Open composer tools'))
+    fireEvent.change(screen.getByRole('combobox', { name: 'Search skills, connectors, files…' }), { target: { value: 'README' } })
+    fireEvent.click(await screen.findByRole('option', { name: 'README.md' }))
+    await waitFor(() => {
+      expect(document.querySelector('.composer-mention')).toHaveAttribute('data-mention-path', '/repo/README.md')
+    })
+
+    const guideButton = screen.getByRole('button', { name: /Guide now/i })
+    expect(guideButton).toHaveAttribute('aria-label', 'Guide now (replaces queued message with draft)')
+    expect(guideButton).toHaveAttribute('title', 'Guide now (replaces queued message with draft)')
+    fireEvent.click(guideButton)
+
+    expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, {
+      type: 'user_message',
+      content: 'Please review @"/repo/README.md"',
+      attachments: [],
+    })
+    expect(getComposerText()).toBe('')
+    expect(document.querySelector('.composer-mention')).not.toBeInTheDocument()
+    expect(useChatStore.getState().sessions[sessionId]?.composerDraft).toBeNull()
+  })
+
+  it('forwards composer attachments and workspace references and clears all draft state when guiding', () => {
+    useChatStore.setState({
+      sessions: {
+        [sessionId]: {
+          ...useChatStore.getState().sessions[sessionId]!,
+          messages: [{ id: 'assistant-stream', type: 'assistant_text', content: 'working', timestamp: 1 }],
+          chatState: 'streaming',
+          connectionState: 'connected',
+          streamingText: 'still answering',
+          queuedUserMessages: [{
+            id: 'queued-1',
+            content: 'queued original',
+            displayContent: 'queued original',
+            attachments: [{ type: 'file', name: 'stale.txt', path: '/repo/stale.txt' }],
+            createdAt: 1,
+          }],
+          composerDraft: {
+            input: '',
+            attachments: [{
+              id: 'att-1',
+              type: 'file',
+              name: 'notes.txt',
+              path: '/repo/notes.txt',
+              mimeType: 'text/plain',
+              data: 'note-data',
+            }],
+          },
+        },
+      },
+    })
+    act(() => {
+      useWorkspaceChatContextStore.getState().addReference(sessionId, {
+        kind: 'code-comment',
+        path: 'src/a.ts',
+        absolutePath: '/repo/src/a.ts',
+        name: 'a.ts',
+        lineStart: 11,
+        lineEnd: 12,
+        diffSide: 'new',
+        hunkId: 'hunk-1',
+        note: 'Use a shared helper',
+        quote: 'const result = buildResult()',
+      })
+    })
+
+    render(<ChatInput compact />)
+
+    const guideButton = screen.getByRole('button', { name: /Guide now/i })
+    expect(guideButton).toHaveAttribute('aria-label', 'Guide now (replaces queued message with draft)')
+    expect(guideButton).toHaveAttribute('title', 'Guide now (replaces queued message with draft)')
+
+    fireEvent.click(guideButton)
+
+    expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, {
+      type: 'user_message',
+      content: expect.stringContaining('src/a.ts'),
+      attachments: [
+        expect.objectContaining({ type: 'file', name: 'notes.txt', path: '/repo/notes.txt', data: 'note-data' }),
+        expect.objectContaining({ type: 'file', name: 'a.ts', path: '/repo/src/a.ts', lineStart: 11, lineEnd: 12 }),
+      ],
+    })
+    expect(mocks.wsSend).not.toHaveBeenCalledWith(sessionId, expect.objectContaining({
+      attachments: expect.arrayContaining([expect.objectContaining({ name: 'stale.txt' })]),
+    }))
+    expect(useWorkspaceChatContextStore.getState().referencesBySession[sessionId]).toEqual([])
+    expect(useChatStore.getState().sessions[sessionId]?.composerDraft).toBeNull()
+    expect(screen.queryByTestId('diff-comment-card')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('composer-attachment-tray')).not.toBeInTheDocument()
+  })
+
+  it('rejects an oversized draft before mutating the queued message or clearing the composer', () => {
+    useUIStore.setState({ toasts: [] })
+    useChatStore.setState({
+      sessions: {
+        [sessionId]: {
+          ...useChatStore.getState().sessions[sessionId]!,
+          messages: [{ id: 'assistant-stream', type: 'assistant_text', content: 'working', timestamp: 1 }],
+          chatState: 'streaming',
+          connectionState: 'connected',
+          streamingText: 'still answering',
+          queuedUserMessages: [{
+            id: 'queued-1',
+            content: 'queued original',
+            displayContent: 'queued original',
+            attachments: [],
+            createdAt: 1,
+          }],
+          composerDraft: {
+            input: 'huge draft',
+            attachments: [{
+              id: 'att-huge',
+              type: 'image',
+              name: 'huge.png',
+              mimeType: 'image/png',
+              data: `data:image/png;base64,${'A'.repeat(16 * 1024 * 1024 + 1)}`,
+            }],
+          },
+        },
+      },
+    })
+
+    render(<ChatInput compact />)
+
+    const guideButton = screen.getByRole('button', { name: /Guide now/i })
+    fireEvent.click(guideButton)
+
+    expect(mocks.wsSend).not.toHaveBeenCalled()
+    expect(useUIStore.getState().toasts).toContainEqual(expect.objectContaining({ type: 'error' }))
+    expect(screen.getByTestId('pending-user-message')).toHaveTextContent('queued original')
+    expect(getComposerText()).toBe('huge draft')
+    expect(useChatStore.getState().sessions[sessionId]?.queuedUserMessages?.[0]?.displayContent).toBe('queued original')
+    expect(useChatStore.getState().sessions[sessionId]?.composerDraft).toMatchObject({
+      input: 'huge draft',
+      attachments: [expect.objectContaining({ name: 'huge.png' })],
+    })
+  })
+
+  it('updates both aria-label and title on the Guide button across empty, whitespace, and non-empty drafts', () => {
+    useChatStore.setState({
+      sessions: {
+        [sessionId]: {
+          ...useChatStore.getState().sessions[sessionId]!,
+          messages: [{ id: 'assistant-stream', type: 'assistant_text', content: 'working', timestamp: 1 }],
+          chatState: 'streaming',
+          connectionState: 'connected',
+          streamingText: 'still answering',
+          queuedUserMessages: [{
+            id: 'queued-1',
+            content: 'queued original',
+            displayContent: 'queued original',
+            attachments: [],
+            createdAt: 1,
+          }],
+        },
+      },
+    })
+
+    render(<ChatInput compact />)
+
+    const guideButton = screen.getByRole('button', { name: /Guide now/i })
+    expect(guideButton).toHaveAttribute('aria-label', 'Guide now')
+    expect(guideButton).toHaveAttribute('title', 'Guide now')
+
+    setComposerText('   ', 3)
+    expect(guideButton).toHaveAttribute('aria-label', 'Guide now')
+    expect(guideButton).toHaveAttribute('title', 'Guide now')
+
+    setComposerText('new direction', 13)
+    expect(guideButton).toHaveAttribute('aria-label', 'Guide now (replaces queued message with draft)')
+    expect(guideButton).toHaveAttribute('title', 'Guide now (replaces queued message with draft)')
+
+    setComposerText('', 0)
+    expect(guideButton).toHaveAttribute('aria-label', 'Guide now')
+    expect(guideButton).toHaveAttribute('title', 'Guide now')
+  })
+
   describe('while a question is waiting for an answer', () => {
     /**
      * The model is blocked inside the AskUserQuestion tool call, so nothing typed

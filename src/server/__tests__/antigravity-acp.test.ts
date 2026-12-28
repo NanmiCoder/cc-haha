@@ -986,6 +986,16 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
         reply(rpc.id, { stopReason: 'end_turn', usage: { inputTokens: 15, outputTokens: 8 } })
         break
       }
+      if (promptText.includes('[hold-until-cancel]')) {
+        update(sessionId, 'agent_message_chunk', { content: { type: 'text', text: 'Working...' } })
+        const timer = setTimeout(() => {
+          if (activeSlowPrompt?.id !== rpc.id) return
+          activeSlowPrompt = null
+          reply(rpc.id, { stopReason: 'end_turn', usage: { inputTokens: 15, outputTokens: 5 } })
+        }, 15_000)
+        activeSlowPrompt = { id: rpc.id, timer }
+        break
+      }
       if (promptText.includes('[slow-turn]')) {
         update(sessionId, 'agent_message_chunk', { content: { type: 'text', text: 'Working...' } })
         const timer = setTimeout(() => {
@@ -4314,8 +4324,11 @@ describe('Antigravity ACP server core & integration', () => {
       expect(wbBefore.snapshots[0]!.team.members.find(m => m.name === 'reader')?.activity).toBe('active')
 
       // Start an active turn and click Stop (stop_generation)
-      send({ type: 'user_message', content: 'Run swarm task [slow-turn]' })
-      await waitUntil(() => conversationService.isAntigravityResponding(sessionId))
+      send({ type: 'user_message', content: 'Run swarm task [hold-until-cancel]' })
+      await waitUntil(() =>
+        conversationService.isAntigravityResponding(sessionId) &&
+        received.some(m => m.type === 'content_delta' && typeof m.text === 'string' && m.text.includes('Working...')),
+      )
       send({ type: 'stop_generation' })
 
       // Must cancel AND physically stop the agy acp process so background workers/monitors cannot keep running

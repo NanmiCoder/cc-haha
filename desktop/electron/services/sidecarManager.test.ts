@@ -29,6 +29,8 @@ import {
   HOST_DIAGNOSTICS_BYTE_LIMIT,
   HOST_DIAGNOSTICS_LINE_LIMIT,
   killSidecar,
+  killOrphanSidecars,
+  listOrphanSidecarPids,
   parseH5FixedPort,
   preferredServerPorts,
   pushStartupLog,
@@ -792,6 +794,108 @@ describe('Electron sidecar manager', () => {
 
     // Invalid entries are skipped without throwing.
     await expect(reserveServerPort('127.0.0.1', [0, -1, 1.5, 70000])).resolves.toBeGreaterThan(0)
+  })
+
+  it('finds only sidecar processes launched from this installation', () => {
+    // The PID query returns duplicates, junk lines, our own PID and excluded PIDs.
+    const spawnSyncFn = vi.fn(() => ({
+      stdout: `4321\r\n4321\r\nnot-a-pid\r\n4321abc\r\n${process.pid}\r\n9999\r\n`,
+    }))
+    expect(listOrphanSidecarPids('/app/resources/app.asar.unpacked', {
+      platform: 'win32',
+      spawnSyncFn: spawnSyncFn as never,
+      exclude: [9999],
+    })).toEqual([4321])
+    expect(spawnSyncFn).toHaveBeenCalledTimes(1)
+    const [command, args, options] = spawnSyncFn.mock.calls[0] as unknown as [
+      string, string[], { timeout: number; env: NodeJS.ProcessEnv },
+    ]
+    expect(command).toMatch(/powershell\.exe$/i)
+    // The sidecar path is passed through the environment, not spliced into the script.
+    expect(args.join(' ')).toContain('Win32_Process')
+    expect(args.join(' ')).not.toContain('claude-sidecar')
+    expect(options.env.CC_HAHA_ORPHAN_SIDECAR_EXE).toContain('claude-sidecar')
+    expect(options.timeout).toBeGreaterThan(0)
+
+    // Non-Windows hosts have no sidecar process tree to sweep.
+    expect(listOrphanSidecarPids('/app', { platform: 'darwin', spawnSyncFn: spawnSyncFn as never })).toEqual([])
+    // A failed probe must not throw or return garbage.
+    expect(listOrphanSidecarPids('/app', {
+      platform: 'win32',
+      spawnSyncFn: vi.fn(() => ({ error: new Error('timeout') })) as never,
+    })).toEqual([])
+    // A throw from the probe is treated the same way.
+    expect(listOrphanSidecarPids('/app', {
+      platform: 'win32',
+      spawnSyncFn: vi.fn(() => { throw new Error('spawn failed') }) as never,
+    })).toEqual([])
+    // Without SystemRoot the query still resolves the absolute Windows PowerShell path.
+    const fallback = vi.fn(() => ({ stdout: '1\n' }))
+    expect(listOrphanSidecarPids('/app', {
+      platform: 'win32', env: {}, spawnSyncFn: fallback as never,
+    })).toEqual([1])
+    expect(fallback).toHaveBeenCalledWith(
+      expect.stringMatching(/WindowsPowerShell[\\/]v1\.0[\\/]powershell\.exe$/i),
+      expect.any(Array),
+      expect.anything(),
+    )
+  })
+
+  it('kills orphan sidecars with taskkill and tolerates failures', () => {
+    const spawnSyncFn = vi.fn(() => ({ error: undefined, status: 0 }))
+    expect(killOrphanSidecars('/app/resources/app.asar.unpacked', {
+      platform: 'win32',
+      listPids: () => [4321, 4322],
+      spawnSyncFn: spawnSyncFn as never,
+    })).toBe(2)
+    expect(spawnSyncFn).toHaveBeenCalledTimes(2)
+    expect(spawnSyncFn).toHaveBeenCalledWith(
+      expect.stringMatching(/taskkill\.exe$/i),
+      ['/F', '/T', '/PID', '4321'],
+      expect.objectContaining({ windowsHide: true }),
+    )
+
+    expect(killOrphanSidecars('/app', {
+      platform: 'win32',
+      listPids: () => [],
+      spawnSyncFn: spawnSyncFn as never,
+    })).toBe(0)
+
+    const failing = vi.fn(() => ({ error: new Error('access denied') }))
+    expect(killOrphanSidecars('/app', {
+      platform: 'win32',
+      listPids: () => [4321],
+      spawnSyncFn: failing as never,
+    })).toBe(0)
+
+    // A non-zero taskkill exit (e.g. 128 "process not found") is not counted as a kill.
+    const alreadyGone = vi.fn(() => ({ error: undefined, status: 128 }))
+    expect(killOrphanSidecars('/app', {
+      platform: 'win32',
+      listPids: () => [4321],
+      spawnSyncFn: alreadyGone as never,
+    })).toBe(0)
+
+    // A throw from taskkill must not escape the sweep.
+    expect(killOrphanSidecars('/app', {
+      platform: 'win32',
+      listPids: () => [4321],
+      spawnSyncFn: vi.fn(() => { throw new Error('taskkill missing') }) as never,
+    })).toBe(0)
+
+    // A throw from the PID query must not escape the sweep either.
+    expect(killOrphanSidecars('/app', {
+      platform: 'win32',
+      listPids: () => { throw new Error('query failed') },
+      spawnSyncFn: spawnSyncFn as never,
+    })).toBe(0)
+
+    // Non-Windows hosts have no orphan sidecar sweep.
+    expect(killOrphanSidecars('/app', {
+      platform: 'darwin',
+      listPids: () => [4321],
+      spawnSyncFn: spawnSyncFn as never,
+    })).toBe(0)
   })
 
   it('skips preferred ports blocked by browser fetch', async () => {
