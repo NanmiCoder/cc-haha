@@ -131,6 +131,7 @@ export type SessionProjectorOptions = {
   >>
   canCommit?: () => boolean
   signal?: AbortSignal
+  maxSourceBytes?: number
   /** Records longer than this are streamed into a bounded skeleton. */
   recordStreamingThresholdBytes?: number
 }
@@ -283,6 +284,7 @@ class OversizedRecordStream {
 }
 
 const READ_BUFFER_BYTES = 64 * 1024
+export const SESSION_INDEX_MAX_SOURCE_BYTES = 256 * 1024 * 1024
 const REDUCE_CHUNK_LIMIT = 256
 const REDUCE_BYTE_LIMIT = 1024 * 1024
 const ENTRY_INSERT_BATCH_SIZE = 75
@@ -385,6 +387,13 @@ async function streamProjection(options: {
   metrics?: LocalIndexIoMetrics
   assertActive: () => void
   isSubagent?: boolean
+  /**
+   * Byte ceiling for this pass. A source larger than the ceiling is indexed as a prefix and
+   * committed `pending` instead of being rejected: the reduction stops at the last complete
+   * line at or before the ceiling, so `indexedBytes` stays on a newline boundary and the
+   * unread remainder is reported as pending tail.
+   */
+  readLimit: number
   recordStreamingThresholdBytes: number
 }): Promise<{
   projection: TranscriptProjection
@@ -419,6 +428,8 @@ async function streamProjection(options: {
     let recordsRead = projectionRecordCounts.get(options.seed) ?? 0
     let metadataBytes = projectionMetadataBytes.get(options.seed) ?? 0
     const entryLocators: TranscriptEntryLocator[] = []
+    const readEnd = Math.min(options.snapshot.size, options.readLimit)
+    const truncated = readEnd < options.snapshot.size
 
     const flush = (): void => {
       if (chunks.length === 0) return
@@ -476,9 +487,9 @@ async function streamProjection(options: {
       chunkBytes = 0
     }
 
-    while (position < options.snapshot.size) {
+    while (position < readEnd) {
       options.assertActive()
-      const requested = Math.min(READ_BUFFER_BYTES, options.snapshot.size - position)
+      const requested = Math.min(READ_BUFFER_BYTES, readEnd - position)
       const buffer = Buffer.allocUnsafe(requested)
       const { bytesRead } = await handle.read(buffer, 0, requested, position)
       increment(options.metrics, 'bytesRead', bytesRead)
@@ -565,7 +576,23 @@ async function streamProjection(options: {
     }
 
     flush()
-    if (oversized) {
+    if (truncated) {
+      // The bytes after `readEnd` were never read, and any buffered fragment is a line cut by
+      // the ceiling rather than a genuine partial trailing line. Report the whole unread
+      // remainder as pending tail so the source commits `pending` and a later pass resumes
+      // from the last complete line instead of mistaking the cut for end-of-file.
+      if (projection === options.seed) {
+        // Nothing was reduced this pass, so `projection` is still the caller's seed. Reduce an
+        // empty chunk list to obtain an owned clone that keeps the reducer state attached; the
+        // seed itself may be a cached projection shared with a later append.
+        projection = reduceTranscriptWithLocators(
+          [],
+          projection,
+          { isSubagent: options.isSubagent },
+        ).projection
+      }
+      projection.pendingTailBytes = options.snapshot.size - projection.indexedBytes
+    } else if (oversized) {
       // An unterminated oversized tail is only counted. The next append reads
       // it again from `indexedBytes` once its newline arrives.
       oversized.discard()
@@ -715,6 +742,10 @@ export function createSessionProjector(options: SessionProjectorOptions): Sessio
   const verifyFingerprint = options.verifyFingerprint ?? verifySourceFingerprint
   const syncSourceStat = options.syncStat ?? statSync
   const sourceMetadataStat = options.sourceMetadataStat ?? stat
+  const configuredSourceLimit = options.maxSourceBytes ?? SESSION_INDEX_MAX_SOURCE_BYTES
+  const maxSourceBytes = Number.isFinite(configuredSourceLimit)
+    ? Math.max(1, Math.trunc(configuredSourceLimit))
+    : SESSION_INDEX_MAX_SOURCE_BYTES
   const recordStreamingThresholdBytes = Math.min(
     MAX_PROJECTION_RECORD_BYTES,
     Math.max(1, options.recordStreamingThresholdBytes ?? MAX_PROJECTION_RECORD_BYTES),
@@ -931,6 +962,9 @@ export function createSessionProjector(options: SessionProjectorOptions): Sessio
     start: number,
     seed: TranscriptProjection,
     isSubagent = false,
+    // Activity projections have never been size-capped; only `projectSource` passes a ceiling.
+    readLimit = Number.POSITIVE_INFINITY,
+    recordStreamingThresholdBytes = MAX_PROJECTION_RECORD_BYTES,
   ): Promise<{
     projection: TranscriptProjection
     entryLocators: TranscriptEntryLocator[]
@@ -974,6 +1008,7 @@ export function createSessionProjector(options: SessionProjectorOptions): Sessio
       metrics: options.metrics,
       assertActive,
       isSubagent,
+      readLimit,
       recordStreamingThresholdBytes,
     })
     assertActive()
@@ -1003,6 +1038,13 @@ export function createSessionProjector(options: SessionProjectorOptions): Sessio
       } catch (error) {
         return retryFrom(error)
       }
+      const source = await io.statPath(candidate.path).catch(() => null)
+      if (!source) return { kind: 'retry', reason: 'transient-io' }
+      // A source past the ceiling is indexed as a prefix rather than rejected. Rejecting it left
+      // the session invisible forever (the file only grows, so it can never come back under the
+      // ceiling) and pinned the whole index to `degraded`, which forced every session list onto a
+      // full-disk scan. The prefix commits as `pending`, so the session is listable and the
+      // remainder stays accounted for as pending tail.
       const existing = options.index.getSource(candidate.path)
       let action: 'full' | 'append' | 'rebuild' = 'full'
       let start = 0
@@ -1078,12 +1120,19 @@ export function createSessionProjector(options: SessionProjectorOptions): Sessio
       }
       let built
       try {
-        built = await buildProjection(candidate, start, seed)
+        built = await buildProjection(candidate, start, seed, false, maxSourceBytes, recordStreamingThresholdBytes)
       } catch (error) {
         if (action === 'append' && error instanceof TranscriptRebuildRequiredError) {
           action = 'rebuild'
           try {
-            built = await buildProjection(candidate, 0, initialProjection(candidate))
+            built = await buildProjection(
+              candidate,
+              0,
+              initialProjection(candidate),
+              false,
+              maxSourceBytes,
+              recordStreamingThresholdBytes,
+            )
           } catch (rebuildError) {
             return failFrom(rebuildError)
           }

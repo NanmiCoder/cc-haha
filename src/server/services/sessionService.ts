@@ -96,6 +96,7 @@ import type {
   SessionFileMatch,
 } from './localIndex/sessionIndex.js'
 import type { LocalIndexStatus } from './localIndex/types.js'
+import { foldTrailingRuntime, type RuntimeOverlay } from './localIndex/sourceTailRuntime.js'
 import { diagnosticsService } from './diagnosticsService.js'
 import {
   claimUsageIncrement,
@@ -934,6 +935,29 @@ export class SessionService {
   private readonly historyRecoveryCache = new Map<string, SessionHistoryRecovery>()
   private readonly metadataProjectionCache = new Map<string, SessionMetadataProjection & { signature: string }>()
   private readonly metadataProjectionRequests = new Map<string, Promise<SessionMetadataProjection>>()
+  /**
+   * Runtime metadata past a pending source's committed projection, keyed by
+   * transcript path. `end` is where folding stopped, so a growing transcript
+   * only reads its new bytes.
+   *
+   * Populated off the request path: `overlayUnindexedRuntime` only ever reads
+   * this map, it never folds a transcript itself. A miss or a stale
+   * `indexedBytes` queues `refreshUnindexedRuntimeOverlay` on
+   * `overlayRefreshQueue` instead, so a request for a session whose source is
+   * still far behind (a multi-hundred-MB pending gap) returns immediately
+   * with the index's last-known runtime and never blocks the event loop.
+   */
+  private readonly unindexedRuntimeCache = new Map<string, {
+    identity: string
+    indexedBytes: number
+    end: number
+    overlay: RuntimeOverlay
+  }>()
+  /** FIFO of transcript paths queued for `refreshUnindexedRuntimeOverlay`; presence means queued or in-flight. */
+  private readonly overlayRefreshQueue: string[] = []
+  /** Freshest known base overlay per queued path, applied when its turn in the queue comes up. */
+  private readonly overlayRefreshBase = new Map<string, RuntimeOverlay>()
+  private overlayRefreshRunning = false
 
   private readonly sessionHistoryRequests = new Map<string, Promise<{
     messages: MessageEntry[]
@@ -4699,11 +4723,116 @@ export class SessionService {
     }
   }
 
+  /**
+   * A source the index has not read to the end (it is past the source-size
+   * ceiling) keeps the runtime of its last projected session-meta. Desktop
+   * applies list runtimes to open sessions, so a stale value here silently
+   * switches the session back to an old provider/model. Returns the best
+   * runtime known right now and queues a background fold of the unread tail
+   * onto the row; never reads the transcript itself. A pending source can sit
+   * hundreds of MB behind (a cold cache after a restart, several oversized
+   * transcripts at once), and folding that tail is this file's only disk
+   * read -- doing it inline here blocked the whole sidebar list for tens of
+   * seconds per request.
+   */
+  private overlayUnindexedRuntime(row: IndexedSessionRow): IndexedSessionRow {
+    const progress = this.localIndexGateway.getSourceProgress?.(row.transcriptPath)
+    if (!progress || progress.state !== 'pending') return row
+    const filePath = row.transcriptPath
+    const base: RuntimeOverlay = {
+      runtimeProviderId: row.runtimeProviderId,
+      runtimeModelId: row.runtimeModelId,
+      effortLevel: row.effortLevel,
+      openAIFastMode: row.openAIFastMode,
+    }
+    const cached = this.unindexedRuntimeCache.get(filePath)
+    const overlay = cached && cached.indexedBytes === progress.indexedBytes ? cached.overlay : base
+    this.queueUnindexedRuntimeRefresh(filePath, base)
+    return { ...row, ...overlay }
+  }
+
+  /** Queues `filePath` for `refreshUnindexedRuntimeOverlay`, de-duped; cheap enough to call on every hydrate. */
+  private queueUnindexedRuntimeRefresh(filePath: string, base: RuntimeOverlay): void {
+    const alreadyQueuedOrRunning = this.overlayRefreshBase.has(filePath)
+    this.overlayRefreshBase.set(filePath, base)
+    if (alreadyQueuedOrRunning) return
+    this.overlayRefreshQueue.push(filePath)
+    void this.drainOverlayRefreshQueue()
+  }
+
+  /**
+   * Strictly serial: one transcript at a time, yielding a full tick between
+   * files, so a burst of oversized pending sources (several at once after a
+   * cold start) never monopolizes the event loop back-to-back the way the
+   * inline version used to.
+   */
+  private async drainOverlayRefreshQueue(): Promise<void> {
+    if (this.overlayRefreshRunning) return
+    this.overlayRefreshRunning = true
+    try {
+      let filePath: string | undefined
+      while ((filePath = this.overlayRefreshQueue.shift()) !== undefined) {
+        const base = this.overlayRefreshBase.get(filePath)
+        this.overlayRefreshBase.delete(filePath)
+        if (base) await this.refreshUnindexedRuntimeOverlay(filePath, base)
+        await new Promise<void>(resolve => setImmediate(resolve))
+      }
+    } finally {
+      this.overlayRefreshRunning = false
+    }
+  }
+
+  /** Folds the unread tail into `unindexedRuntimeCache`; only ever called off the request path. */
+  private async refreshUnindexedRuntimeOverlay(filePath: string, base: RuntimeOverlay): Promise<void> {
+    try {
+      const progress = this.localIndexGateway.getSourceProgress?.(filePath)
+      if (!progress || progress.state !== 'pending') {
+        this.unindexedRuntimeCache.delete(filePath)
+        return
+      }
+      const cached = this.unindexedRuntimeCache.get(filePath)
+      const handle = await fs.open(filePath, 'r')
+      try {
+        const stat = await handle.stat()
+        const identity = `${stat.dev}:${stat.ino}`
+        if (stat.size <= progress.indexedBytes) {
+          this.unindexedRuntimeCache.set(filePath, { identity, indexedBytes: progress.indexedBytes, end: progress.indexedBytes, overlay: base })
+          return
+        }
+        const resume = cached &&
+          cached.identity === identity &&
+          cached.indexedBytes === progress.indexedBytes &&
+          cached.end <= stat.size
+        const floor = resume ? cached.end : progress.indexedBytes
+        if (resume && floor === stat.size) return
+        const folded = await foldTrailingRuntime(handle, floor, stat.size, resume ? cached.overlay : base)
+        this.unindexedRuntimeCache.set(filePath, { identity, indexedBytes: progress.indexedBytes, end: folded.end, overlay: folded.overlay })
+      } finally {
+        await handle.close()
+      }
+    } catch {
+      // Transient read/open failure, or the transcript changed mid-fold: leave the
+      // cache untouched and let the next hydrate of this path queue a fresh attempt.
+    }
+  }
+
+  /**
+   * Test-only: resolves once every queued/in-flight overlay refresh has
+   * settled. Production code never awaits this -- the whole point of the
+   * queue is that a request never waits on it.
+   */
+  private async overlayRefreshSettled(): Promise<void> {
+    while (this.overlayRefreshRunning || this.overlayRefreshQueue.length > 0 || this.overlayRefreshBase.size > 0) {
+      await new Promise<void>(resolve => setImmediate(resolve))
+    }
+  }
+
   private async hydrateIndexedSession(
-    row: IndexedSessionRow,
+    indexedRow: IndexedSessionRow,
     pathExists = (targetPath: string | null) => this.pathExists(targetPath),
-    archived = this.isSessionArchived(row.id),
+    archived = this.isSessionArchived(indexedRow.id),
   ): Promise<SessionListItem> {
+    const row = this.overlayUnindexedRuntime(indexedRow)
     const workDir = row.workDir
     const projectRoot = await this.resolveProjectRootFromSessionMetadata({
       worktreeSession: row.worktreeSession,
