@@ -6819,20 +6819,38 @@ describe('Sessions API', () => {
     ])
   })
 
-  it('POST /api/sessions/:id/branch forks each visible message even when the latest leaf is hidden', async () => {
+  it.each(['hidden reply', 'compaction'])('POST /api/sessions/:id/branch preserves history before a later %s', async (scenario) => {
     const sessionId = crypto.randomUUID()
     const [prompt, reply, followUp] = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()]
-    await writeSessionFile('-tmp-api-branch-history', sessionId, [
+    const entries: Record<string, unknown>[] = [
       { ...makeUserEntry('first prompt', prompt), sessionId },
       { ...makeAssistantEntry('reply', prompt), uuid: reply, sessionId },
-      { ...makeUserEntry('follow up', followUp), parentUuid: reply, sessionId },
-      { ...makeAssistantEntry('No response requested.'), sessionId, timestamp: '2026-01-01T00:03:00.000Z' },
-    ])
-
+      { ...makeUserEntry('follow up', followUp), parentUuid: reply, sessionId, timestamp: '2026-01-01T00:03:00.000Z' },
+    ]
+    if (scenario === 'hidden reply') {
+      entries.push({ ...makeAssistantEntry('No response requested.'), sessionId, timestamp: '2026-01-01T00:04:00.000Z' })
+    } else {
+      const boundary = crypto.randomUUID()
+      const summary = crypto.randomUUID()
+      entries.push({
+        type: 'system', subtype: 'compact_boundary', uuid: boundary, sessionId,
+        parentUuid: null, logicalParentUuid: followUp, timestamp: '2026-01-01T00:04:00.000Z',
+        compactMetadata: {
+          trigger: 'auto', preTokens: 100,
+          preservedSegment: { headUuid: reply, tailUuid: reply, anchorUuid: summary },
+        },
+      }, {
+        ...makeUserEntry('later summary', summary), sessionId,
+        parentUuid: boundary, isCompactSummary: true, timestamp: '2026-01-01T00:05:00.000Z',
+      })
+    }
+    const sourcePath = await writeSessionFile('-tmp-api-branch-history', sessionId, entries)
+    const sourceBefore = await fs.readFile(sourcePath)
     const url = `${baseUrl}/api/sessions/${sessionId}`
     const history = await fetch(`${url}/messages?mode=full`)
     const { messages } = await history.json() as { messages: { id: string }[] }
-    const ids = messages.map(message => message.id)
+    if (scenario === 'hidden reply') expect(messages).toHaveLength(3)
+    const ids = messages.slice(0, 3).map(message => message.id)
     expect(ids).toEqual([prompt, reply, followUp])
     for (const [index, targetMessageId] of ids.entries()) {
       const res = await fetch(`${url}/branch`, {
@@ -6842,8 +6860,14 @@ describe('Sessions API', () => {
       })
       const branch = await res.json() as { sessionId: string; message?: string }
       expect(res.status, branch.message).toBe(201)
+      const expected = ids.slice(0, index + 1)
       const copied = await service.getSessionMessages(branch.sessionId)
-      expect(copied.map(message => message.id)).toEqual(ids.slice(0, index + 1))
+      expect(copied.map(message => message.id)).toEqual(expected)
+      // History hides some records, so also check exactly what the fork persisted.
+      const forkPath = path.join(path.dirname(sourcePath), `${branch.sessionId}.jsonl`)
+      const saved = parseJSONL<{ uuid?: string }>(await fs.readFile(forkPath))
+      expect(saved.filter(entry => entry.uuid).map(entry => entry.uuid)).toEqual(expected)
+      expect(await fs.readFile(sourcePath)).toEqual(sourceBefore)
     }
   })
 
