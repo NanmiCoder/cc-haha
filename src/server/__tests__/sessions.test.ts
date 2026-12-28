@@ -6819,6 +6819,34 @@ describe('Sessions API', () => {
     ])
   })
 
+  it('POST /api/sessions/:id/branch forks each visible message even when the latest leaf is hidden', async () => {
+    const sessionId = crypto.randomUUID()
+    const [prompt, reply, followUp] = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()]
+    await writeSessionFile('-tmp-api-branch-history', sessionId, [
+      { ...makeUserEntry('first prompt', prompt), sessionId },
+      { ...makeAssistantEntry('reply', prompt), uuid: reply, sessionId },
+      { ...makeUserEntry('follow up', followUp), parentUuid: reply, sessionId },
+      { ...makeAssistantEntry('No response requested.'), sessionId, timestamp: '2026-01-01T00:03:00.000Z' },
+    ])
+
+    const url = `${baseUrl}/api/sessions/${sessionId}`
+    const history = await fetch(`${url}/messages?mode=full`)
+    const { messages } = await history.json() as { messages: { id: string }[] }
+    const ids = messages.map(message => message.id)
+    expect(ids).toEqual([prompt, reply, followUp])
+    for (const [index, targetMessageId] of ids.entries()) {
+      const res = await fetch(`${url}/branch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetMessageId }),
+      })
+      const branch = await res.json() as { sessionId: string; message?: string }
+      expect(res.status, branch.message).toBe(201)
+      const copied = await service.getSessionMessages(branch.sessionId)
+      expect(copied.map(message => message.id)).toEqual(ids.slice(0, index + 1))
+    }
+  })
+
   it('POST /api/sessions/:id/branch should reject sidechain targets', async () => {
     const sessionId = '22222222-2222-4222-8222-222222222222'
     const rootUserId = crypto.randomUUID()

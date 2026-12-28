@@ -3,6 +3,7 @@ import { mkdir, readFile, readdir, writeFile } from 'fs/promises'
 import * as path from 'node:path'
 import type {
   AttributionSnapshotMessage,
+  Entry,
   PersistedWorktreeSession,
   SerializedMessage,
   TranscriptMessage,
@@ -407,10 +408,31 @@ export async function createSessionBranch(
     throw error
   })
 
+  // Reconstruct the selected message's history as it was written. A later
+  // resume can start a different chain, and compaction can prune or reparent it.
+  let branchEntries = sourceEntries
+  if (targetMessageId) {
+    const targetOffset = sourceEntries.findLastIndex(
+      entry => isTranscriptEntry(entry) && entry.uuid === targetMessageId,
+    )
+    // Replacements can be recorded after the tool result they describe.
+    branchEntries = sourceEntries.filter(
+      (entry, index) => index <= targetOffset || entry.type === 'content-replacement',
+    )
+  }
   const transcript = await loadTranscriptFile(sourceTranscriptPath, {
     keepAllLeaves: true,
+    entries: targetMessageId ? branchEntries as Entry[] : undefined,
   })
-  const activeLeaf = findLatestActiveLeaf(transcript.messages, transcript.leafUuids)
+  const activeLeaf = targetMessageId
+    ? transcript.messages.get(targetMessageId as UUID)
+    : findLatestActiveLeaf(transcript.messages, transcript.leafUuids)
+  if (targetMessageId && (!activeLeaf || activeLeaf.isSidechain)) {
+    throw new SessionBranchingError(
+      'INVALID_TARGET',
+      'targetMessageId must reference a main conversation message',
+    )
+  }
   if (!activeLeaf) {
     throw new SessionBranchingError(
       'NO_BRANCHABLE_MESSAGES',
@@ -418,62 +440,23 @@ export async function createSessionBranch(
     )
   }
 
-  let activeChain = buildConversationChain(transcript.messages, activeLeaf)
-    .filter((message) => !message.isSidechain)
-
-  // External ACP runtimes (e.g. Antigravity) persist linear transcripts without
-  // parentUuid links (including newly appended turns after an earlier fork).
-  // Use file order when detaching a native session or when no parent links exist
-  // so both initial forks and nested forks preserve every historical turn.
-  const hasAnyParentLink = [...transcript.messages.values()].some(
-    (message) => !message.isSidechain && typeof message.parentUuid === 'string' && message.parentUuid.length > 0,
+  // ACP and fully parentless transcripts use file order. Check the entire
+  // source: a short prefix of a linked conversation can have no links yet.
+  const hasAnyParentLink = sourceEntries.some(entry =>
+    isTranscriptEntry(entry) && !entry.isSidechain && typeof entry.parentUuid === 'string' && entry.parentUuid.length > 0,
   )
-  if (detachNativeSession || !hasAnyParentLink) {
-    const orderedIds: UUID[] = []
-    const seenIds = new Set<UUID>()
-    for (const entry of sourceEntries) {
-      if (!isTranscriptEntry(entry) || entry.isSidechain === true) continue
-      if (seenIds.has(entry.uuid)) continue
-      seenIds.add(entry.uuid)
-      orderedIds.push(entry.uuid)
-    }
-    const linearChain = orderedIds
-      .map((uuid) => transcript.messages.get(uuid))
-      .filter((message): message is TranscriptMessage => Boolean(message))
-    if (linearChain.length > 0) {
-      activeChain = linearChain
-    }
-  }
+  const activeChain = (detachNativeSession || !hasAnyParentLink
+    ? [...transcript.messages.values()]
+    : buildConversationChain(transcript.messages, activeLeaf)
+  ).filter(message => !message.isSidechain)
 
-  if (activeChain.length === 0) {
-    throw new SessionBranchingError(
-      'NO_BRANCHABLE_MESSAGES',
-      'No conversation to branch',
-    )
-  }
-
-  const targetIndex = targetMessageId
-    ? activeChain.findIndex((message) => message.uuid === targetMessageId)
-    : activeChain.length - 1
-
-  if (targetIndex < 0) {
-    throw new SessionBranchingError(
-      'INVALID_TARGET',
-      'targetMessageId must reference a main conversation message in the active chain',
-    )
-  }
-
-  const copiedMessages = activeChain.slice(0, targetIndex + 1)
-  if (copiedMessages.length === 0) {
-    throw new SessionBranchingError(
-      'NO_BRANCHABLE_MESSAGES',
-      'No messages to branch',
-    )
-  }
-
+  // Parallel tool recovery may append siblings after the selected message.
+  const copiedMessages = targetMessageId
+    ? activeChain.slice(0, activeChain.indexOf(activeLeaf) + 1)
+    : activeChain
   const copiedMessageIds = new Set(copiedMessages.map((message) => message.uuid))
   const sourceMessageEntriesById = new Map(
-    sourceEntries
+    branchEntries
       .filter(
         (entry): entry is TranscriptMessage =>
           isTranscriptEntry(entry) &&
