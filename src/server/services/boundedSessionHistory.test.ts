@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile, appendFile, open, rename } from 'node:fs/promis
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import sharp from 'sharp'
-import { readBoundedHistoryPage, streamBoundedHistory, withHistoryReadBudget, HISTORY_SCAN_BYTES, HISTORY_FULL_SCAN_BYTES, HISTORY_RECORD_BYTES, HISTORY_SEMANTIC_RECORD_BYTES, HISTORY_PAGE_BYTES, HISTORY_PAGE_ROWS } from './boundedSessionHistory.js'
+import { projectHistoryMessageForTransport, projectHistoryToolUseResult, readBoundedHistoryPage, streamBoundedHistory, withHistoryReadBudget, HISTORY_SCAN_BYTES, HISTORY_FULL_SCAN_BYTES, HISTORY_RECORD_BYTES, HISTORY_SEMANTIC_RECORD_BYTES, HISTORY_PAGE_BYTES, HISTORY_PAGE_ROWS } from './boundedSessionHistory.js'
 import { measureEntryWithMediaRefs } from './toolImageMedia.js'
 
 let directory: string
@@ -445,5 +445,59 @@ describe('follow cursor', () => {
     const done = await readBoundedHistoryPage(file, { cursor: partial.page.tailCursor! })
     expect(done.entries.map(item => item.entry.uuid)).toEqual(['after'])
     expect(done.page.omittedOversizedEntries).toBe(0)
+  })
+})
+
+describe('history transport projection', () => {
+  test('drops the file bodies a tool result stores a second time', () => {
+    const fileBody = 'x'.repeat(1024 * 1024)
+    const projected = projectHistoryToolUseResult({
+      type: 'text',
+      filePath: '/tmp/a.ts',
+      numLines: 4000,
+      startLine: 1,
+      totalLines: 4000,
+      file: { filePath: '/tmp/a.ts', numLines: 4000, startLine: 1, totalLines: 4000, content: fileBody, base64: 'AAAA' },
+    }) as { file: Record<string, unknown>; filePath: string; numLines: number }
+    expect(projected.file).toEqual({ filePath: '/tmp/a.ts', numLines: 4000, startLine: 1, totalLines: 4000 })
+    expect(projected.filePath).toBe('/tmp/a.ts')
+    expect(projected.numLines).toBe(4000)
+  })
+
+  test('drops the pre-edit body but keeps the diff and structured fields', () => {
+    const projected = projectHistoryToolUseResult({
+      filePath: '/tmp/a.ts',
+      originalFile: 'y'.repeat(1024 * 1024),
+      structuredPatch: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ['-a', '+b'] }],
+      userModified: false,
+      replaceAll: false,
+    }) as Record<string, unknown>
+    expect('originalFile' in projected).toBe(false)
+    expect(projected.structuredPatch).toEqual([{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ['-a', '+b'] }])
+    expect(projected.filePath).toBe('/tmp/a.ts')
+  })
+
+  test('keeps every small structured result the timeline reads', () => {
+    const value = {
+      answers: { 'Which file?': 'a.ts' },
+      annotations: [{ title: 'note', preview: 'text' }],
+      backgroundTaskId: 'bg-1',
+      task: { id: 'task-1' },
+      stdout: 'ok',
+      stderr: '',
+      interrupted: false,
+    }
+    expect(projectHistoryToolUseResult(value)).toEqual(value)
+  })
+
+  test('leaves non-object results and messages untouched, and returns the same reference', () => {
+    expect(projectHistoryToolUseResult('plain text')).toBe('plain text')
+    expect(projectHistoryToolUseResult(null)).toBeNull()
+    expect(projectHistoryToolUseResult([1, 2])).toEqual([1, 2])
+    const message = { id: 'm1', type: 'tool_result', content: 'x', toolUseResult: { answers: {} } }
+    expect(projectHistoryMessageForTransport(message)).toBe(message)
+    const projected = projectHistoryMessageForTransport({ ...message, toolUseResult: { file: { content: 'body' } } })
+    expect(projected.toolUseResult).toEqual({ file: {} })
+    expect(projected.content).toBe('x')
   })
 })

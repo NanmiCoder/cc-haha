@@ -159,6 +159,26 @@ test('worker permission identity remains available for replay after leader compl
   expect(output[0].request.agent_id).toBe('researcher@approved')
 })
 
+test('own-session pending permission query excludes team worker permissions while preserving default UI aggregation', () => {
+  const service = new ConversationService() as any
+  const state = () => ({ pendingPermissionRequests: new Map(), sdkMessages: [], outputCallbacks: [] })
+  service.sessions.set('parent', state())
+  service.sessions.set('child', { ...state(), teamWorker: worker })
+  service.handleSdkPayload('child', JSON.stringify({ type: 'control_request', request_id: 'pending-child', request: { subtype: 'can_use_tool', tool_name: 'Read', input: {} } }))
+  // Default UI query still surfaces child worker permission on the lead session.
+  expect(service.getPendingPermissionRequests('parent')).toEqual([
+    expect.objectContaining({ requestId: 'pending-child', toolName: 'Read', agentId: 'researcher@approved' }),
+  ])
+  // Lead-only query excludes child worker permissions.
+  expect(service.getPendingPermissionRequests('parent', { includeTeamWorkers: false })).toEqual([])
+  // Lead's own pending permission IS returned by the lead-only query.
+  service.handleSdkPayload('parent', JSON.stringify({ type: 'control_request', request_id: 'pending-lead', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'ls' } } }))
+  expect(service.getPendingPermissionRequests('parent', { includeTeamWorkers: false })).toEqual([
+    expect.objectContaining({ requestId: 'pending-lead', toolName: 'Bash' }),
+  ])
+  expect(service.getPendingPermissionRequests('parent')).toHaveLength(2)
+})
+
 test('forwarded permission rights follow the live worker process, not a reused session or request id', () => {
   const service = new ConversationService() as any
   const output: Array<{ request_id?: unknown }> = []

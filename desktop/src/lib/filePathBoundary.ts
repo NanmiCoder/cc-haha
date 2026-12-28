@@ -158,6 +158,28 @@ const ANCHORED_HREF_PATH_RE = new RegExp(
   'u',
 )
 
+const ANCHORED_LOCAL_FILE_HREF_RE = new RegExp(
+  `^(?:${PREFIX})?(?:${HREF_SEGMENT}${SEPARATOR})*${HREF_SEGMENT}$`,
+  'u',
+)
+
+/**
+ * Unambiguous non-whitelisted binary/installer/package/artifact extensions that
+ * can be recognized as reveal-only local files even as a bare filename without
+ * a directory separator. Ambiguous TLD/code names (`com`, `app`, `so`, `ai`,
+ * `log`) stay excluded here and require a path separator or root prefix.
+ */
+const STANDALONE_REVEAL_ONLY_EXTENSIONS: ReadonlySet<string> = new Set([
+  'exe', 'msi', 'msix', 'appx', 'dmg', 'pkg', 'appimage',
+  'deb', 'rpm', 'apk', 'aab', 'ipa', 'flatpak',
+  'dll', 'dylib', 'wasm', 'jar', 'war', 'ear', 'whl',
+  'vsix', 'nupkg', 'crx', 'xpi', 'iso', 'img', 'bin', 'cab',
+  'scr', 'lnk', 'pif', 'vbs', 'vbe', 'wsf', 'wsh', 'hta',
+  'gguf', 'onnx', 'safetensors', 'parquet', 'sqlite', 'sqlite3', 'db',
+])
+
+const REVEAL_ONLY_EXT_RE = /^(?=.*[a-z])[a-z0-9]{1,16}$/i
+
 export type FilePathRef = {
   /** Exactly what the prose said, line suffix included. Used for "copy path". */
   raw: string
@@ -208,6 +230,29 @@ export function isLinkableFilePath(path: string): boolean {
   if (!hasPathShape(path) && AMBIGUOUS_STANDALONE_EXTENSIONS.has(ext)) return false
 
   return true
+}
+
+/**
+ * True when `path` names a local non-whitelisted file (such as `.exe`, `.msi`,
+ * `.dmg`, `.pkg`, `.appimage`, or any other non-preview artifact) that must
+ * never auto-open or execute, but may offer safe reveal-in-file-manager and
+ * copy-path context menu actions.
+ */
+export function isRevealOnlyFilePath(path: string): boolean {
+  if (!path) return false
+  if (/[\p{Cc}]/u.test(path)) return false
+  if (path.startsWith('//') || path.startsWith('\\\\')) return false
+  if (/^[a-z][a-z0-9+.-]*:/i.test(path) && !/^[A-Za-z]:[\\/]/.test(path)) return false
+  if (isLinkableFilePath(path)) return false
+
+  const basename = basenameOf(path)
+  if (!basename || basename === '.' || basename === '..') return false
+
+  const ext = extensionOf(path)
+  if (!ext || !REVEAL_ONLY_EXT_RE.test(ext)) return false
+
+  if (hasPathShape(path)) return true
+  return STANDALONE_REVEAL_ONLY_EXTENSIONS.has(ext)
 }
 
 function buildRef(raw: string, match: RegExpExecArray): FilePathRef | null {
@@ -503,6 +548,18 @@ export function parseFileHref(value: string): FilePathRef | null {
   if (!trimmed) return null
   const match = ANCHORED_HREF_PATH_RE.exec(trimmed)
   return match && match[0] === trimmed ? buildRef(trimmed, match) : null
+}
+
+/**
+ * Parse a link destination that has valid local-file path shape before URL
+ * decoding, without requiring a whitelisted extension. Callers decode `%xx`
+ * once and verify {@link isRevealOnlyFilePath}.
+ */
+export function parseRevealOnlyFileHref(value: string): string | null {
+  const trimmed = value.trim()
+  if (!trimmed) return null
+  const match = ANCHORED_LOCAL_FILE_HREF_RE.exec(trimmed)
+  return match && match[0] === trimmed ? trimmed : null
 }
 
 /** True when `value` is nothing but a single file reference (used for inline code). */

@@ -6081,7 +6081,11 @@ export const useChatStore = create<ChatStore>((setState, get) => {
                 ? { openAIFastMode: msg.openAIFastMode } : {}),
             })
           }
-          useSessionRuntimeStore.getState().settleSelection(sessionId)
+          useSessionRuntimeStore.getState().settleSelection(sessionId, { confirmed: true })
+          const settled = useSessionRuntimeStore.getState().selections[sessionId]
+          if (settled) {
+            useSessionStore.getState().updateSessionRuntime?.(sessionId, settled)
+          }
           update((session) => ({
             runtimeConfigReadyCount: (session.runtimeConfigReadyCount ?? 0) + 1,
             messages: session.messages.filter((message) => message.type !== 'error' || message.code !== 'RUNTIME_CONFIG_INVALID'),

@@ -479,3 +479,68 @@ test.each(['running', 'retry backoff'] as const)('Stop clears prevent-sleep acti
     expect(await getLiveStatus(true)).toEqual([])
   }
 }, 20_000)
+
+test('power completionSequence stays unchanged across chained follow-up turns and increments once at the end', async () => {
+  const { writeToMailbox } = await import('../../utils/teammateMailbox.js')
+  const { TEAM_LEAD_NAME } = await import('../../utils/swarm/constants.js')
+  const h = await startHarness()
+  const initial = await getPowerSnapshot()
+  await h.expectWorkingTeam()
+
+  // Queue a follow-up message while turn 1 is still running.
+  expect(await writeToMailbox('reader', {
+    from: TEAM_LEAD_NAME,
+    text: 'Chained follow-up task',
+    timestamp: new Date().toISOString(),
+  }, h.teamName)).toBe(true)
+
+  // Complete turn 1: worker hands off directly into turn 2 without pulsing completionSequence.
+  h.requests[0]!.reply('Turn 1 finished')
+  await waitFor(() => h.requests.length === 2, 'chained turn 2 to start')
+  expect(h.requests[1]!.prompt).toContain('Chained follow-up task')
+  await new Promise(resolve => setTimeout(resolve, 250))
+  const betweenTurns = await getPowerSnapshot()
+  expect(betweenTurns.busy).toBe(true)
+  expect(betweenTurns.completionSequence).toBe(initial.completionSequence)
+  expect(h.member()?.isActive).toBe(true)
+
+  // Complete turn 2: now the worker goes idle and completionSequence increments once.
+  h.requests[1]!.reply('Turn 2 finished')
+  await waitFor(async () => !(await getPowerSnapshot()).busy, 'chained turns to finish')
+  const completed = await getPowerSnapshot()
+  expect(completed.completionSequence).toBe(initial.completionSequence + 1)
+  expect(h.member()?.isActive).toBe(false)
+}, 20_000)
+
+test('power completionSequence still advances if direct handoff sendMessage rejects after turn 1', async () => {
+  const { writeToMailbox } = await import('../../utils/teammateMailbox.js')
+  const { TEAM_LEAD_NAME } = await import('../../utils/swarm/constants.js')
+  const h = await startHarness()
+  const initial = await getPowerSnapshot()
+  const send = h.conversationService.sendMessage.bind(h.conversationService)
+  let rejected = false
+  const sendSpy = spyOn(h.conversationService, 'sendMessage').mockImplementation(async (...args: Parameters<typeof send>) => {
+    if (!rejected && args[0] === h.workerId && String(args[1]).includes('Follow-up after rejection')) {
+      rejected = true
+      throw new Error('Simulated direct handoff rejection')
+    }
+    return send(...args)
+  })
+  try {
+    expect(await writeToMailbox('reader', {
+      from: TEAM_LEAD_NAME,
+      text: 'Follow-up after rejection',
+      timestamp: new Date().toISOString(),
+    }, h.teamName)).toBe(true)
+
+    h.requests[0]!.reply('Turn 1 finished')
+    await waitFor(() => rejected, 'direct handoff rejection')
+    await waitFor(async () => (await getPowerSnapshot()).completionSequence === initial.completionSequence + 1, 'turn 1 completion published on handoff fallback')
+    await waitFor(() => h.requests.length === 2, 'supervisor retries follow-up on next pass')
+    h.requests[1]!.reply('Turn 2 finished')
+    await waitFor(async () => !(await getPowerSnapshot()).busy, 'retried turn 2 finished')
+    expect((await getPowerSnapshot()).completionSequence).toBe(initial.completionSequence + 2)
+  } finally {
+    sendSpy.mockRestore()
+  }
+}, 20_000)

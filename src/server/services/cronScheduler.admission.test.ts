@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
+import { afterEach, beforeEach, expect, setSystemTime, spyOn, test } from 'bun:test'
 import { mkdtemp, mkdir, realpath, rm } from 'node:fs/promises'
+import * as nodeCrypto from 'crypto'
 import * as os from 'node:os'
 import { join } from 'node:path'
 import { Worker } from 'node:worker_threads'
@@ -10,11 +11,16 @@ import { CronService, type CronTask } from './cronService.js'
 import { CronScheduler, type TaskRun } from './cronScheduler.js'
 import { resetScheduledRunReadModelForTests } from './localIndex/scheduledRunReadModel.js'
 import { configureScheduledTaskHost } from './scheduledTaskHost.js'
+import { setScheduledSessionTaskExecutor } from './scheduledTaskExecution.js'
+import { claimScheduledTaskReceipt, scheduledTaskReceiptsDir } from './scheduledTaskReceipts.js'
+import { conversationService } from './conversationService.js'
 import { sessionService } from './sessionService.js'
 import * as handler from '../ws/handler.js'
 import * as catalog from './sessionModelCatalog.js'
 import { emitSessionTurnEvent } from './sessionTurnEvents.js'
 import { DesktopUiPreferencesService } from './desktopUiPreferencesService.js'
+import { handleScheduledTasksApi } from '../api/scheduled-tasks.js'
+import { sessionMessageUuid } from '../../utils/sessionMessageInbox.js'
 
 let root: string
 let savedEnv: NodeJS.ProcessEnv
@@ -428,5 +434,270 @@ test.each(['stop', 'migration'] as const)('%s after a running log is persisted f
     await pending
     await stopped
     scheduler.stop()
+  }
+})
+
+function setupRealSessionHost(targetSessionId: string) {
+  const callbacks = new Set<(message: any) => void>()
+  const deliveredIds: string[] = []
+  const wsSent: any[] = []
+  const ws: any = {
+    data: { sessionId: targetSessionId, connectedAt: Date.now(), channel: 'client' as const, sdkToken: null, serverHost: '127.0.0.1', serverPort: 1234 },
+    send(value: string) { wsSent.push(JSON.parse(value)); return 1 },
+    close() {},
+  }
+  const shouldPersist = spyOn(sessionService, 'shouldPersistSession').mockReturnValue(false)
+  const customTitle = spyOn(sessionService, 'getCustomTitle').mockResolvedValue('Main session')
+  const summary = spyOn(sessionService, 'getSessionSummary').mockResolvedValue({ id: targetSessionId } as any)
+  const workDir = spyOn(sessionService, 'getSessionWorkDir').mockResolvedValue(root)
+  const hasSession = spyOn(conversationService, 'hasSession').mockReturnValue(true)
+  const sendInterrupt = spyOn(conversationService, 'sendInterrupt').mockReturnValue(true)
+  const onOutput = spyOn(conversationService, 'onOutput').mockImplementation((_id, cb) => { callbacks.add(cb) })
+  const removeOutput = spyOn(conversationService, 'removeOutputCallback').mockImplementation((_id, cb) => { callbacks.delete(cb) })
+  const runtime = spyOn(handler, 'getCollaborationRuntime').mockResolvedValue({ providerId: 'fixture', modelId: 'fixture-model' })
+  const validate = spyOn(catalog, 'validateSessionRuntime').mockImplementation(async value => value)
+  const control = spyOn(conversationService, 'requestControl').mockImplementation(async (_id, request: any) => {
+    if (request?.subtype === 'enqueue_scheduled_task') {
+      const messageId = String(request.message_id)
+      deliveredIds.push(messageId)
+      queueMicrotask(() => {
+        for (const cb of [...callbacks]) cb({ type: 'system', subtype: 'session_message_receipt', status: 'consumed', message_id: messageId, source_uuid: sessionMessageUuid(messageId) })
+        for (const cb of [...callbacks]) cb({ type: 'system', subtype: 'init', session_id: targetSessionId, model: 'fixture-model' })
+        for (const cb of [...callbacks]) cb({ type: 'result', subtype: 'success', is_error: false, result: `completed:${messageId}` })
+      })
+      return { status: 'queued' }
+    }
+    return {}
+  })
+  const dispatch = (msg: any) => { for (const cb of [...callbacks]) cb(msg) }
+  const unregisterHost = configureScheduledTaskHost('127.0.0.1', 1234)
+  handler.handleWebSocket.open(ws)
+  restores.push(
+    () => unregisterHost(),
+    () => handler.__resetWebSocketHandlerStateForTests(),
+    ...[shouldPersist, customTitle, summary, workDir, hasSession, sendInterrupt, onOutput, removeOutput, runtime, validate, control].map(spy => () => spy.mockRestore()),
+  )
+  return { ws, wsSent, callbacks, deliveredIds, dispatch }
+}
+
+test('cron tick and manual run succeed while target session awaits background tasks and after Stop (H2/H4)', async () => {
+  const targetSessionId = 'lead-bg-wait'
+  const host = setupRealSessionHost(targetSessionId)
+  const cron = new CronService()
+  const scheduler = new CronScheduler(cron)
+  try {
+    setSystemTime(new Date('2026-12-28T00:05:00.000Z'))
+    const created = await cron.createTask({
+      name: 'Every 10m check',
+      prompt: 'Check status',
+      schedule: { kind: 'cron', expression: '*/10 * * * *', timeZone: 'Asia/Shanghai' },
+      execution: { kind: 'session', targetSessionId },
+      notification: { enabled: false, channels: [] },
+    })
+
+    // Enter H2 state: CLI running -> background shell started -> root result without idle.
+    host.dispatch({ type: 'system', subtype: 'session_state_changed', state: 'running' })
+    host.dispatch({ type: 'system', subtype: 'task_started', task_id: 'bg-1', tool_use_id: 'tool-bg-1', task_type: 'local_bash' })
+    host.dispatch({ type: 'result', subtype: 'success', is_error: false, result: 'background started' })
+
+    // H2: Scheduled tick MUST fire and complete cleanly.
+    const due1 = new Date('2026-12-28T00:10:01.000Z')
+    setSystemTime(due1)
+    await scheduler.tick(due1)
+    await until(() => host.deliveredIds.length === 1 && !scheduler.hasActiveWork())
+    expect((await scheduler.getTaskRuns(created.id))[0]?.status).toBe('completed')
+
+    // H2: Manual Run Now MUST also succeed while still awaiting background task.
+    const manualRun1 = await scheduler.executeTask(created)
+    expect(manualRun1.status).toBe('completed')
+    expect(host.deliveredIds).toHaveLength(2)
+
+    // H4: User clicks Stop while still in background-task wait; both tick and manual run MUST succeed.
+    handler.handleWebSocket.message(host.ws, JSON.stringify({ type: 'stop_generation' }))
+    expect(handler.getSessionChatActivityState(targetSessionId)).toBe('idle')
+    expect(handler.getSessionTurnState(targetSessionId)).toBe('running')
+    const due2 = new Date('2026-12-28T00:20:01.000Z')
+    setSystemTime(due2)
+    await scheduler.tick(due2)
+    await until(() => host.deliveredIds.length === 3 && !scheduler.hasActiveWork())
+    const updated = (await cron.getTask(created.id))!
+    const manualRun2 = await scheduler.executeTask(updated)
+    expect(manualRun2.status).toBe('completed')
+    expect(host.deliveredIds).toHaveLength(4)
+  } finally {
+    setSystemTime()
+    scheduler.stop()
+    await migrationMaintenance.drain()
+  }
+})
+
+test('child team worker pending permission does not block lead scheduled tasks, while lead own permission does (H3)', async () => {
+  const leadId = 'lead-team-perm'
+  const workerId = 'worker-team-perm'
+  const host = setupRealSessionHost(leadId)
+  const sessionsMap = (conversationService as any).sessions as Map<string, any>
+  sessionsMap.set(leadId, {
+    pendingPermissionRequests: new Map(),
+    pendingControlRequests: new Map(),
+    sdkMessages: [],
+    outputCallbacks: [],
+  })
+  sessionsMap.set(workerId, {
+    teamWorker: { parentSessionId: leadId, teamName: 'team-alpha', memberId: 'm1', name: 'researcher' },
+    pendingPermissionRequests: new Map([['worker-perm-1', { toolName: 'Bash', input: { command: 'ls' }, agentId: 'researcher@team-alpha', displayName: 'researcher' }]]),
+    pendingControlRequests: new Map(),
+    sdkMessages: [],
+    outputCallbacks: [],
+  })
+  restores.push(() => { sessionsMap.delete(leadId); sessionsMap.delete(workerId) })
+
+  const cron = new CronService()
+  const scheduler = new CronScheduler(cron)
+  const created = await cron.createTask({
+    name: 'Lead team check',
+    prompt: 'Check team progress',
+    schedule: { kind: 'cron', expression: '*/10 * * * *', timeZone: 'UTC' },
+    execution: { kind: 'session', targetSessionId: leadId },
+    notification: { enabled: false, channels: [] },
+  })
+  try {
+    // UI permission aggregation for team workers MUST stay intact.
+    expect(conversationService.getPendingPermissionRequests(leadId)).toHaveLength(1)
+
+    // Scheduled tick and manual run targeting leadId MUST succeed despite worker permission.
+    await scheduler.tick(new Date((created.nextRunAt ?? Date.now()) + 1_000))
+    await until(() => host.deliveredIds.length === 1 && !scheduler.hasActiveWork())
+    expect((await scheduler.getTaskRuns(created.id))[0]?.status).toBe('completed')
+    expect((await scheduler.executeTask(created)).status).toBe('completed')
+    expect(host.deliveredIds).toHaveLength(2)
+
+    // Adding a pending permission directly on leadId MUST block scheduled execution with a clear error.
+    sessionsMap.get(leadId).pendingPermissionRequests.set('lead-perm-1', { toolName: 'Edit', input: {} })
+    const afterTwo = (await cron.getTask(created.id))!
+    await scheduler.tick(new Date((afterTwo.nextRunAt ?? Date.now()) + 1_000))
+    await Bun.sleep(25)
+    expect(host.deliveredIds).toHaveLength(2)
+    await expect(scheduler.executeTask(afterTwo)).rejects.toThrow(/blocked on a pending approval/i)
+
+    // HTTP POST /api/scheduled-tasks/:id/run surfaces HTTP 409 with the specific blocked reason.
+    const url = new URL(`http://127.0.0.1/api/scheduled-tasks/${created.id}/run`)
+    const resp = await handleScheduledTasksApi(new Request(url, { method: 'POST' }), url, ['api', 'scheduled-tasks', created.id, 'run'])
+    expect(resp.status).toBe(409)
+    const body = await resp.json() as { error: string; message: string }
+    expect(body.error).toBe('SCHEDULED_TASK_TARGET_BLOCKED')
+    expect(body.message).toMatch(/pending approval/i)
+  } finally {
+    scheduler.stop()
+    await migrationMaintenance.drain()
+  }
+})
+
+test('manual session task refusals distinguish target running, target blocked, task active, peer task active, task changed, deleted, missing executor, and claimed receipt', async () => {
+  const targetSessionId = 'refusal-target'
+  const cron = new CronService()
+  const scheduler = new CronScheduler(cron)
+  const taskA = await cron.createTask({
+    name: 'Task A',
+    prompt: 'Check A',
+    schedule: { kind: 'cron', expression: '*/10 * * * *', timeZone: 'UTC' },
+    execution: { kind: 'session', targetSessionId },
+    notification: { enabled: false, channels: [] },
+  })
+  const taskB = await cron.createTask({
+    name: 'Task B',
+    prompt: 'Check B',
+    schedule: { kind: 'cron', expression: '*/10 * * * *', timeZone: 'UTC' },
+    execution: { kind: 'session', targetSessionId },
+    notification: { enabled: false, channels: [] },
+  })
+
+  try {
+    // 1. Missing executor -> 503 executor unavailable.
+    await expect(scheduler.executeTask(taskA)).rejects.toMatchObject({
+      statusCode: 503,
+      code: 'SCHEDULED_TASK_EXECUTOR_UNAVAILABLE',
+      message: expect.stringMatching(/executor is unavailable/i),
+    })
+
+    // 2. Active foreground turn -> 409 target running (distinct from blocked & claimed).
+    const host = setupRealSessionHost(targetSessionId)
+    host.dispatch({ type: 'system', subtype: 'session_state_changed', state: 'running' })
+    await expect(scheduler.executeTask(taskA)).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'SCHEDULED_TASK_TARGET_RUNNING',
+      message: expect.stringMatching(/active turn/i),
+    })
+
+    // HTTP POST /run returns 409 with SCHEDULED_TASK_TARGET_RUNNING.
+    const runningUrl = new URL(`http://127.0.0.1/api/scheduled-tasks/${taskA.id}/run`)
+    const runningResp = await handleScheduledTasksApi(new Request(runningUrl, { method: 'POST' }), runningUrl, ['api', 'scheduled-tasks', taskA.id, 'run'])
+    expect(runningResp.status).toBe(409)
+    expect(await runningResp.json()).toMatchObject({
+      error: 'SCHEDULED_TASK_TARGET_RUNNING',
+      message: expect.stringMatching(/active turn/i),
+    })
+
+    // 3. Task already running + another task targeting the same session.
+    const hold = deferred<void>()
+    let started = false
+    const unregisterHeld = setScheduledSessionTaskExecutor({
+      canStart: async () => true,
+      execute: async () => {
+        started = true
+        await hold.promise
+        return { status: 'completed', sessionId: targetSessionId }
+      },
+    })
+    restores.push(unregisterHeld)
+    const inFlight = scheduler.executeTask(taskA)
+    await until(() => started)
+    await expect(scheduler.executeTask(taskA)).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'SCHEDULED_TASK_TASK_ALREADY_RUNNING',
+      message: expect.stringMatching(/already running/i),
+    })
+    await expect(scheduler.executeTask(taskB)).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'SCHEDULED_TASK_TARGET_TASK_ACTIVE',
+      message: expect.stringMatching(/another scheduled task/i),
+    })
+    hold.resolve()
+    expect((await inFlight).status).toBe('completed')
+
+    // 4. Stale task revision -> task changed.
+    await cron.updateTask(taskA.id, { name: 'Task A v2' })
+    await expect(scheduler.executeTask(taskA)).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'SCHEDULED_TASK_TASK_CHANGED',
+      message: expect.stringMatching(/changed before execution/i),
+    })
+
+    // 5. Deleted task -> 404 task not found.
+    await cron.deleteTask(taskB.id)
+    await expect(scheduler.executeTask(taskB)).rejects.toMatchObject({
+      statusCode: 404,
+      code: 'SCHEDULED_TASK_NOT_FOUND',
+      message: expect.stringMatching(/no longer exists/i),
+    })
+
+    // 6. Duplicate claimed occurrence -> occurrence claimed.
+    const latestA = (await cron.getTask(taskA.id))!
+    const fixedUuid = '00000000-0000-4000-8000-000000002281'
+    const occId = `manual:${latestA.id}:${fixedUuid}`
+    await claimScheduledTaskReceipt({
+      version: 1, occurrenceId: occId, taskId: latestA.id, taskRevision: latestA.revision ?? 1,
+      runId: 'preclaimed-run', scheduledFor: new Date().toISOString(), claimedAt: new Date().toISOString(),
+      ownerPid: process.pid, state: 'claimed',
+    }, scheduledTaskReceiptsDir())
+    const uuidSpy = spyOn(nodeCrypto, 'randomUUID').mockReturnValue(fixedUuid)
+    restores.push(() => uuidSpy.mockRestore())
+    await expect(scheduler.executeTask(latestA)).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'SCHEDULED_TASK_OCCURRENCE_CLAIMED',
+      message: expect.stringMatching(/already claimed/i),
+    })
+  } finally {
+    scheduler.stop()
+    await migrationMaintenance.drain()
   }
 })

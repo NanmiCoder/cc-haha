@@ -59,6 +59,7 @@ import {
 } from '../services/windowsDrivePath.js'
 import { isAllowedFilesystemPath } from './filesystem.js'
 import { projectSessionBackgroundActivity, readSessionBackgroundTaskOutputFromTranscript } from '../services/sessionBackgroundActivity.js'
+import { projectHistoryMessageForTransport } from '../services/boundedSessionHistory.js'
 import { getMobileSessionActivity } from '../services/mobileSessionActivityRuntime.js'
 import { getPowerActivitySnapshot } from '../services/powerActivityRuntime.js'
 import { handlePowerActivityLease } from '../services/powerActivityLease.js'
@@ -784,7 +785,7 @@ async function getSessionMessages(req: Request, sessionId: string, url: URL): Pr
   const media = url.searchParams.get('media')
   if (media !== null && media !== 'ref') throw ApiError.badRequest('Invalid history media mode')
   if (media === 'ref' && mode === 'full') throw ApiError.badRequest('media=ref is only available for paged history')
-  return Response.json(await sessionService.getSessionHistoryPage(sessionId, {
+  const page = await sessionService.getSessionHistoryPage(sessionId, {
     cursor,
     // `mode=full` returns the whole transcript up to the reader's byte budget in
     // one response so the desktop timeline never stitches pages together.
@@ -794,7 +795,13 @@ async function getSessionMessages(req: Request, sessionId: string, url: URL): Pr
     // Remote clients fetch tool images by reference instead of inline base64.
     mediaRefs: media === 'ref',
     signal: req.signal,
-  }))
+  })
+  // The timeline reads tool_result content and the tool_use input, never the
+  // second copy some tools keep in `toolUseResult`; a session whose Reads and
+  // Edits are large carries that copy on every history load (50% of the bytes
+  // on real transcripts). Projecting it here keeps the transcript intact for
+  // every service consumer while trimming what crosses the wire.
+  return Response.json({ ...page, messages: page.messages.map(projectHistoryMessageForTransport) })
 }
 
 async function getToolImage(sessionId: string, rawToolUseId: string | undefined, rawIndex: string | undefined, url: URL): Promise<Response> {
