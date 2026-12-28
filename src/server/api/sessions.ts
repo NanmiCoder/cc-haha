@@ -1718,21 +1718,21 @@ function mergeSessionSlashCommands(
 
 async function getSessionSlashCommands(sessionId: string): Promise<Response> {
   const cachedCommands = getSlashCommands(sessionId)
-  const workDir = await sessionService.getSessionWorkDir(sessionId)
-  if (!workDir) {
+  const context = await sessionService.getSessionSlashCommandContext(sessionId)
+  if (!context) {
     throw ApiError.notFound(`Session not found: ${sessionId}`)
   }
 
-  const launchInfo = await sessionService.getSessionLaunchInfo(sessionId)
+  const { workDir } = context
   const liveProviderId = conversationService.getSessionRuntimeSelection(sessionId)?.providerId
-  if (liveProviderId === ANTIGRAVITY_PROVIDER_ID || launchInfo?.runtimeProviderId === ANTIGRAVITY_PROVIDER_ID) {
+  if (liveProviderId === ANTIGRAVITY_PROVIDER_ID || context.runtimeProviderId === ANTIGRAVITY_PROVIDER_ID) {
     if (cachedCommands.length > 0) {
       return Response.json({ commands: cachedCommands })
     }
     return Response.json({ commands: await listAntigravitySkillSlashCommands(workDir) })
   }
 
-  const lean = launchInfo?.agentProfile === 'lean'
+  const lean = context.agentProfile === 'lean'
   const hasCliList = !lean && cachedCommands.length > 0
   const skillCommands = await listSkillSlashCommands(workDir, {
     includeCompiledIn: !lean && !hasCliList,

@@ -18,6 +18,7 @@ import {
   type LocalIndexGateway,
   type IndexedSessionRow,
   type IndexedSessionSearchCandidate,
+  type IndexedSessionSnapshot,
   type PersistedBackfillState,
   type SessionEntryLocatorPage,
   type SessionFileMatch,
@@ -1893,6 +1894,16 @@ export function createLocalIndexCoordinator(
       if (!indexReadAllowed() || !index?.getSession) return null
       try {
         return index.getSession(sessionId)
+      } catch (error) {
+        markDegraded(error, 'LOCAL_INDEX_READ_FAILED')
+        return null
+      }
+    },
+
+    getSessionByTranscriptPath(transcriptPath: string): IndexedSessionSnapshot | null {
+      if (!indexReadAllowed() || !index?.getSessionByTranscriptPath) return null
+      try {
+        return index.getSessionByTranscriptPath(transcriptPath)
       } catch (error) {
         markDegraded(error, 'LOCAL_INDEX_READ_FAILED')
         return null
