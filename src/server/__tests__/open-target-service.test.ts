@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
 import {
@@ -789,6 +789,21 @@ describe('openTargetService', () => {
       await service.openTarget({ targetId: 'finder', path: file })
 
       expect(launched).toEqual([{ command: 'open', args: ['-R', file] }])
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('reveals macOS .app bundles in Finder with -R instead of launching them', async () => {
+    const dir = await makeDir()
+    const appBundle = join(dir, 'MyApp.app')
+    await mkdir(appBundle)
+    const { service, launched } = createService('darwin')
+
+    try {
+      await service.openTarget({ targetId: 'finder', path: appBundle })
+
+      expect(launched).toEqual([{ command: 'open', args: ['-R', appBundle] }])
     } finally {
       await rm(dir, { recursive: true, force: true })
     }

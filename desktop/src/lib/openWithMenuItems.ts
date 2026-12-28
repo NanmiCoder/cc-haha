@@ -55,7 +55,8 @@ export function openWithMenuDeps(
       workspaceOpen.file(workspaceSessionId, relPath)
     },
     openTarget: (id, absolutePath) => {
-      void useOpenTargetStore.getState().openTarget(id, absolutePath)
+      void Promise.resolve(useOpenTargetStore.getState().openTarget(id, absolutePath))
+        .catch(() => reportOpenFailure(absolutePath))
     },
     // Read at build time rather than passed down: every caller would otherwise
     // have to remember to thread it, and the one that forgot would silently show
@@ -74,13 +75,17 @@ export function openWithMenuDeps(
                   void copyTextToClipboard(absolutePath)
                 },
               }),
-          copyFileContent: (path: string) => {
-            void (async () => {
-              const result = await sessionsApi.getWorkspaceFile(workspaceSessionId, path)
-              if (result.state !== 'ok' || typeof result.content !== 'string') return
-              await copyTextToClipboard(result.content)
-            })().catch(() => {})
-          },
+          ...(ctx.revealOnly
+            ? {}
+            : {
+                copyFileContent: (path: string) => {
+                  void (async () => {
+                    const result = await sessionsApi.getWorkspaceFile(workspaceSessionId, path)
+                    if (result.state !== 'ok' || typeof result.content !== 'string') return
+                    await copyTextToClipboard(result.content)
+                  })().catch(() => {})
+                },
+              }),
         }
       : {}),
     t,

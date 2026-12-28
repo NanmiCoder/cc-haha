@@ -368,3 +368,41 @@ describe('buildOpenWithItems – file context with inAppBrowserUrl (no previewab
     expect(deps.openInAppBrowser).toHaveBeenCalledWith(inAppBrowserUrl)
   })
 })
+
+describe('buildOpenWithItems – revealOnly file context (#2271)', () => {
+  it('offers only file-manager reveal and copy-path, never default app, IDEs, preview, or copy-content', () => {
+    const copyPath = vi.fn()
+    const copyFileContent = vi.fn()
+    const deps = makeDeps({ copyPath, copyFileContent })
+    const ctx: OpenWithContext = {
+      kind: 'file',
+      absolutePath: 'C:\\builds\\Setup.exe',
+      relPath: 'C:\\builds\\Setup.exe',
+      previewable: false,
+      revealOnly: true,
+    }
+    const explorerTarget: OpenTarget = {
+      id: 'explorer',
+      kind: 'file_manager',
+      label: 'Explorer',
+      icon: 'folder',
+      platform: 'win32',
+    }
+
+    const items = buildOpenWithItems(ctx, [appTarget, systemTarget, ideTarget, explorerTarget], deps)
+
+    expect(items.map((item) => item.id)).toEqual(['fm:explorer', 'copy-path'])
+    expect(items[0]!.label).toBe('openWith.revealIn.win32')
+    expect(items[0]!.separatorBefore).toBeUndefined()
+    expect(items[1]!.label).toBe('openWith.copyPath')
+    expect(items[1]!.separatorBefore).toBe(true)
+
+    items[0]!.onSelect()
+    expect(deps.openTarget).toHaveBeenCalledWith('explorer', 'C:\\builds\\Setup.exe')
+    expect(deps.openSystem).not.toHaveBeenCalled()
+
+    items[1]!.onSelect()
+    expect(copyPath).toHaveBeenCalledWith('C:\\builds\\Setup.exe')
+    expect(copyFileContent).not.toHaveBeenCalled()
+  })
+})

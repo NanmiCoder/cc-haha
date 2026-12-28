@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { MouseEvent as ReactMouseEvent } from 'react'
 import { MarkdownRenderer } from '../markdown/MarkdownRenderer'
 import { OpenWithMenu } from '@/components/composite/OpenWithMenu'
@@ -39,7 +39,7 @@ import { useWorkspacePathAliases } from '@/hooks/useWorkspacePathAliases'
 import { useTurnWrittenTargets } from '../../hooks/useTurnWrittenTargets'
 import { createWorkspaceFileLinkVerifier } from '../../lib/workspaceFileStats'
 import { getSideChatWorkDir, resolveWorkspaceSessionId } from '@/lib/sideChatSessions'
-import type { PreviewLinkTarget } from '@/lib/previewLinkRouter'
+import { classifyPreviewLink, type PreviewLinkTarget } from '@/lib/previewLinkRouter'
 
 type Props = {
   content: string
@@ -121,6 +121,11 @@ export const AssistantMessage = memo(function AssistantMessage({
 
   const [openWith, setOpenWith] = useState<{ items: OpenWithItem[]; anchor: DOMRect } | null>(null)
   const [viewer, setViewer] = useState<{ images: Array<{ src: string; name: string; path?: string }>; index: number } | null>(null)
+  const contextMenuRequestRef = useRef(0)
+
+  useEffect(() => () => {
+    contextMenuRequestRef.current += 1
+  }, [])
 
   const handleLinkClick = useCallback(
     (href: PreviewLinkTarget, event: ReactMouseEvent<HTMLDivElement>): boolean => {
@@ -153,16 +158,21 @@ export const AssistantMessage = memo(function AssistantMessage({
       const href = fileRefFromElement(link) ?? link?.getAttribute('href')
       if (!href) return
 
+      const resolvedHref = resolveAssistantFileHref(href, content, aliases)
+      if (classifyPreviewLink(resolvedHref).kind === 'ignored') return
+
       event.preventDefault()
       const anchor = link!.getBoundingClientRect()
+      const requestId = ++contextMenuRequestRef.current
       void (async () => {
-        const items = await buildOpenWithMenuItemsForHref(resolveAssistantFileHref(href, content, aliases), {
+        const items = await buildOpenWithMenuItemsForHref(resolvedHref, {
           sessionId,
           workDir,
           // Cast t: useTranslation takes TranslationKey, the builder takes string.
           // Every key it looks up is a valid TranslationKey, so this is safe.
           t: (key, vars) => t(key as TranslationKey, vars),
         })
+        if (contextMenuRequestRef.current !== requestId) return
         if (items.length > 0) setOpenWith({ items, anchor })
       })()
     },
@@ -354,7 +364,10 @@ export const AssistantMessage = memo(function AssistantMessage({
           <OpenWithMenu
             items={openWith.items}
             anchor={openWith.anchor}
-            onClose={() => setOpenWith(null)}
+            onClose={() => {
+              contextMenuRequestRef.current += 1
+              setOpenWith(null)
+            }}
           />
         )}
 
