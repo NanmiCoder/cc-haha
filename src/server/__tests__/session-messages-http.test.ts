@@ -231,6 +231,51 @@ describe('session messages HTTP surface', () => {
     } finally { hydrate.mockRestore() }
   })
 
+  it('ships a tool result without the file body the transcript already carries twice', async () => {
+    // A real 25 MB transcript was 14.1 MB of `toolUseResult` file bodies that the
+    // timeline never reads: `Read` repeats the text in `file.content`, `Edit`
+    // repeats the pre-edit file in `originalFile`. A full-history load carried
+    // both copies, and every reload of the shell pulled them again.
+    const sessionId = await seedSessionWithSubagent()
+    const filePath = path.join(tmpDir, 'projects', '-tmp-http-invariant', `${sessionId}.jsonl`)
+    const body = 'a'.repeat(900 * 1024)
+    await fs.appendFile(filePath, [
+      {
+        type: 'assistant',
+        message: { role: 'assistant', content: [{ type: 'tool_use', id: 'Read:1', name: 'Read', input: { file_path: '/tmp/big.ts' } }] },
+        uuid: 'read-big', timestamp: '2026-01-02T00:00:01.000Z',
+      },
+      {
+        type: 'user',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'Read:1', content: body }] },
+        uuid: 'read-big-result', timestamp: '2026-01-02T00:00:02.000Z',
+        toolUseResult: { type: 'text', file: { filePath: '/tmp/big.ts', numLines: 4000, startLine: 1, totalLines: 4000, content: body } },
+      },
+      {
+        type: 'user',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'Edit:1', content: 'The file /tmp/big.ts has been updated.' }] },
+        uuid: 'edit-big', timestamp: '2026-01-02T00:00:03.000Z',
+        toolUseResult: { filePath: '/tmp/big.ts', originalFile: body, structuredPatch: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ['-a', '+b'] }], backgroundTaskId: 'bg-1' },
+      },
+    ].map(entry => JSON.stringify(entry)).join('\n') + '\n')
+
+    const response = await api('GET', `/api/sessions/${sessionId}/messages?mode=full`)
+    expect(response.status).toBe(200)
+    const raw = await response.text()
+    const messages = (JSON.parse(raw) as {
+      messages: Array<{ id: string; type: string; content: unknown; toolUseResult?: Record<string, unknown> }>
+    }).messages
+    const read = messages.find(message => message.id === 'read-big-result')!
+    expect(read.toolUseResult).toEqual({ type: 'text', file: { filePath: '/tmp/big.ts', numLines: 4000, startLine: 1, totalLines: 4000 } })
+    // The tool_result block the timeline renders is untouched.
+    expect(read.content).toEqual([{ type: 'tool_result', tool_use_id: 'Read:1', content: body }])
+    const edit = messages.find(message => message.id === 'edit-big')!
+    expect(edit.toolUseResult).toMatchObject({ filePath: '/tmp/big.ts', backgroundTaskId: 'bg-1' })
+    expect('originalFile' in edit.toolUseResult!).toBe(false)
+    // Two megabytes of duplicated bodies left the payload; the rest still arrives.
+    expect(Buffer.byteLength(raw)).toBeLessThan(1024 * 1024)
+  })
+
   it('returns the whole bounded transcript in one response for mode=full', async () => {
     const sessionId = await seedSessionWithSubagent()
     const filePath = path.join(tmpDir, 'projects', '-tmp-http-invariant', `${sessionId}.jsonl`)
