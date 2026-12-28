@@ -166,4 +166,19 @@ describe('MarkdownRenderer file references', () => {
     container.querySelector<HTMLAnchorElement>('a')!.click()
     expect(onLinkClick).toHaveBeenCalledWith({ path: '.github/workflows/release-desktop.yml', line: 386 })
   })
+
+  it.each([
+    ['[ngy-island_1.0.0_x64-setup.exe](D:\\agent-workspace\\.output\\ngy-island_1.0.0_x64-setup.exe)', 'D:\\agent-workspace\\.output\\ngy-island_1.0.0_x64-setup.exe'],
+    ['[Setup.exe](/tmp/build/Setup.exe)', '/tmp/build/Setup.exe'],
+    ['[MyApp.dmg](file:///tmp/My%20App.dmg)', '/tmp/My App.dmg'],
+    ['[installer.msi](dist/installer.msi)', 'dist/installer.msi'],
+  ])('preserves non-whitelisted local file link %s with keyboard accessibility and no href', (markdown, expectedPath) => {
+    const container = renderMarkdown(markdown)
+    const link = container.querySelector<HTMLAnchorElement>('a')!
+    expect(link).not.toBeNull()
+    expect(link.getAttribute('href')).toBeNull()
+    expect(link.getAttribute('role')).toBe('link')
+    expect(link.getAttribute('tabindex')).toBe('0')
+    expect(link.dataset.filePath).toBe(expectedPath)
+  })
 })

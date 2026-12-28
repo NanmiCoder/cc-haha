@@ -89,6 +89,8 @@ import type {
 } from './localIndex/types.js'
 import { localIndexCoordinator } from './localIndex/coordinator.js'
 import { readSessionEntriesByLocator } from './localIndex/sessionEntries.js'
+import { SESSION_SUMMARY_PARSER_VERSION } from './localIndex/sessionProjector.js'
+import { deserializeSourceFingerprint } from './localIndex/sourceFingerprint.js'
 import type {
   IndexedSessionRow,
   IndexedSessionSearchCandidate,
@@ -1654,20 +1656,44 @@ export class SessionService {
       const summary = makeState()
       const transcriptMetadata: TranscriptMetadataSnapshot = {}
       const apply = (state: ReturnType<typeof makeState>, entry: RawEntry) => {
-        if (!state.createdAt && entry.timestamp) state.createdAt = entry.timestamp
-        if ((entry.type === 'user' || entry.type === 'assistant') && resolveEntryMessageRole(entry)) {
-          state.count++
-          if (!entry.isMeta) state.modifiedAt = this.latestTimestamp(state.modifiedAt, entry.timestamp)
+        let budgetDirty = false
+        if (!state.createdAt && entry.timestamp) {
+          state.createdAt = entry.timestamp
+          budgetDirty = true
         }
-        state.launchCount += this.countTranscriptMessages([entry])
-        if (typeof entry.cwd === 'string' && entry.cwd.trim()) state.cwd = normalizeDriveRootPathForPlatform(entry.cwd)
+        const role = (entry.type === 'user' || entry.type === 'assistant' || entry.type === 'system')
+          ? resolveEntryMessageRole(entry)
+          : undefined
+        if ((entry.type === 'user' || entry.type === 'assistant') && role) {
+          state.count++
+          if (!entry.isMeta) {
+            const nextModifiedAt = this.latestTimestamp(state.modifiedAt, entry.timestamp)
+            if (nextModifiedAt !== state.modifiedAt) {
+              if (nextModifiedAt && nextModifiedAt.length > (state.modifiedAt?.length ?? 0)) {
+                budgetDirty = true
+              }
+              state.modifiedAt = nextModifiedAt
+            }
+          }
+        }
+        if (!entry.isMeta && role) state.launchCount++
+        if (typeof entry.cwd === 'string' && entry.cwd.trim()) {
+          const nextCwd = normalizeDriveRootPathForPlatform(entry.cwd)
+          if (nextCwd !== state.cwd) {
+            state.cwd = nextCwd
+            budgetDirty = true
+          }
+        }
         const record = entry as Record<string, unknown>
         if (record.entrypoint === 'claude-desktop-team-worker') state.isTeamWorker = true
         if (entry.type === 'session-meta') {
+          budgetDirty = true
           if (record.additionalDirectories !== undefined) state.additionalDirectories = normalizeAdditionalDirectories(record.additionalDirectories)
           if (entry.agentProfile === 'standard' || entry.agentProfile === 'lean') state.agentProfile = entry.agentProfile
           if (typeof record.workDir === 'string') state.workDir = normalizeDriveRootPathForPlatform(record.workDir)
-          state.permissionMode = this.resolvePermissionModeFromEntries([entry]) ?? state.permissionMode
+          if (typeof entry.permissionMode === 'string' && VALID_SESSION_PERMISSION_MODES.has(entry.permissionMode)) {
+            state.permissionMode = entry.permissionMode
+          }
           if (record.runtimeProviderId === null || typeof record.runtimeProviderId === 'string') state.runtimeProviderId = record.runtimeProviderId as string | null
           if (typeof record.runtimeModelId === 'string') state.runtimeModelId = record.runtimeModelId
           state.effortLevel = resolveSessionEffortLevel(record, state.effortLevel)
@@ -1685,19 +1711,48 @@ export class SessionService {
             state.antigravityForkSeedPending = record.antigravityForkSeedPending
           }
         }
-        state.repository = this.resolveRepositoryFromEntries([entry]) ?? state.repository
-        const worktree = this.resolveWorktreeSessionFromEntries([entry])
-        if (worktree !== undefined) state.worktreeSession = worktree
+        if (record.repository && typeof record.repository === 'object') {
+          state.repository = record.repository as PreparedSessionWorkspace['repository']
+          budgetDirty = true
+        }
+        if (entry.type === 'worktree-state') {
+          const worktree = this.resolveWorktreeSessionFromEntries([entry])
+          if (worktree !== undefined) {
+            state.worktreeSession = worktree
+            budgetDirty = true
+          }
+        }
         if (entry.type === 'custom-title') {
+          budgetDirty = true
           if (typeof entry.customTitle === 'string') state.customTitle = entry.customTitle
           if (typeof entry.customTitle === 'string' && entry.customTitle.trim()) state.nonemptyCustomTitle = entry.customTitle
         }
-        state.goalTitle ??= extractGoalCreationTitle(entry)
-        if (entry.type === 'ai-title' && entry.aiTitle) state.aiTitle = cleanSessionTitleSource(String(entry.aiTitle)) || state.aiTitle
-        if (!state.firstUserTitle && entry.type === 'user' && !entry.isMeta && resolveEntryMessageRole(entry) === 'user') state.firstUserTitle = extractTranscriptUserTitle(entry.message?.content)
+        if (state.goalTitle === null) {
+          const goalTitle = extractGoalCreationTitle(entry)
+          if (goalTitle !== null) {
+            state.goalTitle = goalTitle
+            budgetDirty = true
+          }
+        }
+        if (entry.type === 'ai-title' && entry.aiTitle) {
+          const nextAiTitle = cleanSessionTitleSource(String(entry.aiTitle))
+          if (nextAiTitle && nextAiTitle !== state.aiTitle) {
+            state.aiTitle = nextAiTitle
+            budgetDirty = true
+          }
+        }
+        if (!state.firstUserTitle && entry.type === 'user' && !entry.isMeta && role === 'user') {
+          const title = extractTranscriptUserTitle(entry.message?.content)
+          if (title) {
+            state.firstUserTitle = title
+            budgetDirty = true
+          }
+        }
         // Metadata has a separate fixed bound even when a file contains only
         // a handful of maliciously large scalar values or repository fields.
-        if (Buffer.byteLength(JSON.stringify(state)) > 128 * 1024) throw new ApiError(413, 'Session metadata exceeds its resource budget', 'SESSION_METADATA_TOO_LARGE')
+        if (budgetDirty && Buffer.byteLength(JSON.stringify(state)) > 128 * 1024) {
+          throw new ApiError(413, 'Session metadata exceeds its resource budget', 'SESSION_METADATA_TOO_LARGE')
+        }
       }
       const scan = await streamSessionMetadata(filePath, (entry, completeLine) => {
         const record = entry as RawEntry
@@ -1707,6 +1762,12 @@ export class SessionService {
         if (typeof model === 'string' && model.length <= 512) transcriptMetadata.model = model
         if (typeof record.version === 'string' && record.version.length <= 512) transcriptMetadata.version = record.version
       })
+      if (
+        Buffer.byteLength(JSON.stringify(launch)) > 128 * 1024 ||
+        Buffer.byteLength(JSON.stringify(summary)) > 128 * 1024
+      ) {
+        throw new ApiError(413, 'Session metadata exceeds its resource budget', 'SESSION_METADATA_TOO_LARGE')
+      }
       const shared = (state: typeof summary) => ({
         ...(state.additionalDirectories !== undefined ? { additionalDirectories: state.additionalDirectories } : {}),
         agentProfile: state.agentProfile,
@@ -1786,6 +1847,86 @@ export class SessionService {
       workDir: summary.workDir ?? null,
       projectPath,
     }
+  }
+
+  private async getVerifiedIndexedSession(
+    found: { filePath: string; projectDir: string },
+    sessionId: string,
+  ): Promise<IndexedSessionRow | null> {
+    if (
+      this.getUsableIndexMode() !== 'on' ||
+      !this.localIndexGateway.getSessionByTranscriptPath
+    ) {
+      return null
+    }
+
+    const transcriptPath = path.resolve(found.filePath)
+    const mutationEpoch = getSharedSessionMutationState(this.localIndexGateway).epoch
+    let snapshot
+    try {
+      snapshot = this.localIndexGateway.getSessionByTranscriptPath(transcriptPath)
+      if (!snapshot || !this.indexStatusRemainsUsable()) return null
+    } catch {
+      this.markIndexReadFailure()
+      return null
+    }
+
+    const { session, source } = snapshot
+    if (
+      session.id !== sessionId ||
+      session.projectPath !== found.projectDir ||
+      path.resolve(session.transcriptPath) !== transcriptPath ||
+      path.resolve(source.path) !== transcriptPath ||
+      source.state !== 'ready' ||
+      source.parserVersion !== SESSION_SUMMARY_PARSER_VERSION ||
+      source.indexedBytes !== source.size
+    ) {
+      return null
+    }
+
+    const fingerprint = deserializeSourceFingerprint(source.fingerprint)
+    if (
+      !fingerprint ||
+      fingerprint.parserVersion !== source.parserVersion ||
+      fingerprint.indexedBytes !== source.indexedBytes ||
+      fingerprint.size !== source.size ||
+      fingerprint.mtimeMs !== source.mtimeMs ||
+      fingerprint.fileIdentity !== source.fileIdentity
+    ) {
+      return null
+    }
+
+    let linkStat: Stats
+    try {
+      linkStat = await fs.lstat(transcriptPath)
+    } catch {
+      return null
+    }
+    if (!linkStat.isFile() || linkStat.isSymbolicLink()) return null
+    const actualIdentity = process.platform === 'win32' || linkStat.ino === 0
+      ? null
+      : `${linkStat.dev}:${linkStat.ino}`
+    if (
+      linkStat.size !== fingerprint.size ||
+      linkStat.mtimeMs !== fingerprint.mtimeMs ||
+      linkStat.ctimeMs !== fingerprint.ctimeMs ||
+      (
+        fingerprint.fileIdentity !== null &&
+        actualIdentity !== null &&
+        fingerprint.fileIdentity !== actualIdentity
+      )
+    ) {
+      return null
+    }
+
+    if (
+      mutationEpoch !== getSharedSessionMutationState(this.localIndexGateway).epoch ||
+      !this.indexStatusRemainsUsable()
+    ) {
+      return null
+    }
+
+    return session
   }
 
   getIndexedSessionMetaById(sessionId: string): {
@@ -2214,14 +2355,6 @@ export class SessionService {
     } catch {
       return projectPath.normalize('NFC')
     }
-  }
-
-  private countTranscriptMessages(entries: RawEntry[]): number {
-    return entries.filter((entry) =>
-      !entry.isMeta &&
-      !!resolveEntryMessageRole(entry) &&
-      (entry.type === 'user' || entry.type === 'assistant' || entry.type === 'system')
-    ).length
   }
 
   /** A real conversation, including a collaboration delivery persisted as isMeta. */
@@ -4948,6 +5081,10 @@ export class SessionService {
 
     try {
       const { filePath, projectDir } = found
+      const indexed = await this.getVerifiedIndexedSession(found, sessionId)
+      if (indexed) {
+        return await this.hydrateIndexedSession(indexed)
+      }
       const stat = await fs.stat(filePath)
       const summary = await this.getCachedSessionListSummary(filePath, projectDir, stat, scope)
       return await this.hydrateIndexedSession({
@@ -5920,7 +6057,8 @@ export class SessionService {
 
   /**
    * Get the actual working directory for a session.
-   * First checks for stored session-meta entry, then falls back to desanitizePath.
+   * First checks a stat-verified localIndex row before falling back to
+   * scanning session-meta/cwd entries and desanitizePath.
    */
   async getSessionWorkDir(sessionId: string): Promise<string | null> {
     if (isSideChatId(sessionId)) return getSideChat(sessionId)?.launchInfo.workDir ?? null
@@ -5929,8 +6067,70 @@ export class SessionService {
     const found = await this.findSessionFile(sessionId)
     if (!found) return null
 
+    const indexed = await this.getVerifiedIndexedSession(found, sessionId)
+    if (indexed?.workDir && Buffer.byteLength(indexed.workDir) <= 128 * 1024) {
+      return indexed.workDir
+    }
+
     const projection = await this.getMetadataProjection(found.filePath, found.projectDir)
     return projection.launchInfo.workDir
+  }
+
+  /**
+   * Lightweight workDir + runtime provider/profile context for slash-command
+   * catalog resolution without forcing a full JSONL scan when localIndex is warm.
+   */
+  async getSessionSlashCommandContext(sessionId: string): Promise<{
+    workDir: string
+    runtimeProviderId?: string | null
+    agentProfile?: 'standard' | 'lean'
+  } | null> {
+    if (isSideChatId(sessionId)) {
+      const side = getSideChat(sessionId)
+      if (!side) return null
+      return {
+        workDir: side.launchInfo.workDir,
+        ...(side.closed ? {} : {
+          runtimeProviderId: side.launchInfo.runtimeProviderId,
+          agentProfile: side.launchInfo.agentProfile,
+        }),
+      }
+    }
+    const memory = this.memoryLaunchInfo.get(this.memorySessionKey(sessionId))
+    if (memory && memory.agentProfile !== undefined) {
+      return {
+        workDir: memory.workDir,
+        runtimeProviderId: memory.runtimeProviderId,
+        agentProfile: memory.agentProfile,
+      }
+    }
+    const found = await this.findSessionFile(sessionId)
+    if (!found) {
+      return memory
+        ? {
+            workDir: memory.workDir,
+            runtimeProviderId: memory.runtimeProviderId,
+            agentProfile: memory.agentProfile,
+          }
+        : null
+    }
+
+    const indexed = await this.getVerifiedIndexedSession(found, sessionId)
+    if (indexed?.workDir && Buffer.byteLength(indexed.workDir) <= 128 * 1024) {
+      return {
+        workDir: memory?.workDir ?? indexed.workDir,
+        runtimeProviderId: memory?.runtimeProviderId !== undefined ? memory.runtimeProviderId : indexed.runtimeProviderId,
+        agentProfile: memory?.agentProfile ?? indexed.agentProfile,
+      }
+    }
+
+    const projection = await this.getMetadataProjection(found.filePath, found.projectDir)
+    const projected = projection.launchInfo
+    return {
+      workDir: memory?.workDir ?? projected.workDir,
+      runtimeProviderId: memory?.runtimeProviderId !== undefined ? memory.runtimeProviderId : projected.runtimeProviderId,
+      agentProfile: memory?.agentProfile ?? projected.agentProfile,
+    }
   }
 
   /**

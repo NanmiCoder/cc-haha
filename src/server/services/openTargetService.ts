@@ -254,6 +254,14 @@ const BLOCKED_SYSTEM_OPEN_EXTENSIONS = new Set([
   '.app', '.bat', '.cmd', '.com', '.exe', '.msi', '.ps1', '.scr', '.sh',
 ])
 
+/**
+ * macOS bundle directories (`isDirectory === true`) that `open <path>` would
+ * launch or install instead of revealing in Finder unless `-R` is passed.
+ */
+const DARWIN_REVEAL_BUNDLE_EXTENSIONS = new Set([
+  '.app', '.pkg',
+])
+
 const DARWIN_APPLICATION_QUERY_SCRIPT = `
 ObjC.import('AppKit')
 const args = $.NSProcessInfo.processInfo.arguments
@@ -959,7 +967,10 @@ async function resolveLaunchPlan(
   if (definition.fallback) {
     switch (runtime.platform) {
       case 'darwin':
-        if (definition.kind === 'file_manager' && !target.isDirectory) {
+        if (
+          definition.kind === 'file_manager'
+          && (!target.isDirectory || DARWIN_REVEAL_BUNDLE_EXTENSIONS.has(extname(targetPath).toLowerCase()))
+        ) {
           return { command: 'open', args: ['-R', targetPath] }
         }
         return { command: 'open', args: [targetPath] }

@@ -98,6 +98,22 @@ describe('openWithContextForHref', () => {
     const result = openWithContextForHref('~/notes/a.md', { sessionId: SESSION, serverBaseUrl: BASE, workDir: '/w' })
     expect(result).toEqual({ kind: 'file', absolutePath: '~/notes/a.md', relPath: '~/notes/a.md', previewable: true })
   })
+
+  it.each([
+    ['D:\\agent-workspace\\proj\\Setup.exe', 'D:\\agent-workspace\\proj\\Setup.exe'],
+    ['/tmp/build/Setup.exe', '/tmp/build/Setup.exe'],
+    ['dist/MyApp.dmg', '/w/dist/MyApp.dmg'],
+    ['out/installer.msi', '/w/out/installer.msi'],
+  ])('non-whitelisted local file %s → reveal-only file context', (href, expectedAbs) => {
+    const result = openWithContextForHref(href, { sessionId: SESSION, serverBaseUrl: BASE, workDir: '/w' })
+    expect(result).toEqual({
+      kind: 'file',
+      absolutePath: expectedAbs,
+      relPath: href,
+      previewable: false,
+      revealOnly: true,
+    })
+  })
 })
 
 describe('openWithContextForWorkspaceFile', () => {

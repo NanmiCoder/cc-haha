@@ -1,6 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { SessionListItem } from '../types/session'
-import { useSessionRuntimeStore } from './sessionRuntimeStore'
+import {
+  isRuntimeSelectionConfirmed,
+  isRuntimeSelectionPending,
+  useSessionRuntimeStore,
+} from './sessionRuntimeStore'
 import { registerSideChatSession, unregisterSideChatSession } from '../lib/sideChatSessions'
 
 const EXPECTED_GROK_SELECTION = {
@@ -58,6 +62,39 @@ describe('sessionRuntimeStore runtime cleanup', () => {
     expect(useSessionRuntimeStore.getState().selections.confirmed).toEqual(next)
     store.syncFromSessions([remote], useSessionRuntimeStore.getState().selections)
     expect(useSessionRuntimeStore.getState().selections.confirmed).toEqual({ providerId: 'kimi', modelId: 'k3' })
+  })
+
+  it('marks confirmed settlements separately from pending or rejected ones without churning on repeat acks', () => {
+    const store = useSessionRuntimeStore.getState()
+    const choice = { providerId: 'magpie', modelId: 'sensenova-token-plan/deepseek-flash', effortLevel: 'low' as const }
+
+    // Rejection settle clears pending without marking confirmed.
+    store.setSelection('rejected', choice)
+    expect(isRuntimeSelectionPending(useSessionRuntimeStore.getState().selections.rejected)).toBe(true)
+    store.settleSelection('rejected')
+    expect(isRuntimeSelectionPending(useSessionRuntimeStore.getState().selections.rejected)).toBe(false)
+    expect(isRuntimeSelectionConfirmed(useSessionRuntimeStore.getState().selections.rejected)).toBe(false)
+
+    // Confirmed settle clears pending, marks confirmed, and invalidates pre-confirmation requests.
+    store.setSelection('applied', choice)
+    const beforeConfirm = useSessionRuntimeStore.getState().selections
+    store.settleSelection('applied', { confirmed: true })
+    const confirmedSelection = useSessionRuntimeStore.getState().selections.applied
+    expect(isRuntimeSelectionPending(confirmedSelection)).toBe(false)
+    expect(isRuntimeSelectionConfirmed(confirmedSelection)).toBe(true)
+    expect(confirmedSelection).not.toBe(beforeConfirm.applied)
+
+    // Repeat confirmed ack keeps the same object identity so fresh requests stay valid.
+    store.settleSelection('applied', { confirmed: true })
+    expect(useSessionRuntimeStore.getState().selections.applied).toBe(confirmedSelection)
+
+    // Confirming an already-loaded (non-pending) localStorage selection also marks it confirmed.
+    useSessionRuntimeStore.setState({ selections: { restored: choice } })
+    const beforeRestoredConfirm = useSessionRuntimeStore.getState().selections
+    store.settleSelection('restored', { confirmed: true })
+    const restoredConfirmed = useSessionRuntimeStore.getState().selections.restored
+    expect(isRuntimeSelectionConfirmed(restoredConfirmed)).toBe(true)
+    expect(restoredConfirmed).not.toBe(beforeRestoredConfirm.restored)
   })
 
   it('preserves a moved draft choice and releases local ownership when cleared', () => {

@@ -16,8 +16,16 @@ export type ScheduledSessionTaskResult = {
   error?: string
   notificationDecision?: 'notify' | 'silent'
 }
+export type ScheduledSessionTaskStartRefusalReason =
+  | 'target_running'
+  | 'target_blocked'
+  | 'target_busy'
+export type ScheduledSessionTaskStartCheck =
+  | { allowed: true }
+  | { allowed: false; reason: ScheduledSessionTaskStartRefusalReason; message: string }
 export type ScheduledSessionTaskExecutor = {
   canStart(task: CronTask): Promise<boolean>
+  checkStart?(task: CronTask): Promise<ScheduledSessionTaskStartCheck>
   execute(input: ScheduledSessionTaskInput): Promise<ScheduledSessionTaskResult>
 }
 let executor: ScheduledSessionTaskExecutor | undefined

@@ -65,6 +65,11 @@ export type SessionEntryLocatorPage = {
   entries: TranscriptEntryLocator[]
 }
 
+export type IndexedSessionSnapshot = {
+  session: IndexedSessionRow
+  source: SessionSourceRecord
+}
+
 export interface SessionIndexReader {
   getSessionSuggestionMetadata?(sessionIds: string[]): IndexedSessionRow[] | null
   searchSessionMetadata?(query: string, options?: { limit?: number; offset?: number }): SessionIndexPage | null
@@ -75,6 +80,7 @@ export interface SessionIndexReader {
   }): SessionIndexPage
   findSessionFiles(sessionId: string): SessionFileMatch[]
   getSession?(sessionId: string): IndexedSessionRow | null
+  getSessionByTranscriptPath?(transcriptPath: string): IndexedSessionSnapshot | null
   findSearchCandidates?(
     filters: SessionSearchCandidateFilters,
   ): IndexedSessionSearchCandidate[] | null
@@ -536,6 +542,32 @@ export function createSessionIndex(database: LocalIndexDatabase): SessionIndex {
           LIMIT 1
         `, sessionId)
         return row ? sessionFromRow(row) : null
+      })
+    },
+
+    getSessionByTranscriptPath(transcriptPath): IndexedSessionSnapshot | null {
+      return database.read(operation => {
+        const row = operation.get<SessionRow & SourceRow>(`
+          SELECT sessions.transcript_path, sessions.session_id,
+            sessions.project_path, sessions.title, sessions.created_at,
+            sessions.modified_at, sessions.message_count, sessions.work_dir,
+            sessions.permission_mode, sessions.agent_profile,
+            sessions.runtime_provider_id, sessions.runtime_provider_present,
+            sessions.runtime_model_id, sessions.effort_level,
+            sessions.openai_fast_mode, sessions.repository_json,
+            sessions.worktree_session_json,
+            source_files.path, source_files.size_bytes, source_files.mtime_ms,
+            source_files.file_identity, source_files.prefix_hash,
+            source_files.indexed_bytes, source_files.parser_version,
+            source_files.state, source_files.last_error_code,
+            source_files.updated_at_ms
+          FROM sessions
+          JOIN source_files ON source_files.path = sessions.transcript_path
+          WHERE sessions.transcript_path = ?
+        `, transcriptPath)
+        return row
+          ? { session: sessionFromRow(row), source: sourceFromRow(row) }
+          : null
       })
     },
 
