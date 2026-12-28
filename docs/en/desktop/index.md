@@ -23,7 +23,7 @@ To learn by doing, choose a task from the [practical guides](../cases/index.md).
 
 - [Sessions, permissions, and review](./sessions.md) — starting a session, reading tool cards, answering permission prompts, undoing a turn that went wrong.
 - [Workspace](./workspace.md) — the right-hand panel: changed files, diff review, line comments, isolated worktrees, built-in browser.
-- [Settings reference](./settings.md) — all 16 tabs, one paragraph each: themes, languages, proxy, terminal, MCP, token usage.
+- [Settings reference](./settings.md) — every tab, one paragraph each: themes, languages, proxy, terminal, MCP, token usage.
 
 ## Getting more work out of it
 
@@ -31,6 +31,7 @@ To learn by doing, choose a task from the [practical guides](../cases/index.md).
 - [Skills and the Skills Market](./skills.md) — what a skill is, how it differs from an agent, what to check before installing one.
 - [Scheduled tasks](./schedule.md) — have Claude review yesterday's commits every morning.
 - [Computer Use](./computer-use.md) — control other apps on macOS without taking over your physical mouse or keyboard.
+- [WeChat mini programs](./miniapp-use.md) — read and operate mini programs running in WeChat through WMPFDebugger.
 
 ## Continuing somewhere else
 

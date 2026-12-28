@@ -42,6 +42,7 @@ const DESKTOP_ONLY_SETTINGS: TranslationKey[] = [
   'settings.tab.memory',
   'settings.tab.adapters',
   'settings.tab.browserUse',
+  'settings.tab.miniappUse',
   'settings.tab.computerUse',
   'settings.tab.voice',
 ]

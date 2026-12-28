@@ -123,6 +123,10 @@ Windows 用户可以在这里指定启动 Shell（系统默认 / PowerShell 7 / 
 
 让 Claude 读屏幕、点鼠标、敲键盘。开启开关、确认全局授权并满足系统权限要求后才能使用；各平台的环境准备步骤不同。见[Computer Use](./computer-use.md)。
 
+## 微信小程序
+
+让 Claude 读取和操作电脑微信里的小程序。这里只有功能开关、桥接插件状态和调试器进程状态；WMPFDebugger 需要另外安装并启动，端口与插件路径由配置决定。见[微信小程序操作](./miniapp-use.md)。
+
 ## Token 用量
 
 ![设置 → Token 用量：热力图与统计卡](../images/app/zh-CN/settings-usage.webp)

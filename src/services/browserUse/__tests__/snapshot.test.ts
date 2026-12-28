@@ -83,6 +83,14 @@ describe('browserUse/snapshot', () => {
             hint: 'in:main',
             source: 'dom',
           },
+          {
+            backendNodeId: 303,
+            role: 'tab',
+            name: '订单',
+            tagName: 'div',
+            hint: '',
+            source: 'dom',
+          },
         ],
       },
       frameId: 'frame-1',
@@ -110,6 +118,9 @@ describe('browserUse/snapshot', () => {
     // Hidden checkbox <label> promotion & cursor-interactive DOM candidate included
     expect(result.refs.find(r => r.backendNodeId === 301)?.source).toBe('label')
     expect(result.refs.find(r => r.backendNodeId === 302)?.source).toBe('dom')
+    // Mini program tabbars are plain divs; the DOM scan promotes known tab classes
+    expect(result.refs.find(r => r.backendNodeId === 303)?.source).toBe('dom')
+    expect(result.treeText).toContain('[tab] "订单"')
   })
 
   it('uses monotonic never-recycled @eN refs scoped by (tabId, frameId, loaderId)', async () => {
@@ -265,6 +276,8 @@ describe('browserUse/snapshot', () => {
     const expr = buildNonMutatingDomScanExpression()
     expect(expr).toContain('data-workspace-browser-zoom="true"')
     expect(expr).toContain('shadowRoot')
+    expect(expr).toContain('tabbar_item')
+    expect(expr).toContain('weui-tabbar__item')
     expect(expr).not.toContain('setAttribute(')
     expect(expr).not.toContain('innerHTML')
 
