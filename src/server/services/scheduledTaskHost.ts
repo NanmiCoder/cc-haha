@@ -3,16 +3,38 @@ import { sessionService } from './sessionService.js'
 import { SettingsService } from './settingsService.js'
 import { ProviderService } from './providerService.js'
 import { observeSessionTurns } from './sessionTurnEvents.js'
-import { getCollaborationRuntime, getSessionTurnState, stopScheduledTaskTurn, submitScheduledTaskTurn } from '../ws/handler.js'
+import { getCollaborationRuntime, getSessionTurnState, SCHEDULED_TASK_TURN_STATE_OPTIONS, stopScheduledTaskTurn, submitScheduledTaskTurn } from '../ws/handler.js'
 import { resolveSessionRuntime, validateSessionRuntime } from './sessionModelCatalog.js'
-import { setScheduledSessionTaskExecutor, type ScheduledSessionTaskInput, type ScheduledSessionTaskResult } from './scheduledTaskExecution.js'
+import { setScheduledSessionTaskExecutor, type ScheduledSessionTaskInput, type ScheduledSessionTaskResult, type ScheduledSessionTaskStartCheck } from './scheduledTaskExecution.js'
+import type { CronTask } from './cronService.js'
 import { formatScheduledTaskPrompt } from '../../utils/scheduledTaskMessage.js'
 import { registerScheduledTaskNotificationRun } from './scheduledTaskNotificationDecision.js'
+
+function checkScheduledTargetStart(task: CronTask): ScheduledSessionTaskStartCheck {
+  if (task.execution?.kind !== 'session') return { allowed: true }
+  const state = getSessionTurnState(task.execution.targetSessionId, SCHEDULED_TASK_TURN_STATE_OPTIONS)
+  if (state === 'idle') return { allowed: true }
+  if (state === 'blocked') {
+    return {
+      allowed: false,
+      reason: 'target_blocked',
+      message: 'Scheduled task target session is blocked on a pending approval or admission',
+    }
+  }
+  return {
+    allowed: false,
+    reason: 'target_running',
+    message: 'Scheduled task target session is busy with an active turn',
+  }
+}
 
 export function configureScheduledTaskHost(serverHost: string, serverPort: number): () => void {
   return setScheduledSessionTaskExecutor({
     async canStart(task) {
-      return task.execution?.kind !== 'session' || getSessionTurnState(task.execution.targetSessionId) === 'idle'
+      return checkScheduledTargetStart(task).allowed
+    },
+    async checkStart(task) {
+      return checkScheduledTargetStart(task)
     },
     execute: input => executeScheduledSessionTask(input, { serverHost, serverPort }),
   })
@@ -72,7 +94,7 @@ export async function executeScheduledSessionTask(
     // A human can start a turn while target/runtime validation awaits I/O.
     // Wait before observing output so that turn's stop/result cannot settle ours.
     // Once idle, there is no await before submit reserves the normal turn slot.
-    while (getSessionTurnState(sessionId) !== 'idle') {
+    while (getSessionTurnState(sessionId, SCHEDULED_TASK_TURN_STATE_OPTIONS) !== 'idle') {
       await new Promise<void>((resolve, reject) => {
         const abortWait = () => {
           clearTimeout(timer)

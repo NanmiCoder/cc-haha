@@ -2936,11 +2936,24 @@ export class ConversationService {
     return session.persistedPermissionMode ?? session.permissionMode
   }
 
-  getPendingPermissionRequests(sessionId: string): PendingPermissionRequest[] {
+  getPendingPermissionRequests(
+    sessionId: string,
+    options?: { includeTeamWorkers?: boolean },
+  ): PendingPermissionRequest[] {
     const session = this.sessions.get(sessionId)
     if (!session) return []
 
-    return [...session.pendingPermissionRequests.entries(), ...[...this.sessions.values()].filter(child => child.teamWorker?.parentSessionId === sessionId).flatMap(child => [...child.pendingPermissionRequests.entries()])].map(([requestId, request]) => ({
+    const includeTeamWorkers = options?.includeTeamWorkers ?? true
+    const entries = includeTeamWorkers
+      ? [
+          ...session.pendingPermissionRequests.entries(),
+          ...[...this.sessions.values()]
+            .filter(child => child.teamWorker?.parentSessionId === sessionId)
+            .flatMap(child => [...child.pendingPermissionRequests.entries()]),
+        ]
+      : [...session.pendingPermissionRequests.entries()]
+
+    return entries.map(([requestId, request]) => ({
       requestId,
       ...(request.agentId ? { agentId: request.agentId } : {}),
       toolName: request.toolName,

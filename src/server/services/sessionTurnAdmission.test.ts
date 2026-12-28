@@ -259,4 +259,129 @@ describe('background session turn admission', () => {
     expect(ack).toEqual({ status: 'consumed' })
     expect(getSessionTurnState('worker')).toBe('idle')
   })
+
+  it('admits scheduled turns while CLI is awaiting background tasks, yet still blocks during foreground follow-ups (H2)', async () => {
+    const callbacks = fixture()
+    const ws = userSocket('bg-wait-session')
+    handleWebSocket.open(ws)
+    const control = spyOn(conversationService, 'requestControl').mockResolvedValue({ status: 'queued' })
+    // Simulate real print.ts lifecycle: running -> background shell started -> root result without session_state_changed:idle.
+    for (const cb of [...callbacks]) cb({ type: 'system', subtype: 'session_state_changed', state: 'running' })
+    for (const cb of [...callbacks]) cb({ type: 'system', subtype: 'task_started', task_id: 'bg-shell-1', tool_use_id: 'tool-bg-1', task_type: 'local_bash' })
+    for (const cb of [...callbacks]) cb({ type: 'result', subtype: 'success', is_error: false, result: 'Background task started' })
+
+    // Strict turn state remains 'running' for callers that must not restart/kill the CLI.
+    expect(getSessionTurnState('bg-wait-session')).toBe('running')
+    // UI sees idle via sync_state.
+    ws.sent.length = 0
+    handleWebSocket.message(ws, JSON.stringify({ type: 'sync_state' }))
+    expect(ws.sent).toContainEqual(expect.objectContaining({ type: 'session_state', turnState: 'idle' }))
+
+    // Scheduled turn MUST be admitted during background-task wait.
+    const scheduledTask = { taskId: 'task-bg', runId: 'run-bg-1', scheduledFor: '2026-12-28T01:00:00Z', taskName: 'Check' }
+    expect(await submitScheduledTaskTurn('bg-wait-session', 'Check bg status', {
+      serverHost: '127.0.0.1', serverPort: 1234, messageId: 'occ-bg-1', scheduledTask,
+    })).toEqual({ status: 'queued' })
+    expect(control).toHaveBeenCalledTimes(1)
+
+    // Complete the scheduled turn; CLI returns to awaiting background tasks.
+    for (const cb of [...callbacks]) cb({ type: 'system', subtype: 'session_message_receipt', status: 'consumed', message_id: 'occ-bg-1', source_uuid: sessionMessageUuid('occ-bg-1') })
+    for (const cb of [...callbacks]) cb({ type: 'system', subtype: 'init', session_id: 'bg-wait-session', model: 'fixture-model' })
+    for (const cb of [...callbacks]) cb({ type: 'result', subtype: 'success', is_error: false, result: 'Scheduled check complete' })
+
+    // If an autonomous follow-up foreground turn starts (system/init), scheduled turns MUST defer again.
+    for (const cb of [...callbacks]) cb({ type: 'system', subtype: 'init', session_id: 'bg-wait-session', model: 'fixture-model' })
+    await expect(submitScheduledTaskTurn('bg-wait-session', 'During follow-up', {
+      serverHost: '127.0.0.1', serverPort: 1234, messageId: 'occ-bg-2', scheduledTask,
+    })).rejects.toThrow('active turn')
+
+    // After follow-up finishes with root result (still waiting on bg task), scheduled turns succeed again.
+    for (const cb of [...callbacks]) cb({ type: 'result', subtype: 'success', is_error: false, result: 'Follow-up complete' })
+    expect(await submitScheduledTaskTurn('bg-wait-session', 'After follow-up', {
+      serverHost: '127.0.0.1', serverPort: 1234, messageId: 'occ-bg-3', scheduledTask,
+    })).toEqual({ status: 'queued' })
+  })
+
+  it('admits and settles scheduled turns after user clicks Stop during background-task wait (H4)', async () => {
+    const callbacks = fixture()
+    const ws = userSocket('bg-stop-session')
+    handleWebSocket.open(ws)
+    spyOn(conversationService, 'sendInterrupt').mockReturnValue(true)
+    const control = spyOn(conversationService, 'requestControl').mockResolvedValue({ status: 'queued' })
+    for (const cb of [...callbacks]) cb({ type: 'system', subtype: 'session_state_changed', state: 'running' })
+    for (const cb of [...callbacks]) cb({ type: 'system', subtype: 'task_started', task_id: 'bg-shell-stop', tool_use_id: 'tool-bg-stop', task_type: 'local_bash' })
+    for (const cb of [...callbacks]) cb({ type: 'result', subtype: 'success', is_error: false, result: 'Started' })
+
+    // User clicks Stop while CLI is waiting on background tasks (no idle frame emitted yet).
+    handleWebSocket.message(ws, JSON.stringify({ type: 'stop_generation' }))
+    expect(getSessionChatActivityState('bg-stop-session')).toBe('idle')
+
+    const scheduledTask = { taskId: 'task-stop', runId: 'run-stop-1', scheduledFor: '2026-12-28T01:10:00Z', taskName: 'After Stop' }
+    expect(await submitScheduledTaskTurn('bg-stop-session', 'Run after Stop', {
+      serverHost: '127.0.0.1', serverPort: 1234, messageId: 'occ-stop-1', scheduledTask,
+    })).toEqual({ status: 'queued' })
+    expect(control.mock.calls.some(call => call[1]?.subtype === 'enqueue_scheduled_task')).toBe(true)
+
+    // Replay receipt clears the Stop replacement fence so result settles activeUserTurns cleanly.
+    for (const cb of [...callbacks]) cb({ type: 'system', subtype: 'session_message_receipt', status: 'consumed', message_id: 'occ-stop-1', source_uuid: sessionMessageUuid('occ-stop-1') })
+    for (const cb of [...callbacks]) cb({ type: 'result', subtype: 'success', is_error: false, result: 'Done after Stop' })
+
+    // A subsequent scheduled turn is also admitted (proving activeUserTurns was cleared).
+    expect(await submitScheduledTaskTurn('bg-stop-session', 'Second run after Stop', {
+      serverHost: '127.0.0.1', serverPort: 1234, messageId: 'occ-stop-2', scheduledTask,
+    })).toEqual({ status: 'queued' })
+  })
+
+  it('ignores child team worker pending permissions when admitting lead scheduled turns, but blocks on lead own permissions (H3)', async () => {
+    const callbacks = new Set<(message: any) => void>()
+    spyOn(sessionService, 'shouldPersistSession').mockReturnValue(false)
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue('Lead session')
+    spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    spyOn(conversationService, 'onOutput').mockImplementation((_id, cb) => { callbacks.add(cb) })
+    spyOn(conversationService, 'removeOutputCallback').mockImplementation((_id, cb) => { callbacks.delete(cb) })
+    spyOn(conversationService, 'requestControl').mockResolvedValue({ status: 'queued' })
+
+    const sessionsMap = (conversationService as any).sessions as Map<string, any>
+    const leadId = 'lead-perm-session'
+    const workerId = 'worker-perm-session'
+    sessionsMap.set(leadId, {
+      pendingPermissionRequests: new Map(),
+      pendingControlRequests: new Map(),
+      sdkMessages: [],
+      outputCallbacks: [],
+    })
+    sessionsMap.set(workerId, {
+      teamWorker: { parentSessionId: leadId, teamName: 'team-1', memberId: 'm1', name: 'researcher' },
+      pendingPermissionRequests: new Map([['worker-req-1', { toolName: 'Bash', input: { command: 'pwd' }, agentId: 'researcher@team-1', displayName: 'researcher' }]]),
+      pendingControlRequests: new Map(),
+      sdkMessages: [],
+      outputCallbacks: [],
+    })
+
+    try {
+      // UI still sees the child worker's pending permission on the lead session.
+      expect(conversationService.getPendingPermissionRequests(leadId)).toHaveLength(1)
+      // Strict turn state remains blocked for callers like applyCollaborationRuntime.
+      expect(getSessionTurnState(leadId)).toBe('blocked')
+
+      // Scheduled turn targeting leadId MUST succeed while only a child worker awaits permission.
+      const scheduledTask = { taskId: 'task-lead', runId: 'run-lead-1', scheduledFor: '2026-12-28T01:20:00Z', taskName: 'Lead check' }
+      expect(await submitScheduledTaskTurn(leadId, 'Check lead status', {
+        serverHost: '127.0.0.1', serverPort: 1234, messageId: 'occ-lead-1', scheduledTask,
+      })).toEqual({ status: 'queued' })
+
+      // Finish turn.
+      for (const cb of [...callbacks]) cb({ type: 'system', subtype: 'session_message_receipt', status: 'consumed', message_id: 'occ-lead-1', source_uuid: sessionMessageUuid('occ-lead-1') })
+      for (const cb of [...callbacks]) cb({ type: 'result', subtype: 'success', is_error: false, result: 'Lead ok' })
+
+      // Now add a pending permission directly on the lead session itself: scheduled turn MUST be blocked.
+      sessionsMap.get(leadId).pendingPermissionRequests.set('lead-req-1', { toolName: 'Edit', input: {} })
+      await expect(submitScheduledTaskTurn(leadId, 'Blocked by lead perm', {
+        serverHost: '127.0.0.1', serverPort: 1234, messageId: 'occ-lead-2', scheduledTask,
+      })).rejects.toThrow(/permission|approval|blocked/i)
+    } finally {
+      sessionsMap.delete(leadId)
+      sessionsMap.delete(workerId)
+    }
+  })
 })
