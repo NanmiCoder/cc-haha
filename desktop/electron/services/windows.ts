@@ -287,27 +287,39 @@ export function showMainWindow(window: BrowserWindow | null, app?: MacOsWindowVi
   window.focus()
 }
 
+export type WindowsDragHitTestRefreshOutcome = 'refreshed' | 'deferred' | 'skipped'
+
 export function refreshWindowsDragHitTest(
   window: BrowserWindow,
   platform: NodeJS.Platform = process.platform,
   delayMs = 100,
+  onComplete?: (outcome: WindowsDragHitTestRefreshOutcome) => void,
 ): (() => void) | undefined {
   if (platform !== 'win32') return undefined
 
   const timer = setTimeout(() => {
+    if (window.isDestroyed()) {
+      onComplete?.('skipped')
+      return
+    }
+
     if (
-      window.isDestroyed()
-      || (typeof window.isVisible === 'function' && !window.isVisible())
+      (typeof window.isVisible === 'function' && !window.isVisible())
       || window.isMinimized()
-      || window.isMaximized()
-      || window.isFullScreen()
     ) {
+      onComplete?.('deferred')
+      return
+    }
+
+    if (window.isMaximized() || window.isFullScreen()) {
+      onComplete?.('skipped')
       return
     }
 
     const bounds = window.getBounds()
     window.setBounds({ ...bounds, height: bounds.height + 1 })
     window.setBounds(bounds)
+    onComplete?.('refreshed')
   }, delayMs)
 
   return () => clearTimeout(timer)
@@ -320,21 +332,43 @@ export function installWindowsDragHitTestRefresh(
 ) {
   if (platform !== 'win32') return
 
+  // A focus or ordinary show/restore does not change the frame. Nudging the
+  // bounds on those events visibly resizes the renderer twice on Alt+Tab.
   // Windows caches the native drag hit-test map for frameless windows, so the
   // title bar stops responding to drags after any frame change (#1370). One
   // state change emits several of these events back to back; cancelling the
   // pending nudge collapses each burst into a single ±1px bounds bounce.
+  // If a frame-transition refresh is skipped while the window is hidden or
+  // minimized (for example, fullscreen close-to-tray via hideWindowSafely),
+  // replay that single deferred refresh once the window is shown or restored.
   let cancelPending: (() => void) | undefined
+  let deferredRefresh = false
   const rearm = () => {
     cancelPending?.()
-    cancelPending = refreshWindowsDragHitTest(window, platform, delayMs)
+    deferredRefresh = false
+    const cancel = refreshWindowsDragHitTest(window, platform, delayMs, (outcome) => {
+      if (cancelPending === cancel) cancelPending = undefined
+      if (outcome === 'deferred') deferredRefresh = true
+    })
+    cancelPending = cancel
   }
+  const replayIfDeferred = () => {
+    if (!deferredRefresh && !cancelPending) return
+    if (window.isDestroyed()) {
+      cancelPending?.()
+      cancelPending = undefined
+      deferredRefresh = false
+      return
+    }
+    rearm()
+  }
+
   window.on('maximize', rearm)
   window.on('unmaximize', rearm)
-  window.on('restore', rearm)
   window.on('enter-full-screen', rearm)
   window.on('leave-full-screen', rearm)
-  window.on('focus', rearm)
+  window.on('show', replayIfDeferred)
+  window.on('restore', replayIfDeferred)
 }
 
 export function installWindowLifecycle({
