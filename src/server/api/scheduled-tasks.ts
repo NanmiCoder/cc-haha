@@ -124,17 +124,37 @@ export async function handleScheduledTasksApi(
     }
 
     // ── POST /api/scheduled-tasks/:id/run ──────────────────────────────────
-    // Fire-and-forget: start execution in background, return immediately.
+    // Fire-and-forget once admitted: start execution in background and return
+    // quickly while surfacing immediate admission/refusal errors directly.
     // The frontend polls GET /:id/runs to track progress.
     if (method === 'POST' && taskId && subResource === 'run') {
       const tasks = await cronService.listTasks()
       const task = tasks.find((t) => t.id === taskId)
       if (!task) throw ApiError.notFound(`Task ${taskId} not found`)
-      cronScheduler.executeTask(task, { createSession: true }).catch((err) => {
-        console.error(`[ScheduledTasks] Manual run failed for task ${taskId}:`, err)
-      })
+      let startupError: unknown
+      let returned = false
+      const runPromise = cronScheduler.executeTask(task, { createSession: true }).then(
+        () => undefined,
+        (err) => {
+          console.error(`[ScheduledTasks] Manual run failed for task ${taskId}:`, err)
+          if (!returned) startupError = err
+        },
+      )
       // Small delay to let appendRun() write the "running" entry to disk
-      await new Promise((r) => setTimeout(r, 200))
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          runPromise,
+          new Promise<void>((r) => { timer = setTimeout(r, 200) }),
+        ])
+      } finally {
+        returned = true
+        if (timer) clearTimeout(timer)
+      }
+      if (startupError) {
+        if (startupError instanceof ApiError) throw startupError
+        throw ApiError.conflict(startupError instanceof Error ? startupError.message : String(startupError))
+      }
       return Response.json({ ok: true })
     }
 

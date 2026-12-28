@@ -1787,7 +1787,9 @@ export async function submitScheduledTaskTurn(
   options: { serverHost: string; serverPort: number; messageId: string; scheduledTask: ScheduledTaskMetadata; canSend?: () => boolean; beforeSend?: () => Promise<boolean>; signal?: AbortSignal },
 ): Promise<{ status: 'queued' | 'consumed' }> {
   if (options.signal?.aborted || (options.canSend && !options.canSend())) throw new Error('Scheduled delivery was cancelled')
-  if (getSessionTurnState(sessionId) !== 'idle') throw new Error('Session already has an active turn')
+  const turnState = getSessionTurnState(sessionId, SCHEDULED_TASK_TURN_STATE_OPTIONS)
+  if (turnState === 'blocked') throw new Error('Session is blocked on a pending approval or admission')
+  if (turnState !== 'idle') throw new Error('Session already has an active turn')
   let failure: string | undefined
   const connection = sessionTurnConnection(sessionId, options, message => {
     if (message.type === 'error') failure = message.message
@@ -1995,14 +1997,36 @@ export function isSessionTurnStopped(sessionId: string): boolean {
   return interruptedSessionChats.has(sessionId) || activeUserTurns.get(sessionId)?.cancelled === true
 }
 
-export function getSessionTurnState(sessionId: string): 'running' | 'blocked' | 'idle' {
+export type SessionTurnStateOptions = {
+  /** Include CLI runs waiting only on background tasks (`waiting_for_agents`). Defaults to true. */
+  includeBackgroundWait?: boolean
+  /** Include pending permissions forwarded from child team workers. Defaults to true. */
+  includeTeamWorkerPermissions?: boolean
+}
+
+export const SCHEDULED_TASK_TURN_STATE_OPTIONS: Readonly<SessionTurnStateOptions> = {
+  includeBackgroundWait: false,
+  includeTeamWorkerPermissions: false,
+}
+
+export function getSessionTurnState(
+  sessionId: string,
+  options?: SessionTurnStateOptions,
+): 'running' | 'blocked' | 'idle' {
+  const includeBackgroundWait = options?.includeBackgroundWait ?? true
+  const includeTeamWorkerPermissions = options?.includeTeamWorkerPermissions ?? true
   // A manual turn awaiting capacity owns its token, but must not make the
   // collaboration dispatcher treat an unadmitted worker as already running.
   if (activeUserTurns.get(sessionId)?.admissionPending) return 'blocked'
-  if (conversationService.getPendingPermissionRequests(sessionId).length > 0 ||
+  const pendingPermissions = includeTeamWorkerPermissions
+    ? conversationService.getPendingPermissionRequests(sessionId)
+    : conversationService.getPendingPermissionRequests(sessionId, { includeTeamWorkers: false })
+  if (pendingPermissions.length > 0 ||
     computerUseApprovalService.getPendingRequests(sessionId).length > 0) return 'blocked'
+  const cliRunning = activeCliRuns.has(sessionId) &&
+    (includeBackgroundWait || !cliRunsAwaitingBackgroundTasks.has(sessionId))
   return hasPendingOrActiveUserTurn(sessionId) ||
-    activeCliRuns.has(sessionId) ||
+    cliRunning ||
     conversationService.isAntigravityResponding(sessionId)
     ? 'running'
     : 'idle'
@@ -2086,7 +2110,10 @@ function releaseUserTurnWithoutResult(sessionId: string, activeTurn: ActiveUserT
 
 function matchesActiveTurnReplay(activeTurn: ActiveUserTurnState, cliMsg: any): boolean {
   if (cliMsg?.type === 'system' && cliMsg.subtype === 'session_message_receipt' &&
-    cliMsg.status === 'consumed' && cliMsg.source_uuid === activeTurn.expectedReplayUuid) return true
+    cliMsg.status === 'consumed' && (
+      cliMsg.source_uuid === activeTurn.expectedReplayUuid ||
+      (typeof cliMsg.message_id === 'string' && sessionMessageUuid(cliMsg.message_id) === activeTurn.expectedReplayUuid)
+    )) return true
   return cliMsg?.type === 'user' &&
     cliMsg.isReplay === true &&
     typeof cliMsg.uuid === 'string' &&
@@ -2164,10 +2191,15 @@ function acknowledgeActiveTurnReplay(sessionId: string, cliMsg: any): boolean {
   if (
     !activeTurn ||
     activeTurn.cancelled ||
-    activeTurn.replacementAfterStop !== true ||
     activeTurn.sendStarted !== true ||
     (!replayMatches && !localCommandMatches)
   ) {
+    return false
+  }
+  if (activeTurn.replacementAfterStop !== true) {
+    // A matching receipt/replay can arrive in the same SDK payload batch as
+    // control_response before the await continuation flips messageSent.
+    if (replayMatches) activeTurn.messageSent = true
     return false
   }
 

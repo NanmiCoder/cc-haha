@@ -15,6 +15,7 @@ const STORAGE_KEY = 'cc-haha-session-runtime'
 // lets callers discard list responses started before a choice/confirmation.
 // This transient state follows moveSelection without changing persisted JSON.
 const pendingRuntimes = new WeakSet<RuntimeSelection>()
+const confirmedRuntimes = new WeakSet<RuntimeSelection>()
 
 /**
  * True while `selection` is still awaiting the server's runtime acknowledgement.
@@ -23,6 +24,16 @@ const pendingRuntimes = new WeakSet<RuntimeSelection>()
  */
 export function isRuntimeSelectionPending(selection: RuntimeSelection | undefined): boolean {
   return Boolean(selection && pendingRuntimes.has(selection))
+}
+
+/**
+ * True once the server has confirmed `selection` via `runtime_config_applied`
+ * in this window. Cached UI rows that were not fetched after this confirmation
+ * must not overwrite it, while fresh server refreshes started afterwards still
+ * adopt later changes from other clients (#2060).
+ */
+export function isRuntimeSelectionConfirmed(selection: RuntimeSelection | undefined): boolean {
+  return Boolean(selection && confirmedRuntimes.has(selection))
 }
 
 const RETIRED_GROK_MODEL_IDS = new Set([
@@ -43,7 +54,7 @@ type SessionRuntimeStore = {
   setSelection: (key: string, selection: RuntimeSelection) => void
   clearSelection: (key: string) => void
   moveSelection: (fromKey: string, toKey: string) => void
-  settleSelection: (key: string) => void
+  settleSelection: (key: string, options?: { confirmed?: boolean }) => void
   syncFromSessions: (sessions: SessionListItem[], startedWith?: Record<string, RuntimeSelection>) => void
 }
 
@@ -160,12 +171,17 @@ export const useSessionRuntimeStore = create<SessionRuntimeStore>((set) => ({
       return { selections }
     }),
 
-  settleSelection: (key) =>
+  settleSelection: (key, options) =>
     set((state) => {
       const current = state.selections[key]
-      if (!current || !pendingRuntimes.has(current)) return state
+      if (!current) return state
+      const wasPending = pendingRuntimes.has(current)
+      const confirm = options?.confirmed === true
+      if (!wasPending && (!confirm || confirmedRuntimes.has(current))) return state
       // A new identity invalidates requests started before confirmation/failure.
-      return { selections: { ...state.selections, [key]: { ...current } } }
+      const settled = { ...current }
+      if (confirm) confirmedRuntimes.add(settled)
+      return { selections: { ...state.selections, [key]: settled } }
     }),
 
   syncFromSessions: (sessions, startedWith) =>

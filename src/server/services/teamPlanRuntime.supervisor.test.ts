@@ -81,7 +81,7 @@ async function startHarness(memberNames: string[], options: {
   // "last" request or took a reply scripted for a member.
   const requests: Array<{ agent: string; resumed: string | null; prompt: string; model?: string }> = []
   const leadRequests: Array<{ prompt: string }> = []
-  const replies: string[] = []
+  const replies: Array<string | Promise<string>> = []
   let held: Promise<void> | undefined
   const upstream = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
     const body = await request.json() as { agent?: string | null; resumed?: string | null; prompt?: unknown; model?: string }
@@ -93,7 +93,7 @@ async function startHarness(memberNames: string[], options: {
     requests.push({ agent: body.agent, resumed: body.resumed ?? null, prompt: JSON.stringify(body.prompt ?? ''), model: body.model })
     if (initialMemberRequest) await options.initialMemberReply
     await held
-    return new Response(replies.shift() ?? 'fixture result')
+    return new Response(await (replies.shift() ?? 'fixture result'))
   } })
   const bridge = Bun.serve<{ id: string }>({ hostname: '127.0.0.1', port: 0,
     fetch(request, server) {
@@ -2761,3 +2761,391 @@ for (const failedStatus of ['pausing', 'paused'] as const) {
     }
   }, 30_000)
 }
+
+test('a follow-up message queued while a member is mid-turn keeps it active and delays idle notification until the queued turn finishes', async () => {
+  const { hasActiveTeamWorkForParent } = await import('./teamPlanRuntime.js')
+  const helpers = await import('../../utils/swarm/teamHelpers.js')
+  const h = await startHarness(['reader'])
+  let resolveTurn1: ((text: string) => void) | undefined
+  let resolveTurn2: ((text: string) => void) | undefined
+  let sawInactiveBetweenTurns = false
+  let trackFlicker = false
+  const originalMutate = helpers.mutateTeamFileAsync
+  const mutateSpy = spyOn(helpers, 'mutateTeamFileAsync').mockImplementation((name, updater) =>
+    originalMutate(name, team => {
+      const next = updater(team)
+      if (trackFlicker && name === h.teamName && next) {
+        const reader = next.members.find(member => member.name === 'reader')
+        if (reader?.isActive === false) sawInactiveBetweenTurns = true
+      }
+      return next
+    }))
+  try {
+    await waitForInitialReports(h)
+    const initialNotices = (await h.leadNotifications()).length
+    const before = h.memberRequests('reader').length
+
+    const turn1 = new Promise<string>(resolve => { resolveTurn1 = resolve })
+    const turn2 = new Promise<string>(resolve => { resolveTurn2 = resolve })
+    h.replies.push(turn1, turn2)
+
+    await messageMember(h, 'reader', 'team-lead', 'First follow-up task')
+    await h.waitFor(() => h.memberRequests('reader').length === before + 1, 'first follow-up turn to start')
+    await h.waitFor(async () => (await h.teamMember('reader'))?.isActive === true, 'member active on turn 1')
+
+    // Send a second message while turn 1 is still running.
+    await messageMember(h, 'reader', 'team-lead', 'Second follow-up task')
+    await Bun.sleep(600)
+    // Message 2 stays queued until turn 1 finishes instead of being injected mid-turn.
+    expect(h.memberRequests('reader')).toHaveLength(before + 1)
+
+    // Complete turn 1 while turn 2 is still held.
+    trackFlicker = true
+    resolveTurn1?.('First reply')
+    await h.waitFor(() => h.memberRequests('reader').length === before + 2, 'second follow-up turn to start')
+    expect(h.memberRequests('reader').at(-1)?.prompt).toContain('Second follow-up task')
+
+    // Let turn 1 result processing settle while turn 2 is still in flight.
+    await Bun.sleep(300)
+    expect(sawInactiveBetweenTurns).toBe(false)
+    expect((await h.teamMember('reader'))?.isActive).toBe(true)
+    expect(hasActiveTeamWorkForParent(h.parentId)).toBe(true)
+    expect((await h.leadNotifications()).length).toBe(initialNotices)
+
+    // Finish turn 2: now the member goes idle and reports once.
+    trackFlicker = false
+    resolveTurn2?.('Second reply')
+    await h.waitFor(async () => (await h.teamMember('reader'))?.isActive === false, 'member idle after turn 2')
+    await h.waitFor(async () => (await h.leadNotifications()).length === initialNotices + 1, 'single idle notification after turn 2')
+    const addedNotices = (await h.leadNotifications()).slice(initialNotices)
+    expect(addedNotices).toHaveLength(1)
+    expect(addedNotices[0]).toMatchObject({ from: 'reader', type: 'idle_notification', idleReason: 'available', result: 'Second reply' })
+    await Bun.sleep(300)
+    expect((await h.leadNotifications()).length).toBe(initialNotices + 1)
+  } finally {
+    mutateSpy.mockRestore()
+    resolveTurn1?.('cleanup-1')
+    resolveTurn2?.('cleanup-2')
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('chained multi-turn follow-ups stay active across 3 turns and emit one idle notification at the end', async () => {
+  const h = await startHarness(['reader'])
+  let resolveTurn1: ((text: string) => void) | undefined
+  let resolveTurn2: ((text: string) => void) | undefined
+  let resolveTurn3: ((text: string) => void) | undefined
+  try {
+    await waitForInitialReports(h)
+    const initialNotices = (await h.leadNotifications()).length
+    const before = h.memberRequests('reader').length
+
+    h.replies.push(
+      new Promise<string>(resolve => { resolveTurn1 = resolve }),
+      new Promise<string>(resolve => { resolveTurn2 = resolve }),
+      new Promise<string>(resolve => { resolveTurn3 = resolve }),
+    )
+
+    await messageMember(h, 'reader', 'team-lead', 'Turn 1 work')
+    await h.waitFor(() => h.memberRequests('reader').length === before + 1, 'turn 1 start')
+    await h.waitFor(async () => (await h.teamMember('reader'))?.isActive === true, 'active during turn 1')
+
+    await messageMember(h, 'reader', 'team-lead', 'Turn 2 work')
+    resolveTurn1?.('Turn 1 done')
+    await h.waitFor(() => h.memberRequests('reader').length === before + 2, 'turn 2 start')
+    expect((await h.teamMember('reader'))?.isActive).toBe(true)
+    expect((await h.leadNotifications()).length).toBe(initialNotices)
+
+    // Two messages queued while turn 2 runs are delivered together on turn 3.
+    await messageMember(h, 'reader', 'team-lead', 'Turn 3 part A')
+    await messageMember(h, 'reader', 'team-lead', 'Turn 3 part B')
+    resolveTurn2?.('Turn 2 done')
+    await h.waitFor(() => h.memberRequests('reader').length === before + 3, 'turn 3 start')
+    expect(h.memberRequests('reader').at(-1)?.prompt).toContain('Turn 3 part A')
+    expect(h.memberRequests('reader').at(-1)?.prompt).toContain('Turn 3 part B')
+    await Bun.sleep(250)
+    expect((await h.teamMember('reader'))?.isActive).toBe(true)
+    expect((await h.leadNotifications()).length).toBe(initialNotices)
+
+    resolveTurn3?.('Turn 3 done')
+    await h.waitFor(async () => (await h.teamMember('reader'))?.isActive === false, 'idle after turn 3')
+    await h.waitFor(async () => (await h.leadNotifications()).length === initialNotices + 1, 'single idle notification after turn 3')
+    expect((await h.leadNotifications()).slice(initialNotices)).toEqual([
+      expect.objectContaining({ from: 'reader', type: 'idle_notification', idleReason: 'available', result: 'Turn 3 done' }),
+    ])
+  } finally {
+    resolveTurn1?.('cleanup-1')
+    resolveTurn2?.('cleanup-2')
+    resolveTurn3?.('cleanup-3')
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('queued follow-ups do not leave isActive stuck after a Stop or a worker crash', async () => {
+  const { hasActiveTeamWorkForParent } = await import('./teamPlanRuntime.js')
+  const h = await startHarness(['reader'])
+  let resolveTurn1: ((text: string) => void) | undefined
+  let resolveTurn2: ((text: string) => void) | undefined
+  try {
+    await waitForInitialReports(h)
+    const before = h.memberRequests('reader').length
+
+    // 1. Crash during turn 1 while message 2 is queued: turn 1 reports failure,
+    // then the supervisor restarts the member and delivers queued message 2.
+    h.replies.push(
+      new Promise<string>(resolve => { resolveTurn1 = resolve }),
+      new Promise<string>(resolve => { resolveTurn2 = resolve }),
+    )
+    await messageMember(h, 'reader', 'team-lead', 'Crashing turn 1')
+    await h.waitFor(() => h.memberRequests('reader').length === before + 1, 'crashing turn 1 start')
+    await messageMember(h, 'reader', 'team-lead', 'Queued message surviving crash')
+    resolveTurn1?.('FIXTURE_CRASH')
+
+    await h.waitFor(() => h.memberRequests('reader').length === before + 2, 'restarted member delivers queued message')
+    expect(h.memberRequests('reader').at(-1)?.resumed).toBe(h.memberIds.reader)
+    expect(h.memberRequests('reader').at(-1)?.prompt).toContain('Queued message surviving crash')
+    expect((await h.teamMember('reader'))?.isActive).toBe(true)
+
+    // 2. Stop while turn 2 is active and message 3 is queued: member stops cleanly
+    // without leaving isActive or active-work flags stuck true.
+    await messageMember(h, 'reader', 'team-lead', 'Queued message before Stop')
+    await pauseReviewedTeam(h)
+    expect((await h.teamMember('reader'))?.isActive).toBe(false)
+    expect((await h.teamMember('reader'))?.terminated).toBe(true)
+    expect(hasActiveTeamWorkForParent(h.parentId)).toBe(false)
+  } finally {
+    resolveTurn1?.('cleanup-1')
+    resolveTurn2?.('cleanup-2')
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('autoContinueWorker rolls back turnInFlight and isActive if controlResuming toggles mid-handoff', async () => {
+  const { getTeamRuntimeLaunches, setTeamRuntimeTimingForTests } = await import('./teamPlanRuntime.js')
+  setTeamRuntimeTimingForTests({ autoContinueDelaysMs: [40] })
+  const h = await startHarness(['reader'])
+  const send = h.service.sendMessage.bind(h.service)
+  let raced = false
+  let sendSpy: { mockRestore(): void } | undefined
+  let launchRef: ReturnType<typeof getTeamRuntimeLaunches>[number] | undefined
+  try {
+    await waitForInitialReports(h)
+    const launch = getTeamRuntimeLaunches(h.parentId, h.teamName)[0]!
+    launchRef = launch
+    const worker = launch.workers.get('reader')!
+    sendSpy = spyOn(h.service, 'sendMessage').mockImplementation(async (...args: Parameters<typeof send>) => {
+      if (!raced && args[0] === h.memberIds.reader && String(args[1]).includes('[Team runtime notice]')) {
+        raced = true
+        // Simulate resumeOnce toggling controlResuming after autoContinueWorker
+        // already claimed turnInFlight and wrote isActive: true.
+        launch.controlResuming = true
+      }
+      return send(...args)
+    })
+    h.replies.push('FIXTURE_ERROR:API Error: 502 Bad Gateway', 'Recovered after race')
+    const before = h.memberRequests('reader').length
+    await messageMember(h, 'reader', 'team-lead', 'Trigger transient retry')
+    await h.waitFor(() => raced, 'autoContinueWorker race triggered')
+    await h.waitFor(() => worker.autoContinue === undefined && (worker.powerOperations ?? 0) === 0, 'autoContinueWorker settled')
+
+    expect(worker.turnInFlight).toBe(false)
+    expect(worker.powerTurnPending).toBe(false)
+    expect((await h.teamMember('reader'))?.isActive).toBe(false)
+
+    launch.controlResuming = false
+    await messageMember(h, 'reader', 'team-lead', 'Recover after controlResuming race')
+    await h.waitFor(() => h.memberRequests('reader').length === before + 2, 'subsequent message delivered after rollback')
+    expect(h.memberRequests('reader').at(-1)?.prompt).toContain('Recover after controlResuming race')
+    await h.waitFor(async () => (await h.teamMember('reader'))?.isActive === false, 'recovery turn idle')
+  } finally {
+    if (launchRef) launchRef.controlResuming = false
+    sendSpy?.mockRestore()
+    await h.cleanup()
+  }
+}, 30_000)
+
+test.each(['reject', 'false'] as const)('direct handoff sendMessage failure (%s) rolls back state and falls back to turn 1 idle notification', async mode => {
+  const { getTeamRuntimeLaunches } = await import('./teamPlanRuntime.js')
+  const mailbox = await import('../../utils/teammateMailbox.js')
+  const { TEAM_LEAD_NAME } = await import('../../utils/swarm/constants.js')
+  const h = await startHarness(['reader'])
+  let resolveTurn1: ((text: string) => void) | undefined
+  let sendSpy: { mockRestore(): void } | undefined
+  let writeSpy: { mockRestore(): void } | undefined
+  try {
+    await waitForInitialReports(h)
+    const worker = getTeamRuntimeLaunches(h.parentId, h.teamName)[0]!.workers.get('reader')!
+    const before = h.memberRequests('reader').length
+    h.replies.push(
+      new Promise<string>(resolve => { resolveTurn1 = resolve }),
+      'Follow-up after fallback',
+    )
+
+    await messageMember(h, 'reader', 'team-lead', 'Turn 1 before failed handoff')
+    await h.waitFor(() => h.memberRequests('reader').length === before + 1, 'turn 1 start')
+    await h.waitFor(async () => (await h.teamMember('reader'))?.isActive === true, 'turn 1 active')
+
+    // Queue a shutdown_request so we also verify shutdownTurnPending and
+    // shutdownRequestedAt roll back when direct handoff fails.
+    await messageMember(h, 'reader', 'team-lead', JSON.stringify({
+      type: 'shutdown_request',
+      requestId: `handoff-${mode}`,
+      from: 'team-lead',
+      reason: 'wrap up',
+      timestamp: new Date().toISOString(),
+    }))
+
+    const send = h.service.sendMessage.bind(h.service)
+    let intercepted = false
+    sendSpy = spyOn(h.service, 'sendMessage').mockImplementation(async (...args: Parameters<typeof send>) => {
+      if (!intercepted && args[0] === h.memberIds.reader && String(args[1]).includes('shutdown_request')) {
+        intercepted = true
+        if (mode === 'reject') throw new Error('Simulated direct handoff sendMessage rejection')
+        return false
+      }
+      return send(...args)
+    })
+
+    const originalWrite = mailbox.writeToMailbox
+    let fallbackSnapshot: {
+      isActive?: boolean
+      turnInFlight?: boolean
+      powerTurnPending?: boolean
+      shutdownTurnPending?: boolean
+      shutdownRequestedAt?: number
+    } | undefined
+    writeSpy = spyOn(mailbox, 'writeToMailbox').mockImplementation(async (...args) => {
+      if (args[0] === TEAM_LEAD_NAME && args[1].from === 'reader' && args[2] === h.teamName
+        && mailbox.isIdleNotification(args[1].text)?.result === 'Turn 1 finished') {
+        fallbackSnapshot = {
+          isActive: (await h.teamMember('reader'))?.isActive,
+          turnInFlight: worker.turnInFlight,
+          powerTurnPending: worker.powerTurnPending,
+          shutdownTurnPending: worker.shutdownTurnPending,
+          shutdownRequestedAt: worker.shutdownRequestedAt,
+        }
+      }
+      return originalWrite(...args)
+    })
+
+    resolveTurn1?.('Turn 1 finished')
+    await h.waitFor(() => intercepted && fallbackSnapshot !== undefined, 'direct handoff failure fell back to turn 1 idle notification')
+    expect(fallbackSnapshot).toEqual({
+      isActive: false,
+      turnInFlight: false,
+      powerTurnPending: false,
+      shutdownTurnPending: false,
+      shutdownRequestedAt: undefined,
+    })
+
+    // The unread message remains intact and is delivered on the next supervisor pass.
+    await h.waitFor(() => h.memberRequests('reader').length === before + 2, 'supervisor retries unread message after fallback')
+    await h.waitFor(async () => (await h.teamMember('reader'))?.isActive === false, 'retried turn settles idle')
+  } finally {
+    resolveTurn1?.('cleanup')
+    sendSpy?.mockRestore()
+    writeSpy?.mockRestore()
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('a shutdown_request queued mid-turn waits for turn 1 and binds shutdownTurnPending to turn 2', async () => {
+  const { getTeamRuntimeLaunches } = await import('./teamPlanRuntime.js')
+  const h = await startHarness(['reader'])
+  let resolveTurn1: ((text: string) => void) | undefined
+  let resolveTurn2: ((text: string) => void) | undefined
+  try {
+    await waitForInitialReports(h)
+    const worker = getTeamRuntimeLaunches(h.parentId, h.teamName)[0]!.workers.get('reader')!
+    const before = h.memberRequests('reader').length
+    h.replies.push(
+      new Promise<string>(resolve => { resolveTurn1 = resolve }),
+      new Promise<string>(resolve => { resolveTurn2 = resolve }),
+    )
+
+    await messageMember(h, 'reader', 'team-lead', 'Regular turn 1 work')
+    await h.waitFor(() => h.memberRequests('reader').length === before + 1, 'turn 1 start')
+
+    await messageMember(h, 'reader', 'team-lead', JSON.stringify({
+      type: 'shutdown_request',
+      requestId: 'mid-turn-shutdown',
+      from: 'team-lead',
+      reason: 'done',
+      timestamp: new Date().toISOString(),
+    }))
+    await Bun.sleep(600)
+    expect(h.memberRequests('reader')).toHaveLength(before + 1)
+    expect(worker.shutdownTurnPending).toBeFalsy()
+
+    // Failing turn 1 with a non-transient error must NOT be mistaken for a failed
+    // shutdown answer; the worker stays alive to receive the queued shutdown_request.
+    resolveTurn1?.('FIXTURE_ERROR:Prompt is too long')
+    await h.waitFor(() => h.memberRequests('reader').length === before + 2, 'queued shutdown_request delivered on turn 2')
+    expect(h.memberRequests('reader').at(-1)?.prompt).toContain('shutdown_request')
+    expect(worker.shutdownTurnPending).toBe(true)
+    expect(h.service.hasSession(h.memberIds.reader!)).toBe(true)
+
+    // Failing turn 2 (the actual shutdown turn) now stops the worker cleanly.
+    resolveTurn2?.('FIXTURE_ERROR:Prompt is too long')
+    await h.waitFor(() => !h.service.hasSession(h.memberIds.reader!), 'worker stopped after failing shutdown turn')
+    await h.waitFor(async () => (await h.teamMember('reader'))?.terminated === true, 'terminated recorded')
+  } finally {
+    resolveTurn1?.('cleanup-1')
+    resolveTurn2?.('cleanup-2')
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('deliveredMessageKeys prevents redelivering turn 1 when turn 1 finishes while its read-mark is still delayed', async () => {
+  const mailbox = await import('../../utils/teammateMailbox.js')
+  const h = await startHarness(['reader'])
+  let resolveTurn1: ((text: string) => void) | undefined
+  let resolveTurn2: ((text: string) => void) | undefined
+  let releaseMarkRead: (() => void) | undefined
+  let markSpy: { mockRestore(): void } | undefined
+  try {
+    await waitForInitialReports(h)
+    const initialNotices = (await h.leadNotifications()).length
+    const before = h.memberRequests('reader').length
+    const originalMark = mailbox.markMessagesAsReadByPredicate
+    let markHeld = false
+    const markGate = new Promise<void>(resolve => { releaseMarkRead = resolve })
+    markSpy = spyOn(mailbox, 'markMessagesAsReadByPredicate').mockImplementation(async (name, predicate, team) => {
+      if (!markHeld && name === 'reader' && team === h.teamName) {
+        markHeld = true
+        await markGate
+      }
+      return originalMark(name, predicate, team)
+    })
+
+    h.replies.push(
+      new Promise<string>(resolve => { resolveTurn1 = resolve }),
+      new Promise<string>(resolve => { resolveTurn2 = resolve }),
+    )
+    await messageMember(h, 'reader', 'team-lead', 'First message with delayed read-mark')
+    await h.waitFor(() => markHeld && h.memberRequests('reader').length === before + 1, 'turn 1 sent with delayed read-mark')
+
+    // Queue turn 2 and finish turn 1 BEFORE turn 1's message is marked read on disk.
+    await messageMember(h, 'reader', 'team-lead', 'Second message during delayed read-mark')
+    resolveTurn1?.('First reply')
+    await h.waitFor(() => h.memberRequests('reader').length === before + 2, 'turn 2 delivered directly')
+    expect(h.memberRequests('reader').at(-1)?.prompt).toContain('Second message during delayed read-mark')
+    expect(h.memberRequests('reader').at(-1)?.prompt).not.toContain('First message with delayed read-mark')
+
+    releaseMarkRead?.()
+    resolveTurn2?.('Second reply')
+    await h.waitFor(async () => (await h.teamMember('reader'))?.isActive === false, 'idle after turn 2')
+    await h.waitFor(async () => (await h.leadNotifications()).length === initialNotices + 1, 'single idle notification')
+    await Bun.sleep(300)
+    expect(h.memberRequests('reader')).toHaveLength(before + 2)
+    expect((await h.leadNotifications()).slice(initialNotices)).toEqual([
+      expect.objectContaining({ from: 'reader', type: 'idle_notification', idleReason: 'available', result: 'Second reply' }),
+    ])
+  } finally {
+    releaseMarkRead?.()
+    resolveTurn1?.('cleanup-1')
+    resolveTurn2?.('cleanup-2')
+    markSpy?.mockRestore()
+    await h.cleanup()
+  }
+}, 30_000)
