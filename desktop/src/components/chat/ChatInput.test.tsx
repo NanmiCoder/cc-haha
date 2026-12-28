@@ -161,7 +161,7 @@ vi.mock('../controls/ModelSelector', async () => {
       const [open, setOpen] = React.useState(false)
       React.useImperativeHandle(ref, () => ({ open: () => setOpen(true) }), [])
       return (
-        <div data-testid="model-selector-shell" data-session={runtimeKey} data-locked-provider-id={lockedProviderId ?? ''} className={fluid ? 'min-w-0 flex-1' : 'shrink-0'}>
+        <div data-testid="model-selector-shell" data-session={runtimeKey} data-locked-provider-id={lockedProviderId ?? ''} className={fluid ? 'min-w-0 flex-1' : 'min-w-0 shrink'}>
           <button type="button" onClick={() => setOpen(true)}>Model</button>
           {open && <button type="button" data-testid="model-selector-dropdown" onClick={() => { setOpen(false); onSelectComplete?.() }}>Model selector opened</button>}
         </div>
@@ -1166,7 +1166,13 @@ describe('ChatInput file mentions', () => {
     expect(leading).toHaveClass('shrink-0')
     expect(trailing).toHaveClass('min-w-0', 'flex-1')
     expect(trailing).not.toHaveClass('min-w-max')
-    expect(trailing).toContainElement(screen.getByTestId('model-selector-shell'))
+    // The model selector is the only flexible item in the row: without
+    // `shrink` it cannot yield name width, and the fixed trailing controls
+    // overflow left over the leading "+".
+    const model = screen.getByTestId('model-selector-shell')
+    expect(trailing).toContainElement(model)
+    expect(model).toHaveClass('min-w-0', 'shrink')
+    expect(model).not.toHaveClass('shrink-0')
     expect(screen.queryByTestId('agent-profile-control')).not.toBeInTheDocument()
     if (lean) expect(leading).toContainElement(screen.getByTestId('agent-profile-chip'))
     // Permission leads the trailing group as a quiet glyph; it is not in the leading one.
