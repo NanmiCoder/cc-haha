@@ -6,10 +6,12 @@ import {
   LINKABLE_FILE_EXTENSIONS,
   isFilePathOnly,
   isLinkableFilePath,
+  isRevealOnlyFilePath,
   matchFilePath,
   matchGitHubRef,
   parseFileHref,
   parseFilePathRef,
+  parseRevealOnlyFileHref,
   splitTextByFilePaths,
 } from './filePathBoundary'
 
@@ -309,5 +311,38 @@ describe('isLinkableFilePath', () => {
   ])('keeps generated attachment paths actionable: %s', (filePath) => {
     expect(isLinkableFilePath(filePath)).toBe(true)
     expect(parseFilePathRef(filePath)?.path).toBe(filePath)
+  })
+})
+
+describe('isRevealOnlyFilePath / parseRevealOnlyFileHref', () => {
+  it.each([
+    'D:\\agent-workspace\\proj\\Setup.exe',
+    '/tmp/build/Setup.exe',
+    'dist/MyApp.dmg',
+    'out/installer.msi',
+    '/Applications/MyApp.app',
+    'release/MyApp.AppImage',
+    'Setup.exe',
+    'MyApp.dmg',
+  ])('recognizes non-whitelisted local file %s without adding it to LINKABLE_FILE_EXTENSIONS', (filePath) => {
+    expect(isLinkableFilePath(filePath)).toBe(false)
+    expect(isRevealOnlyFilePath(filePath)).toBe(true)
+    expect(parseRevealOnlyFileHref(filePath)).toBe(filePath)
+  })
+
+  it.each([
+    'README.md',
+    'src/app.ts',
+    'console.log',
+    'example.com',
+    'my.app',
+    '/settings/general',
+    '/api/v1.0',
+    '//evil.example/Setup.exe',
+    '\\\\server\\share\\Setup.exe',
+    'javascript:alert(1)/Setup.exe',
+    'dist/Setup\u0000.exe',
+  ])('rejects %s as reveal-only local file', (candidate) => {
+    expect(isRevealOnlyFilePath(candidate)).toBe(false)
   })
 })

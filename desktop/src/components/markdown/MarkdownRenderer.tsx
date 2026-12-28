@@ -27,6 +27,7 @@ import {
   isSafeMarkdownAudioSource,
   isSafeMarkdownImageSource,
   normalizeMarkdownImageDestination,
+  windowsDestinationAsWritten,
 } from '@/lib/markdownImages'
 import { CodeViewer } from '../chat/CodeViewer'
 import { MermaidRenderer } from '../chat/MermaidRenderer'
@@ -171,9 +172,10 @@ const renderDefaultLink = renderer.link
 renderer.link = function (token: Tokens.Link) {
   // Explicit Markdown file URLs lose their href during sanitization. Preserve
   // validated local destinations as data, just like automatic file references.
-  const target = classifyPreviewLink(token.href)
+  const href = windowsDestinationAsWritten(token.href, token.raw)
+  const target = classifyPreviewLink(href)
   if (target.path) {
-    return `<a class="${FILE_LINK_CLASS}" ${AUTHORED_FILE_LINK_ATTRIBUTE} ${fileLinkAttributes({ raw: token.href, path: target.path, line: target.line, column: target.column })}>${this.parser.parseInline(token.tokens)}</a>`
+    return `<a class="${FILE_LINK_CLASS}" ${AUTHORED_FILE_LINK_ATTRIBUTE} ${fileLinkAttributes({ raw: href, path: target.path, line: target.line, column: target.column })}>${this.parser.parseInline(token.tokens)}</a>`
   }
   return renderDefaultLink.call(this, token)
 }

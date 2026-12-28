@@ -149,3 +149,51 @@ describe('classifyPreviewLink', () => {
     expect(classifyPreviewLink('docs/report.md').path).toBe('docs/report.md')
   })
 })
+
+describe('classifyPreviewLink for non-whitelisted local files (#2271)', () => {
+  it.each([
+    ['D:\\agent-workspace\\proj\\ngy-island_1.0.0_x64-setup.exe', 'D:\\agent-workspace\\proj\\ngy-island_1.0.0_x64-setup.exe'],
+    ['D:/agent-workspace/proj/Setup.exe', 'D:/agent-workspace/proj/Setup.exe'],
+    ['file:///C:/Users/me/My%20Builds/Setup.exe', 'C:/Users/me/My Builds/Setup.exe'],
+    ['/tmp/build/Setup.exe', '/tmp/build/Setup.exe'],
+    ['file:///tmp/build/My%20App.dmg', '/tmp/build/My App.dmg'],
+    ['dist/Setup.exe', 'dist/Setup.exe'],
+    ['./dist/installer.msi', './dist/installer.msi'],
+    ['~/Downloads/MyApp.dmg', '~/Downloads/MyApp.dmg'],
+    ['/Users/me/dist/App.pkg', '/Users/me/dist/App.pkg'],
+    ['release/MyApp-1.0.AppImage', 'release/MyApp-1.0.AppImage'],
+    ['/Applications/MyApp.app', '/Applications/MyApp.app'],
+    ['out/app.deb', 'out/app.deb'],
+    ['out/model.gguf', 'out/model.gguf'],
+    ['Setup.exe', 'Setup.exe'],
+    ['installer.msi', 'installer.msi'],
+    ['MyApp.dmg', 'MyApp.dmg'],
+    ['App.pkg', 'App.pkg'],
+    ['MyApp.AppImage', 'MyApp.AppImage'],
+  ])('classifies %s as reveal-only-file', (href, expectedPath) => {
+    expect(classifyPreviewLink(href)).toEqual({ kind: 'reveal-only-file', path: expectedPath })
+  })
+
+  it('keeps parsed reveal-only file refs literal without double-decoding', () => {
+    expect(classifyPreviewLink({ path: '/tmp/literal%20Setup.exe' })).toEqual({
+      kind: 'reveal-only-file',
+      path: '/tmp/literal%20Setup.exe',
+    })
+  })
+
+  it('still routes remote executable URLs as remote and rejects unsafe or non-file destinations', () => {
+    expect(classifyPreviewLink('https://example.com/Setup.exe')).toMatchObject({ kind: 'remote' })
+    expect(classifyPreviewLink('http://localhost:5173/Setup.exe')).toMatchObject({ kind: 'browser-localhost' })
+    expect(classifyPreviewLink('javascript:alert(1)/Setup.exe').kind).toBe('ignored')
+    expect(classifyPreviewLink({ path: 'javascript:alert(1)/Setup.exe' }).kind).toBe('ignored')
+    expect(classifyPreviewLink('file://evil.example/share/Setup.exe').kind).toBe('ignored')
+    expect(classifyPreviewLink('//evil.example/Setup.exe').kind).toBe('ignored')
+    expect(classifyPreviewLink('\\\\server\\share\\Setup.exe').kind).toBe('ignored')
+    expect(classifyPreviewLink('dist/Setup%00.exe').kind).toBe('ignored')
+    expect(classifyPreviewLink('/settings/general').kind).toBe('ignored')
+    expect(classifyPreviewLink('/api/v1.0').kind).toBe('ignored')
+    expect(classifyPreviewLink('my.app').kind).toBe('ignored')
+    expect(classifyPreviewLink('example.com').kind).toBe('ignored')
+    expect(classifyPreviewLink('console.log').kind).toBe('ignored')
+  })
+})

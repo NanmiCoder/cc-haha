@@ -274,7 +274,7 @@ const MARKDOWN_ESCAPE = /\\([\p{P}\p{S}])/gu
  * exactly that destination, so it can explain what the parser did but never invent
  * a path of its own.
  */
-function windowsDestinationAsWritten(href: string, raw: string): string {
+export function windowsDestinationAsWritten(href: string, raw: string): string {
   const open = raw.indexOf('](')
   if (open < 0) return href
   const inner = raw.slice(open + 2, raw.endsWith(')') ? -1 : undefined)

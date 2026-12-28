@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const getTargetsForPath = vi.hoisted(() => vi.fn())
+const openTarget = vi.hoisted(() => vi.fn())
 vi.mock('../stores/openTargetStore', () => ({
   useOpenTargetStore: {
-    getState: () => ({ getTargetsForPath, openTarget: vi.fn(), editorTargetId: null }),
+    getState: () => ({ getTargetsForPath, openTarget, editorTargetId: null }),
   },
 }))
 
@@ -24,6 +25,7 @@ const t = (key: string, vars?: Record<string, string>) => (
 describe('buildOpenWithMenuItemsForHref', () => {
   beforeEach(() => {
     getTargetsForPath.mockReset()
+    openTarget.mockReset().mockResolvedValue(undefined)
     useUIStore.setState({ toasts: [] })
   })
 
@@ -112,5 +114,33 @@ describe('buildOpenWithMenuItemsForHref', () => {
       browserSpy.mockRestore()
       unregisterSideChatSession(sideChatId)
     }
+  })
+
+  it('builds safe reveal-only menu items for non-whitelisted local file links (.exe / .dmg / .msi)', async () => {
+    getTargetsForPath.mockResolvedValue([
+      { id: 'application:wine', kind: 'application', label: 'Wine', icon: 'application', platform: 'darwin', isDefault: true },
+      { id: 'system-default', kind: 'system_default', label: 'System default', icon: 'system', platform: 'darwin' },
+      { id: 'vscode', kind: 'ide', label: 'VS Code', icon: 'vscode', platform: 'darwin' },
+      { id: 'finder', kind: 'file_manager', label: 'Finder', icon: 'finder', platform: 'darwin' },
+    ])
+
+    const items = await buildOpenWithMenuItemsForHref('/tmp/build/Setup.exe', {
+      sessionId: 's1',
+      workDir: '/w',
+      t,
+    })
+
+    expect(getTargetsForPath).toHaveBeenCalledWith('/tmp/build/Setup.exe')
+    expect(items.map((item) => item.id)).toEqual(['fm:finder', 'copy-path'])
+    expect(useUIStore.getState().toasts).toEqual([])
+
+    openTarget.mockRejectedValueOnce(new Error('Path does not exist'))
+    items[0]!.onSelect()
+    await vi.waitFor(() => {
+      expect(useUIStore.getState().toasts.at(-1)).toMatchObject({
+        type: 'error',
+        message: 'Could not open Setup.exe. The file may have been moved or deleted.',
+      })
+    })
   })
 })

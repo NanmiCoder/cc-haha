@@ -83,7 +83,19 @@ export type OpenWithDeps = {
 
 export type OpenWithContext =
   | { kind: 'url'; url: string }
-  | { kind: 'file'; absolutePath: string; relPath?: string; previewable?: boolean; inAppBrowserUrl?: string }
+  | {
+      kind: 'file'
+      absolutePath: string
+      relPath?: string
+      previewable?: boolean
+      inAppBrowserUrl?: string
+      /**
+       * Non-whitelisted/executable local file (e.g. `.exe`, `.msi`, `.dmg`).
+       * Never offer shell-open, default-app, editor, preview, or content-read
+       * actions; only safe reveal-in-file-manager and copy-path entries apply.
+       */
+      revealOnly?: boolean
+    }
 
 /**
  * How many rows the "open in…" group may hold — the default application, the
@@ -122,6 +134,28 @@ export function buildOpenWithItems(ctx: OpenWithContext, targets: OpenTarget[], 
   if (ctx.kind === 'url') {
     items.push({ id: 'in-app', label: deps.t('openWith.inAppBrowser'), icon: 'in-app-browser', onSelect: () => deps.openInAppBrowser(ctx.url) })
     items.push({ id: 'system', label: deps.t('openWith.systemBrowser'), icon: 'system', onSelect: () => deps.openSystem(ctx.url) })
+    return items
+  }
+
+  if (ctx.revealOnly) {
+    pushGroup(items, targets
+      .filter((target) => target.kind === 'file_manager')
+      .map((target) => ({
+        id: `fm:${target.id}`,
+        label: deps.t(revealKeyForPlatform(target.platform)),
+        icon: 'file-manager' as const,
+        target,
+        onSelect: () => deps.openTarget(target.id, ctx.absolutePath),
+      })))
+    if (deps.copyPath) {
+      const copyPath = deps.copyPath
+      pushGroup(items, [{
+        id: 'copy-path',
+        label: deps.t('openWith.copyPath'),
+        icon: 'copy',
+        onSelect: () => copyPath(ctx.absolutePath),
+      }])
+    }
     return items
   }
 

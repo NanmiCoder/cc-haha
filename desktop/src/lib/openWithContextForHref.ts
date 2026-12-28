@@ -69,5 +69,14 @@ export function openWithContextForHref(
       previewable: false,
     }
   }
+  if (c.kind === 'reveal-only-file' && c.path) {
+    return {
+      kind: 'file',
+      absolutePath: resolveAbsoluteOpenPath(c.path, opts.workDir),
+      relPath: c.path,
+      previewable: false,
+      revealOnly: true,
+    }
+  }
   return null
 }
