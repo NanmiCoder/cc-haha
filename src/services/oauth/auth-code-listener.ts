@@ -16,8 +16,11 @@ import { shouldUseClaudeAIAuth } from './client.js'
  * Note: This is NOT an OAuth server - it's just a redirect capture mechanism.
  */
 export class AuthCodeListener {
-  private localServer: Server
+  private localServers: Server[] = []
   private port: number = 0
+  private lifecycleGeneration: number = 0
+  private activeStart: Promise<void> = Promise.resolve()
+  private closingPromise: Promise<void> = Promise.resolve()
   private promiseResolver: ((authorizationCode: string) => void) | null = null
   private promiseRejecter: ((error: Error) => void) | null = null
   private expectedState: string | null = null // State parameter for CSRF protection
@@ -25,30 +28,257 @@ export class AuthCodeListener {
   private callbackPath: string // Configurable callback path
 
   constructor(callbackPath: string = '/callback') {
-    this.localServer = createServer()
     this.callbackPath = callbackPath
+  }
+
+  private isStale(generation: number): boolean {
+    return this.lifecycleGeneration !== generation
+  }
+
+  private listenOnHost(
+    server: Server,
+    port: number,
+    host: string,
+  ): Promise<number> {
+    return new Promise((resolve, reject) => {
+      const onError = (err: NodeJS.ErrnoException) => {
+        server.off('listening', onListening)
+        reject(err)
+      }
+      const onListening = () => {
+        server.off('error', onError)
+        const address = server.address() as AddressInfo | string | null
+        if (!address || typeof address === 'string') {
+          reject(new Error('Unable to resolve bound loopback port'))
+          return
+        }
+        resolve(address.port)
+      }
+      server.once('error', onError)
+      server.once('listening', onListening)
+      try {
+        server.listen(port, host)
+      } catch (err) {
+        server.off('error', onError)
+        onError(err as NodeJS.ErrnoException)
+      }
+    })
+  }
+
+  private shutdownServer(server: Server): Promise<void> {
+    // Remove all listeners to prevent memory leaks or late callbacks after close.
+    server.removeAllListeners()
+    if (!server.listening) {
+      try {
+        server.closeAllConnections?.()
+        server.close()
+      } catch {
+        // Ignore close error on servers that never started listening
+      }
+      return Promise.resolve()
+    }
+    return new Promise<void>(resolve => {
+      const ignoreShutdownError = () => {}
+      server.on('error', ignoreShutdownError)
+      let settled = false
+      const done = () => {
+        if (settled) return
+        settled = true
+        server.off('error', ignoreShutdownError)
+        resolve()
+      }
+      try {
+        // Call closeAllConnections() before close(): on Bun, http.Server.close()
+        // clears the internal server handle immediately, turning a trailing
+        // closeAllConnections() into a no-op that leaves open sockets alive.
+        server.closeAllConnections?.()
+        server.close(done)
+      } catch {
+        done()
+      }
+    })
+  }
+
+  private closeServers(servers: Server[]): Promise<void> {
+    if (servers.length === 0) return Promise.resolve()
+    return Promise.all(
+      servers.map(server => this.shutdownServer(server)),
+    ).then(() => undefined)
+  }
+
+  private enqueueClose(servers: Server[]): Promise<void> {
+    if (servers.length === 0) return this.closingPromise
+    const closeRun = this.closeServers(servers)
+    this.closingPromise = this.closingPromise
+      .catch(() => undefined)
+      .then(() => closeRun)
+    return this.closingPromise
+  }
+
+  private detachBoundServers(): Server[] {
+    // If we have a pending response, send a redirect before closing
+    if (this.pendingResponse) {
+      this.handleErrorRedirect()
+    }
+
+    const servers = this.localServers
+    this.localServers = []
+    this.port = 0
+    return servers
   }
 
   /**
    * Starts listening on an OS-assigned port and returns the port number.
    * This avoids race conditions by keeping the server open until it's used.
+   *
+   * When binding `localhost` (the default), listens on IPv4 loopback (`127.0.0.1`)
+   * first and opportunistically binds a companion IPv6 loopback (`::1`) listener
+   * on the same port so browser redirects succeed whether `localhost` resolves to
+   * IPv4, IPv6, or falls back from restricted IPv6 loopback.
+   *
+   * Re-calling `start()` closes any previously bound listener(s) first, and a
+   * concurrent `close()` or newer `start()` cancels in-flight binds without
+   * leaving sockets open.
+   *
    * @param port Optional specific port to use. If not provided, uses OS-assigned port.
    */
   async start(port?: number, host = 'localhost'): Promise<number> {
-    return new Promise((resolve, reject) => {
-      this.localServer.once('error', err => {
-        reject(
-          new Error(`Failed to start OAuth callback server: ${err.message}`),
-        )
-      })
+    const generation = ++this.lifecycleGeneration
+    const priorServers = this.detachBoundServers()
+    const prevStart = this.activeStart
+    const closePrior = this.enqueueClose(priorServers)
 
-      // Listen on specified port or 0 to let the OS assign an available port
-      this.localServer.listen(port ?? 0, host, () => {
-        const address = this.localServer.address() as AddressInfo
-        this.port = address.port
-        resolve(this.port)
-      })
-    })
+    const run = (async (): Promise<number> => {
+      await closePrior
+      await prevStart.catch(() => undefined)
+      if (this.isStale(generation)) {
+        throw new Error(
+          'Failed to start OAuth callback server: listener was closed',
+        )
+      }
+      return await this.bindForGeneration(generation, port ?? 0, host)
+    })()
+
+    this.activeStart = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run
+  }
+
+  private async bindForGeneration(
+    generation: number,
+    listenPort: number,
+    host: string,
+  ): Promise<number> {
+    if (host !== 'localhost') {
+      const server = createServer()
+      let boundPort: number
+      try {
+        boundPort = await this.listenOnHost(server, listenPort, host)
+      } catch (err) {
+        await this.enqueueClose([server])
+        if (this.isStale(generation)) {
+          throw new Error(
+            'Failed to start OAuth callback server: listener was closed',
+          )
+        }
+        const message = err instanceof Error ? err.message : String(err)
+        throw new Error(`Failed to start OAuth callback server: ${message}`)
+      }
+      if (this.isStale(generation)) {
+        await this.enqueueClose([server])
+        throw new Error(
+          'Failed to start OAuth callback server: listener was closed',
+        )
+      }
+      this.localServers = [server]
+      this.port = boundPort
+      return this.port
+    }
+
+    // Bind IPv4 loopback first so callbacks work even when IPv6 loopback (::1) is
+    // disabled or blocked (e.g. Windows WSAEACCES), while staying strictly loopback-only.
+    const ipv4Server = createServer()
+    let boundPort: number
+    try {
+      boundPort = await this.listenOnHost(ipv4Server, listenPort, '127.0.0.1')
+    } catch (ipv4Err) {
+      await this.enqueueClose([ipv4Server])
+      if (this.isStale(generation)) {
+        throw new Error(
+          'Failed to start OAuth callback server: listener was closed',
+        )
+      }
+      const errno = ipv4Err as NodeJS.ErrnoException
+      if (errno.code === 'EADDRINUSE') {
+        throw new Error(
+          `Failed to start OAuth callback server: ${errno.message}`,
+        )
+      }
+
+      // IPv6-only fallback when IPv4 loopback itself is unavailable.
+      const ipv6OnlyServer = createServer()
+      try {
+        boundPort = await this.listenOnHost(ipv6OnlyServer, listenPort, '::1')
+      } catch {
+        await this.enqueueClose([ipv6OnlyServer])
+        if (this.isStale(generation)) {
+          throw new Error(
+            'Failed to start OAuth callback server: listener was closed',
+          )
+        }
+        const message =
+          ipv4Err instanceof Error ? ipv4Err.message : String(ipv4Err)
+        throw new Error(`Failed to start OAuth callback server: ${message}`)
+      }
+      if (this.isStale(generation)) {
+        await this.enqueueClose([ipv6OnlyServer])
+        throw new Error(
+          'Failed to start OAuth callback server: listener was closed',
+        )
+      }
+      this.localServers = [ipv6OnlyServer]
+      this.port = boundPort
+      return this.port
+    }
+
+    if (this.isStale(generation)) {
+      await this.enqueueClose([ipv4Server])
+      throw new Error(
+        'Failed to start OAuth callback server: listener was closed',
+      )
+    }
+
+    this.localServers = [ipv4Server]
+    this.port = boundPort
+
+    // Opportunistically bind a companion IPv6 loopback listener on the same port
+    // so browsers resolving `localhost` to `::1` first also connect directly.
+    const ipv6Server = createServer()
+    try {
+      await this.listenOnHost(ipv6Server, boundPort, '::1')
+    } catch {
+      await this.enqueueClose([ipv6Server])
+      if (this.isStale(generation)) {
+        await this.enqueueClose([ipv4Server])
+        throw new Error(
+          'Failed to start OAuth callback server: listener was closed',
+        )
+      }
+      // IPv6 loopback is optional when IPv4 loopback is already bound
+      return this.port
+    }
+
+    if (this.isStale(generation)) {
+      await this.enqueueClose([ipv4Server, ipv6Server])
+      throw new Error(
+        'Failed to start OAuth callback server: listener was closed',
+      )
+    }
+
+    this.localServers.push(ipv6Server)
+    return this.port
   }
 
   getPort(): number {
@@ -123,9 +353,13 @@ export class AuthCodeListener {
   }
 
   private startLocalListener(onReady: () => Promise<void>): void {
-    // Server is already created and listening, just set up handlers
-    this.localServer.on('request', this.handleRedirect.bind(this))
-    this.localServer.on('error', this.handleError.bind(this))
+    // Servers are already created and listening, just set up handlers
+    const onRequest = this.handleRedirect.bind(this)
+    const onError = this.handleError.bind(this)
+    for (const server of this.localServers) {
+      server.on('request', onRequest)
+      server.on('error', onError)
+    }
 
     // Server is already listening, so we can call onReady immediately
     void onReady()
@@ -197,15 +431,8 @@ export class AuthCodeListener {
   }
 
   close(): void {
-    // If we have a pending response, send a redirect before closing
-    if (this.pendingResponse) {
-      this.handleErrorRedirect()
-    }
-
-    if (this.localServer) {
-      // Remove all listeners to prevent memory leaks
-      this.localServer.removeAllListeners()
-      this.localServer.close()
-    }
+    this.lifecycleGeneration += 1
+    const servers = this.detachBoundServers()
+    void this.enqueueClose(servers)
   }
 }
