@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
@@ -484,6 +485,7 @@ describe('Electron window service', () => {
     const window = {
       on: vi.fn((event: string, handler: () => void) => handlers.set(event, handler)),
       isDestroyed: () => false,
+      isVisible: () => true,
       isMinimized: () => false,
       isMaximized: () => false,
       isFullScreen: () => false,
@@ -493,18 +495,94 @@ describe('Electron window service', () => {
     return { window, handlers, bounds }
   }
 
-  it('does not nudge the frame when switching apps or restoring a minimized window', () => {
+  const fakeStatefulWindowsWindow = (initial: {
+    visible?: boolean
+    minimized?: boolean
+    maximized?: boolean
+    fullScreen?: boolean
+  } = {}) => {
+    const emitter = new EventEmitter()
+    const state = {
+      destroyed: false,
+      visible: initial.visible ?? true,
+      minimized: initial.minimized ?? false,
+      maximized: initial.maximized ?? false,
+      fullScreen: initial.fullScreen ?? false,
+    }
+    const bounds = { x: 20, y: 30, width: 1280, height: 820 }
+    const window = {
+      on: vi.fn((event: string, handler: (...args: unknown[]) => void) => {
+        emitter.on(event, handler)
+        return window
+      }),
+      once: vi.fn((event: string, handler: (...args: unknown[]) => void) => {
+        emitter.once(event, handler)
+        return window
+      }),
+      isDestroyed: () => state.destroyed,
+      isVisible: () => {
+        if (state.destroyed) throw new TypeError('Object has been destroyed')
+        return state.visible
+      },
+      isMinimized: () => {
+        if (state.destroyed) throw new TypeError('Object has been destroyed')
+        return state.minimized
+      },
+      isMaximized: () => {
+        if (state.destroyed) throw new TypeError('Object has been destroyed')
+        return state.maximized
+      },
+      isFullScreen: () => {
+        if (state.destroyed) throw new TypeError('Object has been destroyed')
+        return state.fullScreen
+      },
+      setFullScreen: vi.fn((next: boolean) => {
+        state.fullScreen = next
+        emitter.emit(next ? 'enter-full-screen' : 'leave-full-screen')
+      }),
+      hide: vi.fn(() => {
+        state.visible = false
+        emitter.emit('hide')
+      }),
+      show: vi.fn(() => {
+        state.visible = true
+        emitter.emit('show')
+      }),
+      restore: vi.fn(() => {
+        state.minimized = false
+        emitter.emit('restore')
+      }),
+      focus: vi.fn(() => {
+        emitter.emit('focus')
+      }),
+      getBounds: vi.fn(() => bounds),
+      setBounds: vi.fn(),
+    }
+    return { window, emitter, state, bounds }
+  }
+
+  it('does not nudge the frame on normal Alt+Tab, show from tray, or restore without a skipped frame transition', () => {
     vi.useFakeTimers()
     try {
-      const { window, handlers } = fakeDragHitTestWindow()
+      const { window, emitter } = fakeStatefulWindowsWindow()
       installWindowsDragHitTestRefresh(window as never, 'win32', 100)
 
-      handlers.get('focus')?.()
+      // Normal Alt+Tab (blur -> focus) must not nudge bounds.
+      emitter.emit('blur')
+      emitter.emit('focus')
       vi.advanceTimersByTime(100)
       expect(window.setBounds).not.toHaveBeenCalled()
 
-      handlers.get('restore')?.()
-      handlers.get('focus')?.()
+      // Normal close-to-tray and reopen (no fullscreen/frame transition) must not nudge.
+      hideWindowSafely(window as never)
+      vi.advanceTimersByTime(100)
+      showMainWindow(window as never)
+      vi.advanceTimersByTime(100)
+      expect(window.setBounds).not.toHaveBeenCalled()
+
+      // Normal minimize -> restore -> focus must not nudge.
+      window.restore()
+      window.focus()
       vi.advanceTimersByTime(100)
       expect(window.setBounds).not.toHaveBeenCalled()
     } finally {
@@ -523,8 +601,11 @@ describe('Electron window service', () => {
         'enter-full-screen',
         'leave-full-screen',
         'maximize',
+        'restore',
+        'show',
         'unmaximize',
       ])
+      expect(handlers.has('focus')).toBe(false)
 
       handlers.get('unmaximize')?.()
       expect(window.setBounds).not.toHaveBeenCalled()
@@ -532,6 +613,153 @@ describe('Electron window service', () => {
       vi.advanceTimersByTime(100)
       expect(window.setBounds).toHaveBeenNthCalledWith(1, { ...bounds, height: bounds.height + 1 })
       expect(window.setBounds).toHaveBeenNthCalledWith(2, bounds)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('replays a skipped fullscreen close-to-tray refresh once when reopening from tray', () => {
+    vi.useFakeTimers()
+    try {
+      const { window, emitter, bounds } = fakeStatefulWindowsWindow({
+        visible: true,
+        fullScreen: true,
+      })
+      installWindowsDragHitTestRefresh(window as never, 'win32', 100)
+
+      // Close to tray from fullscreen: leave-full-screen triggers hide() immediately,
+      // so the scheduled 100ms refresh is skipped while hidden.
+      hideWindowSafely(window as never)
+      expect(window.isFullScreen()).toBe(false)
+      expect(window.isVisible()).toBe(false)
+
+      vi.advanceTimersByTime(100)
+      expect(window.setBounds).not.toHaveBeenCalled()
+
+      // Reopening from tray emits show + focus and replays the skipped refresh once.
+      showMainWindow(window as never)
+      expect(window.setBounds).not.toHaveBeenCalled()
+
+      vi.advanceTimersByTime(100)
+      expect(window.getBounds).toHaveBeenCalledTimes(1)
+      expect(window.setBounds).toHaveBeenNthCalledWith(1, { ...bounds, height: bounds.height + 1 })
+      expect(window.setBounds).toHaveBeenNthCalledWith(2, bounds)
+
+      // Subsequent Alt+Tab or ordinary hide/show must NOT replay again.
+      emitter.emit('blur')
+      emitter.emit('focus')
+      vi.advanceTimersByTime(100)
+      hideWindowSafely(window as never)
+      showMainWindow(window as never)
+      vi.advanceTimersByTime(100)
+      expect(window.getBounds).toHaveBeenCalledTimes(1)
+      expect(window.setBounds).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('replays a refresh skipped while minimized once on restore and re-defers if hidden before firing', () => {
+    vi.useFakeTimers()
+    try {
+      const { window, emitter, state, bounds } = fakeStatefulWindowsWindow({
+        visible: true,
+        minimized: false,
+      })
+      installWindowsDragHitTestRefresh(window as never, 'win32', 100)
+
+      // Frame transition occurs right as the window is minimized.
+      emitter.emit('unmaximize')
+      state.minimized = true
+      vi.advanceTimersByTime(100)
+      expect(window.setBounds).not.toHaveBeenCalled()
+
+      // Show while still minimized keeps the refresh deferred until restore.
+      emitter.emit('show')
+      vi.advanceTimersByTime(100)
+      expect(window.setBounds).not.toHaveBeenCalled()
+
+      // Restore starts the replay, but hiding before the timer elapses re-defers it.
+      window.restore()
+      vi.advanceTimersByTime(50)
+      window.hide()
+      vi.advanceTimersByTime(50)
+      expect(window.setBounds).not.toHaveBeenCalled()
+
+      // Final show completes the single deferred refresh.
+      window.show()
+      vi.advanceTimersByTime(100)
+      expect(window.setBounds).toHaveBeenNthCalledWith(1, { ...bounds, height: bounds.height + 1 })
+      expect(window.setBounds).toHaveBeenNthCalledWith(2, bounds)
+
+      // Next restore without a frame transition is a no-op.
+      state.minimized = true
+      window.restore()
+      vi.advanceTimersByTime(100)
+      expect(window.setBounds).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('debounces an immediate tray reopen before the skipped fullscreen timer expires and ignores destroyed windows', () => {
+    vi.useFakeTimers()
+    try {
+      const { window, state } = fakeStatefulWindowsWindow({
+        visible: true,
+        fullScreen: true,
+      })
+      installWindowsDragHitTestRefresh(window as never, 'win32', 100)
+
+      // Reopen 40ms after fullscreen close-to-tray: refresh settles 100ms after show.
+      hideWindowSafely(window as never)
+      vi.advanceTimersByTime(40)
+      showMainWindow(window as never)
+      vi.advanceTimersByTime(60)
+      expect(window.setBounds).not.toHaveBeenCalled()
+      vi.advanceTimersByTime(40)
+      expect(window.setBounds).toHaveBeenCalledTimes(2)
+
+      // A deferred refresh on a destroyed window does not throw or touch bounds.
+      state.fullScreen = true
+      hideWindowSafely(window as never)
+      vi.advanceTimersByTime(100)
+      state.destroyed = true
+      expect(() => window.show()).not.toThrow()
+      vi.advanceTimersByTime(100)
+      expect(window.setBounds).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not defer refreshes skipped only because the visible window is maximized or fullscreen', () => {
+    vi.useFakeTimers()
+    try {
+      const { window, emitter, state } = fakeStatefulWindowsWindow({ visible: true })
+      installWindowsDragHitTestRefresh(window as never, 'win32', 100)
+
+      state.maximized = true
+      emitter.emit('maximize')
+      vi.advanceTimersByTime(100)
+      expect(window.setBounds).not.toHaveBeenCalled()
+
+      // Ordinary minimize/restore while maximized does not arm a deferred replay.
+      state.maximized = false
+      window.restore()
+      window.show()
+      vi.advanceTimersByTime(100)
+      expect(window.setBounds).not.toHaveBeenCalled()
+
+      state.fullScreen = true
+      emitter.emit('enter-full-screen')
+      vi.advanceTimersByTime(100)
+      expect(window.setBounds).not.toHaveBeenCalled()
+
+      state.fullScreen = false
+      window.show()
+      vi.advanceTimersByTime(100)
+      expect(window.setBounds).not.toHaveBeenCalled()
     } finally {
       vi.useRealTimers()
     }
