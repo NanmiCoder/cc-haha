@@ -440,11 +440,13 @@ export async function createSessionBranch(
     )
   }
 
-  // ACP and fully parentless transcripts use file order. Check the entire
-  // source: a short prefix of a linked conversation can have no links yet.
-  const hasAnyParentLink = sourceEntries.some(entry =>
-    isTranscriptEntry(entry) && !entry.isSidechain && typeof entry.parentUuid === 'string' && entry.parentUuid.length > 0,
-  )
+  // A legacy progress parent can resolve to null. Use the loaded links, but
+  // still check rows beyond an explicit target for a linked conversation.
+  const hasAnyParentLink = sourceEntries.some(entry => {
+    if (!isTranscriptEntry(entry) || entry.isSidechain) return false
+    const message = transcript.messages.get(entry.uuid) ?? (targetMessageId ? entry : undefined)
+    return typeof message?.parentUuid === 'string' && message.parentUuid.length > 0
+  })
   const activeChain = (detachNativeSession || !hasAnyParentLink
     ? [...transcript.messages.values()]
     : buildConversationChain(transcript.messages, activeLeaf)
