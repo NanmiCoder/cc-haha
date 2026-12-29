@@ -3825,7 +3825,11 @@ function walkChainBeforeParse(buf: Buffer): Buffer {
  */
 export async function loadTranscriptFile(
   filePath: string,
-  opts?: { keepAllLeaves?: boolean },
+  opts?: {
+    keepAllLeaves?: boolean
+    /** Replay an already parsed history prefix without scanning past the selected message. */
+    entries?: readonly Entry[]
+  },
 ): Promise<{
   messages: Map<UUID, TranscriptMessage>
   summaries: Map<UUID, string>
@@ -3887,7 +3891,7 @@ export async function loadTranscriptFile(
     let buf: Buffer | null = null
     let metadataLines: string[] | null = null
     let hasPreservedSegment = false
-    if (!isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_PRECOMPACT_SKIP)) {
+    if (!opts?.entries && !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_PRECOMPACT_SKIP)) {
       const { size } = await stat(filePath)
       if (size > SKIP_PRECOMPACT_THRESHOLD) {
         const scan = await readTranscriptForLoad(filePath, size)
@@ -3908,10 +3912,8 @@ export async function loadTranscriptFile(
         }
       }
     }
-    buf ??= await readFile(filePath)
-    // For large buffers (which here means readTranscriptForLoad output with
-    // attr-snaps already stripped at the fd level — the <5MB readFile path
-    // falls through the size gate below), the dominant cost is parsing dead
+    // For large buffers from readTranscriptForLoad, with attr-snaps already
+    // stripped at the fd level, the dominant cost is parsing dead
     // fork branches that buildConversationChain would discard anyway. Skip
     // when the caller needs all
     // leaves (loadAllLogsFromSessionFile for /insights picks the branch with
@@ -3924,6 +3926,7 @@ export async function loadTranscriptFile(
     // optimization and the scan it depends on for hasPreservedSegment did
     // not run).
     if (
+      buf &&
       !opts?.keepAllLeaves &&
       !hasPreservedSegment &&
       !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_PRECOMPACT_SKIP) &&
@@ -3965,7 +3968,7 @@ export async function loadTranscriptFile(
       }
     }
 
-    const entries = parseJSONL<Entry>(buf)
+    const entries = opts?.entries ?? parseJSONL<Entry>(buf ?? await readFile(filePath))
 
     // Bridge map for legacy progress entries: progress_uuid → progress_parent_uuid.
     // PR #24099 removed progress from isTranscriptMessage, so old transcripts with
@@ -3994,10 +3997,10 @@ export async function loadTranscriptFile(
         continue
       }
       if (isTranscriptMessage(entry)) {
-        if (entry.parentUuid && progressBridge.has(entry.parentUuid)) {
-          entry.parentUuid = progressBridge.get(entry.parentUuid) ?? null
-        }
-        messages.set(entry.uuid, entry)
+        const message = entry.parentUuid && progressBridge.has(entry.parentUuid)
+          ? { ...entry, parentUuid: progressBridge.get(entry.parentUuid) ?? null }
+          : entry
+        messages.set(entry.uuid, message)
         // Compact boundary: prior marble-origami-commit entries reference
         // messages that won't be in the post-boundary chain. The >5MB
         // backward-scan path discards them naturally by never reading the

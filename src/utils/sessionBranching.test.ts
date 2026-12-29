@@ -14,6 +14,77 @@ afterEach(async () => {
   }
 })
 
+test('createSessionBranch keeps the prompt when a legacy progress parent resolves to null', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'session-branching-progress-'))
+  tempDirs.push(dir)
+  const sourceTranscriptPath = path.join(dir, 'source.jsonl')
+  const entries = [
+    { type: 'progress', uuid: 'progress', parentUuid: null },
+    {
+      type: 'user', uuid: 'prompt', parentUuid: 'progress',
+      timestamp: '2026-01-01T00:00:01Z', message: { role: 'user', content: 'Question' },
+    },
+    {
+      type: 'assistant', uuid: 'reply', parentUuid: null,
+      timestamp: '2026-01-01T00:00:02Z', message: { role: 'assistant', content: 'Answer' },
+    },
+    { type: 'progress', uuid: 'progress-later-1', parentUuid: null },
+    { type: 'progress', uuid: 'progress-later-2', parentUuid: 'progress-later-1' },
+    {
+      type: 'user', uuid: 'prompt-2', parentUuid: 'progress-later-2',
+      timestamp: '2026-01-01T00:00:03Z', message: { role: 'user', content: 'Follow-up' },
+    },
+    {
+      type: 'assistant', uuid: 'reply-2', parentUuid: null,
+      timestamp: '2026-01-01T00:00:04Z', message: { role: 'assistant', content: 'Follow-up answer' },
+    },
+  ]
+  await writeFile(sourceTranscriptPath, entries.map(entry => JSON.stringify(entry)).join('\n') + '\n')
+  const earlierBranch = await createSessionBranch({
+    sourceSessionId: 'source',
+    sourceTranscriptPath,
+    targetMessageId: 'reply',
+  })
+  expect(earlierBranch.serializedMessages.map(message => message.uuid)).toEqual(['prompt', 'reply'])
+  for (const targetMessageId of [undefined, 'reply-2']) {
+    const branch = await createSessionBranch({ sourceSessionId: 'source', sourceTranscriptPath, targetMessageId })
+    expect(branch.serializedMessages.map(message => message.uuid)).toEqual([
+      'prompt',
+      'reply',
+      'prompt-2',
+      'reply-2',
+    ])
+  }
+})
+
+test('createSessionBranch treats transcripts with post-target progress-bridged parent links as linked', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'session-branching-progress-linked-'))
+  tempDirs.push(dir)
+  const sourceTranscriptPath = path.join(dir, 'source.jsonl')
+  const entries = [
+    {
+      type: 'user', uuid: 'old-root', parentUuid: null,
+      timestamp: '2026-01-01T00:00:01Z', message: { role: 'user', content: 'Unrelated root' },
+    },
+    {
+      type: 'user', uuid: 'new-root', parentUuid: null,
+      timestamp: '2026-01-01T00:00:02Z', message: { role: 'user', content: 'Selected root' },
+    },
+    { type: 'progress', uuid: 'progress-link', parentUuid: 'new-root' },
+    {
+      type: 'assistant', uuid: 'reply', parentUuid: 'progress-link',
+      timestamp: '2026-01-01T00:00:03Z', message: { role: 'assistant', content: 'Linked reply' },
+    },
+  ]
+  await writeFile(sourceTranscriptPath, entries.map(entry => JSON.stringify(entry)).join('\n') + '\n')
+  const branch = await createSessionBranch({
+    sourceSessionId: 'source',
+    sourceTranscriptPath,
+    targetMessageId: 'new-root',
+  })
+  expect(branch.serializedMessages.map(message => message.uuid)).toEqual(['new-root'])
+})
+
 describe('createSessionBranch with detachNativeSession', () => {
   test('branches linear transcripts without parentUuid links, strips nativeSessionId, and marks antigravityForkSeedPending', async () => {
     const dir = await mkdtemp(path.join(tmpdir(), 'session-branching-agy-'))
