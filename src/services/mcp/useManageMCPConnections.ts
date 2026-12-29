@@ -6,14 +6,11 @@ import type { Command } from '../../commands.js'
 import type { Tool } from '../../Tool.js'
 import {
   clearServerCache,
-  fetchCommandsForClient,
-  fetchResourcesForClient,
-  fetchToolsForClient,
   getMcpToolsCommandsAndResources,
-  getMcpClientCacheKey,
   reconnectMcpServerImpl,
   setMcpConnectionClosedHandler,
 } from './client.js'
+import { registerMcpListChangedHandlers } from './listChanged.js'
 import type {
   MCPServerConnection,
   ConnectedMCPServer,
@@ -21,23 +18,6 @@ import type {
   ServerResource,
 } from './types.js'
 
-/* eslint-disable @typescript-eslint/no-require-imports */
-const fetchMcpSkillsForClient = feature('MCP_SKILLS')
-  ? (
-      require('../../skills/mcpSkills.js') as typeof import('../../skills/mcpSkills.js')
-    ).fetchMcpSkillsForClient
-  : null
-const clearSkillIndexCache = feature('EXPERIMENTAL_SKILL_SEARCH')
-  ? (
-      require('../skillSearch/localSearch.js') as typeof import('../skillSearch/localSearch.js')
-    ).clearSkillIndexCache
-  : null
-
-import {
-  PromptListChangedNotificationSchema,
-  ResourceListChangedNotificationSchema,
-  ToolListChangedNotificationSchema,
-} from '@modelcontextprotocol/sdk/types.js'
 import omit from 'lodash-es/omit.js'
 import reject from 'lodash-es/reject.js'
 import {
@@ -343,6 +323,32 @@ export function useManageMCPConnections(
     [flushPendingUpdates],
   )
 
+  // Flush synchronously for mid-turn list_changed updates so query.ts sees the
+  // refreshed tools immediately after awaiting pending list_changed refreshes.
+  // Ignores stale notifications from a client that was replaced or removed while
+  // tools/list was in flight.
+  const updateServerImmediateIfCurrent = useCallback(
+    (connectedClient: ConnectedMCPServer, update: PendingUpdate) => {
+      if (flushTimerRef.current !== null) {
+        clearTimeout(flushTimerRef.current)
+        flushTimerRef.current = null
+        flushPendingUpdates()
+      }
+      const isCurrent = store
+        .getState()
+        .mcp.clients.some(
+          c =>
+            c.type === 'connected' &&
+            c.name === connectedClient.name &&
+            c.client === connectedClient.client,
+        )
+      if (!isCurrent) return
+      pendingUpdatesRef.current.push(update)
+      flushPendingUpdates()
+    },
+    [flushPendingUpdates, store],
+  )
+
   const onConnectionAttempt = useCallback(
     ({
       client,
@@ -528,140 +534,31 @@ export function useManageMCPConnections(
 
           // Register notification handlers for list_changed notifications
           // These allow the server to notify us when tools, prompts, or resources change
-          if (client.capabilities?.tools?.listChanged) {
-            client.client.setNotificationHandler(
-              ToolListChangedNotificationSchema,
-              async () => {
-                logMCPDebug(
-                  client.name,
-                  `Received tools/list_changed notification, refreshing tools`,
-                )
-                try {
-                  // Grab cached promise before invalidating to log previous count
-                  const previousToolsPromise = fetchToolsForClient.cache.get(
-                    getMcpClientCacheKey(client),
-                  )
-                  fetchToolsForClient.cache.delete(getMcpClientCacheKey(client))
-                  const newTools = await fetchToolsForClient(client)
-                  const newCount = newTools.length
-                  if (previousToolsPromise) {
-                    previousToolsPromise.then(
-                      (previousTools: Tool[]) => {
-                        logEvent('tengu_mcp_list_changed', {
-                          type: 'tools' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-                          previousCount: previousTools.length,
-                          newCount,
-                        })
-                      },
-                      () => {
-                        logEvent('tengu_mcp_list_changed', {
-                          type: 'tools' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-                          newCount,
-                        })
-                      },
-                    )
-                  } else {
-                    logEvent('tengu_mcp_list_changed', {
-                      type: 'tools' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-                      newCount,
-                    })
-                  }
-                  updateServer({ ...client, tools: newTools })
-                } catch (error) {
-                  logMCPError(
-                    client.name,
-                    `Failed to refresh tools after list_changed notification: ${errorMessage(error)}`,
-                  )
-                }
-              },
-            )
-          }
-
-          if (client.capabilities?.prompts?.listChanged) {
-            client.client.setNotificationHandler(
-              PromptListChangedNotificationSchema,
-              async () => {
-                logMCPDebug(
-                  client.name,
-                  `Received prompts/list_changed notification, refreshing prompts`,
-                )
-                logEvent('tengu_mcp_list_changed', {
-                  type: 'prompts' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          registerMcpListChangedHandlers(
+            [client],
+            {
+              onToolsChanged: (connectedClient, newTools) => {
+                updateServerImmediateIfCurrent(connectedClient, {
+                  ...connectedClient,
+                  tools: newTools,
                 })
-                try {
-                  // Skills come from resources, not prompts — don't invalidate their
-                  // cache here. fetchMcpSkillsForClient returns the cached result.
-                  fetchCommandsForClient.cache.delete(getMcpClientCacheKey(client))
-                  const [mcpPrompts, mcpSkills] = await Promise.all([
-                    fetchCommandsForClient(client),
-                    feature('MCP_SKILLS')
-                      ? fetchMcpSkillsForClient!(client)
-                      : Promise.resolve([]),
-                  ])
-                  updateServer({
-                    ...client,
-                    commands: [...mcpPrompts, ...mcpSkills],
-                  })
-                  // MCP skills changed — invalidate skill-search index so
-                  // next discovery rebuilds with the new set.
-                  clearSkillIndexCache?.()
-                } catch (error) {
-                  logMCPError(
-                    client.name,
-                    `Failed to refresh prompts after list_changed notification: ${errorMessage(error)}`,
-                  )
-                }
               },
-            )
-          }
-
-          if (client.capabilities?.resources?.listChanged) {
-            client.client.setNotificationHandler(
-              ResourceListChangedNotificationSchema,
-              async () => {
-                logMCPDebug(
-                  client.name,
-                  `Received resources/list_changed notification, refreshing resources`,
-                )
-                logEvent('tengu_mcp_list_changed', {
-                  type: 'resources' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+              onPromptsChanged: (connectedClient, newCommands) => {
+                updateServerImmediateIfCurrent(connectedClient, {
+                  ...connectedClient,
+                  commands: newCommands,
                 })
-                try {
-                  fetchResourcesForClient.cache.delete(getMcpClientCacheKey(client))
-                  if (feature('MCP_SKILLS')) {
-                    // Skills are discovered from resources, so refresh them too.
-                    // Invalidate prompts cache as well: we write commands here,
-                    // and a concurrent prompts/list_changed could otherwise have
-                    // us stomp its fresh result with our cached stale one.
-                    fetchMcpSkillsForClient!.cache.delete(client.name)
-                    fetchCommandsForClient.cache.delete(getMcpClientCacheKey(client))
-                    const [newResources, mcpPrompts, mcpSkills] =
-                      await Promise.all([
-                        fetchResourcesForClient(client),
-                        fetchCommandsForClient(client),
-                        fetchMcpSkillsForClient!(client),
-                      ])
-                    updateServer({
-                      ...client,
-                      resources: newResources,
-                      commands: [...mcpPrompts, ...mcpSkills],
-                    })
-                    // MCP skills changed — invalidate skill-search index so
-                    // next discovery rebuilds with the new set.
-                    clearSkillIndexCache?.()
-                  } else {
-                    const newResources = await fetchResourcesForClient(client)
-                    updateServer({ ...client, resources: newResources })
-                  }
-                } catch (error) {
-                  logMCPError(
-                    client.name,
-                    `Failed to refresh resources after list_changed notification: ${errorMessage(error)}`,
-                  )
-                }
               },
-            )
-          }
+              onResourcesChanged: (connectedClient, newResources, newCommands) => {
+                updateServerImmediateIfCurrent(connectedClient, {
+                  ...connectedClient,
+                  resources: newResources,
+                  ...(newCommands !== undefined ? { commands: newCommands } : {}),
+                })
+              },
+            },
+            { force: true },
+          )
           break
         }
 
@@ -672,7 +569,7 @@ export function useManageMCPConnections(
           break
       }
     },
-    [updateServer],
+    [updateServer, updateServerImmediateIfCurrent],
   )
 
   // Initialize all servers to pending state if they don't exist in appState.

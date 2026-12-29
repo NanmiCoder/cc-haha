@@ -108,6 +108,7 @@ import type { QuerySource } from './constants/querySource.js'
 import { createDumpPromptsFetch } from './services/api/dumpPrompts.js'
 import { shouldCaptureApiTrace } from './services/api/traceCapture.js'
 import { StreamingToolExecutor } from './services/tools/StreamingToolExecutor.js'
+import { waitForPendingMcpToolRefreshes } from './services/mcp/listChanged.js'
 import { queryCheckpoint } from './utils/queryProfiler.js'
 import { runTools } from './services/tools/toolOrchestration.js'
 import { applyToolResultBudget } from './utils/toolResultStorage.js'
@@ -1744,6 +1745,30 @@ async function* queryLoop(
       // user prompts, even if someone stamps an agentId on one.
       return cmd.mode === 'task-notification' && cmd.agentId === currentAgentId
     })
+
+    // Wait for any in-flight MCP tools/list_changed refreshes triggered during
+    // tool execution (e.g. dynamic hot-cold tool catalogs) and refresh tools
+    // BEFORE attachment discovery so both deferred_tools_delta and the next
+    // model request immediately see newly added/removed/updated tools.
+    const activeMcpClients = [
+      ...(updatedToolUseContext.options.mcpClients ?? []),
+      ...(updatedToolUseContext.getAppState()?.mcp?.clients ?? []),
+    ]
+    await waitForPendingMcpToolRefreshes(activeMcpClients, {
+      signal: updatedToolUseContext.abortController.signal,
+    })
+    if (updatedToolUseContext.options.refreshTools) {
+      const refreshedTools = updatedToolUseContext.options.refreshTools()
+      if (refreshedTools !== updatedToolUseContext.options.tools) {
+        updatedToolUseContext = {
+          ...updatedToolUseContext,
+          options: {
+            ...updatedToolUseContext.options,
+            tools: refreshedTools,
+          },
+        }
+      }
+    }
 
     for await (const attachment of getAttachmentMessages(
       null,

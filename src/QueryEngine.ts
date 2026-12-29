@@ -152,6 +152,7 @@ const snipProjection = feature('HISTORY_SNIP')
 export type QueryEngineConfig = {
   cwd: string
   tools: Tools
+  refreshTools?: () => Tools
   commands: Command[]
   mcpClients: MCPServerConnection[]
   agents: AgentDefinition[]
@@ -299,11 +300,17 @@ export class QueryEngine {
     }
     const availableTools = workerPreset?.runtime?.tools ?? baseTools
     const availableClients = workerPreset?.runtime?.clients ?? baseMcpClients
-    const tools = requiredComputerUse
-      ? availableTools.filter(tool => isComputerUseRuntimeTool(tool)
-        || toolMatchesName(tool, ASK_USER_QUESTION_TOOL_NAME)
-        || toolMatchesName(tool, SYNTHETIC_OUTPUT_TOOL_NAME))
-      : availableTools
+    const filterToolsForTurn = (candidateTools: Tools): Tools =>
+      requiredComputerUse
+        ? candidateTools.filter(tool => isComputerUseRuntimeTool(tool)
+          || toolMatchesName(tool, ASK_USER_QUESTION_TOOL_NAME)
+          || toolMatchesName(tool, SYNTHETIC_OUTPUT_TOOL_NAME))
+        : candidateTools
+    const tools = filterToolsForTurn(availableTools)
+    const refreshTools =
+      !workerPreset?.runtime && this.config.refreshTools
+        ? () => filterToolsForTurn(this.config.refreshTools!())
+        : undefined
     const mcpClients = requiredComputerUse
       ? availableClients.filter(client => isComputerUseMCPServer(client.name))
       : availableClients
@@ -487,6 +494,7 @@ export class QueryEngine {
         commands,
         debug: false, // we use stdout, so don't want to clobber it
         tools,
+        ...(refreshTools ? { refreshTools } : {}),
         verbose,
         mainLoopModel: initialMainLoopModel,
         thinkingConfig: initialThinkingConfig,
@@ -726,6 +734,7 @@ export class QueryEngine {
         commands,
         debug: false,
         tools,
+        ...(refreshTools ? { refreshTools } : {}),
         verbose,
         mainLoopModel,
         refreshMainLoopModel: modelFromUserInput
@@ -1625,6 +1634,7 @@ export async function* ask({
   extraPrompts,
   cwd,
   tools,
+  refreshTools,
   mcpClients,
   verbose = false,
   thinkingConfig,
@@ -1660,6 +1670,7 @@ export async function* ask({
   extraPrompts?: ExtraPromptInput[]
   cwd: string
   tools: Tools
+  refreshTools?: () => Tools
   verbose?: boolean
   mcpClients: MCPServerConnection[]
   thinkingConfig?: ThinkingConfig
@@ -1689,6 +1700,7 @@ export async function* ask({
   const engine = new QueryEngine({
     cwd,
     tools,
+    refreshTools,
     commands,
     mcpClients,
     agents,

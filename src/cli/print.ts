@@ -251,6 +251,10 @@ import {
   reconnectMcpServerImpl,
 } from 'src/services/mcp/client.js'
 import {
+  registerMcpListChangedHandlers,
+  type McpListChangedCallbacks,
+} from 'src/services/mcp/listChanged.js'
+import {
   filterMcpServersByPolicy,
   filterMcpToolsByDisabledConnectors,
   getMcpConfigByName,
@@ -2052,10 +2056,9 @@ function runHeadlessStreaming(
 
       // Set up the special internal VSCode MCP server if necessary.
       setupVscodeSdkMcp(sdkClients)
+      registerListChangedHandlers(sdkClients)
     }
   }
-
-  void updateSdkMcp()
 
   // State for dynamically added MCP servers (via mcp_set_servers control message)
   // These are separate from SDK MCP servers and support all transport types
@@ -2064,6 +2067,157 @@ function runHeadlessStreaming(
     tools: [],
     configs: {},
   }
+
+  const getAllMcpClients = (appState: AppState = getAppState()): MCPServerConnection[] => [
+    ...appState.mcp.clients,
+    ...sdkClients.filter(client => !isComputerUseMCPServer(client.name)),
+    ...dynamicMcpState.clients.filter(client => !isComputerUseMCPServer(client.name)),
+  ]
+
+  const isCurrentMcpClient = (connection: ConnectedMCPServer): boolean =>
+    getAllMcpClients().some(
+      c =>
+        c.type === 'connected' &&
+        c.name === connection.name &&
+        c.client === connection.client,
+    )
+
+  const isToolForMcpServer = (tool: Tool, serverName: string, prefix: string): boolean =>
+    tool.mcpInfo?.serverName === serverName || Boolean(tool.name?.startsWith(prefix))
+
+  const listChangedCallbacks: McpListChangedCallbacks = {
+    onToolsChanged: (connection, newTools) => {
+      if (!isCurrentMcpClient(connection)) return
+      const serverName = connection.name
+      const prefix = getMcpPrefix(serverName)
+      // Prune stale startup/SDK/dynamic snapshots so buildAllTools() never
+      // resurrects removed tools or shadows updated tool schemas.
+      tools = tools.filter(t => !isToolForMcpServer(t, serverName, prefix))
+      if (sdkClients.some(c => c.name === serverName)) {
+        sdkTools = [
+          ...sdkTools.filter(t => !isToolForMcpServer(t, serverName, prefix)),
+          ...newTools,
+        ]
+      }
+      if (dynamicMcpState.clients.some(c => c.name === serverName)) {
+        dynamicMcpState = {
+          ...dynamicMcpState,
+          tools: [
+            ...dynamicMcpState.tools.filter(t => !isToolForMcpServer(t, serverName, prefix)),
+            ...newTools,
+          ],
+        }
+      }
+      setAppState(prev => ({
+        ...prev,
+        mcp: {
+          ...prev.mcp,
+          tools: [
+            ...prev.mcp.tools.filter(t => !isToolForMcpServer(t, serverName, prefix)),
+            ...newTools,
+          ],
+        },
+      }))
+    },
+    onPromptsChanged: (connection, newCommands) => {
+      if (!isCurrentMcpClient(connection)) return
+      const serverName = connection.name
+      setAppState(prev => ({
+        ...prev,
+        mcp: {
+          ...prev.mcp,
+          commands: [
+            ...reject(prev.mcp.commands, c => commandBelongsToServer(c, serverName)),
+            ...newCommands,
+          ],
+        },
+      }))
+    },
+    onResourcesChanged: (connection, newResources, newCommands) => {
+      if (!isCurrentMcpClient(connection)) return
+      const serverName = connection.name
+      setAppState(prev => ({
+        ...prev,
+        mcp: {
+          ...prev.mcp,
+          resources:
+            newResources.length > 0
+              ? { ...prev.mcp.resources, [serverName]: newResources }
+              : omit(prev.mcp.resources, serverName),
+          ...(newCommands !== undefined
+            ? {
+                commands: [
+                  ...reject(prev.mcp.commands, c => commandBelongsToServer(c, serverName)),
+                  ...newCommands,
+                ],
+              }
+            : {}),
+        },
+      }))
+    },
+  }
+
+  const applyMcpReconnectResult = (
+    serverName: string,
+    result: Awaited<ReturnType<typeof reconnectMcpServerImpl>>,
+  ): void => {
+    const prefix = getMcpPrefix(serverName)
+    tools = tools.filter(t => !isToolForMcpServer(t, serverName, prefix))
+    setAppState(prev => ({
+      ...prev,
+      mcp: {
+        ...prev.mcp,
+        clients: prev.mcp.clients.map(c =>
+          c.name === serverName ? result.client : c,
+        ),
+        tools: [
+          ...reject(prev.mcp.tools, t =>
+            isToolForMcpServer(t, serverName, prefix),
+          ),
+          ...result.tools,
+        ],
+        commands: [
+          ...reject(prev.mcp.commands, c =>
+            commandBelongsToServer(c, serverName),
+          ),
+          ...result.commands,
+        ],
+        resources:
+          result.resources && result.resources.length > 0
+            ? {
+                ...prev.mcp.resources,
+                [serverName]: result.resources,
+              }
+            : omit(prev.mcp.resources, serverName),
+      },
+    }))
+    // Also update dynamicMcpState so run() picks up the new tools
+    // on the next turn (run() reads dynamicMcpState, not appState)
+    dynamicMcpState = {
+      ...dynamicMcpState,
+      clients: [
+        ...dynamicMcpState.clients.filter(c => c.name !== serverName),
+        result.client,
+      ],
+      tools: [
+        ...dynamicMcpState.tools.filter(
+          t => !isToolForMcpServer(t, serverName, prefix),
+        ),
+        ...result.tools,
+      ],
+    }
+    if (result.client.type === 'connected') {
+      registerElicitationHandlers([result.client])
+      registerListChangedHandlers([result.client])
+      reregisterChannelHandlerAfterReconnect(result.client)
+    }
+  }
+
+  function registerListChangedHandlers(clients: MCPServerConnection[]): void {
+    registerMcpListChangedHandlers(clients, listChangedCallbacks)
+  }
+
+  void updateSdkMcp()
 
   const computerUseMcp = createComputerUseMcpRefresh({
     readConfiguration: () => readComputerUseRefreshConfiguration(options.computerUse === true),
@@ -2105,9 +2259,13 @@ function runHeadlessStreaming(
       appState.toolPermissionContext,
       [...appState.mcp.tools.filter(tool => !isComputerUseRuntimeTool(tool)), ...computerUseMcp.tools()],
     )
+    const allowedDynamicAndSdkTools = filterToolsByDenyRules(
+      [...sdkTools, ...dynamicMcpState.tools],
+      appState.toolPermissionContext,
+    )
     let allTools = uniqBy(
       mergeAndFilterTools(
-        [...tools, ...sdkTools, ...dynamicMcpState.tools].filter(
+        [...tools, ...allowedDynamicAndSdkTools].filter(
           tool =>
             !isComputerUseRuntimeTool(tool) && !isBrowserUseToolName(tool.name),
         ),
@@ -2269,6 +2427,8 @@ function runHeadlessStreaming(
           },
         }))
       }
+
+      registerListChangedHandlers([...sdkClients, ...dynamicMcpState.clients])
 
       return {
         response: result.response,
@@ -2898,12 +3058,9 @@ function runHeadlessStreaming(
             currentCommands = filterCommandsForHeadlessMode(await getCommands(cwd()))
           }
           const appState = getAppState()
-          const allMcpClients = [
-            ...appState.mcp.clients,
-            ...sdkClients.filter(client => !isComputerUseMCPServer(client.name)),
-            ...dynamicMcpState.clients.filter(client => !isComputerUseMCPServer(client.name)),
-          ]
+          const allMcpClients = getAllMcpClients(appState)
           registerElicitationHandlers(allMcpClients)
+          registerListChangedHandlers(allMcpClients)
           // Channel handlers for servers allowlisted via --channels at
           // construction time (or enableChannel() mid-session). Runs every
           // turn like registerElicitationHandlers — idempotent per-client
@@ -3028,6 +3185,11 @@ function runHeadlessStreaming(
               ...(extraPrompts ? { extraPrompts } : {}),
               cwd: cwd(),
               tools: allTools,
+              refreshTools: () => {
+                const currentAppState = getAppState()
+                registerListChangedHandlers(getAllMcpClients(currentAppState))
+                return buildAllTools(currentAppState)
+              },
               verbose: options.verbose,
               mcpClients: allMcpClients,
               thinkingConfig: options.thinkingConfig,
@@ -4105,55 +4267,8 @@ function runHeadlessStreaming(
               sendControlResponseSuccess(message)
             } else {
               // Update appState.mcp with the new client, tools, commands, and resources
-              const prefix = getMcpPrefix(serverName)
-              setAppState(prev => ({
-                ...prev,
-                mcp: {
-                  ...prev.mcp,
-                  clients: prev.mcp.clients.map(c =>
-                    c.name === serverName ? result.client : c,
-                  ),
-                  tools: [
-                    ...reject(prev.mcp.tools, t =>
-                      t.name?.startsWith(prefix),
-                    ),
-                    ...result.tools,
-                  ],
-                  commands: [
-                    ...reject(prev.mcp.commands, c =>
-                      commandBelongsToServer(c, serverName),
-                    ),
-                    ...result.commands,
-                  ],
-                  resources:
-                    result.resources && result.resources.length > 0
-                      ? {
-                          ...prev.mcp.resources,
-                          [serverName]: result.resources,
-                        }
-                      : omit(prev.mcp.resources, serverName),
-                },
-              }))
-              // Also update dynamicMcpState so run() picks up the new tools
-              // on the next turn (run() reads dynamicMcpState, not appState)
-              dynamicMcpState = {
-                ...dynamicMcpState,
-                clients: [
-                  ...dynamicMcpState.clients.filter(
-                    c => c.name !== serverName,
-                  ),
-                  result.client,
-                ],
-                tools: [
-                  ...dynamicMcpState.tools.filter(
-                    t => !t.name?.startsWith(prefix),
-                  ),
-                  ...result.tools,
-                ],
-              }
+              applyMcpReconnectResult(serverName, result)
               if (result.client.type === 'connected') {
-                registerElicitationHandlers([result.client])
-                reregisterChannelHandlerAfterReconnect(result.client)
                 sendControlResponseSuccess(message)
               } else {
                 const errorMessage =
@@ -4246,50 +4361,10 @@ function runHeadlessStreaming(
             } else {
               // Update appState.mcp with the new client, tools, commands, and resources
               // This ensures the LLM sees updated tools after enabling the server
-              const prefix = getMcpPrefix(serverName)
-              setAppState(prev => ({
-                ...prev,
-                mcp: {
-                  ...prev.mcp,
-                  clients: prev.mcp.clients.map(c =>
-                    c.name === serverName ? result.client : c,
-                  ),
-                  tools: [
-                    ...reject(prev.mcp.tools, t =>
-                      t.name?.startsWith(prefix),
-                    ),
-                    ...result.tools,
-                  ],
-                  commands: [
-                    ...reject(prev.mcp.commands, c =>
-                      commandBelongsToServer(c, serverName),
-                    ),
-                    ...result.commands,
-                  ],
-                  resources:
-                    result.resources && result.resources.length > 0
-                      ? {
-                          ...prev.mcp.resources,
-                          [serverName]: result.resources,
-                        }
-                      : omit(prev.mcp.resources, serverName),
-                },
-              }))
-              dynamicMcpState = {
-                ...dynamicMcpState,
-                clients: [...dynamicMcpState.clients.filter(client => client.name !== serverName), result.client],
-                tools: [
-                  ...dynamicMcpState.tools.filter(tool =>
-                    tool.mcpInfo?.serverName !== serverName && !tool.name?.startsWith(prefix),
-                  ),
-                  ...result.tools,
-                ],
-              }
+              applyMcpReconnectResult(serverName, result)
               mcpClients = mcpClients.map(client => client.name === serverName ? result.client : client)
               sdkClients = sdkClients.map(client => client.name === serverName ? result.client : client)
               if (result.client.type === 'connected') {
-                registerElicitationHandlers([result.client])
-                reregisterChannelHandlerAfterReconnect(result.client)
                 sendControlResponseSuccess(message)
               } else {
                 const errorMessage =
@@ -4416,52 +4491,7 @@ function runHeadlessStreaming(
                     })
                     return
                   }
-                  const prefix = getMcpPrefix(serverName)
-                  setAppState(prev => ({
-                    ...prev,
-                    mcp: {
-                      ...prev.mcp,
-                      clients: prev.mcp.clients.map(c =>
-                        c.name === serverName ? result.client : c,
-                      ),
-                      tools: [
-                        ...reject(prev.mcp.tools, t =>
-                          t.name?.startsWith(prefix),
-                        ),
-                        ...result.tools,
-                      ],
-                      commands: [
-                        ...reject(prev.mcp.commands, c =>
-                          commandBelongsToServer(c, serverName),
-                        ),
-                        ...result.commands,
-                      ],
-                      resources:
-                        result.resources && result.resources.length > 0
-                          ? {
-                              ...prev.mcp.resources,
-                              [serverName]: result.resources,
-                            }
-                          : omit(prev.mcp.resources, serverName),
-                    },
-                  }))
-                  // Also update dynamicMcpState so run() picks up the new tools
-                  // on the next turn (run() reads dynamicMcpState, not appState)
-                  dynamicMcpState = {
-                    ...dynamicMcpState,
-                    clients: [
-                      ...dynamicMcpState.clients.filter(
-                        c => c.name !== serverName,
-                      ),
-                      result.client,
-                    ],
-                    tools: [
-                      ...dynamicMcpState.tools.filter(
-                        t => !t.name?.startsWith(prefix),
-                      ),
-                      ...result.tools,
-                    ],
-                  }
+                  applyMcpReconnectResult(serverName, result)
                 })
                 .catch(error => {
                   logForDebugging(
