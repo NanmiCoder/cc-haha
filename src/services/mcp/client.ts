@@ -789,8 +789,16 @@ export function getServerCacheKey(
 const connectionProjects = new WeakMap<object, string>()
 const remoteConnectionErrorContexts = new WeakMap<Client, McpConnectionErrorContext>()
 
+export function getMcpClientProject(
+  client: MCPServerConnection,
+): string | undefined {
+  return client.type === 'connected'
+    ? connectionProjects.get(client.client)
+    : undefined
+}
+
 export function getMcpClientCacheKey(client: MCPServerConnection): string {
-  const cwd = client.type === 'connected' ? connectionProjects.get(client.client) : undefined
+  const cwd = getMcpClientProject(client)
   return runWithCwdOverride(cwd ?? getCwd(), () =>
     `${getServerCacheKey(client.name, client.config)}-${client.type}`,
   )
@@ -2397,6 +2405,26 @@ export function clearMcpToolsCacheForServer(serverName?: string): void {
 
 export function fetchToolsForClientStrict(client: MCPServerConnection): Promise<Tool[]> {
   return fetchToolsForClientUncached(client, true)
+}
+
+/**
+ * Re-fetches tools for a connected client (e.g. after notifications/tools/list_changed)
+ * and atomically updates the memoized cache only when tools/list succeeds.
+ * On transient failure, throws without wiping or poisoning the cached tool list.
+ */
+export async function refreshToolsForClient(
+  client: ConnectedMCPServer,
+): Promise<Tool[]> {
+  const cacheKey = getMcpClientCacheKey(client)
+  const rawTools = await fetchToolsForClientUncached(client, true)
+  fetchRawToolsForClientCached.cache.set(cacheKey, Promise.resolve(rawTools))
+  const disabledList = getConnectorDisabledMcpToolNames()
+  if (disabledList.length === 0) {
+    return rawTools
+  }
+  return filterMcpToolsByDisabledConnectors(rawTools, {
+    disabledToolNames: disabledList,
+  })
 }
 
 export const fetchResourcesForClient = memoizeWithLRU(
