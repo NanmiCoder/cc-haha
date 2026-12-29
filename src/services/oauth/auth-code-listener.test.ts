@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
+import { EventEmitter } from 'events'
 import { createServer, get as httpGet, type Server } from 'http'
 import { createConnection, type AddressInfo, type Socket } from 'net'
 import { AuthCodeListener } from './auth-code-listener.js'
@@ -11,13 +12,34 @@ afterEach(async () => {
   while (activeSockets.length > 0) {
     activeSockets.pop()?.destroy()
   }
+  const listenerClosures: Promise<void>[] = []
   while (activeListeners.length > 0) {
-    activeListeners.pop()?.close()
+    const listener = activeListeners.pop()
+    if (!listener) continue
+    listener.close()
+    const closingPromise = (
+      listener as unknown as { closingPromise?: Promise<void> }
+    ).closingPromise
+    if (closingPromise) {
+      listenerClosures.push(closingPromise.catch(() => undefined))
+    }
+  }
+  if (listenerClosures.length > 0) {
+    await Promise.all(listenerClosures)
   }
   while (activeServers.length > 0) {
     const srv = activeServers.pop()
-    if (srv?.listening) {
+    if (!srv) continue
+    srv.unref?.()
+    srv.closeAllConnections?.()
+    if (srv.listening) {
       await new Promise<void>(resolve => srv.close(() => resolve()))
+    } else {
+      try {
+        srv.close(() => {})
+      } catch {
+        // Ignore already-closed servers
+      }
     }
   }
 })
@@ -28,14 +50,19 @@ function probeTcpConnect(
 ): Promise<{ connected: boolean; code?: string }> {
   return new Promise(resolve => {
     const socket = createConnection({ host, port })
-    socket.once('connect', () => {
+    socket.unref()
+    let settled = false
+    const finish = (result: { connected: boolean; code?: string }) => {
+      if (settled) return
+      settled = true
       socket.destroy()
-      resolve({ connected: true })
-    })
-    socket.once('error', (err: NodeJS.ErrnoException) => {
-      socket.destroy()
-      resolve({ connected: false, code: err.code })
-    })
+      resolve(result)
+    }
+    socket.setTimeout(500, () => finish({ connected: false, code: 'ETIMEDOUT' }))
+    socket.once('connect', () => finish({ connected: true }))
+    socket.once('error', (err: NodeJS.ErrnoException) =>
+      finish({ connected: false, code: err.code }),
+    )
   })
 }
 
@@ -68,6 +95,7 @@ function sendCallbackRequest(
         host,
         port,
         path: requestPath,
+        agent: false,
         headers: { Connection: 'close' },
       },
       res => {
@@ -87,10 +115,24 @@ function sendCallbackRequest(
 
 async function isIpv6LoopbackAvailable(): Promise<boolean> {
   const srv = createServer()
+  srv.unref?.()
   return await new Promise<boolean>(resolve => {
-    srv.once('error', () => resolve(false))
+    let settled = false
+    const finish = (available: boolean) => {
+      if (settled) return
+      settled = true
+      resolve(available)
+    }
+    srv.once('error', () => {
+      try {
+        srv.close(() => {})
+      } catch {
+        // Ignore close error on failed bind
+      }
+      finish(false)
+    })
     srv.listen(0, '::1', () => {
-      srv.close(() => resolve(true))
+      srv.close(() => finish(true))
     })
   })
 }
@@ -541,14 +583,170 @@ describe('AuthCodeListener', () => {
     listener.close()
 
     expect(closeAllCalls).toBe(servers.length)
-    await Promise.race([
-      socketClosedPromise,
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('Keep-alive socket stayed open after close()')), 1000),
-      ),
-    ])
+    let timeoutId: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        socketClosedPromise,
+        new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(
+            () => reject(new Error('Keep-alive socket stayed open after close()')),
+            1000,
+          )
+          timeoutId.unref?.()
+        }),
+      ])
+    } finally {
+      if (timeoutId !== undefined) clearTimeout(timeoutId)
+    }
     expect(keepAliveSocketClosed).toBe(true)
     await expectPortClosed('127.0.0.1', port)
+  })
+
+  test('closing while companion ::1 bind fails does not deadlock or leak IPv4 listener', async () => {
+    const listener = new AuthCodeListener('/auth/callback')
+    activeListeners.push(listener)
+
+    type InternalListener = {
+      listenOnHost: (server: Server, port: number, host: string) => Promise<number>
+      localServers: Server[]
+    }
+    const internal = listener as unknown as InternalListener
+    const originalListenOnHost = internal.listenOnHost.bind(listener)
+
+    let signalIpv6Started!: () => void
+    let releaseIpv6Failure!: () => void
+    const ipv6Started = new Promise<void>(resolve => {
+      signalIpv6Started = resolve
+    })
+    const ipv6Gate = new Promise<void>(resolve => {
+      releaseIpv6Failure = resolve
+    })
+
+    let boundPort = 0
+    internal.listenOnHost = async (server, port, host) => {
+      if (host === '::1') {
+        boundPort = port
+        signalIpv6Started()
+        await ipv6Gate
+        const err = new Error('IPv6 loopback blocked') as NodeJS.ErrnoException
+        err.code = 'EACCES'
+        throw err
+      }
+      return await originalListenOnHost(server, port, host)
+    }
+
+    const startPromise = listener.start()
+    await ipv6Started
+
+    listener.close()
+    releaseIpv6Failure()
+
+    await expect(startPromise).rejects.toThrow(
+      'Failed to start OAuth callback server:',
+    )
+    expect(listener.getPort()).toBe(0)
+    expect(internal.localServers).toHaveLength(0)
+    await expectPortClosed('127.0.0.1', boundPort)
+  })
+
+  test('concurrent start() while companion ::1 bind is pending does not deadlock or leak sockets', async () => {
+    if (!(await isIpv6LoopbackAvailable())) return
+
+    const listener = new AuthCodeListener('/auth/callback')
+    activeListeners.push(listener)
+
+    type InternalListener = {
+      listenOnHost: (server: Server, port: number, host: string) => Promise<number>
+    }
+    const internal = listener as unknown as InternalListener
+    const originalListenOnHost = internal.listenOnHost.bind(listener)
+
+    let signalIpv6Started!: () => void
+    let releaseIpv6Bind!: () => void
+    const ipv6Started = new Promise<void>(resolve => {
+      signalIpv6Started = resolve
+    })
+    const ipv6Gate = new Promise<void>(resolve => {
+      releaseIpv6Bind = resolve
+    })
+
+    let gated = false
+    let firstBoundPort = 0
+    internal.listenOnHost = async (server, port, host) => {
+      if (!gated && host === '::1') {
+        gated = true
+        firstBoundPort = port
+        signalIpv6Started()
+        await ipv6Gate
+      }
+      return await originalListenOnHost(server, port, host)
+    }
+
+    const firstStart = listener.start()
+    await ipv6Started
+
+    const secondStart = listener.start()
+    releaseIpv6Bind()
+
+    await expect(firstStart).rejects.toThrow(
+      'Failed to start OAuth callback server:',
+    )
+    const secondPort = await secondStart
+    expect(secondPort).toBeGreaterThan(0)
+    expect(listener.getPort()).toBe(secondPort)
+
+    if (firstBoundPort !== secondPort) {
+      await expectPortClosed('127.0.0.1', firstBoundPort)
+      await expectPortClosed('::1', firstBoundPort)
+    }
+
+    listener.close()
+    await expectPortClosed('127.0.0.1', secondPort)
+    await expectPortClosed('::1', secondPort)
+  })
+
+  test('duplicate shutdownServer() calls preserve pending close callback and resolve', async () => {
+    const listener = new AuthCodeListener('/auth/callback')
+    activeListeners.push(listener)
+
+    const fakeServer = Object.assign(new EventEmitter(), {
+      listening: true,
+      closeCalls: 0,
+      closeAllCalls: 0,
+      unrefCalls: 0,
+      unref() {
+        this.unrefCalls += 1
+        return this
+      },
+      closeAllConnections() {
+        this.closeAllCalls += 1
+      },
+      close(cb?: () => void) {
+        this.closeCalls += 1
+        this.listening = false
+        if (cb) this.once('close', cb)
+        setTimeout(() => this.emit('close'), 15).unref?.()
+        return this
+      },
+    })
+
+    type InternalShutdown = {
+      shutdownServer: (server: Server) => Promise<void>
+    }
+    const internal = listener as unknown as InternalShutdown
+
+    const firstShutdown = internal.shutdownServer(
+      fakeServer as unknown as Server,
+    )
+    const secondShutdown = internal.shutdownServer(
+      fakeServer as unknown as Server,
+    )
+
+    expect(secondShutdown).toBe(firstShutdown)
+    await Promise.all([firstShutdown, secondShutdown])
+    expect(fakeServer.closeCalls).toBe(1)
+    expect(fakeServer.closeAllCalls).toBe(1)
+    expect(fakeServer.unrefCalls).toBe(1)
   })
 
   test('closing while explicit host bind is pending does not leak listener', async () => {

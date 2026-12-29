@@ -21,6 +21,7 @@ export class AuthCodeListener {
   private lifecycleGeneration: number = 0
   private activeStart: Promise<void> = Promise.resolve()
   private closingPromise: Promise<void> = Promise.resolve()
+  private serverShutdowns: WeakMap<Server, Promise<void>> = new WeakMap()
   private promiseResolver: ((authorizationCode: string) => void) | null = null
   private promiseRejecter: ((error: Error) => void) | null = null
   private expectedState: string | null = null // State parameter for CSRF protection
@@ -66,37 +67,52 @@ export class AuthCodeListener {
   }
 
   private shutdownServer(server: Server): Promise<void> {
-    // Remove all listeners to prevent memory leaks or late callbacks after close.
-    server.removeAllListeners()
+    const existing = this.serverShutdowns.get(server)
+    if (existing) return existing
+
+    // Remove listeners attached by AuthCodeListener without clobbering
+    // internal 'close' listeners registered by server.close(cb).
+    server.removeAllListeners('request')
+    server.removeAllListeners('listening')
+    server.removeAllListeners('error')
+
+    let shutdown: Promise<void>
     if (!server.listening) {
       try {
+        server.unref?.()
         server.closeAllConnections?.()
-        server.close()
+        server.close(() => {})
       } catch {
         // Ignore close error on servers that never started listening
       }
-      return Promise.resolve()
+      shutdown = Promise.resolve()
+    } else {
+      shutdown = new Promise<void>(resolve => {
+        const ignoreShutdownError = () => {}
+        server.on('error', ignoreShutdownError)
+        let settled = false
+        const done = () => {
+          if (settled) return
+          settled = true
+          server.off('error', ignoreShutdownError)
+          resolve()
+        }
+        try {
+          server.unref?.()
+          // Call closeAllConnections() before close(): on Bun <1.4,
+          // http.Server.close() clears the internal server handle immediately,
+          // turning a trailing closeAllConnections() into a no-op that leaves
+          // open sockets alive.
+          server.closeAllConnections?.()
+          server.close(done)
+        } catch {
+          done()
+        }
+      })
     }
-    return new Promise<void>(resolve => {
-      const ignoreShutdownError = () => {}
-      server.on('error', ignoreShutdownError)
-      let settled = false
-      const done = () => {
-        if (settled) return
-        settled = true
-        server.off('error', ignoreShutdownError)
-        resolve()
-      }
-      try {
-        // Call closeAllConnections() before close(): on Bun, http.Server.close()
-        // clears the internal server handle immediately, turning a trailing
-        // closeAllConnections() into a no-op that leaves open sockets alive.
-        server.closeAllConnections?.()
-        server.close(done)
-      } catch {
-        done()
-      }
-    })
+
+    this.serverShutdowns.set(server, shutdown)
+    return shutdown
   }
 
   private closeServers(servers: Server[]): Promise<void> {
