@@ -33,6 +33,8 @@ export type ParsedGoalCommand =
 
 const GOAL_HOOK_MARKER = '<cc-haha-goal-hook>'
 export const DEFAULT_GOAL_HOOK_TIMEOUT_SECONDS = 45
+export const MIN_GOAL_HOOK_TIMEOUT_SECONDS = 1
+export const MAX_GOAL_HOOK_TIMEOUT_SECONDS = 600
 export const GOAL_HOOK_TIMEOUT_ENV_VAR = 'CC_HAHA_GOAL_HOOK_TIMEOUT_SECONDS'
 const RESERVED_GOAL_ARGS = new Set(['status', 'pause', 'resume', 'complete'])
 
@@ -45,7 +47,10 @@ export function getGoalHookTimeoutSeconds(
   if (!Number.isFinite(parsed) || parsed <= 0) {
     return DEFAULT_GOAL_HOOK_TIMEOUT_SECONDS
   }
-  return parsed
+  return Math.min(
+    MAX_GOAL_HOOK_TIMEOUT_SECONDS,
+    Math.max(MIN_GOAL_HOOK_TIMEOUT_SECONDS, parsed),
+  )
 }
 const goalsByThread = new Map<string, ThreadGoal>()
 // A running turn can still hold a transcript from before /goal clear.

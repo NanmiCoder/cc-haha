@@ -51,10 +51,20 @@ describe('stop hook goal continuation', () => {
 
   test('detects transient /goal evaluator timeout errors and formats preserved status output', () => {
     expect(isGoalEvaluatorTimeoutError('Goal evaluator failed: evaluation timed out')).toBe(true)
+    expect(isGoalEvaluatorTimeoutError('evaluation timed out')).toBe(true)
     expect(isGoalEvaluatorTimeoutError('Goal evaluator API error: 400 invalid_request_error')).toBe(false)
+    expect(
+      isGoalEvaluatorTimeoutError('Goal evaluator API error: 400 evaluation timed out'),
+    ).toBe(false)
     expect(isGoalEvaluatorTimeoutError('Goal evaluator failed: response was not valid JSON')).toBe(false)
     expect(
       formatGoalEvaluatorTimeoutPreservedOutput('Goal evaluator failed: evaluation timed out'),
     ).toBe('Goal preserved: Goal evaluator failed: evaluation timed out')
+    expect(formatGoalEvaluatorTimeoutPreservedOutput('   ')).toBe(
+      'Goal preserved: Goal evaluator timed out',
+    )
+    expect(formatGoalEvaluatorTimeoutPreservedOutput('timed out <tag>')).toBe(
+      'Goal preserved: timed out &lt;tag&gt;',
+    )
   })
 })

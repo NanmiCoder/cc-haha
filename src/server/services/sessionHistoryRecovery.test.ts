@@ -73,6 +73,19 @@ test('recovery retains goal and todo evidence outside the visible tail, includin
   expect(Buffer.byteLength(JSON.stringify(recovery))).toBeLessThan(16 * 1024)
 })
 
+test('recovery retains both Goal set and Goal preserved outside the visible tail', async () => {
+  const entries = [
+    { type: 'system', subtype: 'local_command', uuid: 'goal-set', content: '<local-command-stdout>Goal set: finish migration</local-command-stdout>', timestamp: '2026-01-01T00:00:00.000Z' },
+    { type: 'system', subtype: 'local_command', uuid: 'goal-preserved', content: '<local-command-stdout>Goal preserved: Goal evaluator failed: evaluation timed out</local-command-stdout>', timestamp: '2026-01-01T00:00:01.000Z' },
+    ...Array.from({ length: 24 }, (_, index) => entry('assistant', `tail-${index}`, [{ type: 'text', text: 'y'.repeat(256 * 1024) }])),
+  ]
+  await writeFile(file, entries.map(value => JSON.stringify(value)).join('\n') + '\n')
+  const recovery = await service.getSessionHistoryRecovery(id)
+  expect(recovery.status).toBe('ready')
+  expect(recovery.completeness?.goal).toBe(true)
+  expect(recovery.messages.map(message => message.id)).toEqual(['goal-set', 'goal-preserved'])
+})
+
 test('recovery counts the final usage of a reply whose first content-block line carried zero output', async () => {
   const line = (uuid: string, requestId: string, messageId: string, usage: object) => entry('assistant', uuid, [{ type: 'text', text: uuid }], {
     version: '1.0.0', sessionId: id, requestId,

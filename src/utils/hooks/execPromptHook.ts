@@ -13,6 +13,7 @@ import { safeParseJSON } from '../json.js'
 import { createUserMessage, extractTextContent } from '../messages.js'
 import { getSmallFastModel } from '../model/model.js'
 import type { PromptHook } from '../settings/types.js'
+import { sleep } from '../sleep.js'
 import { asSystemPrompt } from '../systemPromptType.js'
 import { addArgumentsToPrompt, hookResponseSchema } from './hookHelpers.js'
 
@@ -66,23 +67,23 @@ function goalHookFailureResult(
   }
 }
 
-function waitForAbortableDelay(
-  delayMs: number,
-  signal: AbortSignal | undefined,
-): Promise<boolean> {
-  if (signal?.aborted) return Promise.resolve(false)
-  if (delayMs <= 0) return Promise.resolve(true)
-  return new Promise(resolve => {
-    const onAbort = () => {
-      clearTimeout(timer)
-      resolve(false)
-    }
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort)
-      resolve(true)
-    }, delayMs)
-    signal?.addEventListener('abort', onAbort, { once: true })
-  })
+const DEFAULT_PROMPT_HOOK_TIMEOUT_MS = 30_000
+// Clamp below Node/Bun's signed 32-bit setTimeout limit (2^31 - 1 ms) so huge
+// hook timeouts never overflow into an immediate 1ms expiration.
+const MAX_PROMPT_HOOK_TIMEOUT_MS = 2_147_483_647
+const GOAL_HOOK_MAX_RETRY_BACKOFF_MS = 500
+
+export function resolvePromptHookTimeoutMs(
+  timeoutSeconds: number | undefined,
+): number {
+  if (
+    typeof timeoutSeconds !== 'number' ||
+    !Number.isFinite(timeoutSeconds) ||
+    timeoutSeconds <= 0
+  ) {
+    return DEFAULT_PROMPT_HOOK_TIMEOUT_MS
+  }
+  return Math.min(MAX_PROMPT_HOOK_TIMEOUT_MS, timeoutSeconds * 1000)
 }
 
 /**
@@ -122,14 +123,20 @@ export async function execPromptHook(
     )
 
     // Query the model with Haiku
-    const hookTimeoutMs = hook.timeout ? hook.timeout * 1000 : 30000
+    const hookTimeoutMs = resolvePromptHookTimeoutMs(hook.timeout)
     const isGoalHook = isGoalPromptHookCommand(hook.prompt)
     const maxAttempts = isGoalHook ? 2 : 1
     const evaluatorModel = hook.model ?? getSmallFastModel()
-    let response: Awaited<ReturnType<typeof queryModelWithoutStreaming>> | null =
-      null
+    let response: Awaited<ReturnType<typeof queryModelWithoutStreaming>>
 
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    for (let attempt = 1; ; attempt++) {
+      if (signal?.aborted) {
+        return {
+          hook,
+          outcome: 'cancelled',
+        }
+      }
+
       // Combined signal: aborts if either the hook signal or timeout triggers
       const { signal: combinedSignal, cleanup: cleanupSignal } =
         createCombinedAbortSignal(signal, { timeoutMs: hookTimeoutMs })
@@ -190,14 +197,14 @@ Your response must be a JSON object matching one of the following schemas:
 
           if (attempt < maxAttempts) {
             const retryDelayMs = Math.min(
-              500,
+              GOAL_HOOK_MAX_RETRY_BACKOFF_MS,
               Math.max(0, Math.round(hookTimeoutMs / 4)),
             )
             logForDebugging(
               `Hooks: /goal evaluator attempt ${attempt} timed out after ${hookTimeoutMs}ms; retrying once`,
             )
-            const shouldRetry = await waitForAbortableDelay(retryDelayMs, signal)
-            if (!shouldRetry) {
+            await sleep(retryDelayMs, signal, { unref: true })
+            if (signal?.aborted) {
               return {
                 hook,
                 outcome: 'cancelled',
@@ -221,13 +228,6 @@ Your response must be a JSON object matching one of the following schemas:
           }
         }
         throw error
-      }
-    }
-
-    if (!response) {
-      return {
-        hook,
-        outcome: 'cancelled',
       }
     }
 

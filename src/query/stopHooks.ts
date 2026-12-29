@@ -104,7 +104,9 @@ export function formatGoalWaitingForTeamStatusOutput(reason: string): string {
 }
 
 export function isGoalEvaluatorTimeoutError(errorDetail: string): boolean {
-  return /(?:^|\b)evaluation timed out(?:\b|$)/i.test(errorDetail)
+  return /^(?:Goal evaluator failed:\s*)?evaluation timed out$/i.test(
+    errorDetail.trim(),
+  )
 }
 
 function sanitizeGoalEvaluatorErrorDetail(errorDetail: string): string {
