@@ -1714,6 +1714,27 @@ describe('chatStore history mapping', () => {
     ])
   })
 
+  it('restores /goal preserved timeout markers from transcript history as active status', () => {
+    const messages: MessageEntry[] = [
+      {
+        id: 'goal-preserved',
+        type: 'system',
+        timestamp: '2026-04-06T00:00:03.000Z',
+        content: '<local-command-stdout>Goal preserved: Goal evaluator failed: evaluation timed out</local-command-stdout>',
+      },
+    ]
+
+    expect(mapHistoryMessagesToUiMessages(messages)).toMatchObject([
+      {
+        id: 'goal-preserved',
+        type: 'goal_event',
+        action: 'status',
+        status: 'active',
+        message: 'Goal preserved: Goal evaluator failed: evaluation timed out',
+      },
+    ])
+  })
+
   it('restores completed /goal state from transcript history after app restart', async () => {
     vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
       messages: [

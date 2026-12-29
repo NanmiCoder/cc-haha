@@ -139,7 +139,7 @@ export async function recoverBoundedSessionHistory(options: {
         }
         if (message.type === 'system' && typeof message.content === 'string') {
           const output = message.content.match(/<local-command-(?:stdout|stderr)>([\s\S]*?)<\/local-command-(?:stdout|stderr)>/)?.[1]?.trim()
-          if (output && /^(?:Goal set:|Goal cleared[.:]|No active goal\.|Goal continuing:|Goal marked complete\.)/.test(output)) {
+          if (output && /^(?:Goal set:|Goal cleared[.:]|No active goal\.|Goal continuing:|Goal preserved:|Goal marked complete\.)/.test(output)) {
             const evidence = { ordinal, message: { ...base, content: `<local-command-stdout>${output}</local-command-stdout>` } }
             if (/^(?:Goal set:|Goal cleared[.:]|No active goal\.)/.test(output)) {
               goalBase = undefined; goalStatus = undefined; completeness.goal = true

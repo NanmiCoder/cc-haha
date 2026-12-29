@@ -807,6 +807,23 @@ describe('WebSocket goal command events', () => {
     ])
   })
 
+  it('classifies /goal preserved timeout output as an active goal status event', () => {
+    const output = 'Goal preserved: Goal evaluator failed: evaluation timed out'
+
+    expect(runGoalCommand(`goal-preserved-${crypto.randomUUID()}`, 'ship docs', output)).toEqual([
+      expect.objectContaining({
+        type: 'system_notification',
+        subtype: 'goal_event',
+        message: output,
+        data: {
+          action: 'status',
+          status: 'active',
+          message: output,
+        },
+      }),
+    ])
+  })
+
   it('allows direct /goal local command output through the pre-turn mute gate', () => {
     const shouldForward = createCurrentTurnLocalCommandForwarder(
       parseSlashCommand('/goal ship the smoke test'),

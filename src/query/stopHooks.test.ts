@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import {
   formatGoalContinuationStatusOutput,
+  formatGoalEvaluatorTimeoutPreservedOutput,
+  isGoalEvaluatorTimeoutError,
   shouldLetGoalPromptHookContinue,
 } from './stopHooks.js'
 
@@ -45,5 +47,14 @@ describe('stop hook goal continuation', () => {
         'Prompt hook condition was not met: finish <release> & verify',
       ),
     ).toBe('Goal continuing: finish release verify')
+  })
+
+  test('detects transient /goal evaluator timeout errors and formats preserved status output', () => {
+    expect(isGoalEvaluatorTimeoutError('Goal evaluator failed: evaluation timed out')).toBe(true)
+    expect(isGoalEvaluatorTimeoutError('Goal evaluator API error: 400 invalid_request_error')).toBe(false)
+    expect(isGoalEvaluatorTimeoutError('Goal evaluator failed: response was not valid JSON')).toBe(false)
+    expect(
+      formatGoalEvaluatorTimeoutPreservedOutput('Goal evaluator failed: evaluation timed out'),
+    ).toBe('Goal preserved: Goal evaluator failed: evaluation timed out')
   })
 })

@@ -66,6 +66,25 @@ function goalHookFailureResult(
   }
 }
 
+function waitForAbortableDelay(
+  delayMs: number,
+  signal: AbortSignal | undefined,
+): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false)
+  if (delayMs <= 0) return Promise.resolve(true)
+  return new Promise(resolve => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve(false)
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve(true)
+    }, delayMs)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 /**
  * Execute a prompt-based hook using an LLM
  */
@@ -104,198 +123,235 @@ export async function execPromptHook(
 
     // Query the model with Haiku
     const hookTimeoutMs = hook.timeout ? hook.timeout * 1000 : 30000
+    const isGoalHook = isGoalPromptHookCommand(hook.prompt)
+    const maxAttempts = isGoalHook ? 2 : 1
+    const evaluatorModel = hook.model ?? getSmallFastModel()
+    let response: Awaited<ReturnType<typeof queryModelWithoutStreaming>> | null =
+      null
 
-    // Combined signal: aborts if either the hook signal or timeout triggers
-    const { signal: combinedSignal, cleanup: cleanupSignal } =
-      createCombinedAbortSignal(signal, { timeoutMs: hookTimeoutMs })
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      // Combined signal: aborts if either the hook signal or timeout triggers
+      const { signal: combinedSignal, cleanup: cleanupSignal } =
+        createCombinedAbortSignal(signal, { timeoutMs: hookTimeoutMs })
 
-    try {
-      const evaluatorModel = hook.model ?? getSmallFastModel()
-      const response = await queryModelWithoutStreaming({
-        messages: messagesToQuery,
-        systemPrompt: asSystemPrompt([
-          `You are evaluating a hook in Claude Code.
+      try {
+        response = await queryModelWithoutStreaming({
+          messages: messagesToQuery,
+          systemPrompt: asSystemPrompt([
+            `You are evaluating a hook in Claude Code.
 
 Your response must be a JSON object matching one of the following schemas:
 1. If the condition is met, return: {"ok": true}
 2. If the condition is not met, return: {"ok": false, "reason": "Reason for why it is not met"}`,
-        ]),
-        thinkingConfig: { type: 'disabled' as const },
-        tools: toolUseContext.options.tools,
-        signal: combinedSignal,
-        options: {
-          async getToolPermissionContext() {
-            const appState = toolUseContext.getAppState()
-            return appState.toolPermissionContext
-          },
-          model: evaluatorModel,
-          toolChoice: undefined,
-          isNonInteractiveSession: true,
-          hasAppendSystemPrompt: false,
-          agents: [],
-          querySource: 'hook_prompt',
-          mcpTools: [],
-          agentId: toolUseContext.agentId,
-          outputFormat: {
-            type: 'json_schema',
-            schema: {
-              type: 'object',
-              properties: {
-                ok: { type: 'boolean' },
-                reason: { type: 'string' },
+          ]),
+          thinkingConfig: { type: 'disabled' as const },
+          tools: toolUseContext.options.tools,
+          signal: combinedSignal,
+          options: {
+            async getToolPermissionContext() {
+              const appState = toolUseContext.getAppState()
+              return appState.toolPermissionContext
+            },
+            model: evaluatorModel,
+            toolChoice: undefined,
+            isNonInteractiveSession: true,
+            hasAppendSystemPrompt: false,
+            agents: [],
+            querySource: 'hook_prompt',
+            mcpTools: [],
+            agentId: toolUseContext.agentId,
+            outputFormat: {
+              type: 'json_schema',
+              schema: {
+                type: 'object',
+                properties: {
+                  ok: { type: 'boolean' },
+                  reason: { type: 'string' },
+                },
+                required: ['ok'],
+                additionalProperties: false,
               },
-              required: ['ok'],
-              additionalProperties: false,
             },
           },
-        },
-      })
+        })
 
-      cleanupSignal()
+        cleanupSignal()
+        break
+      } catch (error) {
+        cleanupSignal()
 
-      // Extract text content from response
-      const content = extractTextContent(response.message.content)
+        if (combinedSignal.aborted) {
+          if (signal?.aborted) {
+            return {
+              hook,
+              outcome: 'cancelled',
+            }
+          }
 
-      // Update response length for spinner display
-      toolUseContext.setResponseLength(length => length + content.length)
+          if (attempt < maxAttempts) {
+            const retryDelayMs = Math.min(
+              500,
+              Math.max(0, Math.round(hookTimeoutMs / 4)),
+            )
+            logForDebugging(
+              `Hooks: /goal evaluator attempt ${attempt} timed out after ${hookTimeoutMs}ms; retrying once`,
+            )
+            const shouldRetry = await waitForAbortableDelay(retryDelayMs, signal)
+            if (!shouldRetry) {
+              return {
+                hook,
+                outcome: 'cancelled',
+              }
+            }
+            continue
+          }
 
-      const fullResponse = content.trim()
-      if (response.isApiErrorMessage) {
-        const apiErrorDetail = formatPromptHookApiErrorDetail(
-          fullResponse,
-          response.apiError || response.error,
-        )
-        logForDebugging(`Hooks: Prompt hook API error: ${apiErrorDetail}`)
-        return {
-          hook,
-          outcome: 'non_blocking_error',
-          message: createAttachmentMessage({
-            type: 'hook_non_blocking_error',
+          const goalFailure = goalHookFailureResult(
+            hook,
             hookName,
-            toolUseID: effectiveToolUseID,
             hookEvent,
-            stderr: isGoalPromptHookCommand(hook.prompt)
-              ? `Goal evaluator API error: ${apiErrorDetail}`
-              : `Prompt hook API error: ${apiErrorDetail}`,
-            stdout: fullResponse,
-            exitCode: 1,
-          }),
+            effectiveToolUseID,
+            'evaluation timed out',
+          )
+          if (goalFailure) return goalFailure
+
+          return {
+            hook,
+            outcome: 'cancelled',
+          }
         }
+        throw error
       }
+    }
 
-      logForDebugging(`Hooks: Model response: ${fullResponse}`)
-
-      const json = safeParseJSON(fullResponse)
-      if (!json) {
-        logForDebugging(
-          `Hooks: error parsing response as JSON: ${fullResponse}`,
-        )
-        const goalFailure = goalHookFailureResult(
-          hook,
-          hookName,
-          hookEvent,
-          effectiveToolUseID,
-          'response was not valid JSON',
-          fullResponse,
-        )
-        if (goalFailure) return goalFailure
-
-        return {
-          hook,
-          outcome: 'non_blocking_error',
-          message: createAttachmentMessage({
-            type: 'hook_non_blocking_error',
-            hookName,
-            toolUseID: effectiveToolUseID,
-            hookEvent,
-            stderr: 'JSON validation failed',
-            stdout: fullResponse,
-            exitCode: 1,
-          }),
-        }
-      }
-
-      const parsed = hookResponseSchema().safeParse(json)
-      if (!parsed.success) {
-        logForDebugging(
-          `Hooks: model response does not conform to expected schema: ${parsed.error.message}`,
-        )
-        const goalFailure = goalHookFailureResult(
-          hook,
-          hookName,
-          hookEvent,
-          effectiveToolUseID,
-          `response did not match the expected schema (${parsed.error.message})`,
-          fullResponse,
-        )
-        if (goalFailure) return goalFailure
-
-        return {
-          hook,
-          outcome: 'non_blocking_error',
-          message: createAttachmentMessage({
-            type: 'hook_non_blocking_error',
-            hookName,
-            toolUseID: effectiveToolUseID,
-            hookEvent,
-            stderr: `Schema validation failed: ${parsed.error.message}`,
-            stdout: fullResponse,
-            exitCode: 1,
-          }),
-        }
-      }
-
-      // Failed to meet condition
-      if (!parsed.data.ok) {
-        logForDebugging(
-          `Hooks: Prompt hook condition was not met: ${parsed.data.reason}`,
-        )
-        return {
-          hook,
-          outcome: 'blocking',
-          blockingError: {
-            blockingError: `Prompt hook condition was not met: ${parsed.data.reason}`,
-            command: hook.prompt,
-          },
-          preventContinuation: true,
-          stopReason: parsed.data.reason,
-        }
-      }
-
-      // Condition was met
-      logForDebugging(`Hooks: Prompt hook condition was met`)
+    if (!response) {
       return {
         hook,
-        outcome: 'success',
+        outcome: 'cancelled',
+      }
+    }
+
+    // Extract text content from response
+    const content = extractTextContent(response.message.content)
+
+    // Update response length for spinner display
+    toolUseContext.setResponseLength(length => length + content.length)
+
+    const fullResponse = content.trim()
+    if (response.isApiErrorMessage) {
+      const apiErrorDetail = formatPromptHookApiErrorDetail(
+        fullResponse,
+        response.apiError || response.error,
+      )
+      logForDebugging(`Hooks: Prompt hook API error: ${apiErrorDetail}`)
+      return {
+        hook,
+        outcome: 'non_blocking_error',
         message: createAttachmentMessage({
-          type: 'hook_success',
+          type: 'hook_non_blocking_error',
           hookName,
           toolUseID: effectiveToolUseID,
           hookEvent,
-          content: '',
+          stderr: isGoalHook
+            ? `Goal evaluator API error: ${apiErrorDetail}`
+            : `Prompt hook API error: ${apiErrorDetail}`,
+          stdout: fullResponse,
+          exitCode: 1,
         }),
       }
-    } catch (error) {
-      cleanupSignal()
+    }
 
-      if (combinedSignal.aborted) {
-        const goalFailure = signal?.aborted
-          ? null
-          : goalHookFailureResult(
-              hook,
-              hookName,
-              hookEvent,
-              effectiveToolUseID,
-              'evaluation timed out',
-            )
-        if (goalFailure) return goalFailure
+    logForDebugging(`Hooks: Model response: ${fullResponse}`)
 
-        return {
-          hook,
-          outcome: 'cancelled',
-        }
+    const json = safeParseJSON(fullResponse)
+    if (!json) {
+      logForDebugging(
+        `Hooks: error parsing response as JSON: ${fullResponse}`,
+      )
+      const goalFailure = goalHookFailureResult(
+        hook,
+        hookName,
+        hookEvent,
+        effectiveToolUseID,
+        'response was not valid JSON',
+        fullResponse,
+      )
+      if (goalFailure) return goalFailure
+
+      return {
+        hook,
+        outcome: 'non_blocking_error',
+        message: createAttachmentMessage({
+          type: 'hook_non_blocking_error',
+          hookName,
+          toolUseID: effectiveToolUseID,
+          hookEvent,
+          stderr: 'JSON validation failed',
+          stdout: fullResponse,
+          exitCode: 1,
+        }),
       }
-      throw error
+    }
+
+    const parsed = hookResponseSchema().safeParse(json)
+    if (!parsed.success) {
+      logForDebugging(
+        `Hooks: model response does not conform to expected schema: ${parsed.error.message}`,
+      )
+      const goalFailure = goalHookFailureResult(
+        hook,
+        hookName,
+        hookEvent,
+        effectiveToolUseID,
+        `response did not match the expected schema (${parsed.error.message})`,
+        fullResponse,
+      )
+      if (goalFailure) return goalFailure
+
+      return {
+        hook,
+        outcome: 'non_blocking_error',
+        message: createAttachmentMessage({
+          type: 'hook_non_blocking_error',
+          hookName,
+          toolUseID: effectiveToolUseID,
+          hookEvent,
+          stderr: `Schema validation failed: ${parsed.error.message}`,
+          stdout: fullResponse,
+          exitCode: 1,
+        }),
+      }
+    }
+
+    // Failed to meet condition
+    if (!parsed.data.ok) {
+      logForDebugging(
+        `Hooks: Prompt hook condition was not met: ${parsed.data.reason}`,
+      )
+      return {
+        hook,
+        outcome: 'blocking',
+        blockingError: {
+          blockingError: `Prompt hook condition was not met: ${parsed.data.reason}`,
+          command: hook.prompt,
+        },
+        preventContinuation: true,
+        stopReason: parsed.data.reason,
+      }
+    }
+
+    // Condition was met
+    logForDebugging(`Hooks: Prompt hook condition was met`)
+    return {
+      hook,
+      outcome: 'success',
+      message: createAttachmentMessage({
+        type: 'hook_success',
+        hookName,
+        toolUseID: effectiveToolUseID,
+        hookEvent,
+        content: '',
+      }),
     }
   } catch (error) {
     const errorMsg = errorMessage(error)

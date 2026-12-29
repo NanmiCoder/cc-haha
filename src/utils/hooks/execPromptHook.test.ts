@@ -245,6 +245,57 @@ describe('execPromptHook goal failures', () => {
     if (result.message?.attachment.type === 'hook_non_blocking_error') {
       expect(result.message.attachment.stderr).toContain('evaluation timed out')
     }
+    expect(queryModelWithoutStreamingMock).toHaveBeenCalledTimes(2)
+  })
+
+  test('retries once on transient /goal evaluator timeout and recovers if retry succeeds', async () => {
+    let attempts = 0
+    queryModelWithoutStreamingMock.mockImplementation(async (args: { signal?: AbortSignal }) => {
+      attempts += 1
+      if (attempts === 1) {
+        return stallUntilAborted(args)
+      }
+      return {
+        message: {
+          content: [{ type: 'text', text: '{"ok": true}' }],
+        },
+      }
+    })
+    const fastGoalHook: PromptHook = { ...goalHook, timeout: 0.05 }
+
+    const result = await execPromptHook(
+      fastGoalHook,
+      'Stop',
+      'Stop',
+      '{}',
+      undefined,
+      makeContext(),
+    )
+
+    expect(attempts).toBe(2)
+    expect(result.outcome).toBe('success')
+  })
+
+  test('does not retry /goal evaluator when aborted by caller signal', async () => {
+    queryModelWithoutStreamingMock.mockImplementation(stallUntilAborted)
+    const fastGoalHook: PromptHook = { ...goalHook, timeout: 5 }
+    const controller = new AbortController()
+    const abortTimer = setTimeout(() => controller.abort(), 20)
+
+    try {
+      const result = await execPromptHook(
+        fastGoalHook,
+        'Stop',
+        'Stop',
+        '{}',
+        controller.signal,
+        makeContext(),
+      )
+      expect(result.outcome).toBe('cancelled')
+      expect(queryModelWithoutStreamingMock).toHaveBeenCalledTimes(1)
+    } finally {
+      clearTimeout(abortTimer)
+    }
   })
 })
 

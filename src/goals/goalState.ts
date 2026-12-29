@@ -32,8 +32,21 @@ export type ParsedGoalCommand =
   | { type: 'set'; objective: string }
 
 const GOAL_HOOK_MARKER = '<cc-haha-goal-hook>'
-const GOAL_HOOK_TIMEOUT_SECONDS = 45
+export const DEFAULT_GOAL_HOOK_TIMEOUT_SECONDS = 45
+export const GOAL_HOOK_TIMEOUT_ENV_VAR = 'CC_HAHA_GOAL_HOOK_TIMEOUT_SECONDS'
 const RESERVED_GOAL_ARGS = new Set(['status', 'pause', 'resume', 'complete'])
+
+export function getGoalHookTimeoutSeconds(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  const raw = env[GOAL_HOOK_TIMEOUT_ENV_VAR]?.trim()
+  if (!raw) return DEFAULT_GOAL_HOOK_TIMEOUT_SECONDS
+  const parsed = Number(raw)
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return DEFAULT_GOAL_HOOK_TIMEOUT_SECONDS
+  }
+  return parsed
+}
 const goalsByThread = new Map<string, ThreadGoal>()
 // A running turn can still hold a transcript from before /goal clear.
 // Explicit session state must win over those stale transcript anchors.
@@ -164,7 +177,7 @@ function createGoalPromptHook(objective: string): PromptHook {
       'Return {"ok": false, "reason": "specific missing work"} when more work is needed, verification is missing, or the evidence is ambiguous.',
       'Return only the JSON object. Do not include markdown, prose, or the objective text.',
     ].join('\n'),
-    timeout: GOAL_HOOK_TIMEOUT_SECONDS,
+    timeout: getGoalHookTimeoutSeconds(),
   }
 }
 
@@ -246,6 +259,7 @@ function looksLikeGoalStatusOutput(output: string): boolean {
     trimmed.startsWith('Goal set:') ||
     trimmed.startsWith('Goal continuing:') ||
     trimmed.startsWith('Goal waiting for teammates:') ||
+    trimmed.startsWith('Goal preserved:') ||
     trimmed.startsWith('Goal cleared:') ||
     trimmed === 'Goal cleared.' ||
     trimmed === 'Goal marked complete.' ||

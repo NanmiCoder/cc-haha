@@ -2765,6 +2765,7 @@ export class SessionService {
     return (
       trimmed.startsWith('Goal set:') ||
       trimmed.startsWith('Goal continuing:') ||
+      trimmed.startsWith('Goal preserved:') ||
       trimmed.startsWith('Goal cleared:') ||
       trimmed === 'Goal cleared.' ||
       trimmed === 'Goal marked complete.' ||
