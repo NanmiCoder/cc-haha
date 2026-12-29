@@ -67,6 +67,9 @@ type MockAnthropicResponse =
       errorType: string
       message: string
     }
+  | {
+      kind: 'hang'
+    }
 
 function sse(event: string, data: unknown): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
@@ -105,6 +108,16 @@ function startLoopbackAnthropicServer(
       }
       requests.push(captured)
       const decision = handler(captured)
+      if (decision.kind === 'hang') {
+        await new Promise<void>(resolveAbort => {
+          if (req.signal.aborted) {
+            resolveAbort()
+            return
+          }
+          req.signal.addEventListener('abort', () => resolveAbort(), { once: true })
+        })
+        return new Response('aborted', { status: 499 })
+      }
       if (decision.kind === 'error') {
         return Response.json(
           {
@@ -1535,6 +1548,155 @@ describe('Issue #1933 reproduction: /goal stop_generation, cross-process resume,
           )
 
           expect({ mainCalls, evalCalls }).toEqual({ mainCalls: 2, evalCalls: 1 })
+        } finally {
+          await cli.close()
+          await server.stop()
+          sandbox.cleanup()
+        }
+      },
+      30_000,
+    )
+
+    it(
+      '3E: real headless CLI retries once on evaluator timeout, preserves goal without looping, re-evaluates on next user message, and supports /goal clear',
+      async () => {
+        const sandbox = createIsolatedSandbox('chain3-cli-timeout-preserve')
+        let mainCalls = 0
+        let evalCalls = 0
+
+        const server = startLoopbackAnthropicServer(req => {
+          if (isGoalEvaluatorRequest(req)) {
+            evalCalls++
+            // Turn 1 (calls 1-2) and Turn 3 (calls 4-5) hang past the 1s evaluator timeout.
+            if (evalCalls <= 2 || evalCalls === 4 || evalCalls === 5) {
+              return { kind: 'hang' }
+            }
+            // Turn 2 (call 3): evaluator recovers and completes the first goal.
+            return {
+              kind: 'message',
+              content: [{ type: 'text', text: JSON.stringify({ ok: true }) }],
+            }
+          }
+          mainCalls++
+          return {
+            kind: 'message',
+            content: [{ type: 'text', text: `Main reply #${mainCalls}` }],
+          }
+        })
+
+        const cli = spawnHeadlessCli({
+          sandbox,
+          baseUrl: server.url,
+          extraEnv: {
+            CC_HAHA_GOAL_HOOK_TIMEOUT_SECONDS: '1',
+          },
+        })
+        try {
+          cli.send({
+            type: 'user',
+            message: { role: 'user', content: '/goal finish migration' },
+          })
+          await cli.waitForEvent(
+            ev => serializedEventText(ev).includes('Goal set: finish migration'),
+            15_000,
+            'Goal set output',
+          )
+          const turn1Result = await cli.waitForEvent(ev => ev.type === 'result', 20_000, 'turn 1 result')
+          const turn1Index = cli.events.indexOf(turn1Result)
+
+          const preservedEvents = cli.events.filter(
+            ev =>
+              ev.type === 'system' &&
+              ev.subtype === 'local_command_output' &&
+              String(ev.content ?? '').includes('Goal preserved: Goal evaluator failed: evaluation timed out'),
+          )
+          const clearedEvents = cli.events.filter(
+            ev =>
+              ev.type === 'system' &&
+              ev.subtype === 'local_command_output' &&
+              String(ev.content ?? '').includes('Goal cleared:'),
+          )
+          expect(preservedEvents.length).toBeGreaterThanOrEqual(1)
+          expect(clearedEvents).toHaveLength(0)
+          // Bounded single retry (2 eval attempts total) and NO autonomous continuation (mainCalls === 1).
+          expect({ mainCalls, evalCalls }).toEqual({ mainCalls: 1, evalCalls: 2 })
+
+          // Turn 2: next user message re-runs the preserved /goal evaluator and completes cleanly.
+          cli.send({
+            type: 'user',
+            message: { role: 'user', content: 'continue migration' },
+          })
+          const turn2Result = await cli.waitForEvent(
+            ev => ev.type === 'result' && cli.events.indexOf(ev) > turn1Index,
+            15_000,
+            'turn 2 result',
+          )
+          const turn2Index = cli.events.indexOf(turn2Result)
+          expect(
+            cli.events
+              .slice(turn1Index + 1, turn2Index + 1)
+              .some(ev => serializedEventText(ev).includes('Goal marked complete.')),
+          ).toBe(true)
+          expect({ mainCalls, evalCalls }).toEqual({ mainCalls: 2, evalCalls: 3 })
+
+          // Turn 3: set a second goal that times out and is preserved, then explicitly clear it.
+          cli.send({
+            type: 'user',
+            message: { role: 'user', content: '/goal second migration' },
+          })
+          await cli.waitForEvent(
+            ev =>
+              cli.events.indexOf(ev) > turn2Index &&
+              serializedEventText(ev).includes('Goal set: second migration'),
+            15_000,
+            'second Goal set output',
+          )
+          const turn3Result = await cli.waitForEvent(
+            ev => ev.type === 'result' && cli.events.indexOf(ev) > turn2Index,
+            20_000,
+            'turn 3 result',
+          )
+          const turn3Index = cli.events.indexOf(turn3Result)
+          expect(
+            cli.events
+              .slice(turn2Index + 1, turn3Index + 1)
+              .some(ev =>
+                serializedEventText(ev).includes(
+                  'Goal preserved: Goal evaluator failed: evaluation timed out',
+                ),
+              ),
+          ).toBe(true)
+          expect({ mainCalls, evalCalls }).toEqual({ mainCalls: 3, evalCalls: 5 })
+
+          cli.send({
+            type: 'user',
+            message: { role: 'user', content: '/goal clear' },
+          })
+          await cli.waitForEvent(
+            ev =>
+              cli.events.indexOf(ev) > turn3Index &&
+              serializedEventText(ev).includes('Goal cleared: second migration'),
+            15_000,
+            'explicit Goal cleared output',
+          )
+          const clearResult = await cli.waitForEvent(
+            ev => ev.type === 'result' && cli.events.indexOf(ev) > turn3Index,
+            15_000,
+            'clear result',
+          )
+          const clearIndex = cli.events.indexOf(clearResult)
+
+          // Follow-up normal chat after explicit /goal clear must not re-invoke evaluator.
+          cli.send({
+            type: 'user',
+            message: { role: 'user', content: 'normal chat after clear' },
+          })
+          await cli.waitForEvent(
+            ev => ev.type === 'result' && cli.events.indexOf(ev) > clearIndex,
+            15_000,
+            'turn 4 result',
+          )
+          expect({ mainCalls, evalCalls }).toEqual({ mainCalls: 4, evalCalls: 5 })
         } finally {
           await cli.close()
           await server.stop()

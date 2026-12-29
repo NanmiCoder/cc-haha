@@ -103,16 +103,33 @@ export function formatGoalWaitingForTeamStatusOutput(reason: string): string {
     : 'Goal waiting for teammates: more work is required'
 }
 
-export function formatGoalEvaluatorErrorClearedOutput(errorDetail: string): string {
-  const sanitized = errorDetail
+export function isGoalEvaluatorTimeoutError(errorDetail: string): boolean {
+  return /^(?:Goal evaluator failed:\s*)?evaluation timed out$/i.test(
+    errorDetail.trim(),
+  )
+}
+
+function sanitizeGoalEvaluatorErrorDetail(errorDetail: string): string {
+  return errorDetail
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 500)
+}
+
+export function formatGoalEvaluatorErrorClearedOutput(errorDetail: string): string {
+  const sanitized = sanitizeGoalEvaluatorErrorDetail(errorDetail)
   return sanitized
     ? `Goal cleared: ${sanitized}`
     : 'Goal cleared: Goal evaluator failed'
+}
+
+export function formatGoalEvaluatorTimeoutPreservedOutput(errorDetail: string): string {
+  const sanitized = sanitizeGoalEvaluatorErrorDetail(errorDetail)
+  return sanitized
+    ? `Goal preserved: ${sanitized}`
+    : 'Goal preserved: Goal evaluator timed out'
 }
 
 export async function* handleStopHooks(
@@ -480,12 +497,18 @@ export async function* handleStopHooks(
     }
 
     if (goalEvaluatorError) {
-      if (!toolUseContext.agentId) {
-        clearThreadGoalHook(toolUseContext, getSessionId())
+      if (isGoalEvaluatorTimeoutError(goalEvaluatorError)) {
+        yield createCommandInputMessage(
+          `<local-command-stdout>${formatGoalEvaluatorTimeoutPreservedOutput(goalEvaluatorError)}</local-command-stdout>`,
+        )
+      } else {
+        if (!toolUseContext.agentId) {
+          clearThreadGoalHook(toolUseContext, getSessionId())
+        }
+        yield createCommandInputMessage(
+          `<local-command-stdout>${formatGoalEvaluatorErrorClearedOutput(goalEvaluatorError)}</local-command-stdout>`,
+        )
       }
-      yield createCommandInputMessage(
-        `<local-command-stdout>${formatGoalEvaluatorErrorClearedOutput(goalEvaluatorError)}</local-command-stdout>`,
-      )
     }
 
     // A team lead whose members are still working has nothing to do but wait

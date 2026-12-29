@@ -8501,6 +8501,13 @@ function parseGoalEventFromLocalCommandOutput(
       message: trimmed,
     }
   }
+  if (trimmed.startsWith('Goal preserved:')) {
+    return {
+      action: 'status',
+      status: 'active',
+      message: trimmed,
+    }
+  }
   if (trimmed.startsWith('Goal set:')) {
     const objective = trimmed.slice('Goal set:'.length).trim()
     return {

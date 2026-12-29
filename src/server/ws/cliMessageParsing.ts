@@ -380,6 +380,13 @@ export function extractGoalEvent(
       message: trimmed,
     }
   }
+  if (trimmed.startsWith('Goal preserved:')) {
+    return {
+      action: 'status',
+      status: 'active',
+      message: trimmed,
+    }
+  }
 
   if (trimmed.startsWith('Goal set:')) {
     const objective = trimmed.slice('Goal set:'.length).trim()
@@ -399,6 +406,7 @@ export function looksLikeGoalCommandOutput(output: string): boolean {
   return (
     trimmed.startsWith('Goal set:') ||
     trimmed.startsWith('Goal continuing:') ||
+    trimmed.startsWith('Goal preserved:') ||
     trimmed.startsWith('Goal cleared:') ||
     trimmed === 'Goal cleared.' ||
     trimmed === 'Goal marked complete.' ||

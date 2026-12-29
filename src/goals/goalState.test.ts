@@ -3,11 +3,15 @@ import type { AppState } from '../state/AppState.js'
 import { createCommandInputMessage, createUserInterruptionMessage } from '../utils/messages.js'
 import {
   clearThreadGoalHook,
+  DEFAULT_GOAL_HOOK_TIMEOUT_SECONDS,
   ensureThreadGoalHookFromTranscript,
+  getGoalHookTimeoutSeconds,
   goalObjectiveFromHookCommand,
   isGoalLocalCommandOutputContent,
   getThreadGoal,
   isGoalPromptHookCommand,
+  MAX_GOAL_HOOK_TIMEOUT_SECONDS,
+  MIN_GOAL_HOOK_TIMEOUT_SECONDS,
   parseGoalCommand,
   setThreadGoalHook,
 } from './goalState.js'
@@ -192,8 +196,109 @@ describe('goalState', () => {
     ).toBe(true)
     expect(
       isGoalLocalCommandOutputContent(
+        '<local-command-stdout>Goal preserved: Goal evaluator failed: evaluation timed out</local-command-stdout>',
+      ),
+    ).toBe(true)
+    expect(
+      isGoalLocalCommandOutputContent(
         '<local-command-stdout>ordinary command output</local-command-stdout>',
       ),
     ).toBe(false)
+  })
+
+  test('preserves active goal across Goal preserved transcript anchors and clears after later clear or interrupt', () => {
+    const { context } = hookContext()
+
+    const restored = ensureThreadGoalHookFromTranscript(
+      context,
+      'thread-preserved-timeout',
+      [
+        createCommandInputMessage('<local-command-stdout>Goal set: keep shipping</local-command-stdout>'),
+        createCommandInputMessage(
+          '<local-command-stdout>Goal preserved: Goal evaluator failed: evaluation timed out</local-command-stdout>',
+        ),
+      ],
+    )
+
+    expect(restored?.objective).toBe('keep shipping')
+    clearThreadGoalHook(context, 'thread-preserved-timeout')
+
+    const clearedAfterPreserved = ensureThreadGoalHookFromTranscript(
+      context,
+      'thread-cleared-after-preserved',
+      [
+        createCommandInputMessage('<local-command-stdout>Goal set: keep shipping</local-command-stdout>'),
+        createCommandInputMessage(
+          '<local-command-stdout>Goal preserved: Goal evaluator failed: evaluation timed out</local-command-stdout>',
+        ),
+        createCommandInputMessage('<local-command-stdout>Goal cleared: keep shipping</local-command-stdout>'),
+      ],
+    )
+    expect(clearedAfterPreserved).toBeNull()
+
+    const interruptedAfterPreserved = ensureThreadGoalHookFromTranscript(
+      context,
+      'thread-interrupted-after-preserved',
+      [
+        createCommandInputMessage('<local-command-stdout>Goal set: keep shipping</local-command-stdout>'),
+        createCommandInputMessage(
+          '<local-command-stdout>Goal preserved: Goal evaluator failed: evaluation timed out</local-command-stdout>',
+        ),
+        createUserInterruptionMessage({ toolUse: false }),
+      ],
+    )
+    expect(interruptedAfterPreserved).toBeNull()
+  })
+
+  test('supports configuring /goal evaluator timeout via CC_HAHA_GOAL_HOOK_TIMEOUT_SECONDS with safe clamping', () => {
+    expect(getGoalHookTimeoutSeconds({})).toBe(DEFAULT_GOAL_HOOK_TIMEOUT_SECONDS)
+    expect(getGoalHookTimeoutSeconds({ CC_HAHA_GOAL_HOOK_TIMEOUT_SECONDS: '   ' })).toBe(
+      DEFAULT_GOAL_HOOK_TIMEOUT_SECONDS,
+    )
+    expect(getGoalHookTimeoutSeconds({ CC_HAHA_GOAL_HOOK_TIMEOUT_SECONDS: '  120  ' })).toBe(120)
+    expect(getGoalHookTimeoutSeconds({ CC_HAHA_GOAL_HOOK_TIMEOUT_SECONDS: '90.5' })).toBe(90.5)
+    expect(getGoalHookTimeoutSeconds({ CC_HAHA_GOAL_HOOK_TIMEOUT_SECONDS: '0.1' })).toBe(
+      MIN_GOAL_HOOK_TIMEOUT_SECONDS,
+    )
+    expect(getGoalHookTimeoutSeconds({ CC_HAHA_GOAL_HOOK_TIMEOUT_SECONDS: '2147484' })).toBe(
+      MAX_GOAL_HOOK_TIMEOUT_SECONDS,
+    )
+    expect(getGoalHookTimeoutSeconds({ CC_HAHA_GOAL_HOOK_TIMEOUT_SECONDS: '999999999' })).toBe(
+      MAX_GOAL_HOOK_TIMEOUT_SECONDS,
+    )
+    expect(getGoalHookTimeoutSeconds({ CC_HAHA_GOAL_HOOK_TIMEOUT_SECONDS: '0' })).toBe(
+      DEFAULT_GOAL_HOOK_TIMEOUT_SECONDS,
+    )
+    expect(getGoalHookTimeoutSeconds({ CC_HAHA_GOAL_HOOK_TIMEOUT_SECONDS: '-10' })).toBe(
+      DEFAULT_GOAL_HOOK_TIMEOUT_SECONDS,
+    )
+    expect(getGoalHookTimeoutSeconds({ CC_HAHA_GOAL_HOOK_TIMEOUT_SECONDS: 'NaN' })).toBe(
+      DEFAULT_GOAL_HOOK_TIMEOUT_SECONDS,
+    )
+    expect(getGoalHookTimeoutSeconds({ CC_HAHA_GOAL_HOOK_TIMEOUT_SECONDS: 'Infinity' })).toBe(
+      DEFAULT_GOAL_HOOK_TIMEOUT_SECONDS,
+    )
+    expect(getGoalHookTimeoutSeconds({ CC_HAHA_GOAL_HOOK_TIMEOUT_SECONDS: '-Infinity' })).toBe(
+      DEFAULT_GOAL_HOOK_TIMEOUT_SECONDS,
+    )
+    expect(getGoalHookTimeoutSeconds({ CC_HAHA_GOAL_HOOK_TIMEOUT_SECONDS: 'invalid' })).toBe(
+      DEFAULT_GOAL_HOOK_TIMEOUT_SECONDS,
+    )
+
+    const prevTimeout = process.env.CC_HAHA_GOAL_HOOK_TIMEOUT_SECONDS
+    const { context } = hookContext()
+    try {
+      process.env.CC_HAHA_GOAL_HOOK_TIMEOUT_SECONDS = '90'
+      const goal = setThreadGoalHook(context, 'thread-custom-timeout', 'finish audit')
+      expect(goal.hook.timeout).toBe(90)
+
+      process.env.CC_HAHA_GOAL_HOOK_TIMEOUT_SECONDS = '2147484'
+      const clampedGoal = setThreadGoalHook(context, 'thread-custom-timeout', 'finish audit')
+      expect(clampedGoal.hook.timeout).toBe(MAX_GOAL_HOOK_TIMEOUT_SECONDS)
+    } finally {
+      clearThreadGoalHook(context, 'thread-custom-timeout')
+      if (prevTimeout === undefined) delete process.env.CC_HAHA_GOAL_HOOK_TIMEOUT_SECONDS
+      else process.env.CC_HAHA_GOAL_HOOK_TIMEOUT_SECONDS = prevTimeout
+    }
   })
 })

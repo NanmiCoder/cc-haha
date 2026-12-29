@@ -1714,6 +1714,59 @@ describe('chatStore history mapping', () => {
     ])
   })
 
+  it('restores /goal preserved timeout markers from transcript history as active status', async () => {
+    const messages: MessageEntry[] = [
+      {
+        id: 'goal-preserved',
+        type: 'system',
+        timestamp: '2026-04-06T00:00:03.000Z',
+        content: '<local-command-stdout>Goal preserved: Goal evaluator failed: evaluation timed out</local-command-stdout>',
+      },
+    ]
+
+    expect(mapHistoryMessagesToUiMessages(messages)).toMatchObject([
+      {
+        id: 'goal-preserved',
+        type: 'goal_event',
+        action: 'status',
+        status: 'active',
+        message: 'Goal preserved: Goal evaluator failed: evaluation timed out',
+      },
+    ])
+
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
+      messages: [
+        {
+          id: 'goal-set',
+          type: 'system',
+          timestamp: '2026-04-06T00:00:01.000Z',
+          content: '<local-command-stdout>Goal set: keep shipping</local-command-stdout>',
+        },
+        {
+          id: 'goal-preserved',
+          type: 'system',
+          timestamp: '2026-04-06T00:00:03.000Z',
+          content: '<local-command-stdout>Goal preserved: Goal evaluator failed: evaluation timed out</local-command-stdout>',
+        },
+      ],
+    })
+
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ messages: [] }),
+      },
+    })
+
+    await useChatStore.getState().loadHistory(TEST_SESSION_ID)
+
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.activeGoal).toMatchObject({
+      action: 'status',
+      status: 'active',
+      objective: 'keep shipping',
+      message: 'Goal preserved: Goal evaluator failed: evaluation timed out',
+    })
+  })
+
   it('restores completed /goal state from transcript history after app restart', async () => {
     vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
       messages: [
