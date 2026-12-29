@@ -1,5 +1,11 @@
 import { isLoopbackHostname } from './desktopRuntime'
-import { isLinkableFilePath, parseFileHref, type FilePathRef } from './filePathBoundary'
+import {
+  isLinkableFilePath,
+  isRevealOnlyFilePath,
+  parseFileHref,
+  parseRevealOnlyFileHref,
+  type FilePathRef,
+} from './filePathBoundary'
 import { isWorkspacePreviewableFile } from './fileCapabilities'
 
 export type PreviewLinkKind =
@@ -7,6 +13,7 @@ export type PreviewLinkKind =
   | 'browser-file'
   | 'file-preview'
   | 'system-file'
+  | 'reveal-only-file'
   | 'remote'
   | 'ignored'
 
@@ -47,11 +54,17 @@ function decodeHrefPath(path: string): string {
 }
 
 function classifyParsedFileRef(ref: PreviewFileRef): PreviewLinkClass {
-  // Recognition and routing share the extension gate, so a rendered file link
-  // always has a route (the missing .yml/.ps1 routes caused #1146).
-  if (!isLinkableFilePath(ref.path)) return { kind: 'ignored' }
   // Data attributes must never turn an unsafe URL scheme into a local file.
   if (/^[a-z][a-z0-9+.-]*:/i.test(ref.path) && !DRIVE_PATH_RE.test(ref.path)) return { kind: 'ignored' }
+  // Recognition and routing share the extension gate, so a rendered file link
+  // always has a route (the missing .yml/.ps1 routes caused #1146). Non-whitelisted
+  // local files (such as `.exe`/`.msi`/`.dmg`) fall through to `reveal-only-file`
+  // so right-click can offer safe reveal + copy without ever executing on click.
+  if (!isLinkableFilePath(ref.path)) {
+    return isRevealOnlyFilePath(ref.path)
+      ? { kind: 'reveal-only-file', path: ref.path }
+      : { kind: 'ignored' }
+  }
   const path = ref.path
   const position = {
     ...(ref.line ? { line: ref.line } : {}),
@@ -71,13 +84,21 @@ function classifyParsedFileRef(ref: PreviewFileRef): PreviewLinkClass {
 
 function classifyFileHref(raw: string): PreviewLinkClass {
   const ref = parseFileHref(raw)
-  return ref ? classifyParsedFileRef({ ...ref, path: decodeHrefPath(ref.path) }) : { kind: 'ignored' }
+  if (ref) return classifyParsedFileRef({ ...ref, path: decodeHrefPath(ref.path) })
+  const revealPath = parseRevealOnlyFileHref(raw)
+  if (!revealPath) return { kind: 'ignored' }
+  const decoded = decodeHrefPath(revealPath)
+  return isRevealOnlyFilePath(decoded)
+    ? { kind: 'reveal-only-file', path: decoded }
+    : { kind: 'ignored' }
 }
 
 export function classifyPreviewLink(href: PreviewLinkTarget): PreviewLinkClass {
   if (typeof href !== 'string') return classifyParsedFileRef(href)
   const raw = href.trim()
-  if (!raw || raw.startsWith('#')) return { kind: 'ignored' }
+  if (!raw || raw.startsWith('#') || raw.startsWith('//') || raw.startsWith('\\\\')) {
+    return { kind: 'ignored' }
+  }
 
   // Before `new URL`: a Windows path parses as a URL whose protocol is the drive
   // letter (`C:\src\app.ts` → `c:`), so it used to fall through to `ignored` and
@@ -92,6 +113,7 @@ export function classifyPreviewLink(href: PreviewLinkTarget): PreviewLinkClass {
         : { kind: 'remote', url: u.toString() }
     }
     if (u.protocol === 'file:') {
+      if (u.hostname && u.hostname.toLowerCase() !== 'localhost') return { kind: 'ignored' }
       // Keep the line suffix separate before decoding, so an encoded # in a
       // filename cannot be mistaken for the suffix. Windows file URLs include
       // an extra leading slash before the drive letter.

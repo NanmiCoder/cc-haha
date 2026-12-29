@@ -41,6 +41,7 @@ const {
   updateSessionTitleMock,
   updateSessionMessageCountMock,
   updateSessionPermissionModeMock,
+  updateSessionRuntimeMock,
   clearLocallyCreatedEmptySessionMock,
   sessionStoreSnapshot,
   cliTaskStoreSnapshot,
@@ -75,6 +76,7 @@ const {
   updateSessionTitleMock: vi.fn(),
   updateSessionMessageCountMock: vi.fn(),
   updateSessionPermissionModeMock: vi.fn(),
+  updateSessionRuntimeMock: vi.fn(),
   clearLocallyCreatedEmptySessionMock: vi.fn(),
   sessionStoreSnapshot: {
     sessions: [] as Array<{
@@ -180,6 +182,7 @@ vi.mock('./sessionStore', () => ({
       updateSessionTitle: updateSessionTitleMock,
       updateSessionMessageCount: updateSessionMessageCountMock,
       updateSessionPermissionMode: updateSessionPermissionModeMock,
+      updateSessionRuntime: updateSessionRuntimeMock,
       clearLocallyCreatedEmptySession: clearLocallyCreatedEmptySessionMock,
     }),
   },
@@ -727,6 +730,7 @@ describe('chatStore history mapping', () => {
     updateSessionTitleMock.mockReset()
     updateSessionMessageCountMock.mockReset()
     updateSessionPermissionModeMock.mockReset()
+    updateSessionRuntimeMock.mockReset()
     connectionStateHandlers.clear()
     vi.mocked(sessionsApi.getFullHistory).mockReset()
     vi.mocked(sessionsApi.getFullHistory).mockResolvedValue({ messages: [] })
@@ -10072,6 +10076,11 @@ describe('chatStore history mapping', () => {
       effortLevel: 'high',
     })
     expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.runtimeConfigReadyCount).toBe(1)
+    expect(updateSessionRuntimeMock).toHaveBeenCalledWith(TEST_SESSION_ID, {
+      providerId: 'provider-b',
+      modelId: 'model-b',
+      effortLevel: 'high',
+    })
     const remote = {
       id: TEST_SESSION_ID, runtimeProviderId: 'provider-a', runtimeModelId: 'model-a', effortLevel: 'high',
     } as SessionListItem
@@ -10099,6 +10108,9 @@ describe('chatStore history mapping', () => {
     })
 
     expect(useSessionRuntimeStore.getState().selections[TEST_SESSION_ID]).toMatchObject({
+      providerId: 'mobile-provider', modelId: 'mobile-model', effortLevel: 'max',
+    })
+    expect(updateSessionRuntimeMock).toHaveBeenCalledWith(TEST_SESSION_ID, {
       providerId: 'mobile-provider', modelId: 'mobile-model', effortLevel: 'max',
     })
     expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.runtimeConfigReadyCount).toBe(1)
@@ -10145,6 +10157,7 @@ describe('chatStore history mapping', () => {
       type: 'runtime_config_applied', ...applied, requestedConfig,
     })
     expect(useSessionRuntimeStore.getState().selections[TEST_SESSION_ID]).toEqual(applied)
+    expect(updateSessionRuntimeMock).toHaveBeenCalledWith(TEST_SESSION_ID, applied)
     expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.runtimeConfigReadyCount).toBe(1)
     expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.messages).not.toEqual(expect.arrayContaining([
       expect.objectContaining({ code: 'RUNTIME_CONFIG_INVALID' }),
@@ -10166,6 +10179,7 @@ describe('chatStore history mapping', () => {
     useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
       type: 'error', code, message: 'Fixture runtime switch failed',
     })
+    expect(updateSessionRuntimeMock).not.toHaveBeenCalled()
     const actual = { id: TEST_SESSION_ID, runtimeProviderId: null, runtimeModelId: 'k3' } as SessionListItem
     runtime.syncFromSessions([actual], staleRequest)
     expect(useSessionRuntimeStore.getState().selections[TEST_SESSION_ID]?.modelId).toBe('rejected-model')

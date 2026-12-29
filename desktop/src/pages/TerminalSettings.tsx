@@ -45,21 +45,6 @@ const STATUS_LABEL_KEYS: Record<TerminalStatus, TranslationKey> = {
   unavailable: 'settings.terminal.status.unavailable',
 }
 
-function findScrollableAncestor(element: HTMLElement, deltaY: number): HTMLElement | null {
-  let parent = element.parentElement
-  while (parent) {
-    const style = window.getComputedStyle(parent)
-    const canScrollY = style.overflowY === 'auto' || style.overflowY === 'scroll'
-    if (canScrollY && parent.scrollHeight > parent.clientHeight) {
-      const maxScrollTop = parent.scrollHeight - parent.clientHeight
-      const canMove = deltaY < 0 ? parent.scrollTop > 0 : parent.scrollTop < maxScrollTop
-      if (canMove) return parent
-    }
-    parent = parent.parentElement
-  }
-  return null
-}
-
 type TerminalSettingsProps = {
   active?: boolean
   cwd?: string
@@ -454,15 +439,9 @@ export function TerminalSettings({
   }
 
   const handleTerminalWheelCapture = useCallback((event: WheelEvent<HTMLDivElement>) => {
-    const host = hostRef.current
-    if (!host || host.contains(document.activeElement)) return
-
-    const scroller = findScrollableAncestor(event.currentTarget, event.deltaY)
-    if (!scroller) return
-
-    event.preventDefault()
-    event.stopPropagation()
-    scroller.scrollBy({ top: event.deltaY, left: event.deltaX })
+    // React's wheel listener is passive. Stop xterm from consuming an unfocused
+    // gesture, but let the browser do the scrolling exactly once.
+    if (!hostRef.current?.contains(document.activeElement)) event.stopPropagation()
   }, [])
 
   const handleTerminalKeyDownCapture = useCallback((event: KeyboardEvent<HTMLDivElement>) => {
@@ -774,7 +753,7 @@ export function TerminalSettings({
           <div
             data-testid="settings-terminal-frame"
             onKeyDownCapture={handleTerminalKeyDownCapture}
-            onWheelCapture={handleTerminalWheelCapture}
+            onWheelCapture={showPreferences ? handleTerminalWheelCapture : undefined}
             className="min-h-0 flex-1 overflow-hidden"
           >
             <div

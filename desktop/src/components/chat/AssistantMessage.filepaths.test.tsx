@@ -477,6 +477,129 @@ describe('AssistantMessage file references', () => {
     expect(screen.queryByRole('menu')).toBeNull()
   })
 
+  it.each([
+    [
+      'Windows .exe path',
+      '[ngy-island_1.0.0_x64-setup.exe](D:\\agent-workspace\\proj\\ngy-island_1.0.0_x64-setup.exe)',
+      'ngy-island_1.0.0_x64-setup.exe',
+      'D:\\agent-workspace\\proj\\ngy-island_1.0.0_x64-setup.exe',
+    ],
+    [
+      'POSIX .exe path',
+      '[Setup-abs.exe](/tmp/build/Setup-abs.exe)',
+      'Setup-abs.exe',
+      '/tmp/build/Setup-abs.exe',
+    ],
+    [
+      'macOS .dmg path',
+      '[MyApp.dmg](dist/MyApp.dmg)',
+      'MyApp.dmg',
+      '/work/dist/MyApp.dmg',
+    ],
+    [
+      'Windows .msi path',
+      '[installer.msi](C:\\builds\\installer.msi)',
+      'installer.msi',
+      'C:\\builds\\installer.msi',
+    ],
+  ])('opens safe reveal/copy-only context menu for %s and never executes on left-click (#2271)', async (_label, markdown, linkText, expectedPath) => {
+    getTargetsForPath.mockResolvedValue([
+      { id: 'system-default', kind: 'system_default', label: 'System default', icon: 'system', platform: 'darwin' },
+      { id: 'code', kind: 'ide', label: 'VS Code', icon: '', platform: 'darwin' },
+      { id: 'finder', kind: 'file_manager', label: 'Finder', icon: '', platform: 'darwin' },
+    ])
+
+    render(<AssistantMessage sessionId="s1" content={markdown} isStreaming={false} />)
+    const link = screen.getByRole('link', { name: linkText })
+    expect(link).toHaveAttribute('tabindex', '0')
+
+    // Left-click must never execute or shell-open the non-previewable file.
+    fireEvent.click(link)
+    expect(openPath).not.toHaveBeenCalled()
+    expect(openPreviewFn).not.toHaveBeenCalled()
+    expect(openBrowser).not.toHaveBeenCalled()
+    expect(openTargetFn).not.toHaveBeenCalled()
+
+    // Right-click opens only safe actions: reveal in file manager + copy path.
+    fireEvent.contextMenu(link)
+    await waitFor(() => expect(screen.getByRole('menu')).toBeInTheDocument())
+    expect(getTargetsForPath).toHaveBeenCalledWith(expectedPath)
+
+    const labels = screen.getAllByRole('menuitem').map((el) => el.textContent)
+    expect(labels).toEqual(['openWith.revealIn.darwin', 'openWith.copyPath'])
+
+    fireEvent.click(screen.getByRole('menuitem', { name: 'openWith.revealIn.darwin' }))
+    expect(openTargetFn).toHaveBeenCalledWith('finder', expectedPath)
+    expect(openPath).not.toHaveBeenCalled()
+
+    fireEvent.contextMenu(link)
+    await waitFor(() => expect(screen.getByRole('menu')).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('menuitem', { name: 'openWith.copyPath' }))
+    expect(copyTextToClipboard).toHaveBeenCalledWith(expectedPath)
+  })
+
+  it('keeps full existing context menus for README.md, .ts, and .png alongside an .exe link', async () => {
+    getTargetsForPath.mockResolvedValue([
+      { id: 'system-default', kind: 'system_default', label: 'System default', icon: 'system', platform: 'darwin' },
+      { id: 'code', kind: 'ide', label: 'VS Code', icon: '', platform: 'darwin' },
+      { id: 'finder', kind: 'file_manager', label: 'Finder', icon: '', platform: 'darwin' },
+    ])
+
+    render(
+      <AssistantMessage
+        sessionId="s1"
+        content={'[Setup.exe](dist/Setup.exe)\n[README.md](README.md)\n[app.ts](src/app.ts)\n[logo.png](assets/logo.png)'}
+        isStreaming={false}
+      />,
+    )
+
+    for (const name of ['README.md', 'app.ts', 'logo.png']) {
+      fireEvent.contextMenu(screen.getByRole('link', { name }))
+      await waitFor(() => expect(screen.getByRole('menu')).toBeInTheDocument())
+      const labels = screen.getAllByRole('menuitem').map((el) => el.textContent)
+      expect(labels).toContain('openWith.workspacePreview')
+      expect(labels).toContain('openWith.systemDefault')
+      expect(labels).toContain('openWith.copyPath')
+      expect(labels).toContain('openWith.copyFileContent')
+      expect(labels).toContain('openWith.revealIn.darwin')
+      fireEvent.click(screen.getByRole('menuitem', { name: 'openWith.copyPath' }))
+    }
+  })
+
+  it('leaves the native context menu alone on ignored anchor links and ignores stale async right-click responses', async () => {
+    let resolveFirst!: (targets: typeof openTargets) => void
+    getTargetsForPath
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve }))
+      .mockResolvedValueOnce([
+        { id: 'finder', kind: 'file_manager', label: 'Finder', icon: '', platform: 'darwin' },
+      ])
+
+    render(
+      <AssistantMessage
+        sessionId="s1"
+        content={'[Section](#intro)\n[First.exe](/tmp/First.exe)\n[Second.exe](/tmp/Second.exe)'}
+        isStreaming={false}
+      />,
+    )
+
+    const anchorEvent = new MouseEvent('contextmenu', { bubbles: true, cancelable: true })
+    screen.getByRole('link', { name: 'Section' }).dispatchEvent(anchorEvent)
+    expect(anchorEvent.defaultPrevented).toBe(false)
+
+    fireEvent.contextMenu(screen.getByRole('link', { name: 'First.exe' }))
+    fireEvent.contextMenu(screen.getByRole('link', { name: 'Second.exe' }))
+
+    await waitFor(() => expect(screen.getByRole('menu')).toBeInTheDocument())
+    resolveFirst([
+      { id: 'code', kind: 'ide', label: 'VS Code', icon: '', platform: 'darwin' },
+      { id: 'finder', kind: 'file_manager', label: 'Finder', icon: '', platform: 'darwin' },
+    ])
+    await Promise.resolve()
+
+    fireEvent.click(screen.getByRole('menuitem', { name: 'openWith.copyPath' }))
+    expect(copyTextToClipboard).toHaveBeenCalledWith('/tmp/Second.exe')
+  })
+
   it('opens markdown file links and context-menu actions from a side chat in its parent workspace', async () => {
     const sideChatId = 'side-md-preview'
     registerSideChatSession(sideChatId, 's1', '/work')

@@ -8,7 +8,11 @@ import {
   type ProjectSessionHistoryResponse,
 } from '../api/sessions'
 import { ApiError } from '../api/client'
-import { useSessionRuntimeStore } from './sessionRuntimeStore'
+import {
+  isRuntimeSelectionConfirmed,
+  isRuntimeSelectionPending,
+  useSessionRuntimeStore,
+} from './sessionRuntimeStore'
 import { useSettingsStore } from './settingsStore'
 import { useTabStore } from './tabStore'
 import type { LocalIndexStatus, SessionListItem } from '../types/session'
@@ -125,6 +129,7 @@ type SessionStore = {
   updateSessionTitle: (id: string, title: string) => void
   updateSessionMessageCount: (id: string, messageCount: number) => void
   updateSessionPermissionMode: (id: string, mode: PermissionMode) => void
+  updateSessionRuntime: (id: string, selection: RuntimeSelection) => void
   updateSessionWorkDir: (id: string, workDir: string) => void
   clearLocallyCreatedEmptySession: (id: string) => void
   setActiveSession: (id: string | null) => void
@@ -567,8 +572,10 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         ? normalizeProjectKeyList(response.pinnedSessionIds)
         : null
       const indexStatus = response.index ?? null
+      const serverRows = recentHeadRows.length > 0 ? [...raw, ...recentHeadRows] : raw
+      const currentRuntimesBeforeSync = useSessionRuntimeStore.getState().selections
       useSessionRuntimeStore.getState().syncFromSessions(
-        recentHeadRows.length > 0 ? [...raw, ...recentHeadRows] : raw,
+        serverRows,
         runtimeSelections,
       )
       let syncedSessions: SessionListItem[] = []
@@ -640,9 +647,13 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
             ? { ...session, archived: archivedIds.has(session.id) }
             : session
         ))
-        const serverIncoming = appliedRecentHeadRows.length > 0
-          ? [...raw, ...appliedRecentHeadRows]
-          : raw
+        const serverIncoming = preserveUnobservedRuntimeSelections(
+          appliedRecentHeadRows.length > 0
+            ? [...raw, ...appliedRecentHeadRows]
+            : raw,
+          runtimeSelections,
+          currentRuntimesBeforeSync,
+        )
         const serverIncomingIds = new Set(serverIncoming.map((session) => session.id))
         const historicalSessionIds = new Set([
           ...[...state.historicalSessionIds].filter((id) => openSessionIds.has(id)),
@@ -784,6 +795,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     const isCurrent = () => !controller.signal.aborted &&
       get().projectHistory[projectRoot]?.requestId === requestId
     const cursor = previous?.nextCursor
+    const runtimeSelections = useSessionRuntimeStore.getState().selections
     try {
       let response: ProjectSessionHistoryResponse
       try {
@@ -807,9 +819,19 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         response = await sessionsApi.listProjectHistory(initialProjectHistoryParams(projectRoot, get()), { signal: controller.signal })
       }
       if (!isCurrent()) return
-      const incoming = reconcileSessionSnapshots(
+      const reconciled = reconcileSessionSnapshots(
         response.sessions.filter((session) => !request.excludedSessionIds.has(session.id)),
         get().sessions,
+      )
+      const currentRuntimesBeforeSync = useSessionRuntimeStore.getState().selections
+      const confirmedRows = reconciled.filter((session) => isRuntimeSelectionConfirmed(currentRuntimesBeforeSync[session.id]))
+      if (confirmedRows.length > 0) {
+        useSessionRuntimeStore.getState().syncFromSessions(confirmedRows, runtimeSelections)
+      }
+      const incoming = preserveUnobservedRuntimeSelections(
+        reconciled,
+        runtimeSelections,
+        currentRuntimesBeforeSync,
       )
       set((state) => {
         const history = state.projectHistory[projectRoot]
@@ -901,6 +923,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       : null
     let resumedFromBoundary = initialResumeBoundary !== null
     let restartedFromFirstPage = false
+    const runtimeSelections = useSessionRuntimeStore.getState().selections
     try {
       let response: ProjectSessionHistoryResponse
       try {
@@ -940,9 +963,19 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         )
       }
       if (!isCurrent()) return
-      const incoming = reconcileSessionSnapshots(
+      const reconciled = reconcileSessionSnapshots(
         response.sessions.filter((session) => !request.excludedSessionIds.has(session.id)),
         get().sessions,
+      )
+      const currentRuntimesBeforeSync = useSessionRuntimeStore.getState().selections
+      const confirmedRows = reconciled.filter((session) => isRuntimeSelectionConfirmed(currentRuntimesBeforeSync[session.id]))
+      if (confirmedRows.length > 0) {
+        useSessionRuntimeStore.getState().syncFromSessions(confirmedRows, runtimeSelections)
+      }
+      const incoming = preserveUnobservedRuntimeSelections(
+        reconciled,
+        runtimeSelections,
+        currentRuntimesBeforeSync,
       )
       set((state) => {
         const history = state.recentHistory
@@ -1013,7 +1046,14 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
   hydrateHistoricalSessions: (snapshots, runtimeSelections) => {
     if (snapshots.length === 0) return []
-    const selected = reconcileSessionSnapshots(snapshots, get().sessions)
+    const reconciled = reconcileSessionSnapshots(snapshots, get().sessions)
+    const currentRuntimesBeforeSync = useSessionRuntimeStore.getState().selections
+    const selected = reconciled.map((session) => {
+      const current = currentRuntimesBeforeSync[session.id]
+      if (!current || !isRuntimeSelectionConfirmed(current)) return session
+      if (runtimeSelections && runtimeSelections[session.id] === current) return session
+      return applyRuntimeSelectionToSession(session, current)
+    })
     const selectedIds = new Set(selected.map((session) => session.id))
     // Hydrate before activating the tab: connecting immediately applies its
     // runtime selection and the composer reads workspace/permission metadata.
@@ -1357,6 +1397,19 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     }))
   },
 
+  updateSessionRuntime: (id, selection) => {
+    set((s) => {
+      let changed = false
+      const sessions = s.sessions.map((session) => {
+        if (session.id !== id) return session
+        const next = applyRuntimeSelectionToSession(session, selection)
+        if (next !== session) changed = true
+        return next
+      })
+      return changed ? { sessions } : s
+    })
+  },
+
   updateSessionWorkDir: (id, workDir) => {
     if (!workDir.trim()) return
     pendingSessionWorkDirs.set(id, workDir)
@@ -1584,6 +1637,49 @@ function mergeSessionList(
   }
 
   return [...byId.values()].sort((a, b) => sessionModifiedTime(b) - sessionModifiedTime(a))
+}
+
+function applyRuntimeSelectionToSession(
+  session: SessionListItem,
+  selection: RuntimeSelection,
+): SessionListItem {
+  const nextEffort = selection.effortLevel
+  const nextFastMode = selection.openAIFastMode
+  if (
+    session.runtimeProviderId === selection.providerId &&
+    session.runtimeModelId === selection.modelId &&
+    session.effortLevel === nextEffort &&
+    session.openAIFastMode === nextFastMode
+  ) {
+    return session
+  }
+  const { effortLevel: _prevEffort, openAIFastMode: _prevFastMode, ...rest } = session
+  return {
+    ...rest,
+    runtimeProviderId: selection.providerId,
+    runtimeModelId: selection.modelId,
+    ...(nextEffort !== undefined ? { effortLevel: nextEffort } : {}),
+    ...(nextFastMode !== undefined ? { openAIFastMode: nextFastMode } : {}),
+  }
+}
+
+function preserveUnobservedRuntimeSelections(
+  rows: SessionListItem[],
+  startedWith: Record<string, RuntimeSelection>,
+  currentSelections: Record<string, RuntimeSelection>,
+): SessionListItem[] {
+  let changed = false
+  const next = rows.map((row) => {
+    const current = currentSelections[row.id]
+    if (!current) return row
+    if (startedWith[row.id] === current && !isRuntimeSelectionPending(current)) {
+      return row
+    }
+    const patched = applyRuntimeSelectionToSession(row, current)
+    if (patched !== row) changed = true
+    return patched
+  })
+  return changed ? next : rows
 }
 
 function applyPendingSessionWorkDir(session: SessionListItem): SessionListItem {

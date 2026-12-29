@@ -19,7 +19,7 @@ import * as os from 'os'
 import * as crypto from 'crypto'
 import { isBlankFileContent } from './blankFileContent.js'
 import { CronService, type CronTask } from './cronService.js'
-import { getScheduledSessionTaskExecutor } from './scheduledTaskExecution.js'
+import { getScheduledSessionTaskExecutor, type ScheduledSessionTaskStartRefusalReason } from './scheduledTaskExecution.js'
 import { powerActivityClock } from './powerActivityClock.js'
 import { nextScheduledTime } from './scheduledTaskSchedule.js'
 import { claimScheduledTaskReceipt, finishScheduledTaskReceipt, readScheduledTaskReceipts, pruneScheduledTaskReceipts, isReceiptOwnerAlive, scheduledTaskReceiptsDir, type ScheduledTaskReceipt } from './scheduledTaskReceipts.js'
@@ -572,10 +572,33 @@ async function acquireTaskPreparation(): Promise<() => void> {
   return release
 }
 
+export type ScheduledSessionTaskSkipCode =
+  | ScheduledSessionTaskStartRefusalReason
+  | 'task_already_running'
+  | 'executor_unavailable'
+  | 'target_task_active'
+  | 'migration_active'
+  | 'cancelled'
+  | 'task_deleted'
+  | 'task_disabled'
+  | 'task_changed'
+  | 'occurrence_claimed'
+
+type SessionTaskExecutionOutcome =
+  | { status: 'executed'; run: TaskRun }
+  | { status: 'skipped'; code: ScheduledSessionTaskSkipCode; message: string }
+
+function toSessionTaskRefusalError(code: ScheduledSessionTaskSkipCode, message: string): ApiError {
+  if (code === 'task_deleted') return new ApiError(404, message, 'SCHEDULED_TASK_NOT_FOUND')
+  if (code === 'migration_active') return new ApiError(503, message, 'MIGRATION_IN_PROGRESS')
+  if (code === 'executor_unavailable') return new ApiError(503, message, 'SCHEDULED_TASK_EXECUTOR_UNAVAILABLE')
+  return new ApiError(409, message, `SCHEDULED_TASK_${code.toUpperCase()}`)
+}
+
 export class CronScheduler {
   private intervalId: Timer | null = null
   private sessionTasks = new Map<string, AbortController>()
-  private sessionTaskPromises = new Set<Promise<TaskRun | undefined>>()
+  private sessionTaskPromises = new Set<Promise<SessionTaskExecutionOutcome>>()
   private standaloneTaskPromises = new Map<string, Promise<TaskRun>>()
   private stopGeneration = 0
   private runningTasks = new Map<
@@ -696,10 +719,13 @@ export class CronScheduler {
    * @param options.createSession When true, creates a Session for rich output viewing (used for manual "Run Now")
    */
   executeTask(task: CronTask, options?: { createSession?: boolean }): Promise<TaskRun> {
-    if (migrationMaintenance.isActive) return Promise.reject(new Error('Data migration is in progress'))
-    if (task.execution) return migrationMaintenance.track(this.launchSessionTask(task, new Date().toISOString(), true).then(run => {
-      if (!run) throw new Error('Scheduled task target is busy or this occurrence was already claimed')
-      return run
+    if (migrationMaintenance.isActive) return Promise.reject(new ApiError(503, 'Data migration is in progress', 'MIGRATION_IN_PROGRESS'))
+    if (task.execution) return migrationMaintenance.track(this.launchSessionTask(task, new Date().toISOString(), true).then(outcome => {
+      if (outcome.status === 'skipped') {
+        console.warn(`[CronScheduler] Refused manual run for task ${task.id} (${outcome.code}): ${outcome.message}`)
+        throw toSessionTaskRefusalError(outcome.code, outcome.message)
+      }
+      return outcome.run
     }))
     const existing = this.standaloneTaskPromises.get(task.id)
     if (existing) return existing
@@ -749,12 +775,12 @@ export class CronScheduler {
     await Promise.allSettled([...this.standaloneTaskPromises.values()])
   }
 
-  private launchSessionTask(task: CronTask, scheduledFor: string, manual = false): Promise<TaskRun | undefined> {
+  private launchSessionTask(task: CronTask, scheduledFor: string, manual = false): Promise<SessionTaskExecutionOutcome> {
     powerActivityClock.changed()
     const promise = migrationMaintenance.track(this.executeSessionTask(task, scheduledFor, manual))
     this.sessionTaskPromises.add(promise)
-    void promise.then(run => {
-      if (run?.status === 'completed') powerActivityClock.completed(true)
+    void promise.then(outcome => {
+      if (outcome.status === 'executed' && outcome.run.status === 'completed') powerActivityClock.completed(true)
     }).finally(() => {
       this.sessionTaskPromises.delete(promise)
       powerActivityClock.changed()
@@ -762,13 +788,19 @@ export class CronScheduler {
     return promise
   }
 
-  private async executeSessionTask(task: CronTask, scheduledFor: string, manual = false): Promise<TaskRun | undefined> {
-    if (this.sessionTasks.has(task.id)) return
+  private async executeSessionTask(task: CronTask, scheduledFor: string, manual = false): Promise<SessionTaskExecutionOutcome> {
+    if (this.sessionTasks.has(task.id)) {
+      return { status: 'skipped', code: 'task_already_running', message: 'Scheduled task is already running' }
+    }
     const executor = getScheduledSessionTaskExecutor()
-    if (!executor) return
+    if (!executor) {
+      return { status: 'skipped', code: 'executor_unavailable', message: 'Scheduled session task executor is unavailable' }
+    }
     const directory = scheduledTaskReceiptsDir()
     const targetKey = task.execution?.kind === 'session' ? `${directory}\0${task.execution.targetSessionId}` : undefined
-    if (targetKey && sessionTaskTargets.has(targetKey)) return
+    if (targetKey && sessionTaskTargets.has(targetKey)) {
+      return { status: 'skipped', code: 'target_task_active', message: 'Another scheduled task is already running in the target session' }
+    }
     if (targetKey) sessionTaskTargets.add(targetKey)
     const controller = new AbortController()
     this.sessionTasks.set(task.id, controller)
@@ -777,17 +809,42 @@ export class CronScheduler {
     try {
       if (task.execution?.kind === 'new-session') {
         releasePreparation = await acquireTaskPreparation()
-        if (controller.signal.aborted || migrationMaintenance.isActive) return
+        if (migrationMaintenance.isActive) {
+          return { status: 'skipped', code: 'migration_active', message: 'Data migration is in progress' }
+        }
+        if (controller.signal.aborted) {
+          return { status: 'skipped', code: 'cancelled', message: 'Scheduled task execution was cancelled' }
+        }
       }
       let preflightError: string | undefined
-      try { if (!await executor.canStart(task)) return } catch (error) { preflightError = String(error) }
+      try {
+        if (executor.checkStart) {
+          const check = await executor.checkStart(task)
+          if (!check.allowed) return { status: 'skipped', code: check.reason, message: check.message }
+        } else if (!await executor.canStart(task)) {
+          return { status: 'skipped', code: 'target_busy', message: 'Scheduled task target session is busy' }
+        }
+      } catch (error) { preflightError = String(error) }
       const current = await this.cronService.getTask(task.id)
-      if (!current || (!manual && current.enabled === false) || (current.revision ?? 1) !== (task.revision ?? 1) || controller.signal.aborted) return
+      if (controller.signal.aborted) {
+        return { status: 'skipped', code: 'cancelled', message: 'Scheduled task execution was cancelled' }
+      }
+      if (!current) {
+        return { status: 'skipped', code: 'task_deleted', message: 'Scheduled task no longer exists' }
+      }
+      if (!manual && current.enabled === false) {
+        return { status: 'skipped', code: 'task_disabled', message: 'Scheduled task is disabled' }
+      }
+      if ((current.revision ?? 1) !== (task.revision ?? 1)) {
+        return { status: 'skipped', code: 'task_changed', message: 'Scheduled task changed before execution started' }
+      }
       const occurrenceId = manual ? `manual:${task.id}:${crypto.randomUUID()}` : `${task.id}:${task.revision ?? 1}:${scheduledFor}`
       const runId = crypto.createHash('sha256').update(occurrenceId).digest('hex').slice(0, 24)
       const startedAt = new Date().toISOString()
       const receipt: ScheduledTaskReceipt = { version: 1, occurrenceId, taskId: task.id, taskRevision: task.revision ?? 1, runId, scheduledFor, claimedAt: startedAt, ownerPid: process.pid, state: 'claimed' }
-      if (!await claimScheduledTaskReceipt(receipt, directory)) return
+      if (!await claimScheduledTaskReceipt(receipt, directory)) {
+        return { status: 'skipped', code: 'occurrence_claimed', message: 'This scheduled task occurrence was already claimed' }
+      }
       const run: TaskRun = {
         id: runId, taskId: task.id, taskName: task.name || task.prompt.slice(0, 60), prompt: task.prompt,
         startedAt, scheduledFor, occurrenceId, status: 'running', notificationPolicy: task.notificationPolicy,
@@ -828,7 +885,7 @@ export class CronScheduler {
       }
       await finishScheduledTaskReceipt(receipt, completed, directory, true)
       await pruneScheduledTaskReceipts(task.id, directory).catch(error => console.error('[CronScheduler] Receipt retention failed:', error))
-      return completed
+      return { status: 'executed', run: completed }
     } finally {
       releasePreparation?.()
       this.sessionTasks.delete(task.id)

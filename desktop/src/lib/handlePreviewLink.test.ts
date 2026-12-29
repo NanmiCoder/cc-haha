@@ -195,6 +195,25 @@ describe('handlePreviewLink', () => {
     expect(deps.openFilePreview).not.toHaveBeenCalled()
     expect(deps.openExternal).not.toHaveBeenCalled()
   })
+
+  it.each([
+    'D:\\agent-workspace\\proj\\Setup.exe',
+    '/tmp/build/Setup.exe',
+    'dist/installer.msi',
+    'dist/MyApp.dmg',
+    '/Users/me/dist/App.pkg',
+    'release/MyApp.AppImage',
+  ])('never executes or opens reveal-only local file %s on left-click in any open mode', (href) => {
+    for (const fileLinkOpenMode of ['workspace', 'system', 'fileManager'] as const) {
+      const deps = makeDeps({ fileLinkOpenMode })
+      expect(handlePreviewLink(href, deps)).toBe(false)
+      expect(deps.openSystemFile).not.toHaveBeenCalled()
+      expect(deps.openFilePreview).not.toHaveBeenCalled()
+      expect(deps.openBrowser).not.toHaveBeenCalled()
+      expect(deps.openExternal).not.toHaveBeenCalled()
+      expect(deps.revealInFileManager).not.toHaveBeenCalled()
+    }
+  })
 })
 
 describe('isAbsoluteLocalPath', () => {
