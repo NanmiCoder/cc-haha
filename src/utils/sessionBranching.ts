@@ -128,6 +128,17 @@ function isTranscriptEntry(entry: RawEntry): entry is TranscriptMessage {
   )
 }
 
+function isLegacyProgressEntry(
+  entry: RawEntry,
+): entry is { type: 'progress'; uuid: string; parentUuid?: string | null } {
+  return (
+    typeof entry === 'object' &&
+    entry !== null &&
+    entry.type === 'progress' &&
+    typeof entry.uuid === 'string'
+  )
+}
+
 function isSessionMetaEntry(entry: RawEntry): entry is SessionMetaEntry {
   return entry.type === 'session-meta'
 }
@@ -440,12 +451,36 @@ export async function createSessionBranch(
     )
   }
 
-  // A legacy progress parent can resolve to null. Use the loaded links, but
-  // still check rows beyond an explicit target for a linked conversation.
-  const hasAnyParentLink = sourceEntries.some(entry => {
+  // A legacy progress parent can resolve to null. Use the loaded links, and
+  // resolve legacy progress parents for rows beyond an explicit target so a
+  // later progress-rooted turn does not falsely mark a linear transcript linked.
+  const progressBridge = new Map<string, string | null>()
+  const hasAnyParentLink = sourceEntries.some((entry) => {
+    if (isLegacyProgressEntry(entry)) {
+      const parent =
+        typeof entry.parentUuid === 'string' && entry.parentUuid.length > 0
+          ? entry.parentUuid
+          : null
+      progressBridge.set(
+        entry.uuid,
+        parent && progressBridge.has(parent)
+          ? (progressBridge.get(parent) ?? null)
+          : parent,
+      )
+      return false
+    }
     if (!isTranscriptEntry(entry) || entry.isSidechain) return false
-    const message = transcript.messages.get(entry.uuid) ?? (targetMessageId ? entry : undefined)
-    return typeof message?.parentUuid === 'string' && message.parentUuid.length > 0
+    const loaded = transcript.messages.get(entry.uuid)
+    let parent: string | null | undefined
+    if (loaded) {
+      parent = loaded.parentUuid
+    } else if (targetMessageId) {
+      parent =
+        typeof entry.parentUuid === 'string' && progressBridge.has(entry.parentUuid)
+          ? (progressBridge.get(entry.parentUuid) ?? null)
+          : entry.parentUuid
+    }
+    return typeof parent === 'string' && parent.length > 0
   })
   const activeChain = (detachNativeSession || !hasAnyParentLink
     ? [...transcript.messages.values()]
