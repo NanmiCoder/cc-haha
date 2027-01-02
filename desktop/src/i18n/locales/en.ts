@@ -3176,6 +3176,8 @@ Row 9, all 8 cells: continuing from straight down, turning left through lower-le
   'settings.general.autoDreamConfirmKeepRunning': 'Keep the desktop app running so background memory consolidation can start after eligible sessions finish.',
   'settings.general.autoDreamConfirmTokenCost': 'Auto-dream uses additional model tokens when it reviews and rewrites memory files.',
   'settings.general.autoDreamConfirmEnable': 'Enable Auto-dream',
+  'settings.general.promptHistoryNavigation': 'Browse prompt history with arrow keys',
+  'settings.general.promptHistoryNavigationDescription': 'Use ↑ on the first line and ↓ on the last line to browse previous prompts. Turn off to move the cursor only.',
   'settings.general.promptSuggestionsEnabled': 'Next-message suggestions',
   'settings.general.promptSuggestionsDescription': 'After a reply finishes, predict what you might send next. Press Tab to put it in the input box.',
   'settings.general.promptSuggestionsConfirmTitle': 'Turn on next-message suggestions?',

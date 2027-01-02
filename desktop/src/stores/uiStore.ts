@@ -40,6 +40,18 @@ import {
 export { SIDEBAR_POSITION_STORAGE_KEY, type SidebarPosition }
 
 const ACTIVE_SETTINGS_TAB_STORAGE_KEY = 'cc-haha-active-settings-tab'
+const PROMPT_HISTORY_NAVIGATION_KEY = 'cc-haha-prompt-history-navigation'
+
+// This keyboard preference belongs to the local editor, not shared CLI settings.
+// Only an explicit opt-out changes the behavior of older installations.
+function readPromptHistoryNavigation(): boolean {
+  try {
+    return localStorage.getItem(PROMPT_HISTORY_NAVIGATION_KEY) !== '0'
+  } catch {
+    return true
+  }
+}
+
 const SIDEBAR_WIDTH_STORAGE_KEY = 'cc-haha-sidebar-width'
 
 export const SIDEBAR_MIN_WIDTH = 240
@@ -354,6 +366,7 @@ type UIStore = {
   sidebarOpen: boolean
   /** Expanded-state sidebar width in px, user-resizable within the clamp range. */
   sidebarWidth: number
+  promptHistoryNavigationEnabled: boolean
   /** Which edge of the desktop window the primary navigation sidebar docks to. */
   sidebarPosition: SidebarPosition
   activeView: ActiveView
@@ -381,6 +394,7 @@ type UIStore = {
   toggleSidebar: () => void
   setSidebarOpen: (open: boolean) => void
   setSidebarWidth: (width: number) => void
+  setPromptHistoryNavigationEnabled: (enabled: boolean) => void
   setSidebarPosition: (position: SidebarPosition) => void
   setActiveView: (view: ActiveView) => void
   setActiveSettingsTab: (tab: SettingsTab) => void
@@ -415,6 +429,7 @@ export const useUIStore = create<UIStore>((set) => ({
   darkTheme: readStoredDarkTheme(),
   sidebarOpen: true,
   sidebarWidth: getStoredSidebarWidth(),
+  promptHistoryNavigationEnabled: readPromptHistoryNavigation(),
   sidebarPosition: readStoredSidebarPosition(),
   activeView: 'code',
   activeSettingsTab: getStoredSettingsTab(),
@@ -490,6 +505,10 @@ export const useUIStore = create<UIStore>((set) => ({
     const clamped = clampSidebarWidth(width)
     persist(SIDEBAR_WIDTH_STORAGE_KEY, String(clamped))
     set({ sidebarWidth: clamped })
+  },
+  setPromptHistoryNavigationEnabled: (enabled) => {
+    persist(PROMPT_HISTORY_NAVIGATION_KEY, enabled ? '1' : '0')
+    set({ promptHistoryNavigationEnabled: enabled })
   },
   setSidebarPosition: (position) => {
     const normalized = normalizeSidebarPosition(position)

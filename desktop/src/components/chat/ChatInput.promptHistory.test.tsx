@@ -337,6 +337,23 @@ describe('ChatInput prompt history navigation', () => {
     expect(getComposerText()).toBe('my wip draft')
   })
 
+  it('leaves arrows to the editor when history is disabled and honors re-enabling without remounting', () => {
+    useUIStore.setState({ promptHistoryNavigationEnabled: false })
+    render(<ChatInput />)
+    const draft = 'line one\nline two'
+    setComposerText(draft, 0)
+
+    expect(fireEvent.keyDown(getComposerElement(), { key: 'ArrowUp' })).toBe(true)
+    expect(getComposerText()).toBe(draft)
+    expect(promptHistoryApi.list).not.toHaveBeenCalled()
+
+    act(() => useUIStore.setState({ promptHistoryNavigationEnabled: true }))
+    dispatchEditorKeyDown({ key: 'ArrowUp' })
+    expect(getComposerText()).toBe('/compact')
+    dispatchEditorKeyDown({ key: 'ArrowDown' })
+    expect(getComposerText()).toBe(draft)
+  })
+
   it('does not hijack ArrowUp/ArrowDown when cursor is inside a multiline draft or modifier/IME/menu is active', () => {
     render(<ChatInput />)
     setComposerText('line one\nline two', 12) // caret on line 2
@@ -398,6 +415,7 @@ describe('EmptySession prompt history navigation', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
+    useUIStore.setState({ promptHistoryNavigationEnabled: true })
     clearComposerPromptHistoryCacheForTesting()
     restoreRangeGeometry = stubRangeGeometry()
 
@@ -419,6 +437,20 @@ describe('EmptySession prompt history navigation', () => {
     restoreRangeGeometry?.()
     restoreRangeGeometry = null
     clearComposerPromptHistoryCacheForTesting()
+  })
+
+  it('only fetches project history after arrow navigation is re-enabled', async () => {
+    useUIStore.setState({ promptHistoryNavigationEnabled: false })
+    render(<EmptySession initialWorkDir="/repo/app" visible />)
+    setComposerText('new task draft')
+
+    expect(fireEvent.keyDown(getComposerElement(), { key: 'ArrowUp' })).toBe(true)
+    expect(promptHistoryApi.list).not.toHaveBeenCalled()
+    expect(getComposerText()).toBe('new task draft')
+
+    act(() => useUIStore.setState({ promptHistoryNavigationEnabled: true }))
+    dispatchEditorKeyDown({ key: 'ArrowUp' })
+    await waitFor(() => expect(getComposerText()).toBe('empty session latest prompt'))
   })
 
   it('recalls persisted project history with ArrowUp and restores draft with ArrowDown', async () => {

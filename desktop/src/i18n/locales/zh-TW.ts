@@ -3176,6 +3176,8 @@ export const zh: Record<TranslationKey, string> = {
   'settings.general.autoDreamConfirmKeepRunning': '請保持桌面端處於啟用狀態，這樣符合條件的會話結束後才能啟動背景記憶整理。',
   'settings.general.autoDreamConfirmTokenCost': '自動做夢會在審查和改寫記憶檔案時額外消耗模型 Token。',
   'settings.general.autoDreamConfirmEnable': '啟用自動做夢',
+  'settings.general.promptHistoryNavigation': '方向鍵翻閱歷史提示詞',
+  'settings.general.promptHistoryNavigationDescription': '在首行按 ↑、末行按 ↓ 翻閱歷史提示詞。關閉後，方向鍵僅移動游標。',
   'settings.general.promptSuggestionsEnabled': '輸入建議',
   'settings.general.promptSuggestionsDescription': '回覆結束後預測你可能要發的下一句，按 Tab 填入輸入框。',
   'settings.general.promptSuggestionsConfirmTitle': '開啟輸入建議？',

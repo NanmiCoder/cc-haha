@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test } from 'vitest'
+import { beforeEach, describe, expect, test, vi } from 'vitest'
 import {
   CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION,
   DESKTOP_PERSISTENCE_VERSION_KEY,
@@ -806,6 +806,28 @@ describe('desktop persistence migrations', () => {
     expect(normalized.migratedKeys).toContain(SIDEBAR_POSITION_STORAGE_KEY)
     expect(window.localStorage.getItem(SIDEBAR_POSITION_STORAGE_KEY)).toBeNull()
     expect(runDesktopPersistenceMigrations().migratedKeys).toEqual([])
+  })
+
+  test.each([
+    { stored: null, expected: null, enabled: true },
+    { stored: '0', expected: '0', enabled: false },
+    { stored: '1', expected: '1', enabled: true },
+    { stored: 'bad', expected: null, enabled: true },
+  ])('upgrades schema 13 with prompt history navigation set to $stored', async ({ stored, expected, enabled }) => {
+    const key = 'cc-haha-prompt-history-navigation'
+    localStorage.setItem(DESKTOP_PERSISTENCE_VERSION_KEY, '13')
+    if (stored !== null) localStorage.setItem(key, stored)
+
+    const report = runDesktopPersistenceMigrations()
+    expect(localStorage.getItem(key)).toBe(expected)
+    expect(report.migratedKeys.includes(key)).toBe(stored !== expected)
+    expect(CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION).toBeGreaterThan(13)
+    expect(localStorage.getItem(DESKTOP_PERSISTENCE_VERSION_KEY)).toBe(String(CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION))
+    expect(runDesktopPersistenceMigrations().migratedKeys).toEqual([])
+
+    vi.resetModules()
+    const { useUIStore } = await import('../stores/uiStore')
+    expect(useUIStore.getState().promptHistoryNavigationEnabled).toBe(enabled)
   })
 
   test('upgrades a frozen schema-12 install with legacy open-target preferences, preserves choices and future schemas', () => {
