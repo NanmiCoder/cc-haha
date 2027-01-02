@@ -190,7 +190,7 @@ function getSessionCollaborationOwner(): CollaborationOwner {
       },
       runtime: {
         apply: applyCollaborationRuntime,
-        stopAndWait: stopCollaborationRuntime,
+        stopAndWait: sessionId => stopCollaborationRuntime(sessionId, 'system'),
         getState: getSessionTurnState,
         async start(sessionId, message) {
           if (!endpoint.serverPort) throw new Error('Desktop session host is not running')
@@ -216,7 +216,7 @@ function getSessionCollaborationOwner(): CollaborationOwner {
             }
           }
         },
-        async stop(sessionId) { stopSessionTurn(sessionId) },
+        async stop(sessionId) { stopSessionTurn(sessionId, 'user') },
       },
     })
     const owner: CollaborationOwner = { path, service, inspection: Promise.resolve(), loaded: false, recovering: false }

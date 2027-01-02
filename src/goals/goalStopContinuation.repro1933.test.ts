@@ -550,7 +550,7 @@ describe('Issue #1933 reproduction: /goal stop_generation, cross-process resume,
       // User clicks Stop Generation
       handleWebSocket.message(ws, JSON.stringify({ type: 'stop_generation' }))
       await flushMicrotasks()
-      expect(sendInterruptSpy).toHaveBeenCalledWith(sessionId)
+      expect(sendInterruptSpy).toHaveBeenCalledWith(sessionId, { teamPauseCause: 'user' })
 
       // During the stop boundary, CLI emits Goal cleared (from interrupt handler)
       // and a stale Goal continuing from the interrupted turn must remain suppressed.

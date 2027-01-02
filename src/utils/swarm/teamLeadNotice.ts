@@ -35,6 +35,7 @@ const LAUNCH_FAILED = template`[Team runtime notice] Your team ${'team'} did not
 const STOPPED_TAIL = 'A stopped member does nothing until it is messaged: if the work should go on, SendMessage each member that still has work, and it resumes from its saved conversation where it left off. Do not spawn replacements or redo their tasks. If a woken member fails again with the same error (a usage limit, billing, the network), tell the user instead of retrying. If the user wants the team to stay stopped, leave them.'
 const STOPPED = {
   user: template`[Team runtime notice] The user's Stop also stopped your team ${'team'}. These members are stopped and keep their work so far:\n${'lines'}\n${'tail'}`,
+  system: template`[Team runtime notice] Your team ${'team'} was paused by a runtime interruption, not by the user's Stop. These members are stopped and keep their work so far:\n${'lines'}\n${'tail'}`,
   restart: template`[Team runtime notice] The app restarted, which stopped these members of your team ${'team'}. They keep their work so far:\n${'lines'}\n${'tail'}`,
   error: template`[Team runtime notice] These members of your team ${'team'} stopped on an error and keep their work so far:\n${'lines'}\n${'tail'}`,
 }

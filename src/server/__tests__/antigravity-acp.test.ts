@@ -3978,7 +3978,7 @@ describe('Antigravity ACP server core & integration', () => {
       const server = startServer(0, '127.0.0.1')
       try {
         // Simulate user-initiated Takeover/Stop setting sessionStopRequested before Resume
-        stopSessionTurn(sessionId)
+        stopSessionTurn(sessionId, 'user')
         expect(await waitForSessionTurnIdle(sessionId, 1_000)).toBe(true)
         const submitRes = await submitSessionTurn(
           sessionId,

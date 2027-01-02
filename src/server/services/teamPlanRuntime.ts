@@ -29,7 +29,7 @@ import { powerActivityClock } from './powerActivityClock.js'
 import { teamService } from './teamService.js'
 import { deleteTeamRuntimeControlIfUnstarted, ensureTeamRuntimeControl, mutateTeamRuntimeControl, readTeamRuntimeControl, teamControlIdentity } from '../../utils/swarm/teamRuntimeControlStore.js'
 import type { SessionFailureDiagnostics } from './conversationService.js'
-import type { TeamMemberRuntimeIdentity } from '../../shared/teamRuntimeControl.js'
+import { effectiveTeamRuntimePauseCause, type TeamMemberRuntimeIdentity, type TeamRuntimePauseCause } from '../../shared/teamRuntimeControl.js'
 
 const providerService = new ProviderService()
 const essentialTools = ['SendMessage', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskUpdate']
@@ -81,6 +81,10 @@ export type WorkerRuntime = {
   restartsExhausted: boolean
   /** The user's Stop ended this process; resuming it is not a crash restart. */
   stoppedByUser?: boolean
+  /** A runtime-owned interruption (not the user's Stop) ended this process. */
+  stoppedBySystem?: boolean
+  /** Stop provenance kept visible while a user command restarts the member process. */
+  commandRestartStop?: { user: boolean; system: boolean }
   /** The app or its server restarted while the member was still at work, ending its process. */
   stoppedByRestart?: boolean
   /** Why the member's last turn ended in a failure nothing retries any more. */
@@ -126,8 +130,14 @@ export type TeamLaunch = {
   timer?: ReturnType<typeof setInterval>
   supervising: boolean
   stopped: boolean
-  /** Set by the user's Stop: hold automatic work until the lead or the user acts again. */
+  /** Set by a Stop or runtime interruption: hold automatic work until the lead or the user acts again. */
   pausedAt?: number
+  /** Why the launch was paused; only a user Stop requires fresh human intent. */
+  pauseCause?: TeamRuntimePauseCause
+  /** This resume came from runtime-owned recovery, not a fresh human instruction. */
+  preserveResumeBudget?: boolean
+  /** Whether this resume intent was automatic; controls how member notices describe it. */
+  automaticResume?: boolean
   /**
    * When the user next messaged the lead after a Stop. Only lead instructions
    * written since then resume the team: earlier ones were sent before the
@@ -466,7 +476,7 @@ async function startWorkerProcess(launch: TeamLaunch, worker: WorkerRuntime, res
  * Restart a member whose process is gone by resuming its own transcript, so a
  * crash, a lead restart or the user's Stop never costs the member its work.
  */
-async function restartWorker(launch: TeamLaunch, worker: WorkerRuntime, reason: 'message' | 'user', canStart?: () => boolean): Promise<boolean> {
+async function restartWorker(launch: TeamLaunch, worker: WorkerRuntime, reason: 'message' | 'user' | 'automatic', canStart?: () => boolean): Promise<boolean> {
   const sequence = launch.controlSequence ?? 0
   canStart ??= () => admissionOpen(launch, sequence) && !launch.pausePending
   if (!canStart()) return false
@@ -475,8 +485,9 @@ async function restartWorker(launch: TeamLaunch, worker: WorkerRuntime, reason: 
   worker.restartHistory = worker.restartHistory.filter(at => now - at < WORKER_RESTART_WINDOW_MS)
   // Stopping the team is the user's choice, not a crash: however often the
   // user stops and resumes, bringing a member back never trips the guard.
-  const resumingFromStop = worker.stoppedByUser === true
+  const resumingFromStop = worker.stoppedByUser === true || worker.stoppedBySystem === true
   worker.stoppedByUser = false
+  worker.stoppedBySystem = false
   if (reason === 'message' && !resumingFromStop && (worker.restartsExhausted || worker.restartHistory.length >= WORKER_MAX_RESTARTS_IN_WINDOW)) {
     if (!worker.restartsExhausted) {
       worker.restartsExhausted = true
@@ -802,15 +813,15 @@ async function deliverQueuedMessagesAfterTurn(
   }
 }
 
-async function deliverToWorker(launch: TeamLaunch, worker: WorkerRuntime, messages: TeammateMessage[]): Promise<boolean> {
-  return trackWorkerPowerOperation(worker, () => deliverToWorkerOnce(launch, worker, messages))
+async function deliverToWorker(launch: TeamLaunch, worker: WorkerRuntime, messages: TeammateMessage[], options?: { alreadyInFlight?: boolean; preserveRetryBudget?: boolean }): Promise<boolean> {
+  return trackWorkerPowerOperation(worker, () => deliverToWorkerOnce(launch, worker, messages, options))
 }
 
 async function deliverToWorkerOnce(
   launch: TeamLaunch,
   worker: WorkerRuntime,
   messages: TeammateMessage[],
-  options?: { alreadyInFlight?: boolean },
+  options?: { alreadyInFlight?: boolean; preserveRetryBudget?: boolean },
 ): Promise<boolean> {
   const sequence = launch.controlSequence ?? 0
   const generation = worker.processGeneration ?? 0
@@ -818,12 +829,15 @@ async function deliverToWorkerOnce(
   if (!stillCurrent()) return false
   if (!options?.alreadyInFlight && worker.turnInFlight) return false
   cancelAutoContinue(worker)
-  // A new instruction starts a fresh retry budget: the lead or the user has
-  // looked at the failure and decided the member should go on.
-  worker.autoContinueAttempts = 0
+  // A new human instruction starts a fresh retry budget: the lead or the user
+  // has looked at the failure and decided the member should go on. Runtime
+  // recovery only delivers held work; it does not grant another retry cycle.
+  if (!options?.preserveRetryBudget) worker.autoContinueAttempts = 0
   // The message replaces any scheduled retry and answers the last failure;
   // the turn it starts records its own outcome.
   worker.stoppedByUser = false
+  worker.stoppedBySystem = false
+  worker.commandRestartStop = undefined
   worker.turnInFlight = true
   let sent = false
   let rosterActivated = false
@@ -1005,10 +1019,22 @@ function isHeldThisPass(launch: TeamLaunch, worker: WorkerRuntime, messages: Tea
  * process is up: the lead hears so with the user's next message.
  */
 async function restartForCommand(launch: TeamLaunch, worker: WorkerRuntime): Promise<void> {
-  const stoppedByUser = worker.stoppedByUser === true
+  if (worker.starting) return
+  const preserved = { user: worker.stoppedByUser === true, system: worker.stoppedBySystem === true }
   const sequence = launch.controlSequence ?? 0
-  const started = await restartWorker(launch, worker, 'user', () => !launch.stopped && !launch.pausePending && (launch.controlSequence ?? 0) === sequence)
-  if (started && stoppedByUser) worker.stoppedByUser = true
+  // A command runs on a paused member without resuming the team. Keep its
+  // stop provenance visible during startup, then restore it even when startup
+  // fails unless a newer pause took ownership meanwhile.
+  worker.commandRestartStop = preserved
+  try {
+    await restartWorker(launch, worker, 'user', () => !launch.stopped && !launch.pausePending && (launch.controlSequence ?? 0) === sequence)
+  } finally {
+    if ((launch.controlSequence ?? 0) === sequence) {
+      worker.stoppedByUser = preserved.user
+      worker.stoppedBySystem = preserved.system
+    }
+    if (worker.commandRestartStop === preserved) worker.commandRestartStop = undefined
+  }
 }
 
 /**
@@ -1052,7 +1078,11 @@ function hasPausedLaunchResumeMessage(launch: TeamLaunch, messages: TeammateMess
   return messages.some(message => {
     const at = Date.parse(message.timestamp)
     if (message.from === 'user') return at >= launch.pausedAt! && !isUserCommand(message)
-    return message.from === TEAM_LEAD_NAME && launch.resumeAllowedAt !== undefined && at >= launch.resumeAllowedAt
+    if (message.from !== TEAM_LEAD_NAME) return false
+    // A runtime-owned interruption did not express the user's intent to stop
+    // the team: once the lead is running again its next instruction resumes work.
+    if (launch.pauseCause === 'system') return at >= launch.pausedAt!
+    return launch.resumeAllowedAt !== undefined && at >= launch.resumeAllowedAt
   })
 }
 
@@ -1180,14 +1210,25 @@ async function sendTeamSnapshot(parentId: string, teamName: string, createdAt: n
   await conversationService.requestControl(parentId, { subtype: 'team_runtime_snapshot', team_name: teamName, created_at: createdAt })
 }
 
-/** The user's Stop: every member stops now, nothing is lost, the next instruction resumes. */
-function pauseLaunchesForLead(parentSessionId: string): boolean {
+/** Stop or a runtime interruption: every member stops now, nothing is lost, a later instruction resumes. */
+function pauseLaunchesForLead(parentSessionId: string, cause: TeamRuntimePauseCause = 'user'): { paused: boolean; preservedSessionIds: ReadonlySet<string> } {
   leadStopRevisions.set(parentSessionId, (leadStopRevisions.get(parentSessionId) ?? 0) + 1)
   let paused = false
+  const preservedSessionIds = new Set<string>()
+  const resumingTeams = new Set([...launches.values()]
+    .filter(launch => launch.parentId === parentSessionId && !launch.stopped && launch.running && launch.controlResuming)
+    .map(launch => JSON.stringify([launch.plan.teamName, launch.plan.incarnationId])))
   for (const launch of launches.values()) {
     if (launch.parentId !== parentSessionId || launch.stopped || !launch.running) continue
+    if (cause !== 'user' && resumingTeams.has(JSON.stringify([launch.plan.teamName, launch.plan.incarnationId]))) {
+      // Runtime maintenance must not cancel the resume the user authorized.
+      // Treat the whole team as resuming, never hold only one of its launches.
+      for (const worker of launch.workers.values()) preservedSessionIds.add(worker.sessionId)
+      for (const id of launch.children) preservedSessionIds.add(id)
+      continue
+    }
+    if (!holdTeamRuntimeLaunch(launch, cause)) continue
     paused = true
-    holdTeamRuntimeLaunch(launch)
     // No notice goes to the lead's mailbox: delivering it would start a lead
     // turn right after the user stopped everything. The user's next message
     // carries it instead (noteLeadUserMessage).
@@ -1197,7 +1238,7 @@ function pauseLaunchesForLead(parentSessionId: string): boolean {
       return { ...team, members: team.members.map(entry => entry.sessionId && sessions.has(entry.sessionId) ? { ...entry, isActive: false, ...(!conversationService.hasSession(entry.sessionId) ? { terminated: true } : {}) } : entry) }
     })).catch(error => console.error('[TeamPlanRuntime] cannot record the paused team', error))
   }
-  return paused
+  return { paused, preservedSessionIds }
 }
 
 function restoreTeamRuntimeForLead(parentId: string): Promise<void> {
@@ -1244,6 +1285,13 @@ export async function waitForTeamRuntimeLeadReady(parentId: string): Promise<voi
  * same way, once per failure: the lead is not told when it happens and would
  * otherwise take the team it proposed for one that is running.
  */
+function workerStopState(worker: WorkerRuntime): { user: boolean; system: boolean } {
+  if (worker.stoppedByUser === true || worker.stoppedBySystem === true) {
+    return { user: worker.stoppedByUser === true, system: worker.stoppedBySystem === true }
+  }
+  return { user: worker.commandRestartStop?.user === true, system: worker.commandRestartStop?.system === true }
+}
+
 export async function noteLeadUserMessage(parentSessionId: string): Promise<void> {
   const intentAt = Date.now()
   const stopRevision = leadStopRevisions.get(parentSessionId) ?? 0
@@ -1268,8 +1316,10 @@ export async function noteLeadUserMessage(parentSessionId: string): Promise<void
     if (launch.pausedAt) launch.resumeAllowedAt = intentAt
     const waiting = [...launch.workers.values()].filter(worker => worker.released && worker.wakeNoticePending)
     if (waiting.length === 0) continue
-    const stoppedByUser = waiting.some(worker => worker.stoppedByUser)
-    const stoppedByRestart = !stoppedByUser && waiting.every(worker => worker.stoppedByRestart && !worker.failure)
+    const stopStates = new Map(waiting.map(worker => [worker, workerStopState(worker)] as const))
+    const stoppedByUser = waiting.some(worker => stopStates.get(worker)!.user)
+    const stoppedBySystem = !stoppedByUser && waiting.some(worker => stopStates.get(worker)!.system)
+    const stoppedByRestart = !stoppedByUser && !stoppedBySystem && waiting.every(worker => worker.stoppedByRestart && !worker.failure)
     const tasks = await listTasks(getCanonicalTeamTaskListId(launch.plan.teamName)).catch(() => [] as Task[])
     if (!fresh()) continue
     for (const worker of waiting) worker.wakeNoticePending = false
@@ -1277,7 +1327,8 @@ export async function noteLeadUserMessage(parentSessionId: string): Promise<void
     const lines = waiting.map(worker => {
       const open = tasks.filter(task => task.owner === worker.member.name && task.status !== 'completed')
       const label = worker.failure ? `${worker.member.name} (stopped on an error: ${worker.failure})`
-        : worker.stoppedByRestart && !stoppedByRestart ? `${worker.member.name} (stopped when the app restarted)` : worker.member.name
+        : stopStates.get(worker)!.system ? `${worker.member.name} (stopped by a runtime interruption)`
+          : worker.stoppedByRestart && !stoppedByRestart ? `${worker.member.name} (stopped when the app restarted)` : worker.member.name
       // A member whose start failed is reported like any other failure.
       if (worker.brief !== undefined && !worker.failure) {
         const ready = readyTasksOf(worker.member.name, tasks)
@@ -1292,7 +1343,7 @@ export async function noteLeadUserMessage(parentSessionId: string): Promise<void
     })
     const accepted = await conversationService.sendMessage(
       parentSessionId,
-      teamStoppedNotice(launch.plan.teamName, stoppedByUser ? 'user' : stoppedByRestart ? 'restart' : 'error', lines),
+      teamStoppedNotice(launch.plan.teamName, stoppedByUser ? 'user' : stoppedBySystem ? 'system' : stoppedByRestart ? 'restart' : 'error', lines),
       undefined,
       { synthetic: true, canSend: fresh },
     )
@@ -1316,26 +1367,48 @@ async function markSelectiveTeamResume(launch: TeamLaunch, pausedAt: number, fre
       .flatMap(owner => [...owner.workers.values()])
     await clearObsoleteTeamCommands(name, workers, current.pausedAt ?? pausedAt)
     if (!fresh()) return false
-    await mutateTeamRuntimeControl(name, { ...identity, expectedEpoch: current.epoch }, control => fresh()
-      ? { ...control, status: 'partial', epoch: control.epoch + 1, error: undefined }
-      : undefined)
+    const resumed = await mutateTeamRuntimeControl(name, { ...identity, expectedEpoch: current.epoch }, control => {
+      if (!fresh()) return undefined
+      const { pauseCause: _pauseCause, ...rest } = control
+      return { ...rest, status: 'partial', pauseBarrier: false, epoch: control.epoch + 1, error: undefined }
+    })
+    // The mutation returns the current record when its callback declines the
+    // write. Only a committed transition owned by this same hold may release
+    // the in-memory barrier; a concurrent user Stop keeps its new cause.
+    if (!fresh() || resumed.epoch !== current.epoch + 1 || resumed.status !== 'partial' || resumed.pauseCause !== undefined) return false
+    launch.pauseCause = undefined
+    launch.preserveResumeBudget = false
+    launch.automaticResume = false
     return true
   })
 }
 
-export function holdTeamRuntimeLaunch(launch: TeamLaunch): void {
-  if (launch.stopped) return
+export function holdTeamRuntimeLaunch(launch: TeamLaunch, cause: TeamRuntimePauseCause = 'user', options: { interruptResuming?: boolean } = {}): boolean {
+  if (launch.stopped) return false
+  const activeCause = launch.pauseCause ?? (launch.pausedAt !== undefined || launch.controlResuming ? 'user' : undefined)
+  if (cause !== 'user') {
+    // A pause is a barrier until an explicit resume or fresh instruction.
+    // Runtime events may not replace it, including an app-restart barrier,
+    // or interrupt the resume it authorized.
+    if (launch.controlResuming) {
+      if (!options.interruptResuming) return false
+    } else if (activeCause !== undefined || launch.pausedAt !== undefined || launch.pausePending) return false
+  } else if (launch.pausePending && launch.pauseCause === 'user') return false
   launch.controlSequence = (launch.controlSequence ?? 0) + 1
   launch.pausedAt = Date.now()
+  launch.pauseCause = cause
   launch.pausePending = true
   launch.controlError = undefined
   launch.controlResuming = false
   launch.explicitResumeAt = undefined
   launch.explicitResumeKey = undefined
   launch.resumeAllowedAt = undefined
+  launch.automaticResume = false
   for (const worker of launch.workers.values()) {
     cancelAutoContinue(worker)
-    worker.stoppedByUser = true
+    worker.stoppedByUser = cause === 'user'
+    worker.stoppedBySystem = cause === 'system'
+    worker.commandRestartStop = undefined
     worker.wakeNoticePending = true
     worker.controlHoldAt = undefined
     worker.controlHoldError = false
@@ -1346,16 +1419,17 @@ export function holdTeamRuntimeLaunch(launch: TeamLaunch): void {
     worker.turnInFlight = false
   }
   powerActivityClock.changed()
+  return true
 }
 
 export async function validateTeamRuntimeMember(worker: WorkerRuntime): Promise<void> {
   await resolveMemberRuntime(worker.member)
 }
 
-/** An explicit human resume starts only a ready, unfinished member, once. */
-export async function resumeTeamRuntimeMember(launch: TeamLaunch, worker: WorkerRuntime, fresh: () => boolean): Promise<boolean> {
+/** A resume starts only a ready, unfinished member, once. */
+export async function resumeTeamRuntimeMember(launch: TeamLaunch, worker: WorkerRuntime, fresh: () => boolean, options: { preserveRetryBudget?: boolean; automatic?: boolean } = {}): Promise<boolean> {
   if (!fresh()) throw new TeamPlanError('Team control changed before member resume')
-  if (launch.explicitResumeKey && worker.explicitResumeKey === launch.explicitResumeKey) return false
+  if (launch.explicitResumeKey && worker.explicitResumeKey === launch.explicitResumeKey && conversationService.hasSession(worker.sessionId)) return false
   const tasks = await listTasks(getCanonicalTeamTaskListId(launch.plan.teamName))
   const ready = readyTasksOf(worker.member.name, tasks)
   if (!fresh()) throw new TeamPlanError('Team control changed before member resume')
@@ -1364,14 +1438,17 @@ export async function resumeTeamRuntimeMember(launch: TeamLaunch, worker: Worker
   if ((entry?.isActive || worker.turnInFlight) && conversationService.hasSession(worker.sessionId)) return false
   const held = await readPendingWorkerMessages(worker, launch.plan.teamName)
   if (worker.commandTurnPending || held.some(isUserCommand)) throw new TeamPlanError(`${worker.member.name} has a command waiting; let it finish before resuming work`)
-  if (!conversationService.hasSession(worker.sessionId) && !await restartWorker(launch, worker, 'user', fresh)) throw new TeamPlanError(`${worker.member.name} could not restart`)
+  if (!conversationService.hasSession(worker.sessionId) && !await restartWorker(launch, worker, options.preserveRetryBudget ? 'automatic' : 'user', fresh)) throw new TeamPlanError(`${worker.member.name} could not restart`)
   if (!fresh()) throw new TeamPlanError('Team control changed during member startup')
   worker.controlHoldAt = undefined
   worker.controlHoldError = false
+  const resumeNotice = options.automatic
+    ? '[Team runtime notice] This team was resumed automatically after a runtime interruption. Continue only your unfinished ready tasks'
+    : '[Team runtime notice] The user explicitly resumed this team. Continue only your unfinished ready tasks'
   const accepted = await deliverToWorker(launch, worker, [...held, {
     from: 'team-runtime', timestamp: new Date().toISOString(),
-    text: `[Team runtime notice] The user explicitly resumed this team. Continue only your unfinished ready tasks (${ready.map(task => `#${task.id} ${task.subject}`).join('; ')}). Keep previous work and do not repeat completed tasks. Report results to the team lead.`,
-  }])
+    text: `${resumeNotice} (${ready.map(task => `#${task.id} ${task.subject}`).join('; ')}). Keep previous work and do not repeat completed tasks. Report results to the team lead.`,
+  }], { preserveRetryBudget: options.preserveRetryBudget })
   if (!accepted || !fresh()) throw new TeamPlanError(`${worker.member.name} did not accept the resume instruction`)
   worker.explicitResumeDeliveredAt = launch.explicitResumeAt
   worker.explicitResumeKey = launch.explicitResumeKey
@@ -1391,7 +1468,7 @@ async function resumeDeferredTeamMember(launch: TeamLaunch, worker: WorkerRuntim
     }))
     if (!fresh()) return
     await validateTeamRuntimeMember(worker)
-    if (!await resumeTeamRuntimeMember(launch, worker, fresh) || !fresh()) return
+    if (!await resumeTeamRuntimeMember(launch, worker, fresh, { preserveRetryBudget: launch.preserveResumeBudget === true, automatic: launch.automaticResume === true }) || !fresh()) return
     await mutateTeamRuntimeControl(launch.plan.teamName, { ...identity, expectedEpoch: control.epoch }, current => ({
       ...current, resume: { ...current.resume!, startedSessionIds: [...new Set([...current.resume!.startedSessionIds, worker.sessionId])] },
     }))
@@ -1400,10 +1477,11 @@ async function resumeDeferredTeamMember(launch: TeamLaunch, worker: WorkerRuntim
     const message = error instanceof Error ? error.message : String(error)
     // Once delivered, retry only its receipt on an explicit retry. Re-sending
     // automatically could run the same task twice after a storage failure.
-    if (worker.explicitResumeKey !== key) await recordTeamRuntimeMemberFailure(launch, worker, message)
+    const delivered = worker.explicitResumeKey === key && conversationService.hasSession(worker.sessionId)
+    if (!delivered) await recordTeamRuntimeMemberFailure(launch, worker, message)
     await mutateTeamRuntimeControl(launch.plan.teamName, { ...identity, expectedEpoch: control.epoch }, current => ({
-      ...current, status: 'partial', error: `Some members could not resume: ${worker.member.name}: ${message}`,
-      ...(worker.explicitResumeKey === key ? {} : { memberErrors: { ...current.memberErrors, [worker.sessionId]: message } }),
+      ...current, status: 'partial', pauseBarrier: false, error: `Some members could not resume: ${worker.member.name}: ${message}`,
+      ...(delivered ? {} : { memberErrors: { ...current.memberErrors, [worker.sessionId]: message } }),
     }))
   }
 }
@@ -1432,6 +1510,12 @@ function ensureRuntimeHooks(): void {
       // Workers never lead a team; skip the disk scan a re-own needs.
       if (!ownedLaunch() && isTeamWorker) return
       void restoreTeamRuntimeForLead(sessionId)
+        .then(async () => {
+          if (!ownedLaunch()) return
+          const { requestAutomaticTeamResume } = await import('./teamRuntimeControlService.js')
+          await requestAutomaticTeamResume(sessionId)
+        })
+        .catch(error => console.error('[TeamPlanRuntime] cannot resume the team after a lead start', error))
     },
   })
 }
@@ -1710,7 +1794,17 @@ export async function reclaimUnstartedLaunch(plan: TeamPlanRecord): Promise<bool
 /** Keep released teams resumable while preventing every supervisor wake. */
 export async function quiesceTeamPlanRuntimesForMigration(): Promise<void> {
   const parents = new Set([...launches.values()].map(launch => launch.parentId))
-  for (const parent of parents) pauseLaunchesForLead(parent)
+  const { pauseReviewedTeamsForParent } = await import('./teamRuntimeControlService.js')
+  for (const parent of parents) {
+    // Unlike a live runtime interruption, migration may fence an in-flight
+    // resume. Persist the system barrier before sessions stop, suppress the
+    // in-process automatic retry, and abort quiescence if the barrier failed.
+    await pauseReviewedTeamsForParent(parent, 'system', {
+      interruptResuming: true,
+      requestAutomaticResume: false,
+      throwOnError: true,
+    })
+  }
   for (const launch of launches.values()) {
     if (launch.timer) clearInterval(launch.timer)
     launch.timer = undefined
@@ -1764,8 +1858,28 @@ async function canRestoreReviewedWorker(entry: MemberEntry): Promise<boolean> {
   return entry.awaitingDependencies === true || conversationService.hasSession(id) || !!await sessionService.findSessionFile(id)
 }
 
-// Rebuild the supervisor without starting member processes or sending work.
+const restoreQueues = new Map<string, Promise<void>>()
+
+// A start hook, a control-view read and an explicit recovery may all ask for
+// the same plan at once. Serialize their restoration so they cannot construct
+// and overwrite different owners for one launch.
 async function restoreTeamPlanRuntime(plan: TeamPlanRecord, action?: TeamPlanAction, strict = false): Promise<TeamPlanRecord | null> {
+  const previous = restoreQueues.get(plan.planId) ?? Promise.resolve()
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  const queued = previous.catch(() => {}).then(() => held)
+  restoreQueues.set(plan.planId, queued)
+  await previous.catch(() => {})
+  try {
+    return await restoreTeamPlanRuntimeOnce(plan, action, strict)
+  } finally {
+    release()
+    if (restoreQueues.get(plan.planId) === queued) restoreQueues.delete(plan.planId)
+  }
+}
+
+// Rebuild the supervisor without starting member processes or sending work.
+async function restoreTeamPlanRuntimeOnce(plan: TeamPlanRecord, action?: TeamPlanAction, strict = false): Promise<TeamPlanRecord | null> {
   if (migrationMaintenance.isActive) {
     if (action) throw new TeamPlanError('Team recovery is temporarily unavailable', 503)
     return null
@@ -1785,7 +1899,9 @@ async function restoreTeamPlanRuntime(plan: TeamPlanRecord, action?: TeamPlanAct
   const priorControl = await readTeamRuntimeControl(plan.teamName, identity)
   const hasOwner = getTeamRuntimeLaunches(plan.sessionId, plan.teamName).some(owner => owner.running && owner.plan.incarnationId === plan.incarnationId)
   if (action && hasOwner && priorControl?.status !== 'paused') throw new TeamPlanError('Pause the team before recovering its members')
-  const pausedByUser = priorControl?.status === 'paused' || priorControl?.status === 'pausing'
+  const priorPauseCause = priorControl ? effectiveTeamRuntimePauseCause(priorControl) : undefined
+  const pausedByUser = priorPauseCause === 'user'
+  const pausedBySystem = priorPauseCause === 'system'
   const workers = new Map<string, WorkerRuntime>()
   let taskMapping: Record<string, string> | undefined
   for (const member of plan.approvedSnapshot.members) {
@@ -1800,7 +1916,7 @@ async function restoreTeamPlanRuntime(plan: TeamPlanRecord, action?: TeamPlanAct
       workers.set(member.id, known)
       continue
     }
-    const worker: WorkerRuntime = { member, sessionId, stoppedByUser: pausedByUser, released: true, autoContinueAttempts: 0, restartHistory: [], restartsExhausted: false, wokenForTaskIds: new Set() }
+    const worker: WorkerRuntime = { member, sessionId, stoppedByUser: pausedByUser, ...(pausedBySystem ? { stoppedBySystem: true } : {}), released: true, autoContinueAttempts: 0, restartHistory: [], restartsExhausted: false, wokenForTaskIds: new Set() }
     // The restart ended a member that was still at work. Nothing wakes it by
     // itself, and the lead would wait for its report: the user's next message
     // tells the lead to wake it (noteLeadUserMessage).
@@ -1870,9 +1986,10 @@ async function restoreTeamPlanRuntime(plan: TeamPlanRecord, action?: TeamPlanAct
     return restoredPlan
   }
   ensureRuntimeHooks()
+  const launchPauseCause = control ? effectiveTeamRuntimePauseCause(control) : undefined
   const launch: TeamLaunch = {
     parentId: plan.sessionId, plan: restoredPlan, createdAt: team.createdAt, released: true, running: true,
-    ...(control!.status !== 'running' ? { pausedAt } : {}),
+    ...(launchPauseCause ? { pausedAt, pauseCause: launchPauseCause } : {}),
     children: [...bySession.keys()], workers, supervising: false, stopped: false,
     permissionMode: conversationService.getSessionPermissionMode(plan.sessionId), createdTaskIds: [],
   }
@@ -2066,10 +2183,10 @@ export async function hasPendingTeamPowerWork(): Promise<boolean> {
  * running is paused (the user's Stop) rather than ended; a launch that has not
  * finished starting is still revoked.
  */
-export async function stopTeamPlanRuntimesForParent(parentSessionId: string, options: { pauseReleased?: boolean } = {}): Promise<void> {
+export async function stopTeamPlanRuntimesForParent(parentSessionId: string, options: { pauseReleased?: boolean; pauseCause?: TeamRuntimePauseCause; pauseHeld?: boolean } = {}): Promise<void> {
   if (options.pauseReleased) {
     const { pauseReviewedTeamsForParent } = await import('./teamRuntimeControlService.js')
-    await pauseReviewedTeamsForParent(parentSessionId)
+    await pauseReviewedTeamsForParent(parentSessionId, options.pauseCause ?? 'user', { alreadyHeld: options.pauseHeld === true })
   }
   const owned = () => [...launches.entries()].filter(([, launch]) => launch.parentId === parentSessionId && !(options.pauseReleased && launch.running))
   const stopOwned = () => Promise.all(owned().map(([planId]) => stopTeamPlanRuntime(planId)))

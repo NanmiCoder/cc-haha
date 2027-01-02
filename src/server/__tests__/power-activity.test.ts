@@ -96,7 +96,7 @@ describe('authoritative power activity snapshot', () => {
     const initial = await snapshot()
     __markActiveTurnForTests('stopped')
     spyOn(conversationService, 'hasSession').mockReturnValue(false)
-    stopSessionTurn('stopped')
+    stopSessionTurn('stopped', 'user')
     __settleActiveTurnForTests('stopped', { type: 'result', is_error: false })
     __markActiveTurnForTests('failed')
     __settleActiveTurnForTests('failed', { type: 'result', is_error: true })
@@ -128,7 +128,7 @@ describe('authoritative power activity snapshot', () => {
     })
 
     __markActiveTurnForTests(sessionId)
-    stopSessionTurn(sessionId)
+    stopSessionTurn(sessionId, 'user')
     const stopped = conversationService.waitForTeamWorkersStopped(sessionId)
     try {
       expect(conversationService.hasPendingTeamStops()).toBe(true)
@@ -166,7 +166,7 @@ describe('authoritative power activity snapshot', () => {
     spyOn(conversationService, 'hasSession').mockReturnValue(false)
     spyOn(conversationService, 'getActiveSessions').mockReturnValue(['waiting'])
     spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([{ requestId: 'decision', toolName, input: {} }])
-    stopSessionTurn('waiting')
+    stopSessionTurn('waiting', 'user')
     try {
       __settleActiveTurnForTests('waiting', { type: 'result', is_error: true })
       expect(getSessionChatActivityState('waiting')).toBe('idle')

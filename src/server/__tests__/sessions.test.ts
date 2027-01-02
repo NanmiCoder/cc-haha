@@ -10871,7 +10871,7 @@ describe('Sessions API', () => {
         method: 'POST',
       })
       expect(res.status).toBe(200)
-      expect(sendInterruptSpy).toHaveBeenCalledWith(sessionId)
+      expect(sendInterruptSpy).toHaveBeenCalledWith(sessionId, { teamPauseCause: 'user' })
 
       const afterRes = await fetch(`${baseUrl}/api/sessions/${sessionId}/chat/status`)
       expect(((await afterRes.json()) as { activityState: string }).activityState).toBe('idle')

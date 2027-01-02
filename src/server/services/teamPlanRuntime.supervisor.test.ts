@@ -152,6 +152,12 @@ async function startHarness(memberNames: string[], options: {
       if (service.hasSession(parentId)) return
       await service.startSession(parentId, home, `ws://127.0.0.1:${bridge.port}/sdk/${parentId}?token=resumed-parent`, { providerId: provider.id, model: 'cheap', teamWorker: { parentSessionId: 'external', teamName: 'lead-fixture', memberId: 'lead', name: 'leader', systemPrompt: 'lead fixture' } })
     },
+    /** A server restart starts the lead as a fresh root session, not as a team worker. */
+    async startRootLeader(sessionId: string) {
+      if (sessionId !== parentId) throw new Error('Fixture refuses a foreign leader')
+      if (service.hasSession(parentId)) return
+      await service.startSession(parentId, home, `ws://127.0.0.1:${bridge.port}/sdk/${parentId}?token=restarted-root`, {})
+    },
     async runtimeEvents(): Promise<Array<{ type: string; pid: number; sessionId: string; agent: string; model?: string; resumed?: string | null; request?: Record<string, unknown>; acknowledgement?: Record<string, unknown>; error?: string }>> {
       try {
         return (await readFile(join(home, 'fixture-runtime-controls.jsonl'), 'utf8')).split('\n').filter(Boolean).map(line => JSON.parse(line))
@@ -334,6 +340,1025 @@ test('transient turn failures are continued automatically and only exhausted ret
     // The member stayed alive throughout: a message still reaches it directly.
     expect(h.service.hasSession(h.memberIds.reader!)).toBe(true)
   } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('a runtime-owned pause resumes the team automatically after the lead restarts', async () => {
+  const h = await startHarness(['reader'])
+  try {
+    await waitForInitialReports(h)
+    h.service.sendInterrupt(h.parentId, { teamPauseCause: 'system' })
+    await h.service.waitForTeamWorkersStopped(h.parentId)
+    expect((await runtimeControl(h)).status).toBe('paused')
+    const { readTeamRuntimeControl, teamControlIdentity } = await import('../../utils/swarm/teamRuntimeControlStore.js')
+    const { readTeamFile } = await import('../../utils/swarm/teamHelpers.js')
+    const roster = readTeamFile(h.teamName)!
+    expect((await readTeamRuntimeControl(h.teamName, teamControlIdentity(roster)))?.pauseCause).toBe('system')
+
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    const before = h.requests.length
+    await h.startLeader(h.parentId)
+    await h.waitFor(async () => (await runtimeControl(h)).status === 'running', 'team running after lead recovery')
+    await h.waitFor(() => h.requests.length > before, 'member resumed without a manual wake')
+    expect(h.memberRequests('reader').at(-1)?.resumed).toBe(h.memberIds.reader)
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test("a runtime interruption is not the user's Stop: lead mail resumes it and the notice says so", async () => {
+  const h = await startHarness(['reader'])
+  try {
+    await waitForInitialReports(h)
+    h.service.sendInterrupt(h.parentId, { teamPauseCause: 'system' })
+    await h.service.waitForTeamWorkersStopped(h.parentId)
+    const before = h.requests.length
+    // The lead may resume the paused team without waiting for a fresh user
+    // message to the lead: this pause did not express the user's intent.
+    await messageMember(h, 'reader', 'team-lead', 'Continue after the runtime interruption')
+    await h.waitFor(() => h.requests.length > before, 'resumed member turn without a fresh user message')
+    expect(h.memberRequests('reader').at(-1)?.prompt).toContain('Continue after the runtime interruption')
+
+    await h.waitFor(async () => (await h.teamMember('reader'))?.isActive === false, 'resumed member turn ended')
+    // Keep the lead unavailable so automatic recovery does not consume the
+    // stopped-member notice before the user's next message is handled.
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    h.service.sendInterrupt(h.parentId, { teamPauseCause: 'system' })
+    await h.service.waitForTeamWorkersStopped(h.parentId)
+    const notices = await userMessagesLead(h)
+    expect(notices.join('\n')).toContain('[Team runtime notice] Your team')
+    expect(notices.join('\n')).toContain('was paused by a runtime interruption, not by the user')
+    expect(notices.join('\n')).not.toContain("The user's Stop also stopped your team")
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('lead health and non-root result frames never reset an exhausted member or buy another turn', async () => {
+  const { getTeamRuntimeLaunches, setTeamRuntimeTimingForTests } = await import('./teamPlanRuntime.js')
+  setTeamRuntimeTimingForTests({ autoContinueDelaysMs: [40] })
+  const h = await startHarness(['reader'])
+  try {
+    await waitForInitialReports(h)
+    const truncated = 'FIXTURE_ERROR:API Error: {"type":"error","error":{"type":"stream_truncated","message":"OpenAI Chat upstream stream ended without finish_reason"}}'
+    h.replies.push(truncated, truncated)
+    const before = h.requests.length
+    await messageMember(h, 'reader', 'team-lead', 'Review the runner')
+    await h.waitFor(async () => (await h.leadNotifications()).some(item =>
+      item.idleReason === 'failed' && String(item.failureReason).includes('automatic retries exhausted'),
+    ), 'exhausted retry notice')
+    expect(h.memberRequests('reader')).toHaveLength(before + 2)
+    const worker = [...getTeamRuntimeLaunches(h.parentId, h.teamName)[0]!.workers.values()][0]!
+    const budget = { autoContinueAttempts: worker.autoContinueAttempts, restartHistory: [...worker.restartHistory], restartsExhausted: worker.restartsExhausted }
+    expect(budget.autoContinueAttempts).toBe(1)
+
+    // Neither nested child output nor an incomplete envelope is proof that
+    // the root lead turn is healthy; the runtime has no recovery hook for
+    // any result frame, so none of them touches the member's retry budget.
+    for (const frame of [
+      { type: 'result', subtype: 'success', parent_tool_use_id: 'child-call', is_error: false, result: 'nested child succeeded', uuid: 'nested-child-result' },
+      { type: 'result', subtype: 'success', result: 'envelope without is_error', uuid: 'incomplete-result' },
+    ]) h.service.handleSdkPayload(h.parentId, JSON.stringify(frame))
+    const leadRequestsBefore = h.leadRequests.length
+    let leadTurnFinished = false
+    const onLeadOutput = (message: any) => { if (message?.type === 'result' && !message.parent_tool_use_id) leadTurnFinished = true }
+    h.service.onOutput(h.parentId, onLeadOutput)
+    await h.service.sendMessage(h.parentId, 'Lead turn after the outage')
+    await h.waitFor(() => h.leadRequests.length > leadRequestsBefore, 'healthy lead model request')
+    await h.waitFor(() => leadTurnFinished, 'lead model turn completion')
+    // One more event-loop turn lets any member wake-up that the result might
+    // have scheduled reach its model endpoint before asserting it never did.
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(h.memberRequests('reader')).toHaveLength(before + 2)
+    expect({ autoContinueAttempts: worker.autoContinueAttempts, restartHistory: worker.restartHistory, restartsExhausted: worker.restartsExhausted }).toEqual(budget)
+    expect(h.service.hasSession(h.memberIds.reader!)).toBe(true)
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('automatic system resume does not grant the member another retry cycle', async () => {
+  const { getTeamRuntimeLaunches, setTeamRuntimeTimingForTests } = await import('./teamPlanRuntime.js')
+  setTeamRuntimeTimingForTests({ autoContinueDelaysMs: [40] })
+  const h = await startHarness(['reader'])
+  try {
+    await waitForInitialReports(h)
+    const truncated = 'FIXTURE_ERROR:API Error: {"type":"error","error":{"type":"stream_truncated","message":"OpenAI Chat upstream stream ended without finish_reason"}}'
+    h.replies.push(truncated, truncated, truncated)
+    const before = h.requests.length
+    await messageMember(h, 'reader', 'team-lead', 'Review the runner')
+    await h.waitFor(() => h.memberRequests('reader').length >= before + 2, 'initial retry budget used')
+    await h.waitFor(async () => (await h.leadNotifications()).filter(item => item.idleReason === 'failed').length >= 1, 'initial exhaustion notice')
+    const launch = getTeamRuntimeLaunches(h.parentId, h.teamName)[0]!
+    const worker = [...launch.workers.values()][0]!
+    expect(worker.autoContinueAttempts).toBe(1)
+
+    const { pauseReviewedTeamsForParent } = await import('./teamRuntimeControlService.js')
+    await pauseReviewedTeamsForParent(h.parentId, 'system')
+    await h.waitFor(async () => (await runtimeControl(h)).status === 'running', 'automatic system resume completes')
+    await h.waitFor(() => h.memberRequests('reader').length >= before + 3, 'member receives its held work once')
+    expect(h.memberRequests('reader').at(-1)?.prompt).toContain('resumed automatically after a runtime interruption')
+    expect(h.memberRequests('reader').at(-1)?.prompt).not.toContain('The user explicitly resumed this team')
+    await h.waitFor(async () => (await h.leadNotifications()).filter(item => item.idleReason === 'failed').length >= 2, 'the resumed turn reports failure without another retry')
+    await new Promise(resolve => setTimeout(resolve, 250))
+    expect(h.memberRequests('reader')).toHaveLength(before + 3)
+    expect(worker.autoContinueAttempts).toBe(1)
+    expect(worker.restartsExhausted).toBe(false)
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('a user Stop during a selective resume write keeps its barrier and clears its hold', async () => {
+  const h = await startHarness(['reader'])
+  const store = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const { pauseReviewedTeamsForParent, requestAutomaticTeamResume } = await import('./teamRuntimeControlService.js')
+  const { getTeamRuntimeLaunches } = await import('./teamPlanRuntime.js')
+  const { readTeamRuntimeControl, teamControlIdentity } = store
+  const { readTeamFile } = await import('../../utils/swarm/teamHelpers.js')
+  try {
+    await waitForInitialReports(h)
+    // Leave a system pause behind with no lead process, so the next user
+    // message takes the selective-resume path instead of an explicit resume.
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    await pauseReviewedTeamsForParent(h.parentId, 'system')
+    const identity = teamControlIdentity(readTeamFile(h.teamName)!)
+    expect(await readTeamRuntimeControl(h.teamName, identity)).toMatchObject({ status: 'paused', pauseCause: 'system' })
+    const before = h.memberRequests('reader').length
+    const realMutate = store.mutateTeamRuntimeControl
+    let injected = false
+    const writeSpy = spyOn(store, 'mutateTeamRuntimeControl').mockImplementation((name, target, update) =>
+      realMutate(name, target, async current => {
+        // Run the Stop after this mutation owns the lifecycle lock, before its
+        // callback can check fresh(). This is the review's lost-Stop race.
+        if (!injected && name === h.teamName && current.status === 'paused' && current.pauseCause === 'system') {
+          injected = true
+          h.service.pauseTeamWorkers(h.parentId, 'user')
+        }
+        return update(current)
+      }))
+    try {
+      await messageMember(h, 'reader', 'user', 'Continue after the interruption')
+      await h.waitFor(() => injected, 'user Stop to interrupt the selective resume write')
+      await h.service.waitForTeamWorkersStopped(h.parentId)
+    } finally {
+      writeSpy.mockRestore()
+    }
+    expect(injected).toBe(true)
+    expect(await readTeamRuntimeControl(h.teamName, identity)).toMatchObject({ status: 'paused', pauseCause: 'user' })
+    const launch = getTeamRuntimeLaunches(h.parentId, h.teamName)[0]!
+    expect(launch.pauseCause).toBe('user')
+    expect(launch.pausePending).not.toBe(true)
+    await requestAutomaticTeamResume(h.parentId, h.teamName)
+    await new Promise(resolve => setTimeout(resolve, 400))
+    expect(await readTeamRuntimeControl(h.teamName, identity)).toMatchObject({ status: 'paused', pauseCause: 'user' })
+    expect(h.memberRequests('reader')).toHaveLength(before)
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('a user Stop with an already-held mismatched pause still writes its barrier and clears pending', async () => {
+  const h = await startHarness(['reader'])
+  const { pauseReviewedTeamsForParent } = await import('./teamRuntimeControlService.js')
+  const { getTeamRuntimeLaunches, holdTeamRuntimeLaunch } = await import('./teamPlanRuntime.js')
+  const { readTeamRuntimeControl, teamControlIdentity } = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const { readTeamFile } = await import('../../utils/swarm/teamHelpers.js')
+  try {
+    await waitForInitialReports(h)
+    const launch = getTeamRuntimeLaunches(h.parentId, h.teamName)[0]!
+    // The Stop path reports an already-held pause, but ownership still carries
+    // a different cause. The user's Stop must upgrade it rather than skip.
+    expect(holdTeamRuntimeLaunch(launch, 'system')).toBe(true)
+    await pauseReviewedTeamsForParent(h.parentId, 'user', { alreadyHeld: true })
+    const identity = teamControlIdentity(readTeamFile(h.teamName)!)
+    expect(await readTeamRuntimeControl(h.teamName, identity)).toMatchObject({ status: 'paused', pauseCause: 'user' })
+    expect(launch.pauseCause).toBe('user')
+    expect(launch.pausePending).not.toBe(true)
+    expect(h.service.hasSession(h.memberIds.reader!)).toBe(false)
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('a runtime interruption cannot replace an app restart pause barrier', async () => {
+  const h = await startHarness(['reader'])
+  const runtime = await import('./teamPlanRuntime.js')
+  const { ProviderService } = await import('./providerService.js')
+  const { pauseReviewedTeamsForParent, requestAutomaticTeamResume } = await import('./teamRuntimeControlService.js')
+  const { readTeamRuntimeControl, teamControlIdentity } = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const { readTeamFile } = await import('../../utils/swarm/teamHelpers.js')
+  try {
+    await waitForInitialReports(h)
+    const before = h.memberRequests('reader').length
+    await h.service.stopSessionAndWait(h.memberIds.reader!, 1000, { requireExit: true })
+    h.service.stopSession(h.parentId, { keepTeamWorkers: true })
+    runtime.forgetTeamPlanRuntimesForTests()
+    await h.service.startSession(h.parentId, home, `ws://127.0.0.1:${ProviderService.getServerPort()}/sdk/${h.parentId}?token=restart-barrier`, {})
+    await h.waitFor(() => runtime.isTeamPlanRuntimeActive(h.planId), 'team re-owned after the simulated app restart', 20_000)
+    const identity = teamControlIdentity(readTeamFile(h.teamName)!)
+    await h.waitFor(async () => {
+      const current = await readTeamRuntimeControl(h.teamName, identity)
+      return current?.status === 'paused' && current.pauseCause === 'restart'
+    }, 'restart barrier to be recorded')
+    await h.service.sendInterrupt(h.parentId, { teamPauseCause: 'system' })
+    await h.service.waitForTeamWorkersStopped(h.parentId)
+    await pauseReviewedTeamsForParent(h.parentId, 'system')
+    await requestAutomaticTeamResume(h.parentId, h.teamName)
+    await new Promise(resolve => setTimeout(resolve, 500))
+    expect(await readTeamRuntimeControl(h.teamName, identity)).toMatchObject({ status: 'paused', pauseCause: 'restart' })
+    expect(runtime.getTeamRuntimeLaunches(h.parentId, h.teamName).every(owner => owner.pauseCause === 'restart' && owner.pausePending !== true)).toBe(true)
+    expect(h.memberRequests('reader')).toHaveLength(before)
+    expect(h.service.hasSession(h.memberIds.reader!)).toBe(false)
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+
+test('a user Stop upgrades an in-flight system pause and keeps the team stopped', async () => {
+  const h = await startHarness(['reader'])
+  const { pauseReviewedTeamsForParent } = await import('./teamRuntimeControlService.js')
+  const { getTeamRuntimeLaunches } = await import('./teamPlanRuntime.js')
+  const { readTeamRuntimeControl, teamControlIdentity } = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const { readTeamFile } = await import('../../utils/swarm/teamHelpers.js')
+  const originalStop: typeof h.service.stopSessionAndWait = Object.getPrototypeOf(h.service).stopSessionAndWait
+  let releaseSystemStop!: () => void
+  const systemStopGate = new Promise<void>(resolve => { releaseSystemStop = resolve })
+  let systemStopEntered = false
+  const stopSpy = spyOn(h.service, 'stopSessionAndWait').mockImplementation(async (...args: Parameters<typeof originalStop>) => {
+    if (args[0] === h.memberIds.reader && !systemStopEntered) {
+      systemStopEntered = true
+      await systemStopGate
+    }
+    return originalStop.call(h.service, ...args)
+  })
+  try {
+    await waitForInitialReports(h)
+    const identity = teamControlIdentity(readTeamFile(h.teamName)!)
+    const systemPause = pauseReviewedTeamsForParent(h.parentId, 'system')
+    await h.waitFor(() => systemStopEntered, 'system pause reached worker shutdown')
+    expect(await readTeamRuntimeControl(h.teamName, identity)).toMatchObject({ status: 'pausing', pauseCause: 'system' })
+    const before = h.requests.length
+    h.service.sendInterrupt(h.parentId)
+    await h.service.waitForTeamWorkersStopped(h.parentId)
+    releaseSystemStop()
+    await systemPause
+    await h.service.waitForTeamWorkersStopped(h.parentId)
+    expect(await readTeamRuntimeControl(h.teamName, identity)).toMatchObject({ status: 'paused', pauseCause: 'user' })
+    expect(getTeamRuntimeLaunches(h.parentId, h.teamName).every(owner => owner.pauseCause === 'user' && owner.pausePending !== true)).toBe(true)
+    await messageMember(h, 'reader', 'team-lead', 'Continue after the user stopped')
+    await new Promise(resolve => setTimeout(resolve, 500))
+    expect(h.requests).toHaveLength(before)
+    expect((await runtimeControl(h)).status).toBe('paused')
+  } finally {
+    releaseSystemStop()
+    stopSpy.mockRestore()
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('a completed user Stop is not downgraded by a later system pause and resumes only explicitly', async () => {
+  const h = await startHarness(['reader'])
+  const { pauseReviewedTeamsForParent } = await import('./teamRuntimeControlService.js')
+  const { getTeamRuntimeLaunches } = await import('./teamPlanRuntime.js')
+  const { readTeamRuntimeControl, teamControlIdentity } = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const { readTeamFile } = await import('../../utils/swarm/teamHelpers.js')
+  try {
+    await waitForInitialReports(h)
+    const identity = teamControlIdentity(readTeamFile(h.teamName)!)
+    h.service.sendInterrupt(h.parentId)
+    await h.service.waitForTeamWorkersStopped(h.parentId)
+    const stopped = await readTeamRuntimeControl(h.teamName, identity)
+    expect(stopped).toMatchObject({ status: 'paused', pauseCause: 'user' })
+    h.service.sendInterrupt(h.parentId, { teamPauseCause: 'system' })
+    await h.service.waitForTeamWorkersStopped(h.parentId)
+    await pauseReviewedTeamsForParent(h.parentId, 'system')
+    expect(await readTeamRuntimeControl(h.teamName, identity)).toEqual(stopped)
+    const before = h.requests.length
+    await messageMember(h, 'reader', 'team-lead', 'Continue after the runtime interruption')
+    await new Promise(resolve => setTimeout(resolve, 500))
+    expect(h.requests).toHaveLength(before)
+    expect((await runtimeControl(h)).status).toBe('paused')
+    expect((await resumeReviewedTeam(h)).status).toBe('running')
+    await h.waitFor(() => h.requests.length > before, 'member resumes only on explicit resume')
+    expect(h.memberRequests('reader').at(-1)?.resumed).toBe(h.memberIds.reader)
+    expect((await readTeamRuntimeControl(h.teamName, identity))?.pauseCause).toBeUndefined()
+    expect(getTeamRuntimeLaunches(h.parentId, h.teamName).every(owner => owner.pauseCause === undefined)).toBe(true)
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('a lead that starts while a system pause is still stopping is resumed once the pause settles', async () => {
+  const h = await startHarness(['reader'])
+  const { pauseReviewedTeamsForParent } = await import('./teamRuntimeControlService.js')
+  const originalStop: typeof h.service.stopSessionAndWait = Object.getPrototypeOf(h.service).stopSessionAndWait
+  let releaseStop!: () => void
+  const stopGate = new Promise<void>(resolve => { releaseStop = resolve })
+  let stopEntered = false
+  const stopSpy = spyOn(h.service, 'stopSessionAndWait').mockImplementation(async (...args: Parameters<typeof originalStop>) => {
+    if (args[0] === h.memberIds.reader && !stopEntered) {
+      stopEntered = true
+      await stopGate
+    }
+    return originalStop.call(h.service, ...args)
+  })
+  try {
+    await waitForInitialReports(h)
+    const before = h.memberRequests('reader').length
+    const pausing = pauseReviewedTeamsForParent(h.parentId, 'system')
+    await h.waitFor(() => stopEntered, 'system pause reached worker shutdown')
+    expect((await runtimeControl(h)).status).toBe('pausing')
+    await originalStop.call(h.service, h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    const leadStarts = async () => (await h.runtimeEvents()).filter(event => event.type === 'process-start' && event.sessionId === h.parentId).length
+    const startsBefore = await leadStarts()
+    await h.startLeader(h.parentId)
+    await h.waitFor(async () => (await leadStarts()) > startsBefore, 'new lead process')
+    await new Promise(resolve => setTimeout(resolve, 150))
+    expect((await runtimeControl(h)).status).toBe('pausing')
+    expect(h.memberRequests('reader')).toHaveLength(before)
+    releaseStop()
+    await pausing
+    await h.waitFor(async () => (await runtimeControl(h)).status === 'running', 'pause settlement triggers automatic resume')
+    await h.waitFor(() => h.memberRequests('reader').length === before + 1, 'resumed member after pause settlement')
+    expect(h.memberRequests('reader').at(-1)?.resumed).toBe(h.memberIds.reader)
+    await new Promise(resolve => setTimeout(resolve, 400))
+    expect(h.memberRequests('reader')).toHaveLength(before + 1)
+  } finally {
+    releaseStop()
+    stopSpy.mockRestore()
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('an auto resume rejected by the lead keeps system eligibility and reuses the same request id', async () => {
+  process.env.FIXTURE_TEAM_RUNTIME_RESUME_REJECT = '1'
+  const h = await startHarness(['reader'])
+  const { pauseReviewedTeamsForParent } = await import('./teamRuntimeControlService.js')
+  const { readTeamRuntimeControl, teamControlIdentity } = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const { readTeamFile } = await import('../../utils/swarm/teamHelpers.js')
+  try {
+    await waitForInitialReports(h)
+    const identity = teamControlIdentity(readTeamFile(h.teamName)!)
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    await pauseReviewedTeamsForParent(h.parentId, 'system')
+    expect(await readTeamRuntimeControl(h.teamName, identity)).toMatchObject({ status: 'paused', pauseCause: 'system' })
+    const before = h.memberRequests('reader').length
+    await h.startLeader(h.parentId)
+    await h.waitFor(async () => {
+      const current = await readTeamRuntimeControl(h.teamName, identity)
+      return current?.status === 'partial' && Boolean(current.error)
+    }, 'auto resume rejection recorded')
+    const failed = await readTeamRuntimeControl(h.teamName, identity)
+    expect(failed).toMatchObject({ status: 'partial', pauseCause: 'system' })
+    expect(failed?.error).toContain('Fixture lead refused')
+    const requestId = failed?.resume?.requestId
+    expect(requestId).toBeTruthy()
+    expect(h.memberRequests('reader')).toHaveLength(before)
+    delete process.env.FIXTURE_TEAM_RUNTIME_RESUME_REJECT
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    await h.startLeader(h.parentId)
+    await h.waitFor(async () => (await runtimeControl(h)).status === 'running', 'automatic retry succeeds on the next lead start')
+    await h.waitFor(() => h.memberRequests('reader').length === before + 1, 'member resumed once')
+    const received = (await h.runtimeEvents()).filter(event => event.type === 'resume-received' && event.request?.request_id === requestId)
+    expect(received).toHaveLength(2)
+    expect((await readTeamRuntimeControl(h.teamName, identity))?.pauseCause).toBeUndefined()
+  } finally {
+    delete process.env.FIXTURE_TEAM_RUNTIME_RESUME_REJECT
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('automatic retry after a lost completion write does not send the admitted member turn twice', async () => {
+  const h = await startHarness(['reader'])
+  const store = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const { pauseReviewedTeamsForParent } = await import('./teamRuntimeControlService.js')
+  const mutate = store.mutateTeamRuntimeControl
+  const identity = { leadSessionId: h.parentId, incarnationId: h.incarnationId }
+  let releaseReplies: (() => void) | undefined
+  let failedCompletion = false
+  let write: { mockRestore(): void } | undefined
+  try {
+    await waitForInitialReports(h)
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    await pauseReviewedTeamsForParent(h.parentId, 'system')
+    const before = h.memberRequests('reader').length
+    releaseReplies = h.holdReplies()
+    write = spyOn(store, 'mutateTeamRuntimeControl').mockImplementation((name, target, update) => mutate(name, target, async current => {
+      const next = await update(current)
+      if (!failedCompletion && name === h.teamName && current.status === 'resuming' && next?.status === 'running') {
+        failedCompletion = true
+        throw new Error('Fixture completion write failed')
+      }
+      return next
+    }))
+    await h.startLeader(h.parentId)
+    await h.waitFor(async () => {
+      const current = await store.readTeamRuntimeControl(h.teamName, identity)
+      return current?.status === 'partial' && Boolean(current.error) && current.resume?.startedSessionIds.includes(h.memberIds.reader!) === true
+    }, 'lost completion write recorded')
+    expect(failedCompletion).toBe(true)
+    await h.waitFor(() => h.memberRequests('reader').length === before + 1, 'first admitted member turn')
+    const failed = await store.readTeamRuntimeControl(h.teamName, identity)
+    const requestId = failed?.resume?.requestId
+    expect(requestId).toBeTruthy()
+    expect(failed?.pauseCause).toBe('system')
+    releaseReplies()
+    releaseReplies = undefined
+    await h.waitFor(async () => (await h.teamMember('reader'))?.isActive === false, 'admitted turn finishes')
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    await h.startLeader(h.parentId)
+    await h.waitFor(async () => (await runtimeControl(h)).status === 'running', 'retry completes')
+    await new Promise(resolve => setTimeout(resolve, 500))
+    expect(h.memberRequests('reader')).toHaveLength(before + 1)
+    const received = (await h.runtimeEvents()).filter(event => event.type === 'resume-received' && event.request?.request_id === requestId)
+    expect(received).toHaveLength(2)
+    expect((await store.readTeamRuntimeControl(h.teamName, identity))?.pauseCause).toBeUndefined()
+  } finally {
+    releaseReplies?.()
+    write?.mockRestore()
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('a resume that finishes partial on a member failure is not automatically retried on later lead starts', async () => {
+  const h = await startHarness(['reader'])
+  const { pauseReviewedTeamsForParent } = await import('./teamRuntimeControlService.js')
+  const store = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const identity = { leadSessionId: h.parentId, incarnationId: h.incarnationId }
+  try {
+    await waitForInitialReports(h)
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    await pauseReviewedTeamsForParent(h.parentId, 'system')
+    const before = h.memberRequests('reader').length
+    const send = h.service.sendMessage.bind(h.service)
+    let rejectedOnce = false
+    const spy = spyOn(h.service, 'sendMessage').mockImplementation(async (...args: Parameters<typeof send>) => {
+      if (!rejectedOnce && args[0] === h.memberIds.reader && String(args[1]).includes('resumed automatically after a runtime interruption')) {
+        rejectedOnce = true
+        return false
+      }
+      return send(...args)
+    })
+    try {
+      await h.startLeader(h.parentId)
+      await h.waitFor(async () => {
+        const current = await store.readTeamRuntimeControl(h.teamName, identity)
+        return current?.status === 'partial' && Boolean(current.memberErrors?.[h.memberIds.reader!])
+      }, 'member-level partial resume')
+    } finally {
+      spy.mockRestore()
+    }
+    expect(rejectedOnce).toBe(true)
+    const partial = await store.readTeamRuntimeControl(h.teamName, identity)
+    expect(partial?.status).toBe('partial')
+    expect(partial?.pauseCause).toBeUndefined()
+    expect(partial?.memberErrors?.[h.memberIds.reader!]).toBeTruthy()
+    const resumeEvents = async () => (await h.runtimeEvents()).filter(event => event.type === 'resume-received').length
+    const eventsBefore = await resumeEvents()
+    expect(eventsBefore).toBeGreaterThanOrEqual(1)
+    expect(h.memberRequests('reader')).toHaveLength(before)
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    await h.startLeader(h.parentId)
+    await new Promise(resolve => setTimeout(resolve, 600))
+    expect(await resumeEvents()).toBe(eventsBefore)
+    expect(h.memberRequests('reader')).toHaveLength(before)
+    expect((await runtimeControl(h)).status).toBe('partial')
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('a system pause after a partial member-failure resume settles and can recover', async () => {
+  const h = await startHarness(['reader'])
+  const { pauseReviewedTeamsForParent } = await import('./teamRuntimeControlService.js')
+  const store = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const runtime = await import('./teamPlanRuntime.js')
+  const identity = { leadSessionId: h.parentId, incarnationId: h.incarnationId }
+  try {
+    await waitForInitialReports(h)
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    await pauseReviewedTeamsForParent(h.parentId, 'system')
+    const before = h.memberRequests('reader').length
+    const send = h.service.sendMessage.bind(h.service)
+    let rejectedOnce = false
+    const spy = spyOn(h.service, 'sendMessage').mockImplementation(async (...args: Parameters<typeof send>) => {
+      if (!rejectedOnce && args[0] === h.memberIds.reader && String(args[1]).includes('resumed automatically after a runtime interruption')) {
+        rejectedOnce = true
+        return false
+      }
+      return send(...args)
+    })
+    try {
+      await h.startLeader(h.parentId)
+      await h.waitFor(async () => {
+        const current = await store.readTeamRuntimeControl(h.teamName, identity)
+        return current?.status === 'partial' && Boolean(current.memberErrors?.[h.memberIds.reader!])
+      }, 'member-level partial resume')
+    } finally {
+      spy.mockRestore()
+    }
+    const partial = await store.readTeamRuntimeControl(h.teamName, identity)
+    expect(partial?.status).toBe('partial')
+    expect(partial?.pauseCause).toBeUndefined()
+    // Leave the team without a lead so the settled pause stays observable.
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    h.service.sendInterrupt(h.parentId, { teamPauseCause: 'system' })
+    await h.service.waitForTeamWorkersStopped(h.parentId)
+    const launch = runtime.getTeamRuntimeLaunches(h.parentId, h.teamName)[0]!
+    expect(launch.pausePending).not.toBe(true)
+    expect(await store.readTeamRuntimeControl(h.teamName, identity)).toMatchObject({ status: 'paused', pauseCause: 'system' })
+    expect(await runtimeControl(h)).toMatchObject({ status: 'paused' })
+
+    await h.startLeader(h.parentId)
+    await h.waitFor(async () => (await runtimeControl(h)).status === 'running', 'automatic resume after the settled system pause')
+    await h.waitFor(() => h.memberRequests('reader').length === before + 1, 'previously failed member admitted once')
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('a no-cause partial survives app restart takeover and later auto-recovers from a system pause', async () => {
+  const h = await startHarness(['reader'])
+  const { pauseReviewedTeamsForParent } = await import('./teamRuntimeControlService.js')
+  const store = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const runtime = await import('./teamPlanRuntime.js')
+  const { ProviderService } = await import('./providerService.js')
+  const identity = { leadSessionId: h.parentId, incarnationId: h.incarnationId }
+  try {
+    await waitForInitialReports(h)
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    await pauseReviewedTeamsForParent(h.parentId, 'system')
+    const before = h.memberRequests('reader').length
+    const send = h.service.sendMessage.bind(h.service)
+    let rejectedOnce = false
+    const spy = spyOn(h.service, 'sendMessage').mockImplementation(async (...args: Parameters<typeof send>) => {
+      if (!rejectedOnce && args[0] === h.memberIds.reader && String(args[1]).includes('resumed automatically after a runtime interruption')) {
+        rejectedOnce = true
+        return false
+      }
+      return send(...args)
+    })
+    try {
+      await h.startLeader(h.parentId)
+      await h.waitFor(async () => {
+        const current = await store.readTeamRuntimeControl(h.teamName, identity)
+        return current?.status === 'partial' && Boolean(current.memberErrors?.[h.memberIds.reader!])
+      }, 'member-level partial resume')
+    } finally {
+      spy.mockRestore()
+    }
+    const partial = await store.readTeamRuntimeControl(h.teamName, identity)
+    expect(partial?.status).toBe('partial')
+    expect(partial?.pauseCause).toBeUndefined()
+
+    // Restart: old processes and runtime ownership vanish, and a new owner
+    // adopts the durable no-cause partial record.
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    await h.service.stopSessionAndWait(h.memberIds.reader!, undefined, { requireExit: true })
+    runtime.forgetTeamPlanRuntimesForTests()
+    await store.mutateTeamRuntimeControl(h.teamName, identity, current => ({ ...current, ownerId: 'owner-before-restart' }))
+    await h.service.startSession(h.parentId, home, `ws://127.0.0.1:${ProviderService.getServerPort()}/sdk/${h.parentId}?token=restart-partial`, {})
+    await h.waitFor(() => runtime.isTeamPlanRuntimeActive(h.planId), 'runtime restored by the new owner')
+    await h.waitFor(async () => (await store.readTeamRuntimeControl(h.teamName, identity))?.ownerId === runtime.teamRuntimeOwnerId, 'new owner takeover')
+    const adopted = await store.readTeamRuntimeControl(h.teamName, identity)
+    expect(adopted).toMatchObject({ status: 'partial', epoch: partial!.epoch + 1 })
+    expect(adopted?.pauseCause).toBeUndefined()
+    expect(adopted?.pausedAt).toBeUndefined()
+    const restored = runtime.getTeamRuntimeLaunches(h.parentId, h.teamName)[0]!
+    expect(restored.pauseCause).toBeUndefined()
+    expect(restored.pausedAt).toBeUndefined()
+    expect([...restored.workers.values()].every(worker => !worker.stoppedByUser && !worker.stoppedBySystem)).toBe(true)
+
+    // A system pause can now land and auto-resume once the lead returns.
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    h.service.sendInterrupt(h.parentId, { teamPauseCause: 'system' })
+    await h.service.waitForTeamWorkersStopped(h.parentId)
+    expect(await store.readTeamRuntimeControl(h.teamName, identity)).toMatchObject({ status: 'paused', pauseCause: 'system' })
+    await h.startLeader(h.parentId)
+    await h.waitFor(async () => (await runtimeControl(h)).status === 'running', 'automatic resume after the restart takeover')
+    await h.waitFor(() => h.memberRequests('reader').length === before + 1, 'failed member admitted once after recovery')
+    await new Promise(resolve => setTimeout(resolve, 400))
+    expect(h.memberRequests('reader')).toHaveLength(before + 1)
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('a failed system pause on a completed partial stays non-barrier across restart', async () => {
+  const h = await startHarness(['reader'])
+  const { pauseReviewedTeamsForParent } = await import('./teamRuntimeControlService.js')
+  const store = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const runtime = await import('./teamPlanRuntime.js')
+  const { ProviderService } = await import('./providerService.js')
+  const identity = { leadSessionId: h.parentId, incarnationId: h.incarnationId }
+  try {
+    await waitForInitialReports(h)
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    await pauseReviewedTeamsForParent(h.parentId, 'system')
+    const before = h.memberRequests('reader').length
+    const send = h.service.sendMessage.bind(h.service)
+    let rejectedOnce = false
+    const sendSpy = spyOn(h.service, 'sendMessage').mockImplementation(async (...args: Parameters<typeof send>) => {
+      if (!rejectedOnce && args[0] === h.memberIds.reader && String(args[1]).includes('resumed automatically after a runtime interruption')) {
+        rejectedOnce = true
+        return false
+      }
+      return send(...args)
+    })
+    try {
+      await h.startLeader(h.parentId)
+      await h.waitFor(async () => {
+        const current = await store.readTeamRuntimeControl(h.teamName, identity)
+        return current?.status === 'partial' && Boolean(current.memberErrors?.[h.memberIds.reader!])
+      }, 'completed partial resume with member failure')
+    } finally {
+      sendSpy.mockRestore()
+    }
+    expect(rejectedOnce).toBe(true)
+    const completed = await store.readTeamRuntimeControl(h.teamName, identity)
+    expect(completed).toMatchObject({ status: 'partial' })
+    expect(completed?.pauseCause).toBeUndefined()
+    expect(completed?.resume?.epoch).toBe(completed?.epoch)
+
+    const mutate = store.mutateTeamRuntimeControl
+    let pauseWriteFailed = false
+    const writeSpy = spyOn(store, 'mutateTeamRuntimeControl').mockImplementation((name, target, update) => mutate(name, target, async current => {
+      const next = await update(current)
+      if (!pauseWriteFailed && name === h.teamName && next?.status === 'pausing' && next.pauseCause === 'system') {
+        pauseWriteFailed = true
+        throw new Error('Fixture system pause write failed')
+      }
+      return next
+    }))
+    try {
+      await pauseReviewedTeamsForParent(h.parentId, 'system')
+    } finally {
+      writeSpy.mockRestore()
+    }
+    expect(pauseWriteFailed).toBe(true)
+    const failed = await store.readTeamRuntimeControl(h.teamName, identity)
+    expect(failed).toMatchObject({ status: 'partial', error: expect.stringContaining('Fixture system pause write failed') })
+    expect(failed?.pauseCause).toBeUndefined()
+    expect(failed?.resume).toEqual(completed?.resume)
+
+    const eventsBefore = (await h.runtimeEvents()).filter(event => event.type === 'resume-received').length
+    // Restart: old processes and runtime ownership vanish; the new owner adopts
+    // the failed pause record. Its old completed resume receipt must not replay.
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    runtime.forgetTeamPlanRuntimesForTests()
+    await store.mutateTeamRuntimeControl(h.teamName, identity, current => ({ ...current, ownerId: 'owner-before-restart' }))
+    await h.service.startSession(h.parentId, home, `ws://127.0.0.1:${ProviderService.getServerPort()}/sdk/${h.parentId}?token=restart-failed-system-pause`, {})
+    await h.waitFor(() => runtime.isTeamPlanRuntimeActive(h.planId), 'runtime restored by the new owner')
+    await h.waitFor(async () => (await store.readTeamRuntimeControl(h.teamName, identity))?.ownerId === runtime.teamRuntimeOwnerId, 'new owner takeover')
+    await new Promise(resolve => setTimeout(resolve, 600))
+    const adopted = await store.readTeamRuntimeControl(h.teamName, identity)
+    expect(adopted).toMatchObject({ status: 'partial', epoch: failed!.epoch + 1, error: expect.stringContaining('Fixture system pause write failed') })
+    expect(adopted?.pauseCause).toBeUndefined()
+    expect(h.memberRequests('reader')).toHaveLength(before)
+    expect((await h.runtimeEvents()).filter(event => event.type === 'resume-received')).toHaveLength(eventsBefore)
+
+    // A later explicit runtime pause still settles and recovers normally.
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    h.service.sendInterrupt(h.parentId, { teamPauseCause: 'system' })
+    await h.service.waitForTeamWorkersStopped(h.parentId)
+    expect(await store.readTeamRuntimeControl(h.teamName, identity)).toMatchObject({ status: 'paused', pauseCause: 'system' })
+    await h.startLeader(h.parentId)
+    await h.waitFor(async () => (await runtimeControl(h)).status === 'running', 'automatic resume after a later explicit pause')
+    await h.waitFor(() => h.memberRequests('reader').length === before + 1, 'previously failed member admitted once')
+    await new Promise(resolve => setTimeout(resolve, 400))
+    expect(h.memberRequests('reader')).toHaveLength(before + 1)
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('automatic resume continues a dead delivered member once after an app restart', async () => {
+  const h = await startHarness(['reader'])
+  const store = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const runtime = await import('./teamPlanRuntime.js')
+  const { pauseReviewedTeamsForParent } = await import('./teamRuntimeControlService.js')
+  const mutate = store.mutateTeamRuntimeControl
+  const identity = { leadSessionId: h.parentId, incarnationId: h.incarnationId }
+  let releaseReplies: (() => void) | undefined
+  let failedCompletion = false
+  let write: { mockRestore(): void } | undefined
+  try {
+    await waitForInitialReports(h)
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    await pauseReviewedTeamsForParent(h.parentId, 'system')
+    const before = h.memberRequests('reader').length
+    releaseReplies = h.holdReplies()
+    write = spyOn(store, 'mutateTeamRuntimeControl').mockImplementation((name, target, update) => mutate(name, target, async current => {
+      const next = await update(current)
+      if (!failedCompletion && name === h.teamName && current.status === 'resuming' && next?.status === 'running') {
+        failedCompletion = true
+        throw new Error('Fixture completion write failed')
+      }
+      return next
+    }))
+    await h.startLeader(h.parentId)
+    await h.waitFor(async () => {
+      const current = await store.readTeamRuntimeControl(h.teamName, identity)
+      return current?.status === 'partial' && current.resume?.startedSessionIds.includes(h.memberIds.reader!) === true
+    }, 'lost completion write recorded')
+    expect(failedCompletion).toBe(true)
+    await h.waitFor(() => h.memberRequests('reader').length === before + 1, 'first admitted member turn')
+    const failed = await store.readTeamRuntimeControl(h.teamName, identity)
+    const requestId = failed?.resume?.requestId
+    expect(requestId).toBeTruthy()
+    releaseReplies()
+    releaseReplies = undefined
+    await h.waitFor(async () => (await h.teamMember('reader'))?.isActive === false, 'admitted turn finishes')
+
+    // Restart: both processes and all in-memory runtime owners vanish, only
+    // the durable partial system-pause record and its receipt remain.
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    await h.service.stopSessionAndWait(h.memberIds.reader!, undefined, { requireExit: true })
+    runtime.forgetTeamPlanRuntimesForTests()
+    // Start the lead as a fresh root session, as the server does after restart.
+    const { ProviderService } = await import('./providerService.js')
+    await h.service.startSession(h.parentId, home, `ws://127.0.0.1:${ProviderService.getServerPort()}/sdk/${h.parentId}?token=restart-auto-resume`, {})
+    await h.waitFor(async () => (await runtimeControl(h)).status === 'running', 'auto resume completes after restart')
+    await h.waitFor(() => h.memberRequests('reader').length === before + 2, 'dead delivered member gets one continuation after restart')
+    expect(h.service.hasSession(h.memberIds.reader!)).toBe(true)
+    expect(h.memberRequests('reader').at(-1)?.resumed).toBe(h.memberIds.reader)
+    await new Promise(resolve => setTimeout(resolve, 400))
+    expect(h.memberRequests('reader')).toHaveLength(before + 2)
+    const received = (await h.runtimeEvents()).filter(event => event.type === 'resume-received' && event.request?.request_id === requestId)
+    expect(received).toHaveLength(2)
+    expect((await store.readTeamRuntimeControl(h.teamName, identity))?.pauseCause).toBeUndefined()
+  } finally {
+    releaseReplies?.()
+    write?.mockRestore()
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('a command on a system-paused member keeps the runtime interruption notice', async () => {
+  const h = await startHarness(['reader'])
+  const { pauseReviewedTeamsForParent } = await import('./teamRuntimeControlService.js')
+  const { readTeamRuntimeControl, teamControlIdentity } = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const { readTeamFile } = await import('../../utils/swarm/teamHelpers.js')
+  try {
+    await h.waitFor(async () => (await h.leadNotifications()).length === 1, 'initial turn report')
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    await pauseReviewedTeamsForParent(h.parentId, 'system')
+    const identity = teamControlIdentity(readTeamFile(h.teamName)!)
+    expect(await readTeamRuntimeControl(h.teamName, identity)).toMatchObject({ status: 'paused', pauseCause: 'system' })
+    const before = h.memberRequests('reader').length
+    await messageMember(h, 'reader', 'user', '/compact')
+    await h.waitFor(() => h.memberRequests('reader').length > before, 'command turn')
+    await h.waitFor(async () => (await h.teamMember('reader'))?.isActive === false, 'command turn to end')
+    await new Promise(resolve => setTimeout(resolve, 400))
+    const told = await userMessagesLead(h)
+    expect(told).toHaveLength(1)
+    expect(told[0]).toContain('was paused by a runtime interruption')
+    expect(told[0]).not.toContain('stopped on an error')
+    expect(told[0]).toContain('- reader (stopped by a runtime interruption): #1 Task for reader (pending)')
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('a runtime interruption stops a command member under an existing user pause barrier', async () => {
+  const h = await startHarness(['reader'])
+  const { pauseReviewedTeamsForParent } = await import('./teamRuntimeControlService.js')
+  const store = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const runtime = await import('./teamPlanRuntime.js')
+  const { readTeamFile } = await import('../../utils/swarm/teamHelpers.js')
+  let release: (() => void) | undefined
+  try {
+    await waitForInitialReports(h)
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    await pauseReviewedTeamsForParent(h.parentId, 'user')
+    const identity = store.teamControlIdentity(readTeamFile(h.teamName)!)
+    const beforeControl = await store.readTeamRuntimeControl(h.teamName, identity)
+    expect(beforeControl).toMatchObject({ status: 'paused', pauseCause: 'user' })
+    const before = h.memberRequests('reader').length
+    release = h.holdReplies()
+    await messageMember(h, 'reader', 'user', '/compact')
+    await h.waitFor(() => h.memberRequests('reader').length > before, 'command turn started on the paused team')
+    await h.waitFor(() => h.service.hasSession(h.memberIds.reader!), 'command member process alive')
+
+    await pauseReviewedTeamsForParent(h.parentId, 'system')
+    await h.waitFor(() => !h.service.hasSession(h.memberIds.reader!), 'runtime interruption stopped the live command member')
+    expect(await store.readTeamRuntimeControl(h.teamName, identity)).toEqual(beforeControl)
+    expect(runtime.getTeamRuntimeLaunches(h.parentId, h.teamName).every(owner => !owner.pausePending)).toBe(true)
+    expect(await h.teamMember('reader')).toMatchObject({ isActive: false, terminated: true })
+    await new Promise(resolve => setTimeout(resolve, 400))
+    expect(await store.readTeamRuntimeControl(h.teamName, identity)).toEqual(beforeControl)
+  } finally {
+    release?.()
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('a command restart keeps the runtime interruption notice visible while the process starts', async () => {
+  const h = await startHarness(['reader'])
+  const { pauseReviewedTeamsForParent } = await import('./teamRuntimeControlService.js')
+  const { getTeamRuntimeLaunches } = await import('./teamPlanRuntime.js')
+  try {
+    await h.waitFor(async () => (await h.leadNotifications()).length === 1, 'initial turn report')
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    await pauseReviewedTeamsForParent(h.parentId, 'system')
+    const launch = getTeamRuntimeLaunches(h.parentId, h.teamName)[0]!
+    const before = h.memberRequests('reader').length
+    const startSession = h.service.startSession.bind(h.service)
+    let entered = false
+    let releaseStart!: () => void
+    const gate = new Promise<void>(resolve => { releaseStart = resolve })
+    const spy = spyOn(h.service, 'startSession').mockImplementation(async (...args: Parameters<typeof startSession>) => {
+      if (args[0] === h.memberIds.reader && !entered) {
+        entered = true
+        await gate
+      }
+      return startSession(...args)
+    })
+    try {
+      await messageMember(h, 'reader', 'user', '/compact')
+      await h.waitFor(() => entered, 'command restart to enter startSession')
+      const told = await userMessagesLead(h)
+      expect(told).toHaveLength(1)
+      expect(told[0]).toContain('was paused by a runtime interruption')
+      expect(told[0]).not.toContain('stopped on an error')
+      expect(told[0]).toContain('- reader (stopped by a runtime interruption): #1 Task for reader (pending)')
+      releaseStart()
+      await h.waitFor(() => h.memberRequests('reader').length > before, 'command turn after startup')
+      await h.waitFor(async () => (await h.teamMember('reader'))?.isActive === false, 'command turn to end')
+      await h.waitFor(() => [...launch.workers.values()][0]?.starting === undefined, 'command restart to settle')
+      expect([...launch.workers.values()][0]).toMatchObject({ stoppedBySystem: true, stoppedByUser: false })
+    } finally {
+      releaseStart()
+      spy.mockRestore()
+    }
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('a failed command restart keeps the runtime interruption notice', async () => {
+  const h = await startHarness(['reader'])
+  const { pauseReviewedTeamsForParent } = await import('./teamRuntimeControlService.js')
+  const { getTeamRuntimeLaunches } = await import('./teamPlanRuntime.js')
+  try {
+    await h.waitFor(async () => (await h.leadNotifications()).length === 1, 'initial turn report')
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    await pauseReviewedTeamsForParent(h.parentId, 'system')
+    const launch = getTeamRuntimeLaunches(h.parentId, h.teamName)[0]!
+    const before = h.memberRequests('reader').length
+    const startSession = h.service.startSession.bind(h.service)
+    let attempted = false
+    const spy = spyOn(h.service, 'startSession').mockImplementation(async (...args: Parameters<typeof startSession>) => {
+      if (args[0] === h.memberIds.reader) {
+        attempted = true
+        throw new Error('fixture command restart failure')
+      }
+      return startSession(...args)
+    })
+    try {
+      await messageMember(h, 'reader', 'user', '/compact')
+      await h.waitFor(() => attempted, 'failing command restart attempt')
+      await h.waitFor(async () => (await h.teamMember('reader'))?.lastError?.includes('fixture command restart failure') === true, 'restart failure recorded')
+      await h.waitFor(() => [...launch.workers.values()][0]?.starting === undefined, 'failed restart to settle')
+      const told = await userMessagesLead(h)
+      expect(told).toHaveLength(1)
+      expect(told[0]).toContain('was paused by a runtime interruption')
+      expect(told[0]).not.toContain('stopped on an error')
+      expect(told[0]).toContain('- reader (stopped by a runtime interruption): #1 Task for reader (pending)')
+      expect(h.memberRequests('reader')).toHaveLength(before)
+      expect([...launch.workers.values()][0]).toMatchObject({ stoppedBySystem: true, stoppedByUser: false })
+    } finally {
+      spy.mockRestore()
+    }
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('a newer pause during a command restart replaces the preserved stop cause', async () => {
+  const h = await startHarness(['reader'])
+  const { pauseReviewedTeamsForParent } = await import('./teamRuntimeControlService.js')
+  const { getTeamRuntimeLaunches, holdTeamRuntimeLaunch } = await import('./teamPlanRuntime.js')
+  try {
+    await h.waitFor(async () => (await h.leadNotifications()).length === 1, 'initial turn report')
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    await pauseReviewedTeamsForParent(h.parentId, 'system')
+    const launch = getTeamRuntimeLaunches(h.parentId, h.teamName)[0]!
+    const before = h.memberRequests('reader').length
+    const startSession = h.service.startSession.bind(h.service)
+    let entered = false
+    let releaseStart!: () => void
+    const gate = new Promise<void>(resolve => { releaseStart = resolve })
+    const spy = spyOn(h.service, 'startSession').mockImplementation(async (...args: Parameters<typeof startSession>) => {
+      if (args[0] === h.memberIds.reader && !entered) {
+        entered = true
+        await gate
+      }
+      return startSession(...args)
+    })
+    try {
+      await messageMember(h, 'reader', 'user', '/compact')
+      await h.waitFor(() => entered, 'command restart to enter startSession')
+      expect(holdTeamRuntimeLaunch(launch, 'user')).toBe(true)
+      releaseStart()
+      await h.waitFor(() => [...launch.workers.values()][0]?.starting === undefined, 'interrupted command restart to settle')
+      await new Promise(resolve => setTimeout(resolve, 300))
+      expect([...launch.workers.values()][0]).toMatchObject({ stoppedByUser: true, stoppedBySystem: false })
+      expect(launch.pauseCause).toBe('user')
+      expect(h.memberRequests('reader')).toHaveLength(before)
+    } finally {
+      releaseStart()
+      spy.mockRestore()
+    }
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('an owned system hold adopts an already-persisted user barrier and releases pending', async () => {
+  const h = await startHarness(['reader'])
+  const store = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const { pauseReviewedTeamsForParent } = await import('./teamRuntimeControlService.js')
+  const { getTeamRuntimeLaunches, holdTeamRuntimeLaunch } = await import('./teamPlanRuntime.js')
+  const { readTeamFile } = await import('../../utils/swarm/teamHelpers.js')
+  try {
+    await waitForInitialReports(h)
+    const launch = getTeamRuntimeLaunches(h.parentId, h.teamName)[0]!
+    const identity = store.teamControlIdentity(readTeamFile(h.teamName)!)
+    const recorded = await store.mutateTeamRuntimeControl(h.teamName, identity, current => ({
+      ...current, status: 'paused', pauseCause: 'user', pausedAt: Date.now(), error: undefined,
+    }))
+    expect(holdTeamRuntimeLaunch(launch, 'system')).toBe(true)
+    expect(launch.pausePending).toBe(true)
+    await pauseReviewedTeamsForParent(h.parentId, 'system', { alreadyHeld: true })
+    expect(await store.readTeamRuntimeControl(h.teamName, identity)).toEqual(recorded)
+    expect(launch.pauseCause).toBe('user')
+    expect(launch.pausePending).not.toBe(true)
+    expect([...launch.workers.values()].every(worker => worker.stoppedByUser === true && worker.stoppedBySystem === false)).toBe(true)
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('overlapping automatic resume triggers produce one recovery and one member turn', async () => {
+  const h = await startHarness(['reader'])
+  const { pauseReviewedTeamsForParent, requestAutomaticTeamResume, autoResumeQueueSizeForTests } = await import('./teamRuntimeControlService.js')
+  const originalRequest = h.service.requestControl.bind(h.service)
+  let releaseResume!: () => void
+  const resumeGate = new Promise<void>(resolve => { releaseResume = resolve })
+  let resumeEntered = false
+  const spy = spyOn(h.service, 'requestControl').mockImplementation(async (...args: Parameters<typeof originalRequest>) => {
+    if (args[0] === h.parentId && args[1].subtype === 'team_runtime_resume') {
+      resumeEntered = true
+      await resumeGate
+    }
+    return originalRequest(...args)
+  })
+  try {
+    await waitForInitialReports(h)
+    const before = h.memberRequests('reader').length
+    await pauseReviewedTeamsForParent(h.parentId, 'system')
+    await h.waitFor(() => resumeEntered, 'automatic resume reached lead handshake')
+    const overlapping = Promise.all([requestAutomaticTeamResume(h.parentId), requestAutomaticTeamResume(h.parentId)])
+    releaseResume()
+    await overlapping
+    expect(autoResumeQueueSizeForTests()).toBe(0)
+    await h.waitFor(async () => (await runtimeControl(h)).status === 'running', 'overlapping triggers settle')
+    await h.waitFor(() => h.memberRequests('reader').length === before + 1, 'member resumed once')
+    await new Promise(resolve => setTimeout(resolve, 400))
+    expect(h.memberRequests('reader')).toHaveLength(before + 1)
+    expect((await h.runtimeEvents()).filter(event => event.type === 'resume-received')).toHaveLength(1)
+  } finally {
+    releaseResume()
+    spy.mockRestore()
+    await h.cleanup()
+  }
+}, 30_000)
+test('automatic resume queue removes entries after a failed reconciliation', async () => {
+  const h = await startHarness(['reader'])
+  const { pauseReviewedTeamsForParent, autoResumeQueueSizeForTests } = await import('./teamRuntimeControlService.js')
+  const originalRequest = h.service.requestControl.bind(h.service)
+  let resumeAttempted = false
+  const spy = spyOn(h.service, 'requestControl').mockImplementation(async (...args: Parameters<typeof originalRequest>) => {
+    if (args[0] === h.parentId && args[1].subtype === 'team_runtime_resume') {
+      resumeAttempted = true
+      throw new Error('fixture resume handshake failure')
+    }
+    return originalRequest(...args)
+  })
+  try {
+    await waitForInitialReports(h)
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    await pauseReviewedTeamsForParent(h.parentId, 'system')
+    await h.startLeader(h.parentId)
+    await h.waitFor(() => resumeAttempted, 'automatic resume to attempt its lead handshake')
+    await h.waitFor(() => autoResumeQueueSizeForTests() === 0, 'failed reconciliation queue entry to clear')
+    expect(autoResumeQueueSizeForTests()).toBe(0)
+  } finally {
+    spy.mockRestore()
     await h.cleanup()
   }
 }, 30_000)
@@ -2761,6 +3786,658 @@ for (const failedStatus of ['pausing', 'paused'] as const) {
     }
   }, 30_000)
 }
+
+test('a user pause commits when another writer advances epoch after the snapshot loads', async () => {
+  const h = await startHarness(['reader'])
+  const store = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const { pauseReviewedTeamsForParent } = await import('./teamRuntimeControlService.js')
+  const { readTeamFile } = await import('../../utils/swarm/teamHelpers.js')
+  try {
+    await waitForInitialReports(h)
+    const identity = store.teamControlIdentity(readTeamFile(h.teamName)!)
+    const realMutate = store.mutateTeamRuntimeControl
+    let advanced = false
+    const spy = spyOn(store, 'mutateTeamRuntimeControl').mockImplementation(async (name, target, update) => {
+      if (!advanced && name === h.teamName) {
+        advanced = true
+        // Another writer moves the durable record after the pause loaded its
+        // snapshot but before its mutation runs. A user Stop still wins.
+        await realMutate(name, identity, current => ({
+          ...current, ownerId: 'concurrent-owner', status: 'paused', pauseCause: 'restart',
+          pausedAt: Date.now(), epoch: current.epoch + 1,
+        }))
+      }
+      return realMutate(name, target, update)
+    })
+    try {
+      await pauseReviewedTeamsForParent(h.parentId, 'user')
+    } finally {
+      spy.mockRestore()
+    }
+    expect(advanced).toBe(true)
+    const settled = await store.readTeamRuntimeControl(h.teamName, identity)
+    expect(settled).toMatchObject({ status: 'paused', pauseCause: 'user' })
+    expect(settled?.error).toBeUndefined()
+    expect(h.service.hasSession(h.memberIds.reader!)).toBe(false)
+    const runtime = await import('./teamPlanRuntime.js')
+    expect(runtime.getTeamRuntimeLaunches(h.parentId, h.teamName).every(owner => !owner.pausePending)).toBe(true)
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('migration quiesce persists a runtime interruption and auto-resumes after restart', async () => {
+  const h = await startHarness(['reader'])
+  const runtime = await import('./teamPlanRuntime.js')
+  const store = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const { readTeamFile } = await import('../../utils/swarm/teamHelpers.js')
+  const control = await import('./teamRuntimeControlService.js')
+  try {
+    await waitForInitialReports(h)
+    const launch = runtime.getTeamRuntimeLaunches(h.parentId, h.teamName)[0]!
+    await runtime.quiesceTeamPlanRuntimesForMigration()
+    expect(launch.pauseCause).toBe('system')
+    expect(launch.pausedAt).toBeDefined()
+    expect([...launch.workers.values()].every(worker => worker.stoppedBySystem === true && worker.stoppedByUser === false)).toBe(true)
+    const told = await userMessagesLead(h)
+    expect(told).toHaveLength(1)
+    expect(told[0]).toContain('was paused by a runtime interruption')
+    expect(told[0]).not.toContain('The user stopped')
+    await h.waitFor(async () => (await h.teamMember('reader'))?.isActive === false, 'migration pause marked the roster inactive')
+    const identity = store.teamControlIdentity(readTeamFile(h.teamName)!)
+    expect(await store.readTeamRuntimeControl(h.teamName, identity)).toMatchObject({
+      status: 'paused', pauseCause: 'system', pauseBarrier: true,
+    })
+
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    runtime.forgetTeamPlanRuntimesForTests()
+    const before = h.requests.length
+    await h.startRootLeader(h.parentId)
+    try {
+      await h.waitFor(async () => {
+        const current = await store.readTeamRuntimeControl(h.teamName, identity)
+        return current?.status === 'running' && control.autoResumeQueueSizeForTests() === 0
+      }, 'migration pause resumes after restart', 30_000)
+      await h.waitFor(() => h.requests.length > before, 'member resumes after migration restart', 30_000)
+    } catch (error) {
+      console.error('[Team supervisor fixture] Migration auto-resume timeout', JSON.stringify({
+        control: await store.readTeamRuntimeControl(h.teamName, identity).catch(failure => String(failure)),
+        launches: runtime.getTeamRuntimeLaunches(h.parentId, h.teamName).map(owner => ({
+          planId: owner.plan.planId, running: owner.running, stopped: owner.stopped, pauseCause: owner.pauseCause,
+          pausedAt: owner.pausedAt, controlResuming: owner.controlResuming, pausePending: owner.pausePending,
+          workers: [...owner.workers.values()].map(worker => ({ sessionId: worker.sessionId, present: h.service.hasSession(worker.sessionId) })),
+        })),
+        rootPresent: h.service.hasSession(h.parentId),
+        queueSize: control.autoResumeQueueSizeForTests(),
+        events: await h.runtimeEvents(),
+      }))
+      throw error
+    }
+    expect(h.memberRequests('reader').at(-1)?.resumed).toBe(h.memberIds.reader)
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('a system interruption leaves an authorized resume running after a member is already delivered', async () => {
+  const h = await startHarness(['reader'])
+  const store = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const realMutate = store.mutateTeamRuntimeControl
+  let enteredResolve!: () => void
+  let releaseResolve!: () => void
+  const entered = new Promise<void>(resolve => { enteredResolve = resolve })
+  const release = new Promise<void>(resolve => { releaseResolve = resolve })
+  let held = false
+  let spy: { mockRestore(): void } | undefined
+  try {
+    await waitForInitialReports(h)
+    await pauseReviewedTeam(h)
+    const before = h.memberRequests('reader').length
+    const sessionId = h.memberIds.reader!
+    spy = spyOn(store, 'mutateTeamRuntimeControl').mockImplementation(async (name, target, update) => {
+      const result = await realMutate(name, target, update)
+      if (!held && name === h.teamName && result.status === 'resuming' && result.resume?.startedSessionIds.includes(sessionId)) {
+        held = true
+        enteredResolve()
+        await release
+      }
+      return result
+    })
+    const resuming = resumeReviewedTeam(h)
+    await entered
+    const identity = { leadSessionId: h.parentId, incarnationId: h.incarnationId }
+    expect(await store.readTeamRuntimeControl(h.teamName, identity)).toMatchObject({ status: 'resuming' })
+    expect(h.service.hasSession(sessionId)).toBe(true)
+
+    h.service.sendInterrupt(h.parentId, { teamPauseCause: 'system' })
+    await h.service.waitForTeamWorkersStopped(h.parentId)
+    expect(h.service.hasSession(sessionId)).toBe(true)
+    expect(await store.readTeamRuntimeControl(h.teamName, identity)).toMatchObject({ status: 'resuming' })
+
+    releaseResolve()
+    expect((await resuming).status).toBe('running')
+    await h.waitFor(() => h.memberRequests('reader').length === before + 1, 'one resumed member turn')
+    const settled = await store.readTeamRuntimeControl(h.teamName, identity)
+    expect(settled).toMatchObject({ status: 'running', pauseBarrier: false })
+    expect(settled?.pauseCause).toBeUndefined()
+  } finally {
+    releaseResolve?.()
+    spy?.mockRestore()
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('a user Stop still cancels an authorized resume', async () => {
+  const h = await startHarness(['reader'])
+  const store = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  try {
+    await waitForInitialReports(h)
+    await pauseReviewedTeam(h)
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    process.env.FIXTURE_TEAM_RUNTIME_RESUME_DELAY_MS = '900'
+    const before = h.memberRequests('reader').length
+    const pending = resumeReviewedTeam(h).catch(error => error)
+    await h.waitFor(async () => (await runtimeControl(h)).status === 'resuming', 'resume reservation')
+    h.service.sendInterrupt(h.parentId)
+    await h.service.waitForTeamWorkersStopped(h.parentId)
+    expect(await pending).toBeInstanceOf(Error)
+    const settled = await store.readTeamRuntimeControl(h.teamName, { leadSessionId: h.parentId, incarnationId: h.incarnationId })
+    expect(settled).toMatchObject({ status: 'paused', pauseCause: 'user', pauseBarrier: true })
+    expect(h.service.hasSession(h.memberIds.reader!)).toBe(false)
+    await new Promise(resolve => setTimeout(resolve, 300))
+    expect(h.memberRequests('reader')).toHaveLength(before)
+  } finally {
+    delete process.env.FIXTURE_TEAM_RUNTIME_RESUME_DELAY_MS
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('migration quiesce of an in-flight resume keeps its request and delivered receipt across restart', async () => {
+  const h = await startHarness(['reader'])
+  const runtime = await import('./teamPlanRuntime.js')
+  const store = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const realMutate = store.mutateTeamRuntimeControl
+  let enteredResolve!: () => void
+  let releaseResolve!: () => void
+  const entered = new Promise<void>(resolve => { enteredResolve = resolve })
+  const release = new Promise<void>(resolve => { releaseResolve = resolve })
+  let held = false
+  let spy: { mockRestore(): void } | undefined
+  try {
+    await waitForInitialReports(h)
+    await pauseReviewedTeam(h)
+    const before = h.memberRequests('reader').length
+    const sessionId = h.memberIds.reader!
+    spy = spyOn(store, 'mutateTeamRuntimeControl').mockImplementation(async (name, target, update) => {
+      const result = await realMutate(name, target, update)
+      if (!held && name === h.teamName && result.status === 'resuming' && result.resume?.startedSessionIds.includes(sessionId)) {
+        held = true
+        enteredResolve()
+        await release
+      }
+      return result
+    })
+    const action = await resumeAction(h)
+    const pending = resumeReviewedTeam(h, action).catch(error => error)
+    await entered
+    expect(h.memberRequests('reader')).toHaveLength(before + 1)
+
+    await runtime.quiesceTeamPlanRuntimesForMigration()
+    const identity = { leadSessionId: h.parentId, incarnationId: h.incarnationId }
+    const interrupted = await store.readTeamRuntimeControl(h.teamName, identity)
+    expect(interrupted).toMatchObject({
+      status: 'partial', pauseCause: 'system', pauseBarrier: true,
+      resume: { requestId: action.requestId, startedSessionIds: [sessionId] },
+    })
+    expect(interrupted?.resume?.epoch).toBe(interrupted?.epoch)
+    releaseResolve()
+    expect(await pending).toBeInstanceOf(Error)
+    spy.mockRestore()
+    spy = undefined
+
+    expect(h.service.hasSession(sessionId)).toBe(false)
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    runtime.forgetTeamPlanRuntimesForTests()
+    await h.startRootLeader(h.parentId)
+    await h.waitFor(async () => (await runtimeControl(h)).status === 'running', 'automatic retry of the interrupted resume', 30_000)
+    await h.waitFor(() => h.memberRequests('reader').length === before + 2, 'dead delivered member continues once after restart', 30_000)
+    expect(h.service.hasSession(sessionId)).toBe(true)
+    expect(h.memberRequests('reader').at(-1)?.resumed).toBe(sessionId)
+    await new Promise(resolve => setTimeout(resolve, 350))
+    expect(h.memberRequests('reader')).toHaveLength(before + 2)
+    const received = (await h.runtimeEvents()).filter(event => event.type === 'resume-received' && event.request?.request_id === action.requestId)
+    expect(received).toHaveLength(2)
+    const settled = await store.readTeamRuntimeControl(h.teamName, identity)
+    expect(settled?.pauseCause).toBeUndefined()
+    expect(settled?.pauseBarrier).toBe(false)
+  } finally {
+    releaseResolve?.()
+    spy?.mockRestore()
+    await h.cleanup()
+  }
+}, 40_000)
+
+test('a dead delivered member with no unfinished ready task is not restarted after migration', async () => {
+  const h = await startHarness(['reader'])
+  const runtime = await import('./teamPlanRuntime.js')
+  const store = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const tasksModule = await import('../../utils/tasks.js')
+  const realMutate = store.mutateTeamRuntimeControl
+  let enteredResolve!: () => void
+  let releaseResolve!: () => void
+  const entered = new Promise<void>(resolve => { enteredResolve = resolve })
+  const release = new Promise<void>(resolve => { releaseResolve = resolve })
+  let held = false
+  let spy: { mockRestore(): void } | undefined
+  try {
+    await waitForInitialReports(h)
+    await pauseReviewedTeam(h)
+    const before = h.memberRequests('reader').length
+    const sessionId = h.memberIds.reader!
+    spy = spyOn(store, 'mutateTeamRuntimeControl').mockImplementation(async (name, target, update) => {
+      const result = await realMutate(name, target, update)
+      if (!held && name === h.teamName && result.status === 'resuming' && result.resume?.startedSessionIds.includes(sessionId)) {
+        held = true
+        enteredResolve()
+        await release
+      }
+      return result
+    })
+    const action = await resumeAction(h)
+    const pending = resumeReviewedTeam(h, action).catch(error => error)
+    await entered
+    expect(h.memberRequests('reader')).toHaveLength(before + 1)
+    const listId = tasksModule.getCanonicalTeamTaskListId(h.teamName)
+    const task = (await tasksModule.listTasks(listId)).find(item => item.owner === 'reader')!
+    await tasksModule.updateTask(listId, task.id, { status: 'completed' })
+    await runtime.quiesceTeamPlanRuntimesForMigration()
+    const identity = { leadSessionId: h.parentId, incarnationId: h.incarnationId }
+    const interrupted = await store.readTeamRuntimeControl(h.teamName, identity)
+    expect(interrupted).toMatchObject({
+      status: 'partial', pauseCause: 'system', pauseBarrier: true,
+      resume: { requestId: action.requestId, startedSessionIds: [sessionId] },
+    })
+    expect(interrupted?.resume?.epoch).toBe(interrupted?.epoch)
+    releaseResolve()
+    expect(await pending).toBeInstanceOf(Error)
+    spy.mockRestore()
+    spy = undefined
+
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    runtime.forgetTeamPlanRuntimesForTests()
+    await h.startRootLeader(h.parentId)
+    await h.waitFor(async () => (await runtimeControl(h)).status === 'running', 'completed work does not need a member restart', 30_000)
+    await new Promise(resolve => setTimeout(resolve, 350))
+    expect(h.service.hasSession(sessionId)).toBe(false)
+    expect(h.memberRequests('reader')).toHaveLength(before + 1)
+    const settled = await store.readTeamRuntimeControl(h.teamName, identity)
+    expect(settled?.pauseCause).toBeUndefined()
+    expect(settled?.pauseBarrier).toBe(false)
+  } finally {
+    releaseResolve?.()
+    spy?.mockRestore()
+    await h.cleanup()
+  }
+}, 40_000)
+
+test('a migration resume interruption keeps receipts and blocks retry until an unconfirmed stop is replaced', async () => {
+  const h = await startHarness(['reader'])
+  const runtime = await import('./teamPlanRuntime.js')
+  const store = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const realMutate = store.mutateTeamRuntimeControl
+  const originalStop = h.service.stopSessionAndWait.bind(h.service)
+  let enteredResolve!: () => void
+  let releaseResolve!: () => void
+  const entered = new Promise<void>(resolve => { enteredResolve = resolve })
+  const release = new Promise<void>(resolve => { releaseResolve = resolve })
+  let held = false
+  let failedStop = false
+  let releaseReplies: (() => void) | undefined
+  let mutateSpy: { mockRestore(): void } | undefined
+  let stopSpy: { mockRestore(): void } | undefined
+  try {
+    await waitForInitialReports(h)
+    await pauseReviewedTeam(h)
+    releaseReplies = h.holdReplies()
+    const before = h.memberRequests('reader').length
+    const sessionId = h.memberIds.reader!
+    mutateSpy = spyOn(store, 'mutateTeamRuntimeControl').mockImplementation(async (name, target, update) => {
+      const result = await realMutate(name, target, update)
+      if (!held && name === h.teamName && result.status === 'resuming' && result.resume?.startedSessionIds.includes(sessionId)) {
+        held = true
+        enteredResolve()
+        await release
+      }
+      return result
+    })
+    stopSpy = spyOn(h.service, 'stopSessionAndWait').mockImplementation(async (id, ...args) => {
+      if (!failedStop && id === sessionId) {
+        failedStop = true
+        throw new Error('Fixture member did not confirm exit')
+      }
+      return originalStop(id, ...args)
+    })
+    const action = await resumeAction(h)
+    const pending = resumeReviewedTeam(h, action).catch(error => error)
+    await entered
+    await runtime.quiesceTeamPlanRuntimesForMigration()
+    const identity = { leadSessionId: h.parentId, incarnationId: h.incarnationId }
+    const interrupted = await store.readTeamRuntimeControl(h.teamName, identity)
+    expect(failedStop).toBe(true)
+    expect(interrupted).toMatchObject({
+      status: 'partial', pauseCause: 'system', pauseBarrier: true,
+      error: expect.stringContaining('have not confirmed that they stopped'),
+      memberErrors: { [sessionId]: 'Fixture member did not confirm exit' },
+      resume: { requestId: action.requestId, startedSessionIds: [sessionId] },
+    })
+    expect(interrupted?.resume?.epoch).toBe(interrupted?.epoch)
+    expect(h.service.hasSession(sessionId)).toBe(true)
+    expect((await h.teamMember('reader'))?.isActive).toBe(true)
+    releaseResolve()
+    expect(await pending).toBeInstanceOf(Error)
+    stopSpy.mockRestore()
+    stopSpy = undefined
+    releaseReplies()
+    releaseReplies = undefined
+    await originalStop(sessionId, undefined, { requireExit: true })
+
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    runtime.forgetTeamPlanRuntimesForTests()
+    await h.startRootLeader(h.parentId)
+    await new Promise(resolve => setTimeout(resolve, 700))
+    const settled = await store.readTeamRuntimeControl(h.teamName, identity)
+    expect(settled).toMatchObject({ status: 'partial', pauseCause: 'system' })
+    expect(settled?.error).toContain('have not confirmed that they stopped')
+    expect(settled?.resume?.epoch).toBe(settled?.epoch)
+    expect(h.memberRequests('reader')).toHaveLength(before + 1)
+    await expect(resumeReviewedTeam(h)).rejects.toThrow('Pause again')
+
+    await pauseReviewedTeam(h)
+    const recovered = await resumeReviewedTeam(h)
+    expect(recovered.status).toBe('running')
+    await h.waitFor(() => h.memberRequests('reader').length === before + 2, 'confirmed re-pause allows one fresh resume', 30_000)
+    expect(h.memberRequests('reader').at(-1)?.resumed).toBe(sessionId)
+  } finally {
+    releaseReplies?.()
+    releaseResolve?.()
+    stopSpy?.mockRestore()
+    mutateSpy?.mockRestore()
+    await h.cleanup()
+  }
+}, 50_000)
+
+test('a failed stop under an existing user pause stays unconfirmed across restart until a fresh pause', async () => {
+  const h = await startHarness(['reader'])
+  const { pauseReviewedTeamsForParent } = await import('./teamRuntimeControlService.js')
+  const runtime = await import('./teamPlanRuntime.js')
+  const store = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const { readTeamFile } = await import('../../utils/swarm/teamHelpers.js')
+  const originalStop = h.service.stopSessionAndWait.bind(h.service)
+  let releaseReplies: (() => void) | undefined
+  let stopSpy: { mockRestore(): void } | undefined
+  try {
+    await waitForInitialReports(h)
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    await pauseReviewedTeamsForParent(h.parentId, 'user')
+    const identity = store.teamControlIdentity(readTeamFile(h.teamName)!)
+    expect(await store.readTeamRuntimeControl(h.teamName, identity)).toMatchObject({ status: 'paused', pauseCause: 'user', pauseBarrier: true })
+    const before = h.memberRequests('reader').length
+    releaseReplies = h.holdReplies()
+    await messageMember(h, 'reader', 'user', '/compact')
+    await h.waitFor(() => h.memberRequests('reader').length > before, 'command turn started on the paused team')
+    const sessionId = h.memberIds.reader!
+    await h.waitFor(() => h.service.hasSession(sessionId), 'command member process alive')
+    stopSpy = spyOn(h.service, 'stopSessionAndWait').mockImplementation(async (id, ...args) => {
+      if (id === sessionId) throw new Error('Fixture member did not confirm exit')
+      return originalStop(id, ...args)
+    })
+
+    await pauseReviewedTeamsForParent(h.parentId, 'system')
+    const failed = await store.readTeamRuntimeControl(h.teamName, identity)
+    expect(failed).toMatchObject({
+      status: 'paused', pauseCause: 'user', pauseBarrier: true,
+      memberErrors: { [sessionId]: 'Fixture member did not confirm exit' },
+    })
+    expect(failed?.error).toContain('have not confirmed that they stopped')
+    expect(h.service.hasSession(sessionId)).toBe(true)
+    expect(await h.teamMember('reader')).toMatchObject({ isActive: true, terminated: false })
+
+    stopSpy.mockRestore()
+    stopSpy = undefined
+    releaseReplies()
+    releaseReplies = undefined
+    await originalStop(sessionId, undefined, { requireExit: true })
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    runtime.forgetTeamPlanRuntimesForTests()
+    await h.startRootLeader(h.parentId)
+    let rejected: Error | undefined
+    try { await resumeReviewedTeam(h) } catch (error) { rejected = error as Error }
+    expect(rejected).toBeInstanceOf(Error)
+    expect(rejected?.message).toContain('Pause again')
+    await new Promise(resolve => setTimeout(resolve, 350))
+    expect(h.memberRequests('reader')).toHaveLength(before + 1)
+    expect(h.service.hasSession(sessionId)).toBe(false)
+
+    const confirmed = await pauseReviewedTeam(h)
+    expect(confirmed.status).toBe('paused')
+    const cleared = await store.readTeamRuntimeControl(h.teamName, identity)
+    expect(cleared?.memberErrors).toBeUndefined()
+    expect(cleared?.error).toBeUndefined()
+    expect(cleared?.pauseCause).toBe('user')
+    expect((await resumeReviewedTeam(h)).status).toBe('running')
+    await h.waitFor(() => h.memberRequests('reader').length === before + 2, 'fresh confirmed pause allows one continuation')
+    expect(h.memberRequests('reader').at(-1)?.resumed).toBe(sessionId)
+  } finally {
+    releaseReplies?.()
+    stopSpy?.mockRestore()
+    await h.cleanup()
+  }
+}, 50_000)
+
+test('a confirmed runtime stop clears stale stop failures under an existing pause barrier', async () => {
+  const h = await startHarness(['reader'])
+  const { pauseReviewedTeamsForParent } = await import('./teamRuntimeControlService.js')
+  const store = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const { readTeamFile } = await import('../../utils/swarm/teamHelpers.js')
+  const originalStop = h.service.stopSessionAndWait.bind(h.service)
+  let releaseReplies: (() => void) | undefined
+  let stopSpy: { mockRestore(): void } | undefined
+  let failedOnce = false
+  try {
+    await waitForInitialReports(h)
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    await pauseReviewedTeamsForParent(h.parentId, 'user')
+    const identity = store.teamControlIdentity(readTeamFile(h.teamName)!)
+    const paused = await store.readTeamRuntimeControl(h.teamName, identity)
+    const before = h.memberRequests('reader').length
+    releaseReplies = h.holdReplies()
+    await messageMember(h, 'reader', 'user', '/compact')
+    await h.waitFor(() => h.memberRequests('reader').length > before, 'command turn started on the paused team')
+    const sessionId = h.memberIds.reader!
+    await h.waitFor(() => h.service.hasSession(sessionId), 'command member process alive')
+    stopSpy = spyOn(h.service, 'stopSessionAndWait').mockImplementation(async (id, ...args) => {
+      if (!failedOnce && id === sessionId) {
+        failedOnce = true
+        throw new Error('Fixture member did not confirm exit')
+      }
+      return originalStop(id, ...args)
+    })
+    await pauseReviewedTeamsForParent(h.parentId, 'system')
+    expect((await store.readTeamRuntimeControl(h.teamName, identity))?.memberErrors?.[sessionId]).toBe('Fixture member did not confirm exit')
+    stopSpy.mockRestore()
+    stopSpy = undefined
+    releaseReplies()
+    releaseReplies = undefined
+    await h.waitFor(async () => (await h.teamMember('reader'))?.isActive === false, 'command turn finished under the existing pause barrier')
+
+    await pauseReviewedTeamsForParent(h.parentId, 'system')
+    const cleared = await store.readTeamRuntimeControl(h.teamName, identity)
+    expect(cleared).toMatchObject({ status: 'paused', pauseCause: 'user', pauseBarrier: true, epoch: paused?.epoch })
+    expect(cleared?.memberErrors).toBeUndefined()
+    expect(cleared?.error).toBeUndefined()
+    expect(h.service.hasSession(sessionId)).toBe(false)
+    expect((await resumeReviewedTeam(h)).status).toBe('running')
+    await h.waitFor(() => h.memberRequests('reader').length === before + 2, 'cleared stop failure no longer blocks resume')
+    expect(h.memberRequests('reader').at(-1)?.resumed).toBe(sessionId)
+  } finally {
+    releaseReplies?.()
+    stopSpy?.mockRestore()
+    await h.cleanup()
+  }
+}, 50_000)
+
+test('a failed pause completion write retains the collected member stop errors', async () => {
+  const h = await startHarness(['reader'])
+  const { pauseReviewedTeamsForParent } = await import('./teamRuntimeControlService.js')
+  const store = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const { readTeamFile } = await import('../../utils/swarm/teamHelpers.js')
+  const originalStop = h.service.stopSessionAndWait.bind(h.service)
+  const realMutate = store.mutateTeamRuntimeControl
+  let stopSpy: { mockRestore(): void } | undefined
+  let mutateSpy: { mockRestore(): void } | undefined
+  try {
+    await waitForInitialReports(h)
+    const sessionId = h.memberIds.reader!
+    stopSpy = spyOn(h.service, 'stopSessionAndWait').mockImplementation(async (id, ...args) => {
+      if (id === sessionId) throw new Error('Fixture member did not confirm exit')
+      return originalStop(id, ...args)
+    })
+    let failCompletion = true
+    mutateSpy = spyOn(store, 'mutateTeamRuntimeControl').mockImplementation(async (name, target, update) => {
+      if (failCompletion && name === h.teamName && typeof (target as { expectedEpoch?: number }).expectedEpoch === 'number') {
+        failCompletion = false
+        throw new Error('Fixture final pause write failed')
+      }
+      return realMutate(name, target, update)
+    })
+
+    await pauseReviewedTeamsForParent(h.parentId, 'user')
+    const identity = store.teamControlIdentity(readTeamFile(h.teamName)!)
+    const failed = await store.readTeamRuntimeControl(h.teamName, identity)
+    expect(failed).toMatchObject({
+      status: 'partial', pauseCause: 'user', pauseBarrier: true,
+      memberErrors: { [sessionId]: 'Fixture member did not confirm exit' },
+    })
+    expect(failed?.error).toContain('have not confirmed that they stopped')
+    expect(failed?.error).toContain('Fixture final pause write failed')
+    expect(h.service.hasSession(sessionId)).toBe(true)
+    expect((await h.teamMember('reader'))?.terminated).not.toBe(true)
+    stopSpy.mockRestore()
+    stopSpy = undefined
+    mutateSpy.mockRestore()
+    mutateSpy = undefined
+    expect((await pauseReviewedTeam(h)).status).toBe('paused')
+    expect((await store.readTeamRuntimeControl(h.teamName, identity))?.memberErrors).toBeUndefined()
+  } finally {
+    stopSpy?.mockRestore()
+    mutateSpy?.mockRestore()
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('replaying the same resume request restarts a delivered member whose session died', async () => {
+  const h = await startHarness(['reader', 'writer'])
+  const { ProviderService } = await import('./providerService.js')
+  const store = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const { readTeamFile } = await import('../../utils/swarm/teamHelpers.js')
+  try {
+    await waitForInitialReports(h)
+    await pauseReviewedTeam(h)
+    const providers = new ProviderService()
+    const missing = await providers.addProvider({ presetId: 'custom', name: 'temporary writer provider', baseUrl: h.upstreamUrl, apiKey: 'fake', models: { main: 'writer-model', sonnet: 'writer-model', opus: 'writer-model', haiku: 'writer-model' } })
+    await saveMemberRuntime(h, 'writer', { providerId: missing.id, modelId: 'writer-model' })
+    await providers.deleteProvider(missing.id)
+    const identity = store.teamControlIdentity(readTeamFile(h.teamName)!)
+    const before = h.memberRequests('reader').length
+    const readerSession = h.memberIds.reader!
+    const action = await resumeAction(h)
+    const first = await resumeReviewedTeam(h, action)
+    expect(first.status).toBe('partial')
+    expect(first.members.find(member => member.name === 'writer')).toMatchObject({ status: 'failed' })
+    await h.waitFor(() => h.memberRequests('reader').length === before + 1, 'reader admitted by the first resume')
+    await h.waitFor(async () => (await h.teamMember('reader'))?.isActive === false, 'reader finishes its admitted turn')
+    const delivered = await store.readTeamRuntimeControl(h.teamName, identity)
+    expect(delivered).toMatchObject({ status: 'partial', resume: { requestId: action.requestId } })
+    expect(delivered?.resume?.startedSessionIds).toContain(readerSession)
+    expect(h.service.hasSession(readerSession)).toBe(true)
+
+    await h.service.stopSessionAndWait(readerSession, 1000, { requireExit: true })
+    expect(h.service.hasSession(readerSession)).toBe(false)
+    expect(await store.readTeamRuntimeControl(h.teamName, identity)).toEqual(delivered)
+
+    const replay = await resumeReviewedTeam(h, action)
+    expect(replay.status).toBe('partial')
+    expect(replay.members.find(member => member.name === 'writer')?.error).toBeTruthy()
+    await h.waitFor(() => h.memberRequests('reader').length === before + 2, 'dead delivered reader restarts on the same request')
+    await h.waitFor(() => h.service.hasSession(readerSession), 'reader process is alive again')
+    expect(h.memberRequests('reader').at(-1)?.resumed).toBe(readerSession)
+    await new Promise(resolve => setTimeout(resolve, 650))
+    expect(h.memberRequests('reader')).toHaveLength(before + 2)
+    const settled = await store.readTeamRuntimeControl(h.teamName, identity)
+    expect(settled).toMatchObject({ status: 'partial', resume: { requestId: action.requestId } })
+    expect(settled?.resume?.startedSessionIds).toContain(readerSession)
+  } finally {
+    await h.cleanup()
+  }
+}, 40_000)
+
+test('migration quiesce keeps an existing user pause barrier', async () => {
+  const h = await startHarness(['reader'])
+  const runtime = await import('./teamPlanRuntime.js')
+  const store = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  try {
+    await waitForInitialReports(h)
+    await pauseReviewedTeam(h)
+    const identity = { leadSessionId: h.parentId, incarnationId: h.incarnationId }
+    const before = await store.readTeamRuntimeControl(h.teamName, identity)
+    const requests = h.requests.length
+    await runtime.quiesceTeamPlanRuntimesForMigration()
+    const after = await store.readTeamRuntimeControl(h.teamName, identity)
+    expect(after).toMatchObject({
+      status: 'paused', pauseCause: 'user', pauseBarrier: true,
+      epoch: before?.epoch, revision: before?.revision,
+    })
+    expect(h.requests).toHaveLength(requests)
+    expect(h.service.hasSession(h.memberIds.reader!)).toBe(false)
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('a legacy partial pause blocks automatic wake after restart until an explicit resume', async () => {
+  const h = await startHarness(['reader'])
+  const runtime = await import('./teamPlanRuntime.js')
+  const store = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const { getTeamDir } = await import('../../utils/swarm/teamHelpers.js')
+  try {
+    await waitForInitialReports(h)
+    await pauseReviewedTeam(h)
+    const identity = { leadSessionId: h.parentId, incarnationId: h.incarnationId }
+    const paused = await store.readTeamRuntimeControl(h.teamName, identity)
+    const { pauseBarrier: _pauseBarrier, pauseCause: _pauseCause, ...legacy } = paused!
+    await writeFile(join(getTeamDir(h.teamName), 'runtime-control.json'), JSON.stringify({
+      ...legacy, status: 'partial', error: 'Could not confirm the team pause: storage failed. Pause again before editing or resuming.',
+    }))
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    runtime.forgetTeamPlanRuntimesForTests()
+    const before = h.memberRequests('reader').length
+    await h.startRootLeader(h.parentId)
+    await h.waitFor(async () => (await store.readTeamRuntimeControl(h.teamName, identity))?.pauseCause === 'user', 'legacy barrier normalization')
+    await new Promise(resolve => setTimeout(resolve, 600))
+    expect(h.memberRequests('reader')).toHaveLength(before)
+    const legacyBarrier = await store.readTeamRuntimeControl(h.teamName, identity)
+    expect(legacyBarrier).toMatchObject({
+      status: 'partial', pauseCause: 'user', pauseBarrier: true,
+      error: 'Could not confirm the team pause: storage failed. Pause again before editing or resuming.',
+    })
+
+    expect((await resumeReviewedTeam(h)).status).toBe('running')
+    await h.waitFor(() => h.memberRequests('reader').length === before + 1, 'explicit resume after legacy barrier')
+    expect((await store.readTeamRuntimeControl(h.teamName, identity))?.pauseBarrier).toBe(false)
+  } finally {
+    await h.cleanup()
+  }
+}, 40_000)
 
 test('a follow-up message queued while a member is mid-turn keeps it active and delays idle notification until the queued turn finishes', async () => {
   const { hasActiveTeamWorkForParent } = await import('./teamPlanRuntime.js')

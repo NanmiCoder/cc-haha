@@ -1,6 +1,7 @@
 import { z } from 'zod/v4'
 
 export const teamRuntimeControlStatusSchema = z.enum(['running', 'pausing', 'paused', 'resuming', 'partial'])
+export const teamRuntimePauseCauseSchema = z.enum(['user', 'system', 'restart'])
 export const teamRuntimeControlIdentitySchema = z.object({
   leadSessionId: z.string().min(1),
   incarnationId: z.string().min(1),
@@ -23,7 +24,10 @@ export const teamRuntimeControlRecordSchema = teamRuntimeControlIdentitySchema.e
   status: teamRuntimeControlStatusSchema,
   ownerId: z.string().min(1),
   updatedAt: z.number(),
+  /** Explicit meaning of a partial record. Missing is a legacy barrier. */
+  pauseBarrier: z.boolean().optional(),
   pausedAt: z.number().optional(),
+  pauseCause: teamRuntimePauseCauseSchema.optional(),
   error: z.string().optional(),
   memberErrors: z.record(z.string(), z.string()).optional(),
   resume: z.object({
@@ -35,10 +39,28 @@ export const teamRuntimeControlRecordSchema = teamRuntimeControlIdentitySchema.e
   }).passthrough().optional(),
 }).passthrough()
 
+export type TeamRuntimePauseCause = z.infer<typeof teamRuntimePauseCauseSchema>
 export type TeamRuntimeControlIdentity = z.infer<typeof teamRuntimeControlIdentitySchema>
 export type TeamRuntimeControlAction = z.infer<typeof teamRuntimeControlActionSchema>
 export type TeamMemberRuntimeIdentity = z.infer<typeof teamMemberRuntimeIdentitySchema>
 export type TeamRuntimeControlRecord = z.infer<typeof teamRuntimeControlRecordSchema>
+
+/** A persisted stop failure the runtime must not launder into an ordinary pause. */
+export function hasUnconfirmedTeamStops(control: Pick<TeamRuntimeControlRecord, 'error'>): boolean {
+  return (control.error ?? '').toLowerCase().includes('have not confirmed that they stopped')
+}
+
+/**
+ * A missing cause on paused/pausing/resuming is the pre-runtime-pause user Stop.
+ * A completed resume may leave a non-barrier partial with no cause; older
+ * partial records have no completion marker and stay barriers on upgrade.
+ */
+export function effectiveTeamRuntimePauseCause(control: Pick<TeamRuntimeControlRecord, 'status' | 'pauseCause' | 'pauseBarrier'>): TeamRuntimePauseCause | undefined {
+  if (control.pauseCause !== undefined) return control.pauseCause
+  if (control.status === 'pausing' || control.status === 'paused' || control.status === 'resuming') return 'user'
+  if (control.status === 'partial' && control.pauseBarrier !== false) return 'user'
+  return undefined
+}
 export type TeamRuntimeControlView = Pick<TeamRuntimeControlRecord,
   'schemaVersion' | 'teamName' | 'leadSessionId' | 'incarnationId' | 'revision' | 'epoch' | 'status' | 'updatedAt' | 'error'> & {
   resumeEligibleCount: number

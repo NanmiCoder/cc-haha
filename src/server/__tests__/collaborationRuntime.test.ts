@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test, mock } from 'bun:test'
-import { applyCollaborationRuntime, stopCollaborationRuntime, __resetWebSocketHandlerStateForTests, __markActiveTurnForTests, getSessionTurnState } from '../ws/handler.js'
+import { applyCollaborationRuntime, stopCollaborationRuntime, stopSessionTurn, __resetWebSocketHandlerStateForTests, __markActiveTurnForTests, getSessionTurnState } from '../ws/handler.js'
 import { conversationService } from '../services/conversationService.js'
 import { sessionService } from '../services/sessionService.js'
 import * as catalog from '../services/sessionModelCatalog.js'
@@ -44,7 +44,7 @@ test('Stop remains pending until the underlying process shutdown completes', asy
   spyOn(conversationService, 'stopSessionAndWait').mockImplementation(() => new Promise<void>(resolve => { complete = resolve }))
   __markActiveTurnForTests('worker')
   let finished = false
-  const stopped = stopCollaborationRuntime('worker').then(() => { finished = true })
+  const stopped = stopCollaborationRuntime('worker', 'system').then(() => { finished = true })
   for (let i = 0; i < 10; i++) await Promise.resolve()
   expect(finished).toBe(false)
   complete()
@@ -82,4 +82,17 @@ test('a provider deleted after the collaboration read fails at the launch bounda
   spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({ runtimeProviderId: 'first', runtimeModelId: 'shared-model' } as never)
   spyOn(catalog, 'resolveSessionRuntime').mockRejectedValue(new Error('provider was deleted'))
   await expect(getRuntimeSettings('worker')).rejects.toThrow('provider was deleted')
+})
+test('Stop entry points carry explicit user or runtime causes to the team listener', async () => {
+  const interrupt = spyOn(conversationService, 'sendInterrupt').mockReturnValue(false)
+  await stopCollaborationRuntime('collab-system', 'system')
+  await stopCollaborationRuntime('collab-user', 'user')
+  stopSessionTurn('turn-system', 'system')
+  stopSessionTurn('turn-user', 'user')
+  expect(interrupt.mock.calls).toEqual([
+    ['collab-system', { teamPauseCause: 'system' }],
+    ['collab-user', { teamPauseCause: 'user' }],
+    ['turn-system', { teamPauseCause: 'system' }],
+    ['turn-user', { teamPauseCause: 'user' }],
+  ])
 })

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { copyFile, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { teamRuntimeControlRecordSchema, type TeamRuntimeControlIdentity, type TeamRuntimeControlRecord } from '../../shared/teamRuntimeControl.js'
+import { effectiveTeamRuntimePauseCause, hasUnconfirmedTeamStops, teamRuntimeControlRecordSchema, type TeamRuntimeControlIdentity, type TeamRuntimeControlRecord } from '../../shared/teamRuntimeControl.js'
 import { getErrnoCode } from '../errors.js'
 import { sleep } from '../sleep.js'
 import { getCanonicalTeamTaskListId, withTaskListLifecycleLock } from '../tasks.js'
@@ -98,7 +98,7 @@ export async function ensureTeamRuntimeControl(
     if (current) {
       if (options.approvedLaunch && !hasStartedTeamMembers(team)) {
         if (current.ownerId === ownerId && current.status === 'running' && !options.recoverOwner) return current
-        const { pausedAt: _pausedAt, error: _error, memberErrors: _memberErrors, resume: _resume, ...rest } = current
+        const { pausedAt: _pausedAt, pauseCause: _pauseCause, pauseBarrier: _pauseBarrier, error: _error, memberErrors: _memberErrors, resume: _resume, ...rest } = current
         return writeControl(name, {
           ...rest,
           ownerId,
@@ -106,12 +106,55 @@ export async function ensureTeamRuntimeControl(
           epoch: current.epoch + 1,
           revision: current.revision + 1,
           updatedAt: Date.now(),
+          pauseBarrier: false,
         }, assertHeld)
       }
       if (current.ownerId === ownerId && !options.recoverOwner) return current
       const now = Date.now()
+      const nextEpoch = current.epoch + 1
+      // A new owner fences the old one with a new epoch. An unfinished
+      // resume on a non-running team still owns its request identity and
+      // delivered-member receipts, so carry them into the new epoch instead
+      // of letting recovery mistake them for a fresh attempt.
+      const carryResume = current.resume !== undefined && current.resume.epoch === current.epoch && current.status !== 'running'
+      const resume = carryResume ? { ...current.resume!, epoch: nextEpoch } : current.resume
+      const effectiveCause = effectiveTeamRuntimePauseCause(current)
+      if (current.status === 'partial' && effectiveCause === undefined) {
+        // This resume finished with member failures; it is not a pause barrier.
+        // Keep the record partial without accumulating pause metadata.
+        const { pausedAt: _pausedAt, pauseCause: _pauseCause, ...rest } = current
+        return writeControl(name, {
+          ...rest, ownerId, status: 'partial', epoch: nextEpoch, revision: current.revision + 1,
+          ...(resume !== undefined ? { resume } : {}),
+          pauseBarrier: false,
+          updatedAt: now,
+        }, assertHeld)
+      }
+      if (current.status === 'partial' || (current.status === 'paused' && hasUnconfirmedTeamStops(current))) {
+        // A barrier partial is an unfinished pause or resume. Preserve its
+        // visible errors and live receipt instead of laundering it into a
+        // clean paused record. A paused record with unconfirmed stops is a
+        // barrier partial on takeover, even if an older owner stored the
+        // failure while leaving its status paused. Legacy partials have no
+        // completion marker and take this conservative path with the old
+        // user-Stop meaning.
+        return writeControl(name, {
+          ...current, ownerId, status: 'partial', pauseCause: effectiveCause ?? 'user', pauseBarrier: true,
+          pausedAt: current.pausedAt ?? now, epoch: nextEpoch, revision: current.revision + 1,
+          ...(resume !== undefined ? { resume } : {}),
+          updatedAt: now,
+        }, assertHeld)
+      }
       const pausedAt = current.status === 'running' ? now : current.pausedAt ?? now
-      return writeControl(name, { ...current, ownerId, status: 'paused', epoch: current.epoch + 1, revision: current.revision + 1, pausedAt, updatedAt: now, error: undefined, memberErrors: undefined }, assertHeld)
+      // Preserve a cause already recorded on a paused/resuming team. A
+      // running team is being paused by this takeover; missing causes on
+      // older paused records were the user's Stop and must stay that way.
+      const pauseCause = current.pauseCause ?? (current.status === 'running' ? 'restart' : 'user')
+      return writeControl(name, {
+        ...current, ownerId, status: 'paused', pauseBarrier: true, epoch: nextEpoch, revision: current.revision + 1,
+        pausedAt, pauseCause, ...(resume !== undefined ? { resume } : {}),
+        updatedAt: now, error: undefined, memberErrors: undefined,
+      }, assertHeld)
     }
     if (!options.approvedLaunch) {
       for (const file of ['config.json', 'plan.json']) {
@@ -124,7 +167,7 @@ export async function ensureTeamRuntimeControl(
       }
     }
     const now = Date.now()
-    return writeControl(name, { schemaVersion: 1, teamName: name, ...identity, ownerId, revision: 1, epoch: options.approvedLaunch ? 0 : 1, status: options.approvedLaunch ? 'running' : 'paused', updatedAt: now, ...(options.approvedLaunch ? {} : { pausedAt: now }) }, assertHeld)
+    return writeControl(name, { schemaVersion: 1, teamName: name, ...identity, ownerId, revision: 1, epoch: options.approvedLaunch ? 0 : 1, status: options.approvedLaunch ? 'running' : 'paused', pauseBarrier: options.approvedLaunch ? false : true, updatedAt: now, ...(options.approvedLaunch ? {} : { pausedAt: now, pauseCause: 'restart' }) }, assertHeld)
   })
 }
 

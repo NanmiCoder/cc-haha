@@ -28,6 +28,7 @@ import {
 } from '../services/sessionTurnEvents.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import type { SessionRuntimeSelection } from '../../shared/sessionDelegation.js'
+import type { TeamRuntimePauseCause } from '../../shared/teamRuntimeControl.js'
 import { validateSessionRuntime, resolveSessionRuntime } from '../services/sessionModelCatalog.js'
 import { resolveSessionReferenceContext, splitSessionReferenceContext } from '../services/sessionReferenceContext.js'
 
@@ -1825,8 +1826,8 @@ function sessionTurnConnection(
   }
 }
 
-export function stopSessionTurn(sessionId: string): void {
-  handleStopGeneration(sessionTurnConnection(sessionId, { serverHost: '127.0.0.1', serverPort: 0 }))
+export function stopSessionTurn(sessionId: string, teamPauseCause: TeamRuntimePauseCause): void {
+  handleStopGeneration(sessionTurnConnection(sessionId, { serverHost: '127.0.0.1', serverPort: 0 }), { teamPauseCause })
 }
 
 /** User-issued HTTP stop: mirrors WebSocket `stop_generation` including background task reaping. */
@@ -1863,7 +1864,7 @@ export function interruptUserSession(sessionId: string): void {
 /** Cancel only the scheduled delivery that still owns this session's turn. */
 export function stopScheduledTaskTurn(sessionId: string, messageId: string): void {
   if (activeUserTurns.get(sessionId)?.expectedReplayUuid !== sessionMessageUuid(messageId)) return
-  stopSessionTurn(sessionId)
+  stopSessionTurn(sessionId, 'system')
 }
 
 /** Read the applied process snapshot; never substitute the global provider for a stale explicit choice. */
@@ -1888,10 +1889,10 @@ export async function getCollaborationRuntime(sessionId: string): Promise<Sessio
 }
 
 /** Programmatic user Stop: revoke admissions and wait for process shutdown, not a UI idle frame. */
-export async function stopCollaborationRuntime(sessionId: string): Promise<void> {
+export async function stopCollaborationRuntime(sessionId: string, teamPauseCause: TeamRuntimePauseCause): Promise<void> {
   await enqueueRuntimeTransition(sessionId, async () => {
     const pendingStartup = sessionStartupPromises.get(sessionId)
-    handleStopGeneration(sessionTurnConnection(sessionId, { serverHost: '127.0.0.1', serverPort: 0 }), { reapBackgroundTasks: true })
+    handleStopGeneration(sessionTurnConnection(sessionId, { serverHost: '127.0.0.1', serverPort: 0 }), { reapBackgroundTasks: true, teamPauseCause })
     await conversationService.stopSessionAndWait(sessionId, undefined, { requireExit: true })
     if (pendingStartup) {
       await pendingStartup.catch(() => undefined)
@@ -2947,7 +2948,7 @@ async function handlePlanApprovalWithRuntimeOverride(
   // interrupted result is captured deterministically.
   const turnSettled = waitForTurnResultOrTimeout(sessionId, 10_000)
   finalizePermissionResponse(ws, message)
-  handleStopGeneration(ws)
+  handleStopGeneration(ws, { teamPauseCause: 'system' })
   // Let the CLI write the interrupted result before the restart kills the
   // process. The timeout only bounds a wedged interrupt — the restart's own
   // stopSession is the hard guarantee.
@@ -3758,9 +3759,10 @@ async function restartSessionWithRuntimeConfig(
 
 function handleStopGeneration(
   ws: SessionConnection,
-  options: { reapBackgroundTasks?: boolean } = {},
+  options: { reapBackgroundTasks?: boolean; teamPauseCause?: 'user' | 'system' } = {},
 ) {
   const { sessionId } = ws.data
+  const teamPauseCause = options.teamPauseCause ?? 'user'
   cancelQueuedUserAdmissions(sessionId)
   emitSessionTurnEvent({ type: 'stopped', sessionId })
   const stoppedTurn = activeUserTurns.get(sessionId)
@@ -3840,7 +3842,7 @@ function handleStopGeneration(
   ) {
     // First try graceful interrupt via SDK control message
     if (stoppedTurn.messageSent) addPendingInterruptedTurnResult(sessionId)
-    const interruptSent = conversationService.sendInterrupt(sessionId)
+    const interruptSent = conversationService.sendInterrupt(sessionId, { teamPauseCause })
     if (stoppedTurn.messageSent) {
       if (interruptSent) {
         stoppedTurn.interruptBoundaryPending = true
@@ -3849,12 +3851,12 @@ function handleStopGeneration(
       }
     }
   } else if (stoppedTurn?.interruptBoundaryPending && conversationService.hasSession(sessionId)) {
-    conversationService.pauseTeamWorkers(sessionId)
+    conversationService.pauseTeamWorkers(sessionId, teamPauseCause)
   } else {
     // Team ownership outlives its lead process. Stop must reach the runtime
     // while that process is absent or starting too; an idle UI is not proof
     // that the independent member processes have stopped.
-    conversationService.sendInterrupt(sessionId)
+    conversationService.sendInterrupt(sessionId, { teamPauseCause })
   }
 
   if (
