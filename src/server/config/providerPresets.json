@@ -124,7 +124,7 @@
     "apiFormat": "anthropic",
     "defaultModels": {
       "main": "MiniMax-M3[1m]",
-      "haiku": "MiniMax-M3[1m]",
+      "haiku": "MiniMax-M3.1-Flash[1m]",
       "sonnet": "MiniMax-M3[1m]",
       "opus": "MiniMax-M3[1m]"
     },
@@ -136,6 +136,8 @@
     "modelContextWindows": {
       "MiniMax-M3[1m]": 1000000,
       "MiniMax-M3": 1000000,
+      "MiniMax-M3.1-Flash[1m]": 1000000,
+      "MiniMax-M3.1-Flash": 1000000,
       "MiniMax-M2.7": 204800,
       "MiniMax-M2.7-highspeed": 204800
     }
