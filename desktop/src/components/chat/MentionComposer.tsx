@@ -40,6 +40,8 @@ import { COMPOSER_KBD } from './composerMenuStyles'
 
 export type MentionComposerHandle = {
   focus: () => void
+  /** Focus the editor and put the caret at the end of the draft, ready to type. */
+  focusAtEnd: () => void
   /** Caret/selection as offsets in the projected plain text. */
   getSelectionOffsets: () => { start: number; end: number }
   setSelectionOffsets: (start: number, end?: number) => void
@@ -479,6 +481,16 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
 
     useImperativeHandle(ref, () => ({
       focus: () => viewRef.current?.focus(),
+      focusAtEnd: () => {
+        const view = viewRef.current
+        if (!view) return
+        view.focus()
+        // Same offset math as `setSelectionOffsets`, so a trailing mention pill
+        // lands the caret after it rather than inside it.
+        const end = projectedDocLength(view.state.doc)
+        const pos = textOffsetToPmPos(view.state.doc, end)
+        view.dispatch(view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(pos))))
+      },
       getSelectionOffsets: () => {
         const view = viewRef.current
         if (!view) return { start: 0, end: 0 }

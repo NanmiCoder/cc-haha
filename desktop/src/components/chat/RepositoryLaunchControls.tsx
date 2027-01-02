@@ -1,4 +1,4 @@
-import { forwardRef, useCallback, useEffect, useId, useImperativeHandle, useMemo, useRef, useState } from 'react'
+import { forwardRef, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   AlertCircle,
@@ -30,6 +30,7 @@ import {
 } from '@/components/layout/ProjectEditorModal'
 import { invalidateRecentProjectsCache } from '../../lib/recentProjectsCache'
 import { useDismissable } from '@/hooks/useDismissable'
+import { menuItemsOf } from '@/components/workbench/menuKeyboard'
 import { useMobileViewport } from '../../hooks/useMobileViewport'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
 import { Button } from '@/components/ui/Button'
@@ -69,6 +70,12 @@ type Props = {
   onBranchAutomaticChange?: (automatic: boolean) => void
   /** False for engines that do not support isolated Git worktrees. */
   worktreeSupported?: boolean
+  /**
+   * Moves focus to the composer input. Used when a launch choice completes, so
+   * the keyboard flow ends where typing resumes instead of stranding focus on
+   * the removed menu.
+   */
+  onRequestComposerFocus?: () => void
 }
 
 export type RepositoryLaunchControlsHandle = {
@@ -190,6 +197,7 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
   branchAutomatic = false,
   onBranchAutomaticChange,
   worktreeSupported = true,
+  onRequestComposerFocus,
 }, ref) {
   const effectiveUseWorktree = worktreeSupported && useWorktree
   const t = useTranslation()
@@ -215,10 +223,29 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
   const [createBranchError, setCreateBranchError] = useState<string | null>(null)
   const [projectCreateOpen, setProjectCreateOpen] = useState(false)
   const [projectCreateFolder, setProjectCreateFolder] = useState('')
+  /**
+   * Bumped when a pick sends the root view back into focus. The view can be
+   * root before and after a drill-down, so the view name alone cannot tell the
+   * focus effect that a new request is waiting.
+   */
+  const [rootFocusTick, setRootFocusTick] = useState(0)
   const [menuPos, setMenuPos] = useState<{ top: number; left: number; direction: 'up' | 'down'; maxHeight: number } | null>(null)
   const rootRef = useRef<HTMLDivElement>(null)
   const pillRef = useRef<HTMLButtonElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
+  /**
+   * Where focus should land once the menu view it belongs to is on screen.
+   * `menuPos` is null on the first frame, so the portal does not exist yet and
+   * focusing straight from a handler would hit nothing.
+   */
+  const pendingFocusRef = useRef<'first' | 'last' | 'branch' | null>(null)
+  /**
+   * The close callback stays stable across renders; the parent's focus
+   * callback is read through a ref so an inline arrow function does not
+   * re-subscribe the dismissal listeners on every keystroke.
+   */
+  const onRequestComposerFocusRef = useRef(onRequestComposerFocus)
+  onRequestComposerFocusRef.current = onRequestComposerFocus
   const searchRef = useRef<HTMLInputElement>(null)
   const itemRefs = useRef<(HTMLButtonElement | null)[]>([])
   /** Read after an await to tell whether the directory moved on under us. */
@@ -445,21 +472,36 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
     if (fallbackBranch !== branch) onBranchChange(fallbackBranch)
   }, [branch, context, onBranchChange, setAutomaticBranch, effectiveUseWorktree, workDir])
 
-  const closeMenu = useCallback(() => {
+  const closeMenu = useCallback((reason: 'escape' | 'complete' | 'dismiss' = 'dismiss') => {
     setMenuOpen(false)
     setView('root')
     setBranchFilter('')
     setRevealAfterPick(null)
     setNewBranchName('')
     setCreateBranchError(null)
-  }, [])
+    pendingFocusRef.current = null
+    // Escape returns to the pill; completing a launch hands the keyboard to the
+    // composer. Outside clicks and scrolls leave focus where the user put it.
+    // The touch sheet keeps its own behaviour: focusing the composer there
+    // would pop the soft keyboard as the sheet closes.
+    if (reason === 'escape') pillRef.current?.focus()
+    else if (reason === 'complete' && !isMobileBrowser) onRequestComposerFocusRef.current?.()
+    // `isMobileBrowser` is a stable boolean between viewport changes, so this
+    // stays stable across keystrokes while still following a resize.
+  }, [isMobileBrowser])
+
+  const dismissMenu = useCallback((reason: 'outside' | 'escape' | 'scroll' | 'resize') => {
+    // An outside click already moved focus where the user wanted it; Escape
+    // needs the pill back so the menu can be reopened from the keyboard.
+    closeMenu(reason === 'escape' ? 'escape' : 'dismiss')
+  }, [closeMenu])
 
   // The directory list is one of this menu's own views now, so there is no
   // second portalled dropdown to exempt from outside-click handling.
   useDismissable({
     open: menuOpen,
     refs: [rootRef, menuRef],
-    onDismiss: closeMenu,
+    onDismiss: dismissMenu,
   })
 
   useEffect(() => {
@@ -533,6 +575,10 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
     onBranchChange(candidate.name)
     setView('root')
     setBranchFilter('')
+    // Return to the row that opened the list, so the next ArrowDown reaches
+    // the worktree cards.
+    pendingFocusRef.current = 'branch'
+    setRootFocusTick((tick) => tick + 1)
   }
 
   const openNewBranchView = () => {
@@ -595,7 +641,7 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
       })
       // Closing exposes the pill, which now names the branch selected for launch.
       // Keeping the menu open made a successful create look like a no-op.
-      closeMenu()
+      closeMenu('complete')
     } catch (err) {
       if (latestWorkDirRef.current !== requestWorkDir) return
       const code = err instanceof Error && 'body' in err
@@ -618,7 +664,9 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
 
   const selectWorktreeMode = (enabled: boolean) => {
     onUseWorktreeChange(enabled)
-    closeMenu()
+    // Picking a worktree mode is the last step of the launch target; keyboard
+    // and pointer both land in the composer, ready to type.
+    closeMenu('complete')
   }
 
   const handleWorkDirChange = (path: string) => {
@@ -627,8 +675,15 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
       // request, so there is nothing to wait for. The parent is not told either:
       // one that resets its launch state on every pick would then wait for a
       // readiness report these controls have no reason to send again.
-      if (isGitReady) setView('root')
-      else closeMenu()
+      if (isGitReady) {
+        // Re-picking the same repo returns to the first row, ready for the
+        // branch step; the worktree cards did not change.
+        pendingFocusRef.current = 'first'
+        setView('root')
+        setRootFocusTick((tick) => tick + 1)
+      } else {
+        closeMenu('complete')
+      }
       return
     }
     onWorkDirChange(path)
@@ -636,7 +691,9 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
     // be a repo, its branch and worktree rows appear right where the eye
     // already is; if it does not, `revealAfterPick` closes the menu instead.
     setRevealAfterPick(path)
+    pendingFocusRef.current = 'first'
     setView('root')
+    setRootFocusTick((tick) => tick + 1)
   }
 
   // The editor modal lives here, not in the panel: the menu (and with it the
@@ -679,12 +736,71 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
     }
     if (event.key === 'Escape') {
       event.preventDefault()
+      // One Escape steps back a level; the document-level dismissal handler
+      // (registered without `stopEscapePropagation`) must not also close the
+      // whole menu on the same press.
+      event.stopPropagation()
+      // Back to the row that opened the list, ready for ArrowDown.
+      pendingFocusRef.current = 'branch'
       setView('root')
+      setRootFocusTick((tick) => tick + 1)
+    }
+  }
+  /**
+   * Roving focus over the root view's menu items. Branch and directory views
+   * bring their own keyboard handling (search field + listbox), so this only
+   * acts on the root view. Enter/Space activate the focused button natively.
+   */
+  const handleRootMenuKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    // The touch sheet keeps its existing behaviour; this is the desktop menu.
+    if (isMobileBrowser || view !== 'root') return
+    const items = menuItemsOf(menuRef.current)
+    if (items.length === 0) return
+    const index = items.indexOf(document.activeElement as HTMLElement)
+    const focusAt = (next: number) => {
+      event.preventDefault()
+      items[Math.max(0, Math.min(items.length - 1, next))]?.focus()
+    }
+
+    switch (event.key) {
+      case 'ArrowDown':
+        focusAt(index < 0 || index === items.length - 1 ? 0 : index + 1)
+        break
+      case 'ArrowUp':
+        focusAt(index < 0 || index === 0 ? items.length - 1 : index - 1)
+        break
+      case 'Home':
+        focusAt(0)
+        break
+      case 'End':
+        focusAt(items.length - 1)
+        break
+      case 'Tab':
+        // Leaving by keyboard. Close and park focus on the pill; the browser
+        // then continues the Tab from there, so focus never lands on a removed
+        // portal node and the menu does not trap it. Escape is handled by
+        // `useDismissable`, which also restores the pill.
+        closeMenu('dismiss')
+        pillRef.current?.focus()
+        break
+      default:
+        break
     }
   }
 
   const message = stateMessage(context, error)
   const isGitReady = context?.state === 'ok'
+  /** Opens on the view that has content, with a recorded focus target. */
+  const openMenu = (initialFocus: 'first' | 'last') => {
+    setMenuOpen(true)
+    setBranchFilter('')
+    setRevealAfterPick(null)
+    // The directory view autofocuses its search field, so the intent is only
+    // meaningful when the root view is what opens.
+    pendingFocusRef.current = isGitReady ? initialFocus : null
+    setView(isGitReady ? 'root' : 'directory')
+    if (isGitReady) setRootFocusTick((tick) => tick + 1)
+  }
   const isLaunchReady = !workDir || (
     !loading &&
     (!!context || !!error) &&
@@ -711,8 +827,38 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
       || (!!error && workDir === revealAfterPick)
     if (!settled) return
     setRevealAfterPick(null)
-    if (context?.state !== 'ok') closeMenu()
+    // No branch or worktree rows follow a plain folder, so the menu closes and
+    // the keyboard goes straight to the composer.
+    if (context?.state !== 'ok') closeMenu('complete')
   }, [revealAfterPick, loading, context, contextSourceWorkDir, error, workDir, closeMenu])
+
+  /**
+   * Moves focus into the menu once the view it belongs to is rendered. The
+   * portal only exists after `menuPos` is measured, so handlers record an
+   * intent and this layout effect carries it out in the same commit — waiting
+   * for a frame would leave the menu briefly unfocused for a keypress to miss.
+   * The branch and directory views autofocus their own search fields, so only
+   * the root view needs this.
+   */
+  useLayoutEffect(() => {
+    if (!menuOpen || !menuPos) return
+    const intent = pendingFocusRef.current
+    if (view !== 'root') {
+      // Branch and directory views autofocus their own search fields; a
+      // request recorded for them is stale once the view moved on.
+      pendingFocusRef.current = null
+      return
+    }
+    if (!intent) return
+    // Cleared only after the focus lands: measuring the position re-renders
+    // this effect, and a cleanup between runs must not swallow the intent.
+    const items = menuItemsOf(menuRef.current)
+    if (items.length === 0) return
+    pendingFocusRef.current = null
+    if (intent === 'last') items[items.length - 1]?.focus()
+    else if (intent === 'branch') items[1]?.focus()
+    else items[0]?.focus()
+  }, [menuOpen, menuPos, view, rootFocusTick])
 
   const projectKey = contextSourceWorkDir === workDir && context
     ? (context.projectRoot || context.repoRoot || context.workDir)
@@ -946,7 +1092,12 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
   )
 
   const rootView = (
-    <div role="menu" aria-label={t('repoLaunch.launchLocation')} className={`flex flex-col gap-0.5 ${isMobileBrowser ? 'p-1.5' : ''}`}>
+    <div
+      role="menu"
+      aria-label={t('repoLaunch.launchLocation')}
+      className={`flex flex-col gap-0.5 ${isMobileBrowser ? 'p-1.5' : ''}`}
+      onKeyDown={handleRootMenuKeyDown}
+    >
       <button
         type="button"
         role="menuitem"
@@ -1066,14 +1217,22 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
       aria-label={`${t('repoLaunch.launchLocation')}: ${summary || t('dirPicker.selectProject')}`}
       title={pillTitle}
       onClick={() => {
-        const opening = !menuOpen
-        setMenuOpen(opening)
-        setBranchFilter('')
-        setRevealAfterPick(null)
-        // Open on the view that has something in it. With no repo context
-        // there is no branch row and no worktree cards, so the root view would
-        // be a lone "Directory" line — one click spent on nothing.
-        if (opening) setView(isGitReady ? 'root' : 'directory')
+        if (menuOpen) closeMenu('dismiss')
+        else openMenu('first')
+      }}
+      onKeyDown={(event) => {
+        // WAI-ARIA menu button: ArrowUp opens on the last item, ArrowDown opens
+        // on the first. Enter/Space stay native: they click, and the click
+        // handler opens the menu. Repeated presses on an open menu would
+        // otherwise toggle it shut.
+        if (menuOpen) return
+        if (event.key === 'ArrowUp') {
+          event.preventDefault()
+          openMenu('last')
+        } else if (event.key === 'ArrowDown') {
+          event.preventDefault()
+          openMenu('first')
+        }
       }}
       className={pillClassName}
     >
@@ -1170,7 +1329,7 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
         isMobileBrowser ? (
           <MobileBottomSheet
             open={menuOpen}
-            onClose={closeMenu}
+            onClose={() => closeMenu('dismiss')}
             title={
               view === 'branch'
                 ? t('repoLaunch.selectBranch')
@@ -1206,14 +1365,14 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
                 {t('repoLaunch.selectBranch')}
               </button>
             ) : view === 'directory' && directoryBackLabel ? (
-              <button
-                type="button"
-                onClick={() => setView('root')}
-                className={sheetBackClassName}
-              >
-                <ChevronLeft size={14} strokeWidth={1.75} aria-hidden="true" />
-                {t('repoLaunch.launchLocation')}
-              </button>
+                <button
+                  type="button"
+                  onClick={() => setView('root')}
+                  className={sheetBackClassName}
+                >
+                  <ChevronLeft size={14} strokeWidth={1.75} aria-hidden="true" />
+                  {t('repoLaunch.launchLocation')}
+                </button>
             ) : undefined}
           >
             {view === 'branch'
@@ -1229,7 +1388,11 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
                 <div className="mb-1 border-b border-[var(--color-border)]">
                   <button
                     type="button"
-                    onClick={() => setView('root')}
+                    onClick={() => {
+                      pendingFocusRef.current = 'branch'
+                      setView('root')
+                      setRootFocusTick((tick) => tick + 1)
+                    }}
                     className={dropdownBackClassName}
                   >
                     <ChevronLeft size={14} strokeWidth={1.75} aria-hidden="true" />
@@ -1262,7 +1425,11 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
                   <div className="border-b border-[var(--color-border)] pb-1">
                     <button
                       type="button"
-                      onClick={() => setView('root')}
+                      onClick={() => {
+                        pendingFocusRef.current = 'first'
+                        setView('root')
+                        setRootFocusTick((tick) => tick + 1)
+                      }}
                       className={dropdownBackClassName}
                     >
                       <ChevronLeft size={14} strokeWidth={1.75} aria-hidden="true" />

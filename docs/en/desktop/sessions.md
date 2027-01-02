@@ -138,6 +138,8 @@ With Agent Trace enabled in **Settings → General**, assistant lines also get a
 - **Model and effort** — switch models at any time. Effort has five levels — low, medium, high, xhigh, max — and models that don't support a level ignore it.
 - **Location** — shows the current project and branch. In a Git project you can switch branches here, or turn on **Isolated worktree** to keep an experiment off your main branch. See [Workspace](./workspace.md).
 
+Location is fully keyboard-operable too: focus it and press Enter or ↓ to open (↑ starts on the last item), move with ↑/↓ across the project, branch, and the two worktree cards, and confirm with Enter. Finishing a directory or worktree selection returns focus to the composer so you can keep typing.
+
 Enter sends and Shift+Enter inserts a newline by default; **Settings → General** can swap that to `Ctrl/Cmd+Enter`. `⌘.` stops the current generation.
 
 ## Referencing sessions and delegating work

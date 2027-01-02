@@ -226,9 +226,11 @@ function renderControls(props: Partial<ComponentProps<typeof RepositoryLaunchCon
 function ControlledHarness({
   initialWorkDir = '',
   initialUseWorktree = false,
+  onRequestComposerFocus,
 }: {
   initialWorkDir?: string
   initialUseWorktree?: boolean
+  onRequestComposerFocus?: () => void
 }) {
   const [workDir, setWorkDir] = useState(initialWorkDir)
   const [branch, setBranch] = useState<string | null>(null)
@@ -242,6 +244,7 @@ function ControlledHarness({
       onBranchChange={setBranch}
       useWorktree={useWorktree}
       onUseWorktreeChange={setUseWorktree}
+      onRequestComposerFocus={onRequestComposerFocus}
     />
   )
 }
@@ -701,6 +704,182 @@ describe('RepositoryLaunchControls', () => {
 
     await waitFor(() => {
       expect(screen.queryByRole('menu', { name: 'Location' })).not.toBeInTheDocument()
+    })
+  })
+
+  describe('keyboard flow', () => {
+    /** Focus lands a frame after the view renders; poll until it does. */
+    const expectFocus = async (expected: HTMLElement | string) => {
+      await waitFor(() => {
+        const active = document.activeElement
+        if (typeof expected === 'string') expect(active).toHaveTextContent(expected)
+        else expect(active).toBe(expected)
+      })
+    }
+
+    it('opens on the first item from ArrowDown and on the last from ArrowUp', async () => {
+      renderControls()
+      const pill = await screen.findByRole('button', { name: 'Location: cc-haha / main' })
+
+      fireEvent.keyDown(pill, { key: 'ArrowDown' })
+      await screen.findByRole('menu', { name: 'Location' })
+      await expectFocus('Directory')
+
+      fireEvent.keyDown(document, { key: 'Escape' })
+      await waitFor(() => {
+        expect(screen.queryByRole('menu', { name: 'Location' })).not.toBeInTheDocument()
+      })
+      fireEvent.keyDown(pill, { key: 'ArrowUp' })
+      await screen.findByRole('menu', { name: 'Location' })
+      await expectFocus('Isolated worktree')
+    })
+
+    it('walks the root items, including both worktree cards', async () => {
+      renderControls()
+      await openPill()
+      const menu = await screen.findByRole('menu', { name: 'Location' })
+      const directory = within(menu).getByRole('menuitem', { name: /Directory/ })
+      const branch = within(menu).getByRole('menuitem', { name: /Branch/ })
+      const current = within(menu).getByRole('menuitemradio', { name: /Current worktree/ })
+      const isolated = within(menu).getByRole('menuitemradio', { name: /Isolated worktree/ })
+
+      // Opening the menu already put focus on the first row.
+      await expectFocus(directory)
+
+      fireEvent.keyDown(directory, { key: 'ArrowDown' })
+      await expectFocus(branch)
+
+      fireEvent.keyDown(branch, { key: 'ArrowDown' })
+      await expectFocus(current)
+
+      fireEvent.keyDown(current, { key: 'ArrowDown' })
+      await expectFocus(isolated)
+
+      fireEvent.keyDown(isolated, { key: 'ArrowDown' })
+      await expectFocus(directory)
+
+      fireEvent.keyDown(directory, { key: 'ArrowUp' })
+      await expectFocus(isolated)
+
+      fireEvent.keyDown(isolated, { key: 'Home' })
+      await expectFocus(directory)
+
+      fireEvent.keyDown(directory, { key: 'End' })
+      await expectFocus(isolated)
+    })
+
+    it('confirms a worktree card and hands focus to the composer', async () => {
+      const onUseWorktreeChange = vi.fn()
+      const onRequestComposerFocus = vi.fn()
+      renderControls({ onUseWorktreeChange, onRequestComposerFocus })
+      await openPill()
+      const menu = await screen.findByRole('menu', { name: 'Location' })
+
+      fireEvent.click(within(menu).getByRole('menuitemradio', { name: /Isolated worktree/ }))
+
+      expect(onUseWorktreeChange).toHaveBeenCalledWith(true)
+      expect(onRequestComposerFocus).toHaveBeenCalledTimes(1)
+    })
+
+    it('returns focus to the directory row after a repo is picked', async () => {
+      render(<ControlledHarness />)
+      await openEmptyPill()
+      fireEvent.click(await screen.findByRole('button', { name: 'Pick /repo' }))
+
+      await screen.findByRole('menu', { name: 'Location' })
+      await expectFocus('Directory')
+    })
+
+    it('hands focus to the composer when the picked folder is not a repo', async () => {
+      apiMocks.getRepositoryContext.mockImplementation(async (dir: string) => (
+        dir === '/repo' ? okRepositoryContext : notGitContext(dir)
+      ))
+      const onRequestComposerFocus = vi.fn()
+      render(<ControlledHarness initialWorkDir="/repo" onRequestComposerFocus={onRequestComposerFocus} />)
+      await openPill()
+      fireEvent.click(await screen.findByRole('menuitem', { name: /Directory/ }))
+      fireEvent.click(await screen.findByRole('button', { name: 'Pick /tmp/plain' }))
+
+      await waitFor(() => {
+        expect(onRequestComposerFocus).toHaveBeenCalledTimes(1)
+      })
+    })
+
+    it('returns focus to the branch row after a branch is picked', async () => {
+      renderControls()
+      await openBranchView()
+
+      fireEvent.click(screen.getByRole('option', { name: /feature\/h5/ }))
+
+      await screen.findByRole('menu', { name: 'Location' })
+      await expectFocus('Branch')
+    })
+
+    it('restores the pill on Escape and keeps the composer untouched', async () => {
+      const onRequestComposerFocus = vi.fn()
+      renderControls({ onRequestComposerFocus })
+      const pill = await openPill()
+      await screen.findByRole('menu', { name: 'Location' })
+
+      fireEvent.keyDown(document, { key: 'Escape' })
+
+      await waitFor(() => {
+        expect(screen.queryByRole('menu', { name: 'Location' })).not.toBeInTheDocument()
+      })
+      expect(document.activeElement).toBe(pill)
+      expect(onRequestComposerFocus).not.toHaveBeenCalled()
+    })
+
+    it('steps back to the root view on Escape in the branch search, not out of the menu', async () => {
+      renderControls()
+      await openBranchView()
+
+      const input = await screen.findByPlaceholderText('Search branches')
+      input.focus()
+      fireEvent.keyDown(input, { key: 'Escape' })
+
+      // One Escape is one level: the menu stays open on the root view.
+      await screen.findByRole('menu', { name: 'Location' })
+      expect(screen.queryByPlaceholderText('Search branches')).not.toBeInTheDocument()
+      await expectFocus('Branch')
+    })
+
+    it('closes the menu and parks focus on the pill when Tab leaves the root view', async () => {
+      renderControls()
+      const pill = await openPill()
+      const menu = await screen.findByRole('menu', { name: 'Location' })
+      const directory = within(menu).getByRole('menuitem', { name: /Directory/ })
+
+      fireEvent.keyDown(directory, { key: 'Tab' })
+
+      await waitFor(() => {
+        expect(screen.queryByRole('menu', { name: 'Location' })).not.toBeInTheDocument()
+      })
+      expect(document.activeElement).toBe(pill)
+    })
+
+    it('leaves Enter and Space to the button, so a focused row still activates', async () => {
+      renderControls()
+      await openPill()
+      const menu = await screen.findByRole('menu', { name: 'Location' })
+      const branch = within(menu).getByRole('menuitem', { name: /Branch/ })
+      const worktree = within(menu).getByRole('menuitemradio', { name: /Current worktree/ })
+
+      // Not prevented: the browser turns these into a click, which runs the
+      // existing onClick path (jsdom does not synthesize that click itself).
+      expect(fireEvent.keyDown(branch, { key: 'Enter' })).toBe(true)
+      expect(fireEvent.keyDown(worktree, { key: ' ' })).toBe(true)
+    })
+
+    it('does not request composer focus on the touch sheet', async () => {
+      viewportMocks.isMobile = true
+      const onRequestComposerFocus = vi.fn()
+      renderControls({ onRequestComposerFocus })
+      await openPill()
+
+      fireEvent.click(await screen.findByRole('menuitemradio', { name: /Isolated worktree/ }))
+
+      expect(onRequestComposerFocus).not.toHaveBeenCalled()
     })
   })
 
