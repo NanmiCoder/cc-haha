@@ -602,6 +602,30 @@ describe('Settings API', () => {
     expect(await new SettingsService().getUserSettings()).toEqual({})
   })
 
+  it('persists includeCliSyspromptPrefix through the user settings API and preserves unrelated fields', async () => {
+    const settingsPath = path.join(tmpDir, 'settings.json')
+    const original = JSON.stringify({ futureSetting: { keep: true } })
+    await fs.writeFile(settingsPath, original)
+
+    for (const included of [false, true]) {
+      const put = makeRequest('PUT', '/api/settings/user', { includeCliSyspromptPrefix: included })
+      expect((await handleSettingsApi(put.req, put.url, put.segments)).status).toBe(200)
+      const get = makeRequest('GET', '/api/settings/user')
+      const response = await handleSettingsApi(get.req, get.url, get.segments)
+      expect(await response.json()).toMatchObject({ includeCliSyspromptPrefix: included, futureSetting: { keep: true } })
+      expect(JSON.parse(await fs.readFile(settingsPath, 'utf-8'))).toEqual({
+        futureSetting: { keep: true },
+        includeCliSyspromptPrefix: included,
+      })
+    }
+  })
+
+  it.each(['false', null, 1])('rejects invalid includeCliSyspromptPrefix preference %j without changing settings', async value => {
+    const put = makeRequest('PUT', '/api/settings/user', { includeCliSyspromptPrefix: value })
+    expect((await handleSettingsApi(put.req, put.url, put.segments)).status).toBe(400)
+    expect(await new SettingsService().getUserSettings()).toEqual({})
+  })
+
   it('persists automatic updates through the user settings API and preserves unrelated fields', async () => {
     const settingsPath = path.join(tmpDir, 'settings.json')
     const original = JSON.stringify({ futureSetting: { keep: true } })
