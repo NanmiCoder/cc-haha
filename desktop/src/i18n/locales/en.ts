@@ -984,6 +984,8 @@ export const en = {
   'sidebar.openInFileManagerUnavailable': 'No file manager is available.',
   'sidebar.hideProjectFromSidebar': 'Hide from Sidebar',
   'sidebar.restoreProjectToSidebar': 'Restore to Sidebar',
+  'sidebar.restoreAllProjects': 'Restore all',
+  'sidebar.confirmRestoreAllProjects': 'Restore all {count} hidden projects?',
   'sidebar.restoreHiddenProjects': 'Restore hidden projects ({count})',
   'sidebar.projectHidden': '{project} was hidden from the sidebar. Existing sessions were not deleted.',
   'sidebar.newSessionInProject': 'New session in {project}',

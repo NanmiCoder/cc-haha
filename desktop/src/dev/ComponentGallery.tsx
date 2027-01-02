@@ -12,6 +12,7 @@ import { AgentTeamsPlanCard } from '@/components/agentTeams/AgentTeamsPlanCard'
 import { installTeamPlanGalleryFixture, TEAM_PLAN_GALLERY_SESSION } from './teamPlanGalleryFixture'
 import { AgentTeamsWorkbench } from '@/components/agentTeams/AgentTeamsWorkbench'
 import { SessionChatHeader, SessionChatSurface } from '@/components/chat/SessionChatSurface'
+import { HiddenProjectsDialog } from '@/components/layout/HiddenProjectsDialog'
 import { Badge, StatusDot, type Tone } from '@/components/ui/Badge'
 import { Button, type ButtonSize, type ButtonVariant } from '@/components/ui/Button'
 import { Card } from '@/components/ui/Card'
@@ -451,6 +452,7 @@ export function ComponentGallery() {
   }, [])
   const [theme, setTheme] = useState<(typeof THEMES)[number]>('white')
   const [agentTeamsSnapshots] = useState(createAgentTeamsGallerySnapshots)
+  const [hiddenProjects, setHiddenProjects] = useState<Set<string>>(() => new Set())
   const [modalOpen, setModalOpen] = useState(false)
   const [sheetOpen, setSheetOpen] = useState(false)
   const [search, setSearch] = useState('')
@@ -853,6 +855,13 @@ export function ComponentGallery() {
       >
         <div className="flex flex-wrap items-center gap-3">
           <Button onClick={() => setModalOpen(true)}>Open Modal</Button>
+          <Button variant="secondary" onClick={() => setHiddenProjects(new Set([
+            '/work/client/website',
+            '/work/personal/website',
+            '/work/archive/2026/long-project-name-for-checking-path-wrapping/packages/desktop',
+          ]))}>
+            Open Hidden Projects
+          </Button>
           <Button variant="secondary" onClick={() => setSheetOpen(true)}>Open BottomSheet</Button>
           <Tooltip content="This is a tooltip. It should flip near the viewport edge.">
             <Button variant="ghost">Hover / focus me</Button>
@@ -872,6 +881,19 @@ export function ComponentGallery() {
             trigger={<Button variant="secondary">Model: {model}</Button>}
           />
         </div>
+
+        {hiddenProjects.size > 0 && (
+          <HiddenProjectsDialog
+            paths={hiddenProjects}
+            onClose={() => setHiddenProjects(new Set())}
+            onRestore={path => setHiddenProjects(current => {
+              const next = new Set(current)
+              next.delete(path)
+              return next
+            })}
+            onRestoreAll={() => setHiddenProjects(new Set())}
+          />
+        )}
 
         <Modal open={modalOpen} onClose={() => setModalOpen(false)} title="Dialog with a dropdown inside">
           <p className="mb-4 text-sm text-[var(--color-text-secondary)]">

@@ -17,6 +17,7 @@ import { useAnchoredPosition } from '@/hooks/useAnchoredPosition'
 import { useDismissable } from '@/hooks/useDismissable'
 import { GlobalSearchModal } from '../search/GlobalSearchModal'
 import { FindInPageModal } from '../search/FindInPageModal'
+import { HiddenProjectsDialog } from '@/components/layout/HiddenProjectsDialog'
 import { ProjectEditorModal, type ProjectEditorSubmission } from './ProjectEditorModal'
 import { ServerEnvironmentSwitcher } from './ServerEnvironmentSwitcher'
 import { hasCustomWindowControls } from './WindowControls'
@@ -247,6 +248,7 @@ export function Sidebar({
     [pinnedProjectKeys],
   )
   const pinnedSessionIds = useSessionStore((s) => s.pinnedSessionIds)
+  const [showHiddenProjects, setShowHiddenProjects] = useState(false)
   const [hiddenProjectKeys, setHiddenProjectKeys] = useState<Set<string>>(() => readStoredProjectHidden())
   const hiddenProjectCompareKeys = useMemo(
     () => new Set([...hiddenProjectKeys].map(normalizePathKey)),
@@ -1244,9 +1246,18 @@ export function Sidebar({
     })
   }, [hiddenProjectKeys, persistSidebarProjectPreferences, projectOrder, projectOrganization, projectSortBy])
 
-  const restoreAllHiddenProjects = useCallback(() => {
+  useEffect(() => {
+    if (hiddenProjectKeys.size === 0) setShowHiddenProjects(false)
+  }, [hiddenProjectKeys.size])
+
+  const openHiddenProjects = () => {
     setProjectHeaderMenu(null)
     setProjectHeaderSubmenu(null)
+    setShowHiddenProjects(true)
+  }
+
+  const restoreAllHiddenProjects = useCallback(() => {
+    setShowHiddenProjects(false)
     setHiddenProjectKeys((current) => {
       if (current.size === 0) return current
       const next = new Set<string>()
@@ -2760,6 +2771,15 @@ export function Sidebar({
         )
       })()}
 
+      {showHiddenProjects && hiddenProjectKeys.size > 0 && (
+        <HiddenProjectsDialog
+          paths={hiddenProjectKeys}
+          onClose={() => setShowHiddenProjects(false)}
+          onRestore={path => restoreHiddenProjectForWorkDir(path, true)}
+          onRestoreAll={restoreAllHiddenProjects}
+        />
+      )}
+
       {projectHeaderMenu && createPortal(
         <ProjectHeaderMenu
           ref={projectHeaderMenuRef}
@@ -2773,7 +2793,7 @@ export function Sidebar({
           onSetSortBy={updateProjectSortBy}
           onCreateBlank={() => void openDraftForWorkDir('')}
           onUseExistingFolder={openProjectCreator}
-          onRestoreHiddenProjects={restoreAllHiddenProjects}
+          onRestoreHiddenProjects={openHiddenProjects}
           onOpenArchives={() => openArchiveView()}
           hiddenProjectCount={hiddenProjectKeys.size}
           t={t}
@@ -2794,7 +2814,7 @@ export function Sidebar({
           onSetSortBy={updateProjectSortBy}
           onCreateBlank={() => void openDraftForWorkDir('')}
           onUseExistingFolder={openProjectCreator}
-          onRestoreHiddenProjects={restoreAllHiddenProjects}
+          onRestoreHiddenProjects={openHiddenProjects}
           onOpenArchives={() => openArchiveView()}
           hiddenProjectCount={hiddenProjectKeys.size}
           t={t}
