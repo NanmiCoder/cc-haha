@@ -205,6 +205,17 @@ export async function pauseReviewedTeamsForParent(
           ? `Could not confirm the team pause: some members ${UNCONFIRMED_STOP_PHRASE}. ${detail}. Pause again before editing or resuming.`
           : `Could not record the team pause outcome: ${detail}. Pause again before editing or resuming.`
         for (const owner of team.owners) owner.controlError = message
+        // The first write can fail after a member refused to stop. Leave a
+        // durable barrier for recovery instead of keeping the gate only in
+        // memory. A concurrent writer that changed the winning barrier owns
+        // the record now; the in-memory controlError still blocks this owner.
+        await mutateTeamRuntimeControl(name, team.identity, current => {
+          if (effectiveTeamRuntimePauseCause(current) !== existingCause) return undefined
+          return {
+            ...current, status: 'partial', pauseCause: existingCause, pauseBarrier: true,
+            ...(stopErrors !== undefined ? { memberErrors: stopErrors } : {}), error: message,
+          }
+        }).catch(() => {})
         if (options.throwOnError) throw error
       } finally {
         for (const owner of heldByThisCall) owner.pausePending = false

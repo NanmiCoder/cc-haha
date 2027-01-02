@@ -4234,6 +4234,84 @@ test('a failed stop under an existing user pause stays unconfirmed across restar
   }
 }, 50_000)
 
+test('a failed pause write under an existing user pause stays unconfirmed across restart', async () => {
+  const h = await startHarness(['reader'])
+  const { pauseReviewedTeamsForParent } = await import('./teamRuntimeControlService.js')
+  const runtime = await import('./teamPlanRuntime.js')
+  const store = await import('../../utils/swarm/teamRuntimeControlStore.js')
+  const { readTeamFile } = await import('../../utils/swarm/teamHelpers.js')
+  const originalStop = h.service.stopSessionAndWait.bind(h.service)
+  const realMutate = store.mutateTeamRuntimeControl
+  let releaseReplies: (() => void) | undefined
+  let stopSpy: { mockRestore(): void } | undefined
+  let mutateSpy: { mockRestore(): void } | undefined
+  try {
+    await waitForInitialReports(h)
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    await pauseReviewedTeamsForParent(h.parentId, 'user')
+    const identity = store.teamControlIdentity(readTeamFile(h.teamName)!)
+    const before = h.memberRequests('reader').length
+    releaseReplies = h.holdReplies()
+    await messageMember(h, 'reader', 'user', '/compact')
+    await h.waitFor(() => h.memberRequests('reader').length > before, 'command turn started on the paused team')
+    const sessionId = h.memberIds.reader!
+    await h.waitFor(() => h.service.hasSession(sessionId), 'command member process alive')
+    stopSpy = spyOn(h.service, 'stopSessionAndWait').mockImplementation(async (id, ...args) => {
+      if (id === sessionId) throw new Error('Fixture member did not confirm exit')
+      return originalStop(id, ...args)
+    })
+    let failBarrierWrite = true
+    mutateSpy = spyOn(store, 'mutateTeamRuntimeControl').mockImplementation(async (name, target, update) => {
+      if (failBarrierWrite && name === h.teamName && typeof (target as { expectedEpoch?: number }).expectedEpoch !== 'number') {
+        failBarrierWrite = false
+        throw new Error('Fixture barrier pause write failed')
+      }
+      return realMutate(name, target, update)
+    })
+
+    await pauseReviewedTeamsForParent(h.parentId, 'system')
+    const failed = await store.readTeamRuntimeControl(h.teamName, identity)
+    expect(failed).toMatchObject({
+      status: 'partial', pauseCause: 'user', pauseBarrier: true,
+      memberErrors: { [sessionId]: 'Fixture member did not confirm exit' },
+    })
+    expect(failed?.error).toContain('have not confirmed that they stopped')
+    expect(failed?.error).toContain('Fixture barrier pause write failed')
+    expect(h.service.hasSession(sessionId)).toBe(true)
+    expect(await h.teamMember('reader')).toMatchObject({ isActive: true, terminated: false })
+
+    stopSpy.mockRestore()
+    stopSpy = undefined
+    mutateSpy.mockRestore()
+    mutateSpy = undefined
+    releaseReplies()
+    releaseReplies = undefined
+    await originalStop(sessionId, undefined, { requireExit: true })
+    await h.service.stopSessionAndWait(h.parentId, undefined, { keepTeamWorkers: true, requireExit: true })
+    runtime.forgetTeamPlanRuntimesForTests()
+    await h.startRootLeader(h.parentId)
+    let rejected: Error | undefined
+    try { await resumeReviewedTeam(h) } catch (error) { rejected = error as Error }
+    expect(rejected).toBeInstanceOf(Error)
+    expect(rejected?.message).toContain('Pause again')
+    await new Promise(resolve => setTimeout(resolve, 350))
+    expect(h.memberRequests('reader')).toHaveLength(before + 1)
+    expect(h.service.hasSession(sessionId)).toBe(false)
+
+    const confirmed = await pauseReviewedTeam(h)
+    expect(confirmed.status).toBe('paused')
+    expect((await store.readTeamRuntimeControl(h.teamName, identity))?.memberErrors).toBeUndefined()
+    expect((await resumeReviewedTeam(h)).status).toBe('running')
+    await h.waitFor(() => h.memberRequests('reader').length === before + 2, 'fresh confirmed pause allows one continuation')
+    expect(h.memberRequests('reader').at(-1)?.resumed).toBe(sessionId)
+  } finally {
+    releaseReplies?.()
+    stopSpy?.mockRestore()
+    mutateSpy?.mockRestore()
+    await h.cleanup()
+  }
+}, 50_000)
+
 test('a confirmed runtime stop clears stale stop failures under an existing pause barrier', async () => {
   const h = await startHarness(['reader'])
   const { pauseReviewedTeamsForParent } = await import('./teamRuntimeControlService.js')
