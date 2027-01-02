@@ -56,6 +56,7 @@ import { DataMigrationSettings } from './DataMigrationSettings'
 import { TabBehaviorSettings } from './TabBehaviorSettings'
 import { LeanModeSettings } from './LeanModeSettings'
 import { CyberRiskInstructionSettings } from './CyberRiskInstructionSettings'
+import { SystemPromptSettings } from './SystemPromptSettings'
 import { LaunchAtLoginSettings } from './LaunchAtLoginSettings'
 import { PreventSleepSettings } from './PreventSleepSettings'
 import { IdlePowerSettings } from './IdlePowerSettings'
@@ -1206,7 +1207,12 @@ export function GeneralSettings({ initialCategory = 'appearance' }: { initialCat
         t('settings.general.outputStyleTitle'),
         t('settings.general.outputStyleDescription'),
         ...outputStyleItems.flatMap((item) => [item.label, item.description]),
-        'permission plan bypass auto effort reasoning thinking fast output style 权限 计划模式 绕过权限 推理强度 思考模式 输出风格',
+        t('settings.general.systemPromptTitle'),
+        t('settings.general.systemPromptDescription'),
+        t('settings.general.systemPromptModeOff'),
+        t('settings.general.systemPromptModeAppend'),
+        t('settings.general.systemPromptModeReplace'),
+        'permission plan bypass auto effort reasoning thinking fast output style system prompt append replace 权限 计划模式 绕过权限 推理强度 思考模式 输出风格 系统提示词 追加 替换',
       ]),
       multiAgent: matchSection([
         t('settings.general.section.multiAgentTitle'),
@@ -1925,6 +1931,7 @@ export function GeneralSettings({ initialCategory = 'appearance' }: { initialCat
               }
             />
           </SettingsRow>
+          <SystemPromptSettings />
         </SettingsGroup>
       </SettingsSection>
       </div>

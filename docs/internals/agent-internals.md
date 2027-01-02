@@ -316,12 +316,14 @@ Coordinator System Prompt  ← 协调器模式专用
 Agent System Prompt        ← agentDefinition.getSystemPrompt()
   ↓                          - proactive 模式：追加到默认
   ↓                          - 其他：替换默认
-Custom System Prompt       ← --system-prompt 参数
+Custom System Prompt       ← --system-prompt 参数，或设置里的「替换」
   ↓
 Default System Prompt      ← Claude Code 标准提示词
   ↓
-Append System Prompt       ← 追加到末尾
+Append System Prompt       ← 追加到末尾；设置里的「追加」排在其他追加片段之后
 ```
+
+设置里的系统提示词在进程启动时合并进这两层，命令行显式传参时以命令行为准；实现见 `src/utils/settings/customSystemPrompt.ts`。
 
 **Agent 特有的系统提示词增强**：
 

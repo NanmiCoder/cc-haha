@@ -134,6 +134,7 @@ import { countFilesRoundedRg } from './utils/ripgrep.js';
 import { processSessionStartHooks, processSetupHooks } from './utils/sessionStart.js';
 import { cacheSessionTitle, getSessionIdFromLog, loadTranscriptFromFile, saveAgentSetting, saveMode, searchSessionsByCustomTitle, sessionIdExists } from './utils/sessionStorage.js';
 import { ensureMdmSettingsLoaded } from './utils/settings/mdm/settings.js';
+import { applyCustomSystemPrompt, readCustomSystemPromptSetting } from './utils/settings/customSystemPrompt.js';
 import { getInitialSettings, getManagedSettingsKeysForLogging, getSettingsForSource, getSettingsWithErrors } from './utils/settings/settings.js';
 import { resetSettingsCache } from './utils/settings/settingsCache.js';
 import type { ValidationError } from './utils/settings/validation.js';
@@ -2261,6 +2262,21 @@ async function run(): Promise<CommanderCommand> {
       appendSystemPrompt = appendSystemPrompt ? `${appendSystemPrompt}\n\n${assistantAddendum}` : assistantAddendum;
     }
 
+    // Settings-level system prompt (desktop Settings → 通用 → 系统提示词).
+    // Applied last so the flag-driven chain above stays authoritative and the
+    // setting's append text lands after every other append segment.
+    const systemPromptFlagSource = options.systemPromptFile ? 'file' as const : options.systemPrompt ? 'flag' as const : undefined;
+    const appendSystemPromptFlagSource = options.appendSystemPromptFile ? 'file' as const : options.appendSystemPrompt ? 'flag' as const : undefined;
+    const settingsSystemPrompt = applyCustomSystemPrompt({
+      systemPrompt,
+      appendSystemPrompt,
+      setting: readCustomSystemPromptSetting(),
+      // The lean profile rejects --system-prompt, so its replacement layer stays closed.
+      allowReplace: getAgentProfile() !== 'lean'
+    });
+    systemPrompt = settingsSystemPrompt.systemPrompt;
+    appendSystemPrompt = settingsSystemPrompt.appendSystemPrompt;
+
     // Ink root is only needed for interactive sessions — patchConsole in the
     // Ink constructor would swallow console output in headless mode.
     let root!: Root;
@@ -2565,8 +2581,8 @@ async function run(): Promise<CommanderCommand> {
       permissionMode,
       modeIsBypass: permissionMode === 'bypassPermissions',
       allowDangerouslySkipPermissionsPassed: allowDangerouslySkipPermissions,
-      systemPromptFlag: systemPrompt ? options.systemPromptFile ? 'file' : 'flag' : undefined,
-      appendSystemPromptFlag: appendSystemPrompt ? options.appendSystemPromptFile ? 'file' : 'flag' : undefined,
+      systemPromptFlag: systemPromptFlagSource,
+      appendSystemPromptFlag: appendSystemPromptFlagSource,
       thinkingConfig,
       assistantActivationPath: feature('KAIROS') && kairosEnabled ? assistantModule?.getAssistantActivationPath() : undefined
     });

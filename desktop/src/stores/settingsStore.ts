@@ -45,6 +45,11 @@ import {
   type AutoQuestionSettings,
 } from '../../../src/shared/autoQuestionSettings'
 import {
+  DEFAULT_CUSTOM_SYSTEM_PROMPT_SETTINGS,
+  normalizeCustomSystemPromptSettings,
+  type CustomSystemPromptSettings,
+} from '../../../src/shared/customSystemPromptSettings'
+import {
   applyDocumentLocale,
   getInitialLocale,
   LOCALE_STORAGE_KEY,
@@ -93,6 +98,8 @@ type SettingsStore = {
   outputStyleWorkDir: string | null
   outputStylesLoading: boolean
   outputStyleError: string | null
+  /** Settings-level system prompt (append/replace), applied to new sessions. */
+  customSystemPrompt: CustomSystemPromptSettings
   skipWebFetchPreflight: boolean
   desktopNotificationsEnabled: boolean
   desktopTerminal: DesktopTerminalSettings
@@ -139,6 +146,7 @@ type SettingsStore = {
   setChatSendBehavior: (behavior: ChatSendBehavior) => Promise<void>
   fetchOutputStyles: (workDir?: string | null) => Promise<void>
   setOutputStyle: (outputStyle: string, workDir?: string | null) => Promise<void>
+  setCustomSystemPrompt: (settings: CustomSystemPromptSettings) => Promise<void>
   setSkipWebFetchPreflight: (enabled: boolean) => Promise<void>
   setDesktopNotificationsEnabled: (enabled: boolean) => Promise<void>
   setDesktopTerminal: (settings: Partial<DesktopTerminalSettings>) => Promise<void>
@@ -272,6 +280,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   outputStyleWorkDir: null,
   outputStylesLoading: false,
   outputStyleError: null,
+  customSystemPrompt: DEFAULT_CUSTOM_SYSTEM_PROMPT_SETTINGS,
   skipWebFetchPreflight: true,
   desktopNotificationsEnabled: false,
   desktopTerminal: DEFAULT_DESKTOP_TERMINAL_SETTINGS,
@@ -400,6 +409,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         autoModeOptInAccepted: userSettings.skipAutoPermissionPrompt === true,
         chatSendBehavior: normalizeChatSendBehavior(userSettings.chatSendBehavior),
         outputStyle: normalizeOutputStyle(userSettings.outputStyle),
+        customSystemPrompt: normalizeCustomSystemPromptSettings(userSettings.customSystemPrompt),
         skipWebFetchPreflight: userSettings.skipWebFetchPreflight !== false,
         desktopNotificationsEnabled: userSettings.desktopNotificationsEnabled === true,
         desktopTerminal,
@@ -755,6 +765,17 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         outputStyleWorkDir: prev.outputStyleWorkDir,
         outputStyleError: getErrorMessage(error, 'Failed to save output style.'),
       })
+      throw error
+    }
+  },
+
+  setCustomSystemPrompt: async (settings) => {
+    const prev = get().customSystemPrompt
+    set({ customSystemPrompt: settings })
+    try {
+      await settingsApi.updateUser({ customSystemPrompt: settings })
+    } catch (error) {
+      set({ customSystemPrompt: prev })
       throw error
     }
   },
