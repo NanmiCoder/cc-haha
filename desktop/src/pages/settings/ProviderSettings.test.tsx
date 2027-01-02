@@ -1930,3 +1930,66 @@ describe('Google Gemini API format in ProviderSettings', () => {
     expect(within(card).getByText('Ready')).toBeInTheDocument()
   })
 })
+
+/**
+ * MartLLM is a one-key gateway with an Anthropic Messages endpoint: the user
+ * pastes a key and the preset supplies the endpoint, the Bearer header and
+ * tool-calling chat models MartLLM sells in every slot.
+ */
+describe('MartLLM provider', () => {
+  beforeEach(() => {
+    useSettingsStore.setState({ locale: 'en' })
+    vi.spyOn(useSettingsStore.getState(), 'fetchAll').mockResolvedValue()
+    vi.spyOn(providersApi, 'list').mockResolvedValue({ providers: [], activeId: null })
+    vi.spyOn(providersApi, 'getSettings').mockResolvedValue({})
+    vi.spyOn(providersApi, 'updateSettings').mockResolvedValue({ ok: true })
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+  })
+
+  it('is added with an API key alone, prefilled with the root endpoint and MartLLM chat model slots', async () => {
+    const create = vi.spyOn(providersApi, 'create').mockImplementation(async (input) => ({
+      provider: { ...input, id: 'saved-martllm', apiFormat: input.apiFormat ?? 'anthropic' },
+    }))
+    render(<ProviderSettings />)
+    fireEvent.click(await screen.findByRole('button', { name: /Add Model/ }))
+    const dialog = within(screen.getByRole('dialog'))
+    fireEvent.click(dialog.getByRole('button', { name: 'MartLLM' }))
+
+    // The root, not /v1 — the CLI appends /v1/messages itself.
+    expect(dialog.getByDisplayValue('https://api.martllm.com')).toBeInTheDocument()
+    expect(dialog.getAllByDisplayValue('z-ai/glm-5.3')).toHaveLength(2)
+    expect(dialog.getByDisplayValue('deepseek/deepseek-v4.1-flash')).toBeInTheDocument()
+    expect(dialog.getByDisplayValue('moonshotai/kimi-k3')).toBeInTheDocument()
+
+    fireEvent.change(dialog.getAllByPlaceholderText('sk-...')[0]!, { target: { value: 'mart_fake' } })
+    fireEvent.click(dialog.getByRole('button', { name: 'Add' }))
+    await waitFor(() => expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      presetId: 'martllm',
+      baseUrl: 'https://api.martllm.com',
+      apiFormat: 'anthropic',
+      authStrategy: 'auth_token',
+      apiKey: 'mart_fake',
+      models: {
+        main: 'z-ai/glm-5.3',
+        haiku: 'deepseek/deepseek-v4.1-flash',
+        sonnet: 'z-ai/glm-5.3',
+        opus: 'moonshotai/kimi-k3',
+      },
+    })))
+  })
+
+  it('links the key field to the MartLLM signup page', async () => {
+    const open = vi.spyOn(getDesktopHost().shell, 'open').mockResolvedValue()
+    render(<ProviderSettings />)
+    fireEvent.click(await screen.findByRole('button', { name: /Add Model/ }))
+    const dialog = within(screen.getByRole('dialog'))
+    fireEvent.click(dialog.getByRole('button', { name: 'MartLLM' }))
+
+    fireEvent.click(dialog.getByRole('button', { name: /Get API Key/ }))
+    expect(open).toHaveBeenCalledWith('https://martllm.com/signup?ref=agent:cc-haha&next=/dashboard/keys')
+  })
+})
