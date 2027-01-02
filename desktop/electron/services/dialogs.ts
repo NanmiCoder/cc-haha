@@ -1,10 +1,14 @@
 import type { BrowserWindow, OpenDialogOptions, SaveDialogOptions } from 'electron'
 import type { DialogOpenOptions, DialogSaveOptions } from '../../src/lib/desktopHost/types'
 
-export function toElectronOpenDialogOptions(options: DialogOpenOptions = {}): OpenDialogOptions {
+export function toElectronOpenDialogOptions(
+  options: DialogOpenOptions = {},
+  platform = process.platform,
+): OpenDialogOptions {
   return {
     properties: [
       options.directory ? 'openDirectory' : 'openFile',
+      platform === 'darwin' && options.directory && !options.multiple ? 'createDirectory' : undefined,
       options.multiple ? 'multiSelections' : undefined,
     ].filter(Boolean) as OpenDialogOptions['properties'],
     title: options.title,
