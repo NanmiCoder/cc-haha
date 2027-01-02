@@ -3,8 +3,10 @@ import { spawn } from 'child_process'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { getClaudeTempDir } from '../permissions/filesystem.js'
 import { exec, getShellConfig } from '../Shell.js'
 import { _resetTaskOutputDirForTest } from '../task/diskOutput.js'
+import { tryFindGitBashPath } from '../windowsPaths.js'
 import { rearrangePipeCommand } from './bashPipeCommand.js'
 import { quoteShellCommand } from './shellQuoting.js'
 
@@ -176,6 +178,32 @@ describe('Shell.exec stdin handling', () => {
       await rm(tempRoot, { recursive: true, force: true })
     }
   })
+
+  test('Shell.exec keeps both task log handles out of descendant processes', async () => {
+    getClaudeTempDir.cache.clear?.()
+    try {
+      const bash = IS_WINDOWS ? tryFindGitBashPath() : '/bin/bash'
+      if (bash) process.env.CLAUDE_CODE_SHELL = bash
+      const shells = IS_WINDOWS ? (['powershell', 'bash'] as const) : (['bash'] as const)
+      for (const shell of shells) {
+        if (shell === 'bash' && !bash) continue
+        const cmd = await exec(
+          `bun -e 'const fs = require("fs"); for (const fd of [1, 2]) fs.writeSync(fd, fs.fstatSync(fd).isFile() ? "file" : "pipe")'`,
+          new AbortController().signal,
+          shell,
+          { timeout: 5_000, preventCwdChanges: true },
+        )
+        try {
+          cmd.background(cmd.taskOutput.taskId)
+          expect(await cmd.result).toMatchObject({ code: 0, stdout: 'pipepipe', stderr: '' })
+        } finally {
+          cmd.cleanup()
+        }
+      }
+    } finally {
+      getClaudeTempDir.cache.clear?.()
+    }
+  }, 15_000)
 
   test.skipIf(IS_WINDOWS)(
     'does not hang on stdin-reading compound commands even when eval skips < /dev/null',

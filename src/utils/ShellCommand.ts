@@ -1,9 +1,10 @@
 import type { ChildProcess } from 'child_process'
-import { stat } from 'fs/promises'
 import type { Readable } from 'stream'
+import { finished } from 'stream/promises'
 import treeKill from 'tree-kill'
 import { generateTaskId } from '../Task.js'
 import { formatDuration } from './format.js'
+import { sleep } from './sleep.js'
 import {
   MAX_TASK_OUTPUT_BYTES,
   MAX_TASK_OUTPUT_BYTES_DISPLAY,
@@ -53,9 +54,8 @@ export type ShellCommand = {
 const SIGKILL = 137
 const SIGTERM = 143
 
-// Background tasks write stdout/stderr directly to a file fd (no JS involvement),
-// so a stuck append loop can fill the disk. Poll file size and kill when exceeded.
-const SIZE_WATCHDOG_INTERVAL_MS = 5_000
+// exit may arrive before the last output chunk, but we must not wait forever on a grandchild holding the pipe.
+const OUTPUT_DRAIN_MS = 250
 
 export function killDetachedProcessGroup(pid: number): boolean {
   if (process.platform === 'win32') {
@@ -142,70 +142,40 @@ function prependStderr(prefix: string, stderr: string): string {
   return stderr ? `${prefix} ${stderr}` : prefix
 }
 
-/**
- * Thin pipe from a child process stream into TaskOutput.
- * Used in pipe mode (hooks) for stdout and stderr.
- * In file mode (bash commands), both fds go to the output file —
- * the child process streams are null and no wrappers are created.
- */
+// File mode keeps raw bytes; hooks and live callbacks still decode as UTF-8.
 class StreamWrapper {
-  #stream: Readable | null
-  #isCleanedUp = false
-  #taskOutput: TaskOutput | null
-  #isStderr: boolean
-  #onData = this.#dataHandler.bind(this)
+  readonly done: Promise<void> | undefined
+  #stream: Readable
+  #onData: (data: Buffer | string) => void
 
-  constructor(stream: Readable, taskOutput: TaskOutput, isStderr: boolean) {
+  constructor(
+    stream: Readable,
+    onData: (data: Buffer | string) => void,
+    fileMode: boolean,
+  ) {
     this.#stream = stream
-    this.#taskOutput = taskOutput
-    this.#isStderr = isStderr
-    // Emit strings instead of Buffers - avoids repeated .toString() calls
-    stream.setEncoding('utf-8')
-    stream.on('data', this.#onData)
-  }
-
-  #dataHandler(data: Buffer | string): void {
-    const str = typeof data === 'string' ? data : data.toString()
-
-    if (this.#isStderr) {
-      this.#taskOutput!.writeStderr(str)
+    this.#onData = onData
+    if (fileMode) {
+      this.done = finished(stream, { writable: false, cleanup: true }).catch(() => {})
     } else {
-      this.#taskOutput!.writeStdout(str)
+      stream.setEncoding('utf-8')
     }
+    stream.on('data', onData)
   }
 
   cleanup(): void {
-    if (this.#isCleanedUp) {
-      return
-    }
-    this.#isCleanedUp = true
-    this.#stream!.removeListener('data', this.#onData)
-    // Release references so the stream, its StringDecoder, and
-    // the TaskOutput can be GC'd independently of this wrapper.
-    this.#stream = null
-    this.#taskOutput = null
-    this.#onData = () => {}
+    this.#stream.removeListener('data', this.#onData)
+    if (this.done) this.#stream.destroy()
   }
 }
 
-/**
- * Implementation of ShellCommand that wraps a child process.
- *
- * For bash commands: both stdout and stderr go to a file fd via
- * stdio[1] and stdio[2] — no JS involvement. Progress is extracted
- * by polling the file tail.
- * For hooks: pipe mode with StreamWrappers for real-time detection.
- */
 class ShellCommandImpl implements ShellCommand {
   #status: 'running' | 'backgrounded' | 'completed' | 'killed' = 'running'
   #backgroundTaskId: string | undefined
-  #stdoutWrapper: StreamWrapper | null
-  #stderrWrapper: StreamWrapper | null
+  #streams: StreamWrapper[] = []
   #childProcess: ChildProcess
   #timeoutId: NodeJS.Timeout | null = null
-  #sizeWatchdog: NodeJS.Timeout | null = null
   #killedForSize = false
-  #maxOutputBytes: number
   #abortSignal: AbortSignal
   #onTimeoutCallback:
     | ((backgroundFn: (taskId: string) => boolean) => void)
@@ -243,26 +213,38 @@ class ShellCommandImpl implements ShellCommand {
     this.#abortSignal = abortSignal
     this.#timeout = timeout
     this.#shouldAutoBackground = shouldAutoBackground
-    this.#maxOutputBytes = maxOutputBytes
     this.taskOutput = taskOutput
+    this.result = this.#createResultPromise()
 
-    // In file mode (bash commands), both stdout and stderr go to the
-    // output file fd — childProcess.stdout/.stderr are both null.
-    // In pipe mode (hooks), wrap streams to funnel data into TaskOutput.
-    this.#stderrWrapper = childProcess.stderr
-      ? new StreamWrapper(childProcess.stderr, taskOutput, true)
-      : null
-    this.#stdoutWrapper = childProcess.stdout
-      ? new StreamWrapper(childProcess.stdout, taskOutput, false)
-      : null
+    const file = taskOutput.stdoutToFile ? taskOutput.startFileCapture(maxOutputBytes) : null
+    for (const stream of [childProcess.stdout, childProcess.stderr]) {
+      if (!stream) continue
+      const onData = (data: Buffer | string): void => {
+        if (!file) {
+          if (stream === childProcess.stderr) taskOutput.writeStderr(data.toString())
+          else taskOutput.writeStdout(data.toString())
+          return
+        }
+        if (this.#status === 'killed' || file.capped) return
+        file.append(data)
+        if (file.capped) {
+          this.#stopIfOverLimit()
+        } else if (file.needsDrain) {
+          // Backpressure the child when disk writes are slow instead of buffering the whole log in memory.
+          stream.pause()
+          void file.flush().then(() => {
+            if (!stream.destroyed) stream.resume()
+          })
+        }
+      }
+      this.#streams.push(new StreamWrapper(stream, onData, !!file))
+    }
 
     if (shouldAutoBackground) {
       this.onTimeout = (callback): void => {
         this.#onTimeoutCallback = callback
       }
     }
-
-    this.result = this.#createResultPromise()
   }
 
   get status(): 'running' | 'backgrounded' | 'completed' | 'killed' {
@@ -308,7 +290,6 @@ class ShellCommandImpl implements ShellCommand {
   // Note: exit/error listeners are NOT removed here — they're needed for
   // the result promise to resolve. They clean up when the child process exits.
   #cleanupListeners(): void {
-    this.#clearSizeWatchdog()
     const timeoutId = this.#timeoutId
     if (timeoutId) {
       clearTimeout(timeoutId)
@@ -321,35 +302,30 @@ class ShellCommandImpl implements ShellCommand {
     }
   }
 
-  #clearSizeWatchdog(): void {
-    if (this.#sizeWatchdog) {
-      clearInterval(this.#sizeWatchdog)
-      this.#sizeWatchdog = null
+  #stopIfOverLimit(): void {
+    if (this.#status === 'backgrounded' && this.taskOutput.outputCapped) {
+      this.#killedForSize = true
+      void this.#doKill(SIGKILL)
     }
   }
 
-  #startSizeWatchdog(): void {
-    this.#sizeWatchdog = setInterval(() => {
-      void stat(this.taskOutput.path).then(
-        s => {
-          // Bail if the watchdog was cleared while this stat was in flight
-          // (process exited on its own) — otherwise we'd mislabel stderr.
-          if (
-            s.size > this.#maxOutputBytes &&
-            this.#status === 'backgrounded' &&
-            this.#sizeWatchdog !== null
-          ) {
-            this.#killedForSize = true
-            this.#clearSizeWatchdog()
-            void this.#doKill(SIGKILL)
-          }
-        },
-        () => {
-          // ENOENT before first write, or unlinked mid-run — skip this tick
-        },
-      )
-    }, SIZE_WATCHDOG_INTERVAL_MS)
-    this.#sizeWatchdog.unref()
+  #closeStreams(): void {
+    for (const stream of this.#streams) stream.cleanup()
+    this.#streams = []
+  }
+
+  async #finishFileCapture(): Promise<void> {
+    if (this.#status !== 'killed' && this.#streams.length) {
+      // Do not unref here: on Windows Bun this may be the only timer that wakes the settle path.
+      const drain = new AbortController()
+      await Promise.race([
+        Promise.all(this.#streams.map(stream => stream.done)),
+        sleep(OUTPUT_DRAIN_MS, drain.signal),
+      ])
+      drain.abort()
+    }
+    this.#closeStreams()
+    await this.taskOutput.flush()
   }
 
   #createResultPromise(): Promise<ExecResult> {
@@ -386,6 +362,7 @@ class ShellCommandImpl implements ShellCommand {
       this.#status = 'completed'
     }
 
+    if (this.taskOutput.stdoutToFile) await this.#finishFileCapture()
     const stdout = await this.taskOutput.getStdout()
     const result: ExecResult = {
       code,
@@ -407,12 +384,14 @@ class ShellCommandImpl implements ShellCommand {
       }
     }
 
-    if (this.#killedForSize) {
+    if (this.taskOutput.stdoutToFile && this.taskOutput.outputCapped) {
+      const action = this.#killedForSize ? 'Background command killed' : 'Output truncated'
       result.stderr = prependStderr(
-        `Background command killed: output file exceeded ${MAX_TASK_OUTPUT_BYTES_DISPLAY}`,
+        `${action}: command output reached the ${MAX_TASK_OUTPUT_BYTES_DISPLAY} log limit`,
         result.stderr,
       )
-    } else if (code === SIGTERM) {
+    }
+    if (code === SIGTERM) {
       result.stderr = prependStderr(
         `Command timed out after ${formatDuration(this.#timeout)}`,
         result.stderr,
@@ -451,10 +430,7 @@ class ShellCommandImpl implements ShellCommand {
       this.#status = 'backgrounded'
       this.#cleanupListeners()
       if (this.taskOutput.stdoutToFile) {
-        // File mode: child writes directly to the fd with no JS involvement.
-        // The foreground timeout is gone, so watch file size to prevent
-        // a stuck append loop from filling the disk (768GB incident).
-        this.#startSizeWatchdog()
+        this.#stopIfOverLimit()
       } else {
         // Pipe mode: spill the in-memory buffer so readers can find it on disk.
         this.taskOutput.spillToDisk()
@@ -465,8 +441,7 @@ class ShellCommandImpl implements ShellCommand {
   }
 
   cleanup(): void {
-    this.#stdoutWrapper?.cleanup()
-    this.#stderrWrapper?.cleanup()
+    this.#closeStreams()
     this.taskOutput.clear()
     // Must run before nulling #abortSignal — #cleanupListeners() calls
     // removeEventListener on it. Without this, a kill()+cleanup() sequence
