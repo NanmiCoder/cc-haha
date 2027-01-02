@@ -4,6 +4,7 @@ import { filterMcpToolsByDisabledConnectors } from './services/mcp/config.js'
 import { toolMatchesName, type Tool, type Tools } from './Tool.js'
 import { sessionCollaborationTools } from './tools/SessionCollaborationTool/SessionCollaborationTool.js'
 import { browserUseTools } from './tools/BrowserUseTool/index.js'
+import { miniAppUseTools } from './tools/MiniAppUseTool/index.js'
 import { ScheduledTaskTool } from './tools/ScheduledTaskTool/ScheduledTaskTool.js'
 import { ThemeDiyTool } from './tools/ThemeDiyTool/ThemeDiyTool.js'
 import { isDesktopScheduleAvailable } from './tools/ScheduledTaskTool/gate.js'
@@ -243,6 +244,7 @@ export function getAllBaseTools(): Tools {
     getSendMessageTool(),
     ...sessionCollaborationTools,
     ...browserUseTools,
+    ...miniAppUseTools,
     ScheduledTaskTool,
     ThemeDiyTool,
     ...(ListPeersTool ? [ListPeersTool] : []),

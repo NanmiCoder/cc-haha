@@ -17,6 +17,7 @@ import {
   Plug,
   Puzzle,
   QrCode,
+  ScanLine,
   Server,
   SlidersHorizontal,
   SquareTerminal,
@@ -34,6 +35,7 @@ import { usePluginStore } from '../stores/pluginStore'
 import { PluginList } from '../components/plugins/PluginList'
 import { PluginDetail } from '../components/plugins/PluginDetail'
 import { BrowserUseSettings } from './BrowserUseSettings'
+import { MiniAppUseSettings } from './MiniAppUseSettings'
 import { ComputerUseSettings } from './ComputerUseSettings'
 import { McpSettings } from './McpSettings'
 import { TerminalSettings } from './TerminalSettings'
@@ -77,6 +79,7 @@ const ALL_SETTINGS_NAV: SettingsNavEntry[] = [
   { tab: 'plugins', icon: Puzzle, label: 'settings.tab.plugins', keywords: ['plugin', 'extension', 'hook', '插件', '扩展'] },
   { tab: 'pets', icon: PawPrint, label: 'settings.tab.pets', keywords: ['pet', 'desktop', 'mascot', '桌宠', '宠物'] },
   { tab: 'browserUse', icon: Globe, label: 'settings.tab.browserUse', keywords: ['browser', 'chrome', 'edge', 'brave', 'cdp', 'web', 'automation', '浏览器', '网页', '操控'] },
+  { tab: 'miniappUse', icon: ScanLine, label: 'settings.tab.miniappUse', keywords: ['wechat', 'miniapp', 'mini program', 'wmpf', 'debugger', '微信', '小程序'] },
   { tab: 'computerUse', icon: MousePointer2, label: 'settings.tab.computerUse', keywords: ['computer use', 'screen', 'accessibility', 'mouse', 'keyboard', 'control', '操作', '电脑', '操控', '权限'] },
   { tab: 'activity', icon: ChartNoAxesColumn, label: 'settings.tab.activity', keywords: ['token', 'usage', 'cost', 'heatmap', 'stats', 'chart', '用量', '统计', '账单'] },
   { tab: 'diagnostics', icon: HeartPulse, label: 'settings.tab.diagnostics', keywords: ['log', 'doctor', 'health', 'debug', 'repair', '诊断', '日志', '修复'] },
@@ -293,6 +296,7 @@ export function DesktopSettings() {
             {activeTab === 'plugins' && <PluginSettings />}
             {activeTab === 'pets' && <PetSettings />}
             {activeTab === 'browserUse' && <BrowserUseSettings />}
+            {activeTab === 'miniappUse' && <MiniAppUseSettings />}
             {activeTab === 'computerUse' && <ComputerUseSettings />}
             {activeTab === 'diagnostics' && <DiagnosticsSettings />}
             {activeTab === 'about' && <AboutSettings />}

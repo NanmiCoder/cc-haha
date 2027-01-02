@@ -425,16 +425,28 @@ export function buildNonMutatingDomScanExpression(maxCandidates = 250): string {
         const hasOnClick = el.hasAttribute('onclick') || typeof el.onclick === 'function';
         const isEditable = el.isContentEditable === true || el.getAttribute('contenteditable') === 'true' || el.getAttribute('contenteditable') === '';
         const isCursorPointer = style && style.cursor === 'pointer';
+        const explicitRole = (el.getAttribute('role') || '').toLowerCase();
+        // WeChat mini program tabbars and several mobile web UI kits render
+        // their tabs as plain divs without a pointer cursor or inline click
+        // handler. Treat the well-known tabbar classes/role as interactive so
+        // the agent can switch tabs with a normal ref click.
+        const isMiniProgramTab =
+          explicitRole === 'tab' ||
+          Boolean(
+            el.classList &&
+              ['tabbar_item', 'tabbar-item', 'weui-tabbar__item', 'van-tabbar-item', 'taro-tabbar__tab'].some(
+                name => el.classList.contains(name),
+              ),
+          );
 
-        if (isCursorPointer || hasOnClick || hasValidTabIndex || isEditable) {
+        if (isCursorPointer || hasOnClick || hasValidTabIndex || isEditable || isMiniProgramTab) {
           const nativeTag = tag === 'button' || tag === 'a' || tag === 'input' || tag === 'select' || tag === 'textarea';
           if (!nativeTag || isEditable || isPassword) {
             seen.add(el);
-            const explicitRole = (el.getAttribute('role') || '').toLowerCase();
             candidates.push({
               el,
               meta: {
-                role: explicitRole || (isEditable ? 'textbox' : 'button'),
+                role: explicitRole || (isMiniProgramTab ? 'tab' : isEditable ? 'textbox' : 'button'),
                 name: extractTextName(el),
                 tagName: tag,
                 inputType: inputType || undefined,

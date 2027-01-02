@@ -22,6 +22,7 @@ import { handleSkillsApi } from './api/skills.js'
 import { handleMarketApi } from './api/market.js'
 import { handleComputerUseApi } from './api/computer-use.js'
 import { handleBrowserUseUiApi } from './api/browser-use.js'
+import { handleMiniAppUseApi } from './api/miniapp-use.js'
 import { handleHahaOAuthApi } from './api/haha-oauth.js'
 import { handleHahaOpenAIOAuthApi } from './api/haha-openai-oauth.js'
 import { handleHahaGrokOAuthApi } from './api/haha-grok-oauth.js'
@@ -78,12 +79,14 @@ async function handleApiRequestWithoutPerformance(req: Request, url: URL, contex
   const isProvider = parts[1] === 'providers'
   const isSettings = parts[1] === 'settings'
   const isBrowserUse = parts[1] === 'browser-use'
+  const isMiniAppUse = parts[1] === 'miniapp-use'
   const isConnectors = parts[1] === 'connectors'
-  if (!isProvider && !isSettings && !isBrowserUse && !isConnectors) return routeApiRequest(req, url, context)
+  if (!isProvider && !isSettings && !isBrowserUse && !isMiniAppUse && !isConnectors) return routeApiRequest(req, url, context)
   if (
     (isProvider && !remoteProviderRouteAllowed(parts, req.method)) ||
     (isSettings && !remoteSettingsRouteAllowed(parts, req.method)) ||
     (isBrowserUse && !remoteBrowserUseRouteAllowed(parts, req.method)) ||
+    (isMiniAppUse && req.method !== 'GET') ||
     (isConnectors && !(parts.length === 2 && req.method === 'GET'))
   ) {
     return Response.json({ error: 'Desktop-only capability' }, { status: 403 })
@@ -235,6 +238,9 @@ async function routeApiRequest(req: Request, url: URL, context: ApiRequestContex
 
     case 'browser-use':
       return handleBrowserUseUiApi(req, url, segments)
+
+    case 'miniapp-use':
+      return handleMiniAppUseApi(req, url, segments)
 
     case 'diagnostics':
       return handleDiagnosticsApi(req, url, segments)

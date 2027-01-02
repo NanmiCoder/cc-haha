@@ -2,7 +2,7 @@
 title: 手机 App、H5 与 IM 接力
 nav_title: 手机与 IM
 description: 从手机连接入口用浏览器扫码接力，了解手机 App 发布状态与外出连接方法。
-order: 9
+order: 10
 ---
 
 # 手机 App、H5 与 IM 接力

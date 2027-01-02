@@ -2,7 +2,7 @@
 title: Mobile App, H5, and IM
 nav_title: Phone and IM
 description: Open Phone connection to continue tasks in a browser, check mobile app availability, and set up access away from home.
-order: 9
+order: 10
 ---
 
 # Mobile App, H5, and IM

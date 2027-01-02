@@ -76,6 +76,7 @@ const SETTINGS_TABS = [
   'plugins',
   'pets',
   'browserUse',
+  'miniappUse',
   'computerUse',
   'diagnostics',
   'about',
@@ -311,6 +312,7 @@ export type SettingsTab =
   | 'plugins'
   | 'pets'
   | 'browserUse'
+  | 'miniappUse'
   | 'computerUse'
   | 'diagnostics'
   | 'about'

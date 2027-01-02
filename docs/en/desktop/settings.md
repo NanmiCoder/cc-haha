@@ -123,6 +123,10 @@ A little robot floating on your desktop. Off by default. See [Desktop pet](./pet
 
 Let Claude read the screen, click, and type. Enable it, confirm the global consent, and satisfy the OS permission checks; setup steps vary by platform. See [Computer Use](./computer-use.md).
 
+## WeChat mini programs
+
+Let Claude read and operate mini programs running in WeChat on this computer. This tab only has the feature switch, bridge plugin state, and debugger process state; WMPFDebugger is installed and started separately, and the port and plugin paths come from the configuration. See [WeChat mini program use](./miniapp-use.md).
+
 ## Token usage
 
 ![Settings → Token usage: heatmap and stat cards (Chinese interface)](../../images/app/en/settings-usage.webp)
