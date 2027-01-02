@@ -281,6 +281,9 @@ export class SettingsService {
     if (Object.hasOwn(settings, 'includeCyberRiskInstruction') && typeof settings.includeCyberRiskInstruction !== 'boolean') {
       throw ApiError.badRequest('includeCyberRiskInstruction must be a boolean')
     }
+    if (Object.hasOwn(settings, 'includeCliSyspromptPrefix') && typeof settings.includeCliSyspromptPrefix !== 'boolean') {
+      throw ApiError.badRequest('includeCliSyspromptPrefix must be a boolean')
+    }
     if (Object.hasOwn(settings, 'autoUpdateEnabled') && typeof settings.autoUpdateEnabled !== 'boolean') {
       throw ApiError.badRequest('autoUpdateEnabled must be a boolean')
     }

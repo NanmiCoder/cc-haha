@@ -364,6 +364,15 @@ export const SettingsSchema = lazySchema(() =>
         .describe(
           'Include the Anthropic cyber-risk safety instruction and file-read malware reminder for third-party providers (default: true). Claude official OAuth accounts keep them unless overridden by CLAUDE_CODE_DISABLE_CYBER_RISK_INSTRUCTION.',
         ),
+      includeCliSyspromptPrefix: z
+        .boolean()
+        .optional()
+        // A malformed value here must not invalidate the whole settings file:
+        // parseSettingsFileUncached drops every setting when the schema throws.
+        .catch(undefined)
+        .describe(
+          'Include the built-in Claude Code CLI identity prefix in system prompts for third-party providers (default: true). Claude official OAuth accounts keep it unless overridden by CLAUDE_CODE_DISABLE_CLI_SYSPROMPT_PREFIX.',
+        ),
       permissions: PermissionsSchema()
         .optional()
         .describe('Tool usage permissions configuration'),

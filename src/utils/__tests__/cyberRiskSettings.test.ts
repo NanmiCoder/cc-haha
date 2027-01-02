@@ -18,7 +18,11 @@ const {
   shouldIncludeCyberRiskInstruction,
 } = await import('../cyberRiskSettings.js')
 const { getClaudeAIOAuthTokens } = await import('../auth.js')
-const { runWithAgentProviderRoute } = await import('../model/providerEnvScope.js')
+const {
+  runWithAgentProviderRoute,
+  withAgentProviderRoute,
+  withRequestProviderRoute,
+} = await import('../model/providerEnvScope.js')
 const { resetSettingsCache } = await import('../settings/settingsCache.js')
 const { getOriginalCwd, setOriginalCwd } = await import('../../bootstrap/state.js')
 const {
@@ -177,6 +181,62 @@ describe('shouldIncludeCyberRiskInstruction', () => {
       included: shouldIncludeCyberRiskInstruction(),
     }))
     expect(subagentResult).toEqual({ protected: false, included: false })
+  })
+
+  test('keeps Claude official protection when a request inside a third-party SubAgent routes back to the session model', async () => {
+    process.env.CLAUDE_CODE_OAUTH_TOKEN = 'fixture-claude-oauth-token'
+    writeUserSettings({ includeCyberRiskInstruction: false })
+
+    const route = {
+      providerId: 'deepseek-fixture',
+      providerName: 'DeepSeek Fixture',
+      model: 'deepseek-chat',
+      env: {
+        ANTHROPIC_BASE_URL: 'https://api.deepseek.com/anthropic',
+        ANTHROPIC_API_KEY: 'fixture-deepseek-key',
+      },
+    }
+
+    const observed: Array<{ label: string; protected: boolean; included: boolean }> = []
+    async function* agentRun() {
+      yield* withRequestProviderRoute('claude-sonnet-4-6', (async function* () {
+        observed.push({
+          label: 'request-session-model',
+          protected: isClaudeOfficialAccountProtected(),
+          included: shouldIncludeCyberRiskInstruction(),
+        })
+        yield 1
+      })())
+      yield* withRequestProviderRoute('deepseek-chat', (async function* () {
+        observed.push({
+          label: 'request-subagent-model',
+          protected: isClaudeOfficialAccountProtected(),
+          included: shouldIncludeCyberRiskInstruction(),
+        })
+        yield 2
+      })())
+      observed.push({
+        label: 'model-session-check',
+        protected: isClaudeOfficialAccountProtected('claude-sonnet-4-6'),
+        included: true,
+      })
+      observed.push({
+        label: 'model-subagent-check',
+        protected: isClaudeOfficialAccountProtected('deepseek-chat'),
+        included: false,
+      })
+    }
+
+    for await (const _ of withAgentProviderRoute(route, agentRun())) {
+      // Drain generator.
+    }
+
+    expect(observed).toEqual([
+      { label: 'request-session-model', protected: true, included: true },
+      { label: 'request-subagent-model', protected: false, included: false },
+      { label: 'model-session-check', protected: true, included: true },
+      { label: 'model-subagent-check', protected: false, included: false },
+    ])
   })
 
   test.each([

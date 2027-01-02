@@ -21,6 +21,7 @@ import { getAPIMetadata } from '../services/api/claude.js'
 import { getAnthropicClient } from '../services/api/client.js'
 import { normalizeUsage } from '../services/api/emptyUsage.js'
 import { getModelBetas, modelSupportsStructuredOutputs } from './betas.js'
+import { shouldIncludeCliSyspromptPrefix } from './cliSyspromptPrefixSettings.js'
 import { getModelMaxOutputTokens } from './context.js'
 import { computeFingerprint } from './fingerprint.js'
 import { normalizeModelStringForAPI } from './model/model.js'
@@ -161,8 +162,9 @@ export async function sideQuery(opts: SideQueryOptions): Promise<BetaMessage> {
   // (prevents server-side parsing from including system content in cc_entrypoint)
   const systemBlocks: TextBlockParam[] = [
     attributionHeader ? { type: 'text', text: attributionHeader } : null,
-    // Skip CLI system prompt prefix for internal classifiers that provide their own prompt
-    ...(skipSystemPromptPrefix
+    // Skip CLI system prompt prefix for internal classifiers that provide their own prompt,
+    // or when explicitly disabled for third-party providers
+    ...(skipSystemPromptPrefix || !shouldIncludeCliSyspromptPrefix(model)
       ? []
       : [
           {
