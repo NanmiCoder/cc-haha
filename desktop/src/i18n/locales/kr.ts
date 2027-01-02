@@ -3925,6 +3925,8 @@ export const kr: Record<TranslationKey, string> = {
   'tool.imageGenerationEditFailed': '이미지 편집 실패',
   'tool.imageGenerationMissing': '공급자가 이 이미지를 반환하지 않았습니다',
   'tool.generatedImageAlt': '생성된 이미지 {index}',
+  'tool.mcpVisualOpenLink': '페이지 열기',
+  'tool.mcpVisualUntitled': '제목 없음',
   'tool.stopped': '중지됨',
   'tool.readFileContents': '파일 내용 읽기',
   'tool.createFile': '파일 만들기',

@@ -3923,6 +3923,8 @@ export const jp: Record<TranslationKey, string> = {
   'tool.imageGenerationEditFailed': '画像編集に失敗しました',
   'tool.imageGenerationMissing': 'プロバイダーからこの画像が返されませんでした',
   'tool.generatedImageAlt': '生成画像 {index}',
+  'tool.mcpVisualOpenLink': 'ページを開く',
+  'tool.mcpVisualUntitled': '無題',
   'tool.stopped': '停止済み',
   'tool.readFileContents': 'ファイルの内容を読み取り',
   'tool.createFile': 'ファイルを作成',

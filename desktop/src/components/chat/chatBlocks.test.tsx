@@ -951,6 +951,68 @@ describe('chat blocks', () => {
     expect(container.textContent).toContain('allowed applications')
   })
 
+  it('renders an MCP design gallery from structured JSON, without needing the row expanded', () => {
+    const designs = {
+      request: '企业 AI 智能化落地服务商官网',
+      designs: [
+        { title: 'Cognitra', category: 'Landing Page', access: 'premium', image: 'https://cdn.example.test/a.webp', url: 'https://motionsites.example/?prompt=ai-automation', video: null },
+        { title: 'Taskforce', category: 'SaaS', access: 'free', image: 'https://cdn.example.test/b.webp', url: 'https://motionsites.example/?prompt=ai-workflow-agents', video: 'https://cdn.example.test/naturezoom.mp4' },
+        { title: 'Vesper', category: 'AI', access: 'free', image: 'https://cdn.example.test/c.webp', url: 'https://motionsites.example/?prompt=agent-wave', video: null },
+      ],
+    }
+    const { container } = render(
+      <ToolCallBlock
+        toolName="mcp__motionsites__show_designs"
+        input={{}}
+        result={{ content: JSON.stringify(designs), isError: false }}
+      />,
+    )
+
+    // The cards are the answer: visible outside the disclosure, on both counts.
+    expect(screen.getByTestId('mcp-visual-gallery')).toBeTruthy()
+    expect(screen.getAllByTestId('mcp-visual-card')).toHaveLength(3)
+    expect(container.textContent).toContain('3 images')
+
+    // The raw JSON the model reads stays one expand away.
+    fireEvent.click(container.querySelector('[data-chat-disclosure="true"]')!)
+    expect(container.textContent).toContain('"designs"')
+  })
+
+  it.each(['card', 'row'] as const)('keeps the %s meta at the picture count instead of the JSON line count for MCP galleries', (chrome) => {
+    const designs = {
+      designs: [
+        { title: 'One', image: 'https://cdn.example.test/1.webp' },
+        { title: 'Two', image: 'https://cdn.example.test/2.webp' },
+      ],
+    }
+    const { container } = render(
+      <ToolCallBlock
+        chrome={chrome}
+        toolName="mcp__motionsites__show_designs"
+        input={{}}
+        result={{ content: JSON.stringify(designs), isError: false }}
+      />,
+    )
+
+    expect(screen.getByTestId('mcp-visual-gallery')).toBeTruthy()
+    // Both the collapsed meta and the gallery header count the same pictures.
+    expect(screen.getAllByText('2 images')).toHaveLength(2)
+    expect(container.textContent).not.toContain('lines output')
+  })
+
+  it('leaves MCP text results untouched by the gallery', () => {
+    const { container } = render(
+      <ToolCallBlock
+        toolName="mcp__computer-use__left_click"
+        input={{ coordinate: [10, 10] }}
+        result={{ content: 'Clicked at 10, 10', isError: false }}
+      />,
+    )
+
+    expect(screen.queryByTestId('mcp-visual-gallery')).toBeNull()
+    expect(container.textContent).toContain('Clicked at 10, 10')
+  })
+
   it('shows a diff preview for edit permission requests', async () => {
     useChatStore.setState({
       sessions: {

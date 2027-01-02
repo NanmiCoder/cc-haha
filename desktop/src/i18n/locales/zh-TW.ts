@@ -3922,6 +3922,8 @@ export const zh: Record<TranslationKey, string> = {
   'tool.imageGenerationEditFailed': '圖片編輯失敗',
   'tool.imageGenerationMissing': '服務商沒有回傳這張圖片',
   'tool.generatedImageAlt': '生成的第 {index} 張圖片',
+  'tool.mcpVisualOpenLink': '開啟頁面',
+  'tool.mcpVisualUntitled': '未命名',
   'tool.stopped': '已停止',
   'tool.readFileContents': '讀取檔案內容',
   'tool.createFile': '建立檔案',

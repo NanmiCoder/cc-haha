@@ -41,6 +41,8 @@ import { MarkdownRenderer } from '../markdown/MarkdownRenderer'
 import { ToolResultImages } from './ToolResultImages'
 import { ImageGenerationBlock } from './ImageGenerationBlock'
 import { isImageGenerationToolName } from './imageGenerationTools'
+import { isMcpToolName, parseMcpVisualGallery } from './mcpVisualContent'
+import { McpVisualGalleryBlock } from './McpVisualGalleryBlock'
 import { ViewInTrajectoryButton } from '../trajectory/TrajectoryLinkContext'
 import type { AgentTaskNotification } from '../../types/chat'
 import {
@@ -284,6 +286,15 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
     () => toolResultImagesFor({ toolName, input, content: result?.content }),
     [input, result?.content, toolName],
   )
+  // An MCP result whose JSON carries picture URLs renders as cards beside the
+  // head, the way the image strip does — the pixels are the answer, not a
+  // detail to open a panel for. The raw JSON stays one expand away below.
+  const mcpGallery = useMemo(
+    () => (result && !result.isError && isMcpToolName(toolName)
+      ? parseMcpVisualGallery(result.content)
+      : null),
+    [result, toolName],
+  )
   const durationSummary = typeof durationMs === 'number' && durationMs >= 0 && result
     ? formatDuration(durationMs)
     : ''
@@ -456,6 +467,12 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
     />
   ) : null
 
+  const mcpGalleryStrip = mcpGallery ? (
+    <div className="pb-1.5 pl-7 pr-3 pt-0.5">
+      <McpVisualGalleryBlock gallery={mcpGallery} />
+    </div>
+  ) : null
+
   // Only pending user decisions get a highlight ring; routine running or
   // intermediate/recovered tool errors stay completely borderless and calm.
   const rowRingClass = rowStatus === 'waiting' ? 'v6c-ring-waiting' : ''
@@ -487,6 +504,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
         {/* Outside the disclosure on purpose: a picture the tool returned is the
             answer, not a detail to open a panel for. */}
         {imageStrip}
+        {mcpGalleryStrip}
 
         {expandable && expanded && (
           <div
@@ -526,6 +544,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
       {SESSION_TOOL_NAMES.has(toolName) ? <div className="pl-7"><SessionToolLinks input={input} result={result?.content} /></div> : null}
 
       {imageStrip}
+      {mcpGalleryStrip}
 
       {expandable && expanded && (
         <div
@@ -691,6 +710,15 @@ function getResultMeta(
   content: unknown,
   t: Translate,
 ): ReactNode | null {
+  if (isMcpToolName(toolName)) {
+    // The cards below the head show the pictures; the meta only counts them,
+    // so the collapsed row reads "9 images" instead of "11 lines output".
+    const gallery = parseMcpVisualGallery(content)
+    if (gallery) {
+      return <MetaText>{formatCountLabel(gallery.items.length, 'chat.imageCountOne', 'chat.imageCountOther', t)}</MetaText>
+    }
+  }
+
   if ((toolName === 'Edit' && typeof input.old_string === 'string' && typeof input.new_string === 'string') ||
     (toolName === 'Write' && typeof input.content === 'string')) {
     const counts = toolName === 'Edit'
