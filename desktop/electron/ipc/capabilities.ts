@@ -492,6 +492,7 @@ export const ELECTRON_IPC_VALIDATORS = {
   [ELECTRON_IPC_CHANNELS.petsCreateFromAtlas]: petCreateFromAtlas,
   [ELECTRON_IPC_CHANNELS.petsPickSourceSheet]: petPickSourceSheet,
   [ELECTRON_IPC_CHANNELS.petsCreateFromAtlasBytes]: petCreateFromAtlasBytes,
+  [ELECTRON_IPC_CHANNELS.petsRemove]: stringPayload,
   [ELECTRON_IPC_CHANNELS.petsOpenFolder]: noPayload,
   [ELECTRON_IPC_CHANNELS.petsShow]: noPayload,
   [ELECTRON_IPC_CHANNELS.petsHide]: noPayload,

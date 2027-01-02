@@ -56,6 +56,7 @@ describe('desktop host contract', () => {
       atlasData: new Uint8Array([1, 2, 3]),
       mimeType: 'image/png',
     })).rejects.toThrow('desktop app runtime')
+    await expect(browserHost.pets.remove('custom:moon-cat')).rejects.toThrow('desktop app runtime')
     await expect(browserHost.pets.openFolder()).rejects.toThrow('desktop app runtime')
     await expect(browserHost.pets.show()).rejects.toThrow('desktop app runtime')
     await expect(browserHost.pets.hide()).rejects.toThrow('desktop app runtime')

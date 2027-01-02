@@ -72,6 +72,7 @@ export type CustomPetLoadErrorCode =
   | 'entry-limit'
   | 'invalid-id'
   | 'symlink-entry'
+  | 'missing-pet'
   | 'missing-manifest'
   | 'symlink-manifest'
   | 'manifest-too-large'
@@ -1319,6 +1320,59 @@ export async function createCustomPetFromImage(
   } finally {
     await rm(stagingRoot, { recursive: true, force: true })
   }
+}
+
+export type RemoveCustomPetOptions = CustomPetsRootOptions
+
+/**
+ * Deletes one custom pet package from the app-owned pets root.
+ *
+ * The caller passes the full pet id (`custom:<slug>`); only the slug ever
+ * reaches the filesystem, and it must satisfy the same folder rules the loader
+ * enforces. The root and package directory identities are captured up front
+ * and re-checked around the removal, so a symlinked package or a directory
+ * swapped in mid-delete is never removed, and nothing outside the pets root
+ * can be reached. A pet that is already gone reports `missing-pet` instead of
+ * a generic I/O failure so callers can treat a repeated delete as settled.
+ */
+export async function removeCustomPet(
+  id: string,
+  options: RemoveCustomPetOptions = {},
+): Promise<void> {
+  const slug = id.startsWith('custom:') ? id.slice('custom:'.length) : ''
+  if (
+    !slug
+    || slug.length > CUSTOM_PET_FOLDER_MAX_LENGTH
+    || !PET_FOLDER_PATTERN.test(slug)
+  ) {
+    throw new PetPackageError('invalid-id', 'Custom pet ID must be a lowercase kebab-case slug.')
+  }
+
+  const root = resolveCustomPetsRoot(options)
+  let rootStat
+  try {
+    rootStat = await lstat(root)
+  } catch (error) {
+    if (isNodeError(error) && error.code === 'ENOENT') {
+      throw new PetPackageError('missing-pet', 'The custom pet does not exist.')
+    }
+    throw new PetPackageError('io-error', 'Unable to read the custom pets root.')
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new PetPackageError('root-invalid', 'Custom pets root must be a real directory.')
+  }
+
+  const rootIdentity = await captureDirectoryIdentity(root, ROOT_DIRECTORY_OPTIONS)
+  const packagePath = path.join(root, slug)
+  const packageIdentity = await captureDirectoryIdentity(packagePath, {
+    ...PACKAGE_DIRECTORY_OPTIONS,
+    missingCode: 'missing-pet',
+  })
+  assertDirectRealChild(rootIdentity, packageIdentity)
+  await assertDirectoryIdentity(rootIdentity)
+  await assertDirectoryIdentity(packageIdentity)
+  await rm(packagePath, { recursive: true })
+  await assertDirectoryIdentity(rootIdentity)
 }
 
 function packageCanBeSkippedForExhaustedBudget(entry: Dirent): boolean {

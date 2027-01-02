@@ -49,6 +49,7 @@ export const ELECTRON_IPC_CHANNELS = {
   petsCreateFromAtlas: 'desktop:pets:create-from-atlas',
   petsPickSourceSheet: 'desktop:pets:pick-source-sheet',
   petsCreateFromAtlasBytes: 'desktop:pets:create-from-atlas-bytes',
+  petsRemove: 'desktop:pets:remove',
   petsOpenFolder: 'desktop:pets:open-folder',
   petsShow: 'desktop:pets:show',
   petsHide: 'desktop:pets:hide',

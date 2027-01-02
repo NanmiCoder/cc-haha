@@ -10,6 +10,7 @@ import {
   Palette,
   Plus,
   RefreshCw,
+  Trash2,
 } from 'lucide-react'
 import {
   desktopUiPreferencesApi,
@@ -67,6 +68,18 @@ const PET_CREATE_ERROR_KEYS: Record<string, TranslationKey> = {
   'io-error': 'settings.pets.createError.storage',
 }
 
+const PET_REMOVE_ERROR_KEYS: Record<string, TranslationKey> = {
+  'invalid-id': 'settings.pets.createError.invalidId',
+  'root-invalid': 'settings.pets.removeError.storage',
+  'directory-changed': 'settings.pets.removeError.storage',
+  'symlink-entry': 'settings.pets.removeError.storage',
+  'io-error': 'settings.pets.removeError.storage',
+}
+
+function petRemoveErrorKey(code: string): TranslationKey {
+  return PET_REMOVE_ERROR_KEYS[code] ?? 'settings.pets.removeError'
+}
+
 function petCreateErrorKey(method: PetCreationMethod, code: string): TranslationKey {
   if (code === 'invalid-image-dimensions') {
     return method === 'image'
@@ -88,6 +101,9 @@ export function PetSettings() {
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<CustomPet | null>(null)
+  const [deleteBusy, setDeleteBusy] = useState(false)
+  const [deleteError, setDeleteError] = useState<string | null>(null)
   const [createOpen, setCreateOpen] = useState(false)
   const [createBusy, setCreateBusy] = useState(false)
   const [createError, setCreateError] = useState<string | null>(null)
@@ -221,6 +237,64 @@ export function PetSettings() {
       }
     }
   }, [t])
+
+  const resetDeleteDialog = () => {
+    setDeleteTarget(null)
+    setDeleteError(null)
+  }
+
+  const handleDelete = async () => {
+    if (!deleteTarget || deleteBusy || !preferences) return
+    const target = deleteTarget
+    setDeleteBusy(true)
+    setDeleteError(null)
+    setSaveError(null)
+
+    const host = getDesktopHost()
+
+    if (preferencesRef.current?.selectedPetId === target.id) {
+      // Follow the documented manual flow: fall back to a built-in pet first,
+      // so the floating window never points at a package that is about to go.
+      await updatePreferences(
+        { selectedPetId: BUILTIN_PETS[0]!.id },
+        preferences.enabled && desktopAvailable,
+      )
+      if (preferencesRef.current?.selectedPetId === target.id) {
+        // updatePreferences already surfaced the failure through saveError.
+        setDeleteBusy(false)
+        resetDeleteDialog()
+        return
+      }
+    }
+
+    let removed: { id: string } | { errorCode: string }
+    try {
+      removed = await host.pets.remove(target.id)
+    } catch {
+      setDeleteError(t('settings.pets.removeError'))
+      setDeleteBusy(false)
+      return
+    }
+
+    // A pet that vanished on its own is already in the state the user asked
+    // for, so a repeated delete settles quietly instead of erroring.
+    if ('errorCode' in removed && removed.errorCode !== 'missing-pet') {
+      setDeleteError(t(petRemoveErrorKey(removed.errorCode)))
+      setDeleteBusy(false)
+      return
+    }
+
+    resetDeleteDialog()
+    try {
+      const petsResult = await host.pets.list()
+      setCustomPets(petsResult.pets.map((pet) => ({ source: 'custom' as const, ...pet })))
+      setInvalidPetCount(petsResult.errors.length)
+    } catch {
+      setSaveError(t('settings.pets.loadError'))
+    } finally {
+      setDeleteBusy(false)
+    }
+  }
 
   const handleOpenFolder = async () => {
     setSaveError(null)
@@ -423,7 +497,12 @@ export function PetSettings() {
                 selectedPetId={preferences.selectedPetId}
                 selectedLabel={t('settings.pets.selected')}
                 selectLabel={t('settings.pets.select')}
+                deleteLabel={t('common.delete')}
                 onSelect={(id) => void updatePreferences({ selectedPetId: id }, preferences.enabled && desktopAvailable)}
+                onDelete={(pet) => {
+                  setDeleteError(null)
+                  setDeleteTarget(pet)
+                }}
               />
             ) : (
               <EmptyState description={t('settings.pets.customEmpty')} variant="dashed" size="md" />
@@ -495,6 +574,30 @@ export function PetSettings() {
       )}
 
       {saveError && <p role="alert" className="mt-4 text-[13px] text-[var(--color-error)]">{saveError}</p>}
+
+      <Modal
+        open={deleteTarget !== null}
+        width={480}
+        title={t('settings.pets.removeTitle')}
+        onClose={() => {
+          if (!deleteBusy) resetDeleteDialog()
+        }}
+        footer={(
+          <>
+            <Button variant="secondary" disabled={deleteBusy} onClick={resetDeleteDialog}>
+              {t('common.cancel')}
+            </Button>
+            <Button variant="danger" loading={deleteBusy} onClick={() => void handleDelete()}>
+              {t('common.delete')}
+            </Button>
+          </>
+        )}
+      >
+        <p className="text-[13px] leading-5 text-[var(--color-text-secondary)]">
+          {t('settings.pets.removeBody', { name: deleteTarget?.displayName ?? '' })}
+        </p>
+        {deleteError && <p role="alert" className="mt-3 text-[13px] text-[var(--color-error)]">{deleteError}</p>}
+      </Modal>
 
       <Modal
         open={createOpen}
@@ -797,14 +900,18 @@ function PetCatalog({
   selectedPetId,
   selectedLabel,
   selectLabel,
+  deleteLabel,
   onSelect,
+  onDelete,
 }: {
   title?: string
   pets: readonly PetDescriptor[]
   selectedPetId: string
   selectedLabel: string
   selectLabel: string
+  deleteLabel?: string
   onSelect: (id: string) => void
+  onDelete?: (pet: CustomPet) => void
 }) {
   const t = useTranslation()
   const grid = (
@@ -836,6 +943,17 @@ function PetCatalog({
             >
               {selected ? selectedLabel : selectLabel}
             </Button>
+            {onDelete && deleteLabel && pet.source === 'custom' && (
+              <Button
+                variant="danger-ghost"
+                size="sm"
+                icon={<Trash2 size={14} strokeWidth={1.75} aria-hidden="true" />}
+                aria-label={`${deleteLabel} ${pet.displayName}`}
+                onClick={() => onDelete(pet)}
+              >
+                {deleteLabel}
+              </Button>
+            )}
           </article>
         )
       })}

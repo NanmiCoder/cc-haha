@@ -13,6 +13,7 @@ import {
   ensureCustomPetsRoot,
   getPetPackageErrorCode,
   loadCustomPets,
+  removeCustomPet,
   resolveCustomPetsRoot,
   type CustomPetLoadResult,
   type ImageSizeInspector,
@@ -945,5 +946,96 @@ describe('loadCustomPets', () => {
 
     expect(result.errors).toEqual([])
     expect(result.pets.map(pet => pet.id)).toEqual(['custom:png-pet', 'custom:webp-pet'])
+  })
+})
+
+describe('removeCustomPet', () => {
+  it('removes only the target package and stops listing it', async () => {
+    const root = makeTempDir()
+    const targetDir = writePet(root, 'moon-cat')
+    const keptDir = writePet(root, 'sun-dog')
+
+    await removeCustomPet('custom:moon-cat', { root })
+
+    expect(fs.existsSync(targetDir)).toBe(false)
+    expect(fs.existsSync(keptDir)).toBe(true)
+
+    const result = await loadCustomPets({ root, inspectImageSize: validSizeInspector })
+    expect(result.errors).toEqual([])
+    expect(result.pets.map(pet => pet.id)).toEqual(['custom:sun-dog'])
+  })
+
+  it('reports missing-pet when the package or the pets root is already gone', async () => {
+    const root = makeTempDir()
+    writePet(root, 'moon-cat')
+
+    await expect(removeCustomPet('custom:other-cat', { root }))
+      .rejects.toMatchObject({ code: 'missing-pet' })
+    await expect(removeCustomPet('custom:moon-cat', { root: path.join(root, 'no-such-root') }))
+      .rejects.toMatchObject({ code: 'missing-pet' })
+    expect(getPetPackageErrorCode(await removeCustomPet('custom:other-cat', { root }).catch(error => error)))
+      .toBe('missing-pet')
+  })
+
+  it('rejects ids that are not full custom pet ids or safe slugs', async () => {
+    const root = makeTempDir()
+    writePet(root, 'moon-cat')
+
+    for (const id of [
+      'moon-cat',
+      'dada-code',
+      'custom:',
+      'custom:../moon-cat',
+      'custom:Moon-Cat',
+      'custom:moon_cat',
+      'custom:moon--cat',
+      `custom:${'a'.repeat(74)}`,
+    ]) {
+      await expect(removeCustomPet(id, { root })).rejects.toMatchObject({ code: 'invalid-id' })
+    }
+    expect(fs.existsSync(path.join(root, 'moon-cat'))).toBe(true)
+  })
+
+  it('refuses to remove a symlinked package and leaves its target untouched', async () => {
+    const root = makeTempDir()
+    const outside = makeTempDir()
+    const targetDir = writePet(outside, 'target')
+    fs.symlinkSync(targetDir, path.join(root, 'linked-pet'), 'dir')
+
+    await expect(removeCustomPet('custom:linked-pet', { root }))
+      .rejects.toMatchObject({ code: 'symlink-entry' })
+
+    expect(fs.existsSync(path.join(targetDir, 'pet.json'))).toBe(true)
+    expect(fs.lstatSync(path.join(root, 'linked-pet')).isSymbolicLink()).toBe(true)
+  })
+
+  it('refuses to remove a package entry that is not a directory', async () => {
+    const root = makeTempDir()
+    const filePath = path.join(root, 'file-pet')
+    fs.writeFileSync(filePath, 'not a package')
+
+    await expect(removeCustomPet('custom:file-pet', { root }))
+      .rejects.toMatchObject({ code: 'directory-changed' })
+    expect(fs.existsSync(filePath)).toBe(true)
+  })
+
+  it('invalidates a shared catalog loader when wrapped in invalidateAfter', async () => {
+    const root = makeTempDir()
+    writePet(root, 'moon-cat')
+    writePet(root, 'sun-dog')
+    let scans = 0
+    const loader = createCustomPetCatalogLoader(async () => {
+      scans += 1
+      return loadCustomPets({ root, inspectImageSize: validSizeInspector })
+    })
+
+    await Promise.all([loader(), loader()])
+    expect(scans).toBe(1)
+
+    await loader.invalidateAfter(() => removeCustomPet('custom:moon-cat', { root }))
+    const result = await loader()
+
+    expect(scans).toBe(2)
+    expect(result.pets.map(pet => pet.id)).toEqual(['custom:sun-dog'])
   })
 })

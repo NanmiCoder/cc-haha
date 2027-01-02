@@ -9,6 +9,7 @@ const {
   getPreferencesMock,
   updatePetPreferencesMock,
   listPetsMock,
+  removePetMock,
   createFromImageMock,
   createFromAtlasMock,
   importSheetMock,
@@ -21,6 +22,7 @@ const {
   getPreferencesMock: vi.fn(),
   updatePetPreferencesMock: vi.fn(),
   listPetsMock: vi.fn(),
+  removePetMock: vi.fn(),
   createFromImageMock: vi.fn(),
   createFromAtlasMock: vi.fn(),
   importSheetMock: vi.fn(),
@@ -55,6 +57,7 @@ vi.mock('../../lib/desktopHost', () => ({
     clipboard: { writeText: writeTextMock, readText: vi.fn() },
     pets: {
       list: listPetsMock,
+      remove: removePetMock,
       createFromImage: createFromImageMock,
       createFromAtlas: createFromAtlasMock,
       openFolder: openFolderMock,
@@ -106,6 +109,8 @@ describe('PetSettings', () => {
     getPreferencesMock.mockReset()
     updatePetPreferencesMock.mockReset()
     listPetsMock.mockReset()
+    removePetMock.mockReset()
+    removePetMock.mockResolvedValue({ id: 'custom:moon-cat' })
     createFromImageMock.mockReset()
     createFromAtlasMock.mockReset()
     importSheetMock.mockReset()
@@ -310,6 +315,85 @@ describe('PetSettings', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Open folder' }))
 
     await waitFor(() => expect(openFolderMock).toHaveBeenCalledTimes(1))
+  })
+
+  it('offers a delete action on custom pet cards only, never on built-in pets', async () => {
+    render(<PetSettings />)
+
+    expect(await screen.findByRole('button', { name: 'Delete Moon Cat' })).toBeInTheDocument()
+    expect(screen.getAllByRole('button', { name: /^Delete / })).toHaveLength(1)
+  })
+
+  it('deletes a custom pet after confirmation and refreshes the catalog', async () => {
+    listPetsMock
+      .mockResolvedValueOnce({
+        pets: [{
+          id: 'custom:moon-cat',
+          displayName: 'Moon Cat',
+          description: 'A quiet moonlight companion.',
+          spriteVersionNumber: 2,
+          spritesheetPath: 'spritesheet.webp',
+          mimeType: 'image/webp',
+          dataUrl: 'data:image/webp;base64,AAAA',
+        }],
+        errors: [],
+      })
+      .mockResolvedValue({ pets: [], errors: [] })
+    render(<PetSettings />)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete Moon Cat' }))
+    expect(await screen.findByText('Delete this pet?')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }))
+
+    await waitFor(() => expect(removePetMock).toHaveBeenCalledWith('custom:moon-cat'))
+    await waitFor(() => expect(screen.queryByText('Moon Cat')).not.toBeInTheDocument())
+    expect(updatePetPreferencesMock).not.toHaveBeenCalledWith(
+      expect.objectContaining({ selectedPetId: expect.anything() }),
+    )
+  })
+
+  it('switches to the first built-in pet before deleting the selected custom pet', async () => {
+    getPreferencesMock.mockResolvedValue(preferencesResponse({
+      ...defaultPetPreferences,
+      enabled: true,
+      selectedPetId: 'custom:moon-cat',
+    }))
+    listPetsMock
+      .mockResolvedValueOnce({
+        pets: [{
+          id: 'custom:moon-cat',
+          displayName: 'Moon Cat',
+          description: 'A quiet moonlight companion.',
+          spriteVersionNumber: 2,
+          spritesheetPath: 'spritesheet.webp',
+          mimeType: 'image/webp',
+          dataUrl: 'data:image/webp;base64,AAAA',
+        }],
+        errors: [],
+      })
+      .mockResolvedValue({ pets: [], errors: [] })
+    render(<PetSettings />)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete Moon Cat' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete' }))
+
+    await waitFor(() => expect(removePetMock).toHaveBeenCalledWith('custom:moon-cat'))
+    expect(updatePetPreferencesMock).toHaveBeenCalledWith({ selectedPetId: 'dada-code' })
+    expect(updatePetPreferencesMock.mock.invocationCallOrder[0]!)
+      .toBeLessThan(removePetMock.mock.invocationCallOrder[0]!)
+    await waitFor(() => expect(screen.queryByText('Moon Cat')).not.toBeInTheDocument())
+  })
+
+  it('keeps the pet and explains when the host cannot delete it', async () => {
+    removePetMock.mockResolvedValue({ errorCode: 'io-error' })
+    render(<PetSettings />)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete Moon Cat' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete' }))
+
+    expect(await screen.findByText('The pet could not be deleted from the local folder.'))
+      .toBeInTheDocument()
+    expect(screen.getByText('Moon Cat')).toBeInTheDocument()
   })
 
   it('offers three usable creation paths with no disabled dead end', async () => {
