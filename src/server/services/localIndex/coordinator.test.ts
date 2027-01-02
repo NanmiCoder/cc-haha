@@ -10,6 +10,7 @@ import {
   discoverActivityTranscriptSources,
   discoverTranscriptSources,
   type LocalIndexCoordinator,
+  type SourceChange,
 } from './coordinator.js'
 import {
   createSessionIndex,
@@ -435,6 +436,71 @@ describe('local index coordinator', () => {
     expect(coordinator.listSessions({ limit: 10 }).sessions.map(row => row.id)).toEqual(['second'])
     await coordinator.stop()
     expect(watcherStops).toBe(1)
+  })
+
+  it('reports a re-projected external append to the source change listener once per batch', async () => {
+    const root = await createTempDir('coordinator-source-change-listener')
+    const configDir = join(root, 'config')
+    const databasePath = join(configDir, 'cc-haha', 'db', 'index-v1.sqlite')
+    const first = await createRealTranscript(configDir, '-repo', 'listened', 'Listened')
+    let watcherOptions!: ReconciliationWatcherOptions
+    const coordinator = createLocalIndexCoordinator({
+      resolveMode: () => ({ mode: 'on', warningCode: null }),
+      resolveScope: () => configDir,
+      resolveDatabasePath: () => databasePath,
+      createWatcher: options => {
+        watcherOptions = options
+        return {
+          async start() {},
+          async stop() {},
+          queueTranscriptPath() {},
+          queueFullSweep() {},
+          getMetrics: () => ({
+            queuedPaths: 0,
+            maxBatchSize: 0,
+            yielded: 0,
+            fullSweeps: 0,
+            watchFailures: 0,
+          }),
+        }
+      },
+    })
+    const batches: SourceChange[][] = []
+    coordinator.setSourceChangeListener(changes => batches.push([...changes]))
+
+    await coordinator.start()
+    await waitFor(() => coordinator.getPublicStatus().state === 'ready')
+    // Discovery start-up is not an external append; it must stay silent.
+    expect(batches).toEqual([])
+
+    await appendFile(first.path, `${JSON.stringify({
+      type: 'assistant',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'from a terminal' }] },
+      timestamp: '2026-01-01T00:00:02.000Z',
+    })}\n`)
+    await watcherOptions.onBatch({ paths: [first.path, first.path], fullSweep: false })
+
+    expect(batches).toHaveLength(1)
+    expect(batches[0]).toMatchObject([{
+      sessionId: 'listened',
+      messageCount: 2,
+    }])
+    expect(batches[0]![0]!.modifiedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/)
+
+    // Re-reporting the same fingerprint is not a change.
+    await watcherOptions.onBatch({ paths: [first.path], fullSweep: false })
+    expect(batches).toHaveLength(1)
+
+    coordinator.setSourceChangeListener(null)
+    await appendFile(first.path, `${JSON.stringify({
+      type: 'assistant',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'after detach' }] },
+      timestamp: '2026-01-01T00:00:03.000Z',
+    })}\n`)
+    await watcherOptions.onBatch({ paths: [first.path], fullSweep: false })
+    expect(batches).toHaveLength(1)
+    expect(coordinator.listSessions({ limit: 10 }).sessions[0]?.messageCount).toBe(3)
+    await coordinator.stop()
   })
 
   it('keeps serving a ready snapshot while a watched batch reconciles', async () => {

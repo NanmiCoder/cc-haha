@@ -61,6 +61,14 @@ export type SessionHistoryPage = MessagesResponse & {
     sourceVersion: string
     scannedBytes: number
     omittedOversizedEntries: number
+    /**
+     * Follow cursor at the end of the last complete line. Passing it back reads
+     * only what was appended since, which is how an external CLI write is
+     * detected without refetching a whole transcript.
+     */
+    tailCursor?: string
+    /** False when that follow read stopped at its budget before the tail. */
+    tailComplete?: boolean
   }
 }
 export type SessionHistoryRecovery = MessagesResponse & {

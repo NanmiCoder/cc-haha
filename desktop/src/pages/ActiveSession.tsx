@@ -79,6 +79,7 @@ import { useWorkspaceAdaptiveLayout } from '@/hooks/useWorkspaceAdaptiveLayout'
 import { useMobileViewport } from '../hooks/useMobileViewport'
 import { useWorkspaceShortcuts } from '../hooks/useWorkspaceShortcuts'
 import { useWorkspaceFocusReturn } from '../hooks/useWorkspaceFocusReturn'
+import { useExternalTranscriptSync } from '../hooks/useExternalTranscriptSync'
 import { isDesktopRuntime } from '../lib/desktopRuntime'
 import { constrainWorkspaceSideWidth, measureWorkspaceSidePanel, WORKSPACE_SIDE_MIN_WIDTH, type WorkspaceSideBounds } from '@/lib/workspace/sidePanelSize'
 import { formatTokenCount } from '../lib/formatTokenCount'
@@ -538,6 +539,13 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
     if (!activeTabId || !isSessionTabState(activeTabId, activeTabType)) return
     void useWorkspaceContentStore.getState().loadStatus(activeTabId)
   }, [activeTabId, activeTabType])
+
+  // A terminal CLI on this machine writes the same transcript. Keep the open
+  // one current when the server's push hint is unavailable or late.
+  useExternalTranscriptSync(
+    activeTabId,
+    active && isSessionTabState(activeTabId, activeTabType),
+  )
 
   useWorkspaceFocusReturn(active && workspaceEnabled ? activeTabId : null)
   useWorkspaceShortcuts({

@@ -149,6 +149,12 @@ After the last client disconnects:
 
 That is why locking a phone, refreshing the renderer, or a brief network switch does not interrupt a running task.
 
+### Sessions written by another process
+
+A terminal `claude` on the same machine is the blind spot of this connection: it only appends to the transcript JSONL and never talks to this server. The server's local index notices that write within about a second and sends a `session_transcript_changed` frame to the clients subscribed to that session. The frame carries only `sessionId`, `modifiedAt`, and `messageCount` — no message body.
+
+On that hint the renderer refreshes the sidebar list, then probes with the follow cursor it already holds (`GET /api/sessions/:id/messages?cursor=<tailCursor>`). Nothing new ends the turn there; new records trigger `reloadHistory` only while the session is idle. A running turn is skipped because it is already streaming. `ActiveSession` repeats the same probe every 15 seconds for the cases the hint cannot cover: the index is off, its watcher failed, or the server predates the frame.
+
 ## CLI and provider proxy
 
 The server starts a CLI per session and forwards output, permission requests, tool results, and background task state over an internal protocol. Provider, model, effort, and permission mode are maintained jointly by the server and the CLI; the renderer is not the single source of truth.
