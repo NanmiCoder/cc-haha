@@ -22,7 +22,12 @@ import {
   getProviderContextLimit,
   isRecoverableContextRejection,
 } from './services/compact/promptTooLongRecovery.js'
-import { rememberProviderContextLimit } from './utils/context.js'
+import {
+  clearProviderContextLimitIfExceeded,
+  rememberProviderContextLimit,
+} from './utils/context.js'
+import { hasMediaInput } from './utils/contextBudget.js'
+import { isDynamicRoutingModel } from './utils/model/modelContextWindows.js'
 /* eslint-disable @typescript-eslint/no-require-imports */
 const reactiveCompact = feature('REACTIVE_COMPACT')
   ? (require('./services/compact/reactiveCompact.js') as typeof import('./services/compact/reactiveCompact.js'))
@@ -98,6 +103,7 @@ import {
 import {
   doesMostRecentAssistantMessageExceed200k,
   finalContextTokensFromLastResponse,
+  getCurrentUsage,
   tokenCountWithEstimation,
 } from './utils/tokens.js'
 import { getOutputLimitRetryBudget } from './services/api/outputBudget.js'
@@ -1138,21 +1144,43 @@ async function* queryLoop(
       }
     }
 
+    const nonErrorAssistantMessages = assistantMessages.filter(
+      message => !message.isApiErrorMessage,
+    )
+    const hasSuccessfulAssistantMessage = nonErrorAssistantMessages.length > 0
+
     // The compacted retry was accepted, so the limit the provider stated is
     // real: proactive auto-compact now fires below it instead of every later
-    // turn running into the same rejection.
-    if (
-      pendingProviderContextLimit &&
-      assistantMessages.some(message => !message.isApiErrorMessage)
-    ) {
-      rememberProviderContextLimit(
-        pendingProviderContextLimit.model,
-        pendingProviderContextLimit.limit,
-      )
-      logForDebugging(
-        `prompt-too-long: ${pendingProviderContextLimit.model} accepts at most ${pendingProviderContextLimit.limit} tokens; auto-compact follows that limit from now on`,
-      )
+    // turn running into the same rejection. Routing groups dispatch across
+    // multiple upstreams, so one fallback member's cap must not pin the group.
+    if (pendingProviderContextLimit && hasSuccessfulAssistantMessage) {
+      if (isDynamicRoutingModel(pendingProviderContextLimit.model)) {
+        logForDebugging(
+          `prompt-too-long: skipping cached context limit (${pendingProviderContextLimit.limit} tokens) for routing group ${pendingProviderContextLimit.model}`,
+        )
+      } else {
+        rememberProviderContextLimit(
+          pendingProviderContextLimit.model,
+          pendingProviderContextLimit.limit,
+        )
+        logForDebugging(
+          `prompt-too-long: ${pendingProviderContextLimit.model} accepts at most ${pendingProviderContextLimit.limit} tokens; auto-compact follows that limit from now on`,
+        )
+      }
       pendingProviderContextLimit = undefined
+    }
+
+    // If a live non-media response proves the provider accepted a larger prompt
+    // than an earlier cached cap, drop the stale cap so later turns recover.
+    if (hasSuccessfulAssistantMessage && !hasMediaInput(messagesForQuery)) {
+      const acceptedUsage = getCurrentUsage(nonErrorAssistantMessages)
+      if (acceptedUsage) {
+        const acceptedPromptTokens =
+          acceptedUsage.input_tokens +
+          acceptedUsage.cache_creation_input_tokens +
+          acceptedUsage.cache_read_input_tokens
+        clearProviderContextLimitIfExceeded(currentModel, acceptedPromptTokens)
+      }
     }
 
     if (!needsFollowUp) {

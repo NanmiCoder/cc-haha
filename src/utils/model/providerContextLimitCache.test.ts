@@ -13,9 +13,13 @@ let originalEnv: NodeJS.ProcessEnv
 
 const KEY = 'http://127.0.0.1:9\u0000custom-200k'
 const OTHER_KEY = 'http://127.0.0.1:9\u0000other-model'
+const GROUP_KEY = 'http://127.0.0.1:9\u0000group/never-stuck'
+const AUTO_GROUP_KEY = 'http://127.0.0.1:9\u0000auto/deepseek-v4.1-flash'
 // The file stores digests, never the base URL itself.
 const STORED_KEY = createHash('sha256').update(KEY).digest('hex')
 const STORED_OTHER_KEY = createHash('sha256').update(OTHER_KEY).digest('hex')
+const STORED_GROUP_KEY = createHash('sha256').update(GROUP_KEY).digest('hex')
+const STORED_AUTO_GROUP_KEY = createHash('sha256').update(AUTO_GROUP_KEY).digest('hex')
 const NOW = 1_800_000_000_000
 
 beforeAll(async () => {
@@ -24,7 +28,13 @@ beforeAll(async () => {
   const env = createSandboxedTestEnvironment(root, {
     ANTHROPIC_BASE_URL: 'http://127.0.0.1:9',
     ANTHROPIC_API_KEY: 'sk-ant-test-fake',
-    CLAUDE_CODE_MODEL_CONTEXT_WINDOWS: JSON.stringify({ 'custom-200k': 200_000 }),
+    CLAUDE_CODE_MODEL_CONTEXT_WINDOWS: JSON.stringify({
+      'custom-200k': 200_000,
+      'group/never-stuck': 1_048_576,
+      'auto/deepseek-v4.1-flash': 1_048_576,
+      'openrouter/auto': 1_000_000,
+      'workbuddy-ai/deepseek-v4.1-flash': 1_000_000,
+    }),
   })
   for (const key of Object.keys(process.env)) delete process.env[key]
   Object.assign(process.env, env)
@@ -194,6 +204,33 @@ describe('provider context limit cache', () => {
     expect(existsSync(cachePath())).toBe(false)
     expect(cacheModule.readPersistedProviderContextLimit(KEY, NOW)).toBeUndefined()
   })
+
+  test('removes a disproven persisted limit while keeping other fresh entries', () => {
+    cacheModule.persistProviderContextLimit(KEY, 80_000, NOW)
+    cacheModule.persistProviderContextLimit(OTHER_KEY, 120_000, NOW)
+
+    cacheModule.removePersistedProviderContextLimit(KEY, NOW + 1_000)
+
+    expect(cacheModule.readPersistedProviderContextLimit(KEY, NOW + 2_000)).toBeUndefined()
+    expect(cacheModule.readPersistedProviderContextLimit(OTHER_KEY, NOW + 2_000)).toBe(120_000)
+    startAnotherProcess()
+    expect(cacheModule.readPersistedProviderContextLimit(KEY, NOW + 2_000)).toBeUndefined()
+    expect(cacheModule.readPersistedProviderContextLimit(OTHER_KEY, NOW + 2_000)).toBe(120_000)
+  })
+
+  test('removing an absent key does not create a cache file, and still clears a stale memo entry', () => {
+    cacheModule.removePersistedProviderContextLimit(KEY, NOW)
+    expect(existsSync(cachePath())).toBe(false)
+
+    // Entry loaded into memo, then removed externally on disk: remove still clears the memo.
+    cacheModule.persistProviderContextLimit(KEY, 80_000, NOW)
+    rmSync(cachePath(), { force: true })
+    expect(cacheModule.readPersistedProviderContextLimit(KEY, NOW + 1_000)).toBe(80_000)
+
+    cacheModule.removePersistedProviderContextLimit(KEY, NOW + 2_000)
+    expect(cacheModule.readPersistedProviderContextLimit(KEY, NOW + 2_000)).toBeUndefined()
+    expect(existsSync(cachePath())).toBe(false)
+  })
 })
 
 describe('getEffectiveModelContextWindow with a persisted provider limit', () => {
@@ -244,6 +281,52 @@ describe('getEffectiveModelContextWindow with a persisted provider limit', () =>
 
     contextModule.resetProviderReportedContextLimitsForTesting()
 
+    expect(contextModule.getEffectiveModelContextWindow('custom-200k')).toBe(200_000)
+  })
+
+  test('does not persist or apply provider-reported limits to routing groups or auto-routers (#2300)', () => {
+    for (const model of ['group/never-stuck', 'auto/deepseek-v4.1-flash', 'openrouter/auto']) {
+      contextModule.rememberProviderContextLimit(model, 100_000)
+    }
+
+    expect(existsSync(cachePath())).toBe(false)
+    expect(contextModule.getProviderReportedContextLimit('group/never-stuck')).toBeUndefined()
+    expect(contextModule.getEffectiveModelContextWindow('group/never-stuck')).toBe(1_048_576)
+    expect(contextModule.getEffectiveModelContextWindow('auto/deepseek-v4.1-flash')).toBe(1_048_576)
+    expect(contextModule.getEffectiveModelContextWindow('openrouter/auto')).toBe(1_000_000)
+
+    // Already-persisted poisoned entries from earlier versions are ignored immediately too.
+    writeCacheFile(JSON.stringify({
+      version: 1,
+      entries: {
+        [STORED_GROUP_KEY]: { limit: 100_000, updatedAt: Date.now() },
+        [STORED_AUTO_GROUP_KEY]: { limit: 100_000, updatedAt: Date.now() },
+      },
+    }))
+    contextModule.resetProviderReportedContextLimitsForTesting({ keepPersisted: true })
+
+    expect(contextModule.getProviderReportedContextLimit('group/never-stuck')).toBeUndefined()
+    expect(contextModule.getEffectiveModelContextWindow('group/never-stuck')).toBe(1_048_576)
+    expect(contextModule.getEffectiveModelContextWindow('GROUP/never-stuck[1m]')).toBe(1_048_576)
+    expect(contextModule.getEffectiveModelContextWindow('auto/deepseek-v4.1-flash')).toBe(1_048_576)
+
+    // Concrete single models on the same gateway still cache and apply reported limits.
+    contextModule.rememberProviderContextLimit('workbuddy-ai/deepseek-v4.1-flash', 128_000)
+    expect(contextModule.getEffectiveModelContextWindow('workbuddy-ai/deepseek-v4.1-flash')).toBe(128_000)
+  })
+
+  test('clears a stale cached limit once a live prompt strictly exceeds it', () => {
+    contextModule.rememberProviderContextLimit('custom-200k', 80_000)
+    expect(contextModule.getEffectiveModelContextWindow('custom-200k')).toBe(80_000)
+
+    // A prompt at or below the learned limit keeps it in place.
+    contextModule.clearProviderContextLimitIfExceeded('custom-200k', 80_000)
+    expect(contextModule.getEffectiveModelContextWindow('custom-200k')).toBe(80_000)
+
+    // A larger accepted prompt disproves the cached cap across processes.
+    contextModule.clearProviderContextLimitIfExceeded('custom-200k', 120_000)
+    expect(contextModule.getEffectiveModelContextWindow('custom-200k')).toBe(200_000)
+    contextModule.resetProviderReportedContextLimitsForTesting({ keepPersisted: true })
     expect(contextModule.getEffectiveModelContextWindow('custom-200k')).toBe(200_000)
   })
 })
