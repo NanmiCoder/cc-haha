@@ -164,7 +164,7 @@ export async function sideQuery(opts: SideQueryOptions): Promise<BetaMessage> {
     attributionHeader ? { type: 'text', text: attributionHeader } : null,
     // Skip CLI system prompt prefix for internal classifiers that provide their own prompt,
     // or when explicitly disabled for third-party providers
-    ...(skipSystemPromptPrefix || !shouldIncludeCliSyspromptPrefix()
+    ...(skipSystemPromptPrefix || !shouldIncludeCliSyspromptPrefix(model)
       ? []
       : [
           {

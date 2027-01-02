@@ -47,6 +47,15 @@ export function getRequestProviderRoute(): ProviderRoute | undefined {
   return requestRouteStorage.getStore() ?? undefined
 }
 
+/**
+ * Whether a request route scope (`withRequestProviderRoute`) is active,
+ * including when it resolved to `null` (request routed back to the session
+ * provider inside an Agent with its own route).
+ */
+export function hasRequestProviderRouteScope(): boolean {
+  return requestRouteStorage.getStore() !== undefined
+}
+
 /** Provider-managed env as seen by the current model request. */
 export function readProviderEnv(key: string): string | undefined {
   const route = requestRouteStorage.getStore()

@@ -10,7 +10,9 @@ import { isClaudeAISubscriber } from './auth.js'
 import { isEnvDefinedFalsy, isEnvTruthy } from './envUtils.js'
 import {
   getAgentProviderRoute,
+  getProviderRouteForModel,
   getRequestProviderRoute,
+  hasRequestProviderRouteScope,
 } from './model/providerEnvScope.js'
 import { hasAnthropicCompatibleThirdPartyConfig } from './model/providers.js'
 import { getSettingsForSource } from './settings/settings.js'
@@ -50,8 +52,13 @@ export function resetCyberRiskInstructionSessionLatch(): void {
  * accounts byte-identical to official Claude Code CLI even when the user opts
  * out for third-party providers.
  */
-export function isClaudeOfficialAccountProtected(): boolean {
-  if (getRequestProviderRoute() || getAgentProviderRoute()) {
+export function isClaudeOfficialAccountProtected(model?: string): boolean {
+  const activeRoute = hasRequestProviderRouteScope()
+    ? getRequestProviderRoute()
+    : model !== undefined
+      ? getProviderRouteForModel(model)
+      : getAgentProviderRoute()
+  if (activeRoute) {
     return false
   }
   const usingOpenAIOAuth =

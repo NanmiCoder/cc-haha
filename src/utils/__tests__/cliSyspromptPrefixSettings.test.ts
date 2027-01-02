@@ -97,6 +97,7 @@ function writeLocalSettings(settings: Record<string, unknown> | null, resetLatch
 beforeEach(() => {
   for (const key of AUTH_ENV_KEYS) delete process.env[key]
   rmSync(openAIOAuthFile, { force: true })
+  rmSync(join(configDir, '.credentials.json'), { force: true })
   clearOpenAIOAuthTokenCache()
   getClaudeAIOAuthTokens.cache.clear?.()
   writeUserSettings(null)
@@ -178,6 +179,125 @@ describe('shouldIncludeCliSyspromptPrefix', () => {
       shouldIncludeCliSyspromptPrefix(),
     )
     expect(subagentIncluded).toBe(false)
+  })
+
+  test('keeps Claude official OAuth protection when a request inside a third-party SubAgent routes back to the session model', async () => {
+    process.env.CLAUDE_CODE_OAUTH_TOKEN = 'fixture-claude-oauth-token'
+    writeUserSettings({ includeCliSyspromptPrefix: false })
+
+    const route = {
+      providerId: 'deepseek-fixture',
+      providerName: 'DeepSeek Fixture',
+      model: 'deepseek-chat',
+      env: {
+        ANTHROPIC_BASE_URL: 'https://api.deepseek.com/anthropic',
+        ANTHROPIC_API_KEY: 'fixture-deepseek-key',
+      },
+    }
+
+    const observed: Array<{ label: string; protected: boolean; include: boolean }> = []
+    async function* agentRun() {
+      yield* withRequestProviderRoute('claude-sonnet-4-6', (async function* () {
+        observed.push({
+          label: 'request-session-model',
+          protected: isClaudeOfficialAccountProtected('claude-sonnet-4-6'),
+          include: shouldIncludeCliSyspromptPrefix('claude-sonnet-4-6'),
+        })
+        yield 1
+      })())
+      yield* withRequestProviderRoute('deepseek-chat', (async function* () {
+        observed.push({
+          label: 'request-subagent-model',
+          protected: isClaudeOfficialAccountProtected('deepseek-chat'),
+          include: shouldIncludeCliSyspromptPrefix('deepseek-chat'),
+        })
+        yield 2
+      })())
+      // Model-scoped calls without withRequestProviderRoute (as in sideQuery).
+      observed.push({
+        label: 'side-session-model',
+        protected: isClaudeOfficialAccountProtected('claude-sonnet-4-6'),
+        include: shouldIncludeCliSyspromptPrefix('claude-sonnet-4-6'),
+      })
+      observed.push({
+        label: 'side-subagent-model',
+        protected: isClaudeOfficialAccountProtected('deepseek-chat'),
+        include: shouldIncludeCliSyspromptPrefix('deepseek-chat'),
+      })
+    }
+
+    for await (const _ of withAgentProviderRoute(route, agentRun())) {
+      // Drain generator.
+    }
+
+    expect(observed).toEqual([
+      { label: 'request-session-model', protected: true, include: true },
+      { label: 'request-subagent-model', protected: false, include: false },
+      { label: 'side-session-model', protected: true, include: true },
+      { label: 'side-subagent-model', protected: false, include: false },
+    ])
+  })
+
+  test('resolves model-scoped provider route env for side queries without leaking session env', () => {
+    writeUserSettings({ includeCliSyspromptPrefix: true })
+    const route = {
+      providerId: 'ollama-fixture',
+      providerName: 'Ollama Fixture',
+      model: 'qwen3-coder',
+      env: {
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:11434/anthropic',
+        [ENV_NAME]: '1',
+      },
+    }
+
+    expect(
+      runWithAgentProviderRoute(route, () => ({
+        routeModel: shouldIncludeCliSyspromptPrefix('qwen3-coder'),
+        sessionModel: shouldIncludeCliSyspromptPrefix('claude-sonnet-4-6'),
+      })),
+    ).toEqual({ routeModel: false, sessionModel: true })
+
+    // Session-level env disable must not leak into a routed provider whose env omits it.
+    process.env[ENV_NAME] = '1'
+    const codingPlanRoute = {
+      providerId: 'coding-plan-fixture',
+      providerName: 'Coding Plan Fixture',
+      model: 'coding-model',
+      env: {
+        ANTHROPIC_BASE_URL: 'https://coding-plan.example/anthropic',
+        ANTHROPIC_API_KEY: 'coding-plan-key',
+      },
+    }
+    expect(
+      runWithAgentProviderRoute(codingPlanRoute, () => ({
+        routeModel: shouldIncludeCliSyspromptPrefix('coding-model'),
+        sessionModel: shouldIncludeCliSyspromptPrefix('claude-sonnet-4-6'),
+      })),
+    ).toEqual({ routeModel: true, sessionModel: false })
+  })
+
+  test('allows third-party opt-out when Claude OAuth credentials exist on disk alongside ANTHROPIC_BASE_URL', () => {
+    writeFileSync(
+      join(configDir, '.credentials.json'),
+      JSON.stringify({
+        claudeAiOauth: {
+          accessToken: 'disk-oauth-access-token',
+          refreshToken: 'disk-oauth-refresh-token',
+          expiresAt: Date.now() + 3600_000,
+          scopes: ['user:inference', 'user:profile'],
+          subscriptionType: 'max',
+        },
+      }),
+    )
+    getClaudeAIOAuthTokens.cache.clear?.()
+    writeUserSettings({ includeCliSyspromptPrefix: false })
+
+    expect(isClaudeOfficialAccountProtected()).toBe(true)
+    expect(shouldIncludeCliSyspromptPrefix()).toBe(true)
+
+    process.env.ANTHROPIC_BASE_URL = 'https://api.deepseek.com/anthropic'
+    expect(isClaudeOfficialAccountProtected()).toBe(false)
+    expect(shouldIncludeCliSyspromptPrefix()).toBe(false)
   })
 
   test('honors provider-scoped CLAUDE_CODE_DISABLE_CLI_SYSPROMPT_PREFIX inside a request provider route', async () => {

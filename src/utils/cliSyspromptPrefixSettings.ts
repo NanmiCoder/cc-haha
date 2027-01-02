@@ -7,7 +7,11 @@
 
 import { isClaudeOfficialAccountProtected } from './cyberRiskSettings.js'
 import { isEnvDefinedFalsy, isEnvTruthy } from './envUtils.js'
-import { readProviderEnv } from './model/providerEnvScope.js'
+import {
+  hasRequestProviderRouteScope,
+  readProviderEnv,
+  readProviderEnvForModel,
+} from './model/providerEnvScope.js'
 import { getSettingsForSource } from './settings/settings.js'
 
 const TRUSTED_CLI_SYSPROMPT_PREFIX_SETTING_SOURCES = [
@@ -39,11 +43,14 @@ export function resetCliSyspromptPrefixSessionLatch(): void {
   latchedIncludeCliSyspromptPrefixSetting = undefined
 }
 
-export function shouldIncludeCliSyspromptPrefix(): boolean {
-  const envVal = readProviderEnv('CLAUDE_CODE_DISABLE_CLI_SYSPROMPT_PREFIX')
+export function shouldIncludeCliSyspromptPrefix(model?: string): boolean {
+  const envVal =
+    hasRequestProviderRouteScope() || model === undefined
+      ? readProviderEnv('CLAUDE_CODE_DISABLE_CLI_SYSPROMPT_PREFIX')
+      : readProviderEnvForModel(model, 'CLAUDE_CODE_DISABLE_CLI_SYSPROMPT_PREFIX')
   if (isEnvTruthy(envVal)) return false
   if (isEnvDefinedFalsy(envVal)) return true
   const setting = getLatchedIncludeCliSyspromptPrefixSetting()
-  if (isClaudeOfficialAccountProtected()) return true
+  if (isClaudeOfficialAccountProtected(model)) return true
   return setting
 }

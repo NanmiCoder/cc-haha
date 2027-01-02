@@ -1568,7 +1568,7 @@ async function* queryModel(
   systemPrompt = asSystemPrompt(
     [
       getAttributionHeader(fingerprint),
-      shouldIncludeCliSyspromptPrefix()
+      shouldIncludeCliSyspromptPrefix(options.model)
         ? getCLISyspromptPrefix({
             isNonInteractive: options.isNonInteractiveSession,
             hasAppendSystemPrompt: options.hasAppendSystemPrompt,

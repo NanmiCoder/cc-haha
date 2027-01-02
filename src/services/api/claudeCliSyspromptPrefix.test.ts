@@ -95,6 +95,8 @@ const { enableConfigs } = await import('../../utils/config.js')
 const { sideQuery } = await import('../../utils/sideQuery.js')
 const { resetSettingsCache } = await import('../../utils/settings/settingsCache.js')
 const { resetCliSyspromptPrefixSessionLatch } = await import('../../utils/cliSyspromptPrefixSettings.js')
+const { getClaudeAIOAuthTokens } = await import('../../utils/auth.js')
+const { withAgentProviderRoute } = await import('../../utils/model/providerEnvScope.js')
 const { getOriginalCwd, setOriginalCwd } = await import('../../bootstrap/state.js')
 
 const initialOriginalCwd = getOriginalCwd()
@@ -107,6 +109,10 @@ beforeAll(() => {
 beforeEach(() => {
   requests.length = 0
   delete process.env.CLAUDE_CODE_DISABLE_CLI_SYSPROMPT_PREFIX
+  delete process.env.CLAUDE_CODE_OAUTH_TOKEN
+  process.env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${server.port}`
+  process.env.ANTHROPIC_API_KEY = 'offline-fixture-key'
+  getClaudeAIOAuthTokens.cache.clear?.()
   rmSync(join(configDir, 'settings.json'), { force: true })
   resetSettingsCache()
   resetCliSyspromptPrefixSessionLatch()
@@ -207,5 +213,156 @@ describe('CLI system prompt identity prefix opt-out on third-party providers', (
     })
     expect(requests).toHaveLength(1)
     expect(systemTexts(requests[0])).toEqual(['Custom side prompt.'])
+  })
+
+  test('sideQuery honors provider route CLAUDE_CODE_DISABLE_CLI_SYSPROMPT_PREFIX and isolates route from session env', async () => {
+    const ollamaRoute = {
+      providerId: 'ollama-fixture',
+      providerName: 'Ollama Fixture',
+      model: 'qwen3-coder',
+      env: {
+        ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.port}`,
+        ANTHROPIC_API_KEY: 'ollama-route-key',
+        CLAUDE_CODE_DISABLE_CLI_SYSPROMPT_PREFIX: '1',
+      },
+    }
+
+    for await (const _ of withAgentProviderRoute(ollamaRoute, (async function* () {
+      await sideQuery({
+        model: 'qwen3-coder',
+        system: 'Custom routed side prompt.',
+        messages: [{ role: 'user', content: 'Classify' }],
+        max_tokens: 64,
+        thinking: false,
+        querySource: 'permission_explainer',
+      })
+      yield 1
+    })())) {
+      // Drain generator.
+    }
+    expect(requests).toHaveLength(1)
+    expect(systemTexts(requests[0])).toEqual(['Custom routed side prompt.'])
+
+    // Session env=1 must not leak into a routed provider whose own env omits the flag.
+    requests.length = 0
+    process.env.CLAUDE_CODE_DISABLE_CLI_SYSPROMPT_PREFIX = '1'
+    const codingPlanRoute = {
+      providerId: 'coding-plan-fixture',
+      providerName: 'Coding Plan Fixture',
+      model: 'coding-model',
+      env: {
+        ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.port}`,
+        ANTHROPIC_API_KEY: 'coding-plan-route-key',
+      },
+    }
+
+    for await (const _ of withAgentProviderRoute(codingPlanRoute, (async function* () {
+      await sideQuery({
+        model: 'coding-model',
+        system: 'Coding plan side prompt.',
+        messages: [{ role: 'user', content: 'Classify' }],
+        max_tokens: 64,
+        thinking: false,
+        querySource: 'permission_explainer',
+      })
+      yield 1
+    })())) {
+      // Drain generator.
+    }
+    expect(requests).toHaveLength(1)
+    expect(systemTexts(requests[0])).toEqual([
+      "You are Claude Code, Anthropic's official CLI for Claude.",
+      'Coding plan side prompt.',
+    ])
+  })
+
+  test('queryModelWithStreaming keeps the CLI prefix for Claude OAuth session requests inside a third-party SubAgent', async () => {
+    delete process.env.ANTHROPIC_BASE_URL
+    delete process.env.ANTHROPIC_API_KEY
+    process.env.CLAUDE_CODE_OAUTH_TOKEN = 'fixture-claude-oauth-token'
+    getClaudeAIOAuthTokens.cache.clear?.()
+    writeFileSync(
+      join(configDir, 'settings.json'),
+      JSON.stringify({ includeCliSyspromptPrefix: false }),
+    )
+    resetSettingsCache()
+    resetCliSyspromptPrefixSessionLatch()
+
+    const capturedViaFetch: Array<{ system?: Array<{ type: string; text?: string }> | string }> = []
+    const fetchOverride: typeof fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        system?: Array<{ type: string; text?: string }> | string
+      }
+      capturedViaFetch.push(body)
+      const events = [
+        {
+          type: 'message_start',
+          message: {
+            id: 'msg_oauth_session',
+            type: 'message',
+            role: 'assistant',
+            model: 'claude-sonnet-4-6',
+            content: [],
+            stop_reason: null,
+            stop_sequence: null,
+            usage: { input_tokens: 1, output_tokens: 0 },
+          },
+        },
+        { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+        { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'ok' } },
+        { type: 'content_block_stop', index: 0 },
+        {
+          type: 'message_delta',
+          delta: { stop_reason: 'end_turn', stop_sequence: null },
+          usage: { output_tokens: 1 },
+        },
+        { type: 'message_stop' },
+      ]
+      return new Response(
+        events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''),
+        { headers: { 'content-type': 'text/event-stream' } },
+      )
+    }
+
+    const deepseekRoute = {
+      providerId: 'deepseek-fixture',
+      providerName: 'DeepSeek Fixture',
+      model: 'deepseek-chat',
+      env: {
+        ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.port}`,
+        ANTHROPIC_API_KEY: 'deepseek-route-key',
+      },
+    }
+
+    for await (const _ of withAgentProviderRoute(deepseekRoute, (async function* () {
+      for await (const event of queryModelWithStreaming({
+        messages: [createUserMessage({ content: 'hello' })],
+        systemPrompt: asSystemPrompt(['Session Claude prompt.']),
+        thinkingConfig: { type: 'disabled' },
+        tools: [],
+        signal: new AbortController().signal,
+        options: {
+          model: 'claude-sonnet-4-6',
+          querySource: 'repl_main_thread',
+          agents: [],
+          isNonInteractiveSession: false,
+          hasAppendSystemPrompt: false,
+          mcpTools: [],
+          enablePromptCaching: false,
+          fetchOverride,
+          getToolPermissionContext: async () => getEmptyToolPermissionContext(),
+        },
+      })) {
+        yield event
+      }
+    })())) {
+      // Consume streaming API call.
+    }
+
+    expect(capturedViaFetch).toHaveLength(1)
+    expect(systemTexts(capturedViaFetch[0])).toEqual([
+      "You are Claude Code, Anthropic's official CLI for Claude.",
+      'Session Claude prompt.',
+    ])
   })
 })
