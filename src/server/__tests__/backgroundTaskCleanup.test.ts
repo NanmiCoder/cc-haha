@@ -359,7 +359,7 @@ describe('background task cleanup boundaries', () => {
   it('keeps programmatic turn Stop narrow for independent shell tasks', () => {
     const s = setup()
     s.startTask()
-    stopSessionTurn(s.sessionId)
+    stopSessionTurn(s.sessionId, 'user')
     s.startTask('later-shell')
     expect(s.control).not.toHaveBeenCalled()
   })

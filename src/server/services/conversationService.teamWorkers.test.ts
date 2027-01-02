@@ -8,6 +8,20 @@ import { resetTerminalShellEnvironmentCacheForTests } from '../../utils/terminal
 
 let home: string
 let originalEnv: NodeJS.ProcessEnv
+
+async function removeTempHome(dir: string): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rm(dir, { recursive: true, force: true })
+      return
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (attempt >= 20 || !['EBUSY', 'EPERM', 'ENOTEMPTY'].includes(code ?? '')) throw error
+      await Bun.sleep(100 * (attempt + 1))
+    }
+  }
+}
+
 beforeEach(async () => {
   originalEnv = { ...process.env }
   home = await mkdtemp(join(tmpdir(), 'team-workers-'))
@@ -20,7 +34,7 @@ afterEach(async () => {
   for (const key of Object.keys(process.env)) if (!(key in originalEnv)) delete process.env[key]
   Object.assign(process.env, originalEnv)
   resetTerminalShellEnvironmentCacheForTests()
-  await rm(home, { recursive: true, force: true })
+  await removeTempHome(home)
 })
 
 const worker = { parentSessionId: 'parent', teamName: 'approved', memberId: 'research', name: 'researcher', systemPrompt: 'Read only research', tools: ['Read'], agentDefinition: { disallowedTools: ['Bash'], maxTurns: 3 } }
@@ -319,6 +333,37 @@ test("Stop asks a lead whose team was paused to hold its teammates' mail, and in
     remove()
   }
   expect(requests).toEqual([['lead', 'team_plan_pause'], ['solo', 'interrupt']])
+})
+
+test('a runtime interruption leaves members of an authorized resume running', async () => {
+  const service = new ConversationService() as any
+  const stopped: string[] = []
+  service.stopSessionAndWait = async (id: string) => {
+    stopped.push(id)
+    if (id === 'other') service.sessions.delete(id)
+  }
+  service.sessions.set('resuming', { teamWorker: worker, pendingPermissionRequests: new Map() })
+  service.sessions.set('other', { teamWorker: worker, pendingPermissionRequests: new Map() })
+  const remove = service.addTeamRuntimeListener({
+    leadInterrupted: (_id, cause) => cause === 'system'
+      ? { paused: false, preservedSessionIds: new Set(['resuming']) }
+      : true,
+  })
+  try {
+    expect(service.pauseTeamWorkers('parent', 'system')).toBe(false)
+    await service.waitForTeamWorkersStopped('parent')
+    expect(service.hasSession('resuming')).toBe(true)
+    expect(stopped).toEqual(['other'])
+
+    stopped.length = 0
+    service.sessions.set('resuming', { teamWorker: worker, pendingPermissionRequests: new Map() })
+    service.sessions.set('other', { teamWorker: worker, pendingPermissionRequests: new Map() })
+    expect(service.pauseTeamWorkers('parent', 'user')).toBe(true)
+    await service.waitForTeamWorkersStopped('parent')
+    expect(stopped.sort()).toEqual(['other', 'resuming'])
+  } finally {
+    remove()
+  }
 })
 
 test('a lead process that exits on its own or restarts keeps its approved workers', async () => {

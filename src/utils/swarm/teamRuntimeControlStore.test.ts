@@ -155,3 +155,230 @@ test('approvedLaunch still requires resuming when a team with started members is
   expect(await deleteTeamRuntimeControlIfUnstarted(teamName, identity)).toBe(false)
   expect(await readTeamRuntimeControl(teamName, identity)).toEqual(sameOwnerStillPaused)
 })
+test('new owners preserve user and system pause causes, default legacy pauses to user, and mark running takeover as restart', async () => {
+  await writeTeamFileAsync(teamName, {
+    name: teamName, createdAt: 123, leadSessionId: 'lead', leadAgentId: 'team-lead@control-fixture',
+    members: [
+      { agentId: 'team-lead@control-fixture', name: 'team-lead', joinedAt: 123, tmuxPaneId: '', cwd: home, subscriptions: [] },
+      { agentId: 'worker@control-fixture', name: 'worker', joinedAt: 124, tmuxPaneId: '', cwd: home, subscriptions: [], backendType: 'process' },
+    ],
+  })
+  const path = join(getTeamDir(teamName), 'runtime-control.json')
+  const running = await ensureTeamRuntimeControl(teamName, identity, 'owner-a', { approvedLaunch: true })
+  const paused = async (fields: Record<string, unknown>) => {
+    const value = { ...running, ownerId: 'owner-paused', status: 'paused', pausedAt: 500, ...fields }
+    await writeFile(path, JSON.stringify(value))
+    return value
+  }
+  // A legacy sidecar has no pauseCause. Its paused state is the user's Stop.
+  const legacy = await paused({})
+  const adoptedLegacy = await ensureTeamRuntimeControl(teamName, identity, 'owner-b')
+  expect(adoptedLegacy).toMatchObject({ ownerId: 'owner-b', status: 'paused', pauseCause: 'user', epoch: legacy.epoch + 1 })
+  expect(await ensureTeamRuntimeControl(teamName, identity, 'owner-b')).toEqual(adoptedLegacy)
+
+  for (const pauseCause of ['user', 'system'] as const) {
+    const recorded = await paused({ pauseCause })
+    const adopted = await ensureTeamRuntimeControl(teamName, identity, `owner-${pauseCause}`)
+    expect(adopted).toMatchObject({ ownerId: `owner-${pauseCause}`, status: 'paused', pauseCause, pausedAt: recorded.pausedAt })
+    // A resuming record is still protected by its recorded cause until completion.
+    await writeFile(path, JSON.stringify({ ...recorded, status: 'resuming', pauseCause, resume: { requestId: 'resume-1', epoch: recorded.epoch, createdAt: 1, eligibleSessionIds: [], startedSessionIds: [] } }))
+    const interrupted = await ensureTeamRuntimeControl(teamName, identity, `owner-resuming-${pauseCause}`)
+    expect(interrupted).toMatchObject({ ownerId: `owner-resuming-${pauseCause}`, status: 'paused', pauseCause })
+  }
+
+  await writeFile(path, JSON.stringify(running))
+  const restarted = await ensureTeamRuntimeControl(teamName, identity, 'owner-restart')
+  expect(restarted).toMatchObject({ ownerId: 'owner-restart', status: 'paused', pauseCause: 'restart' })
+})
+
+test('a failed partial resume keeps its system cause and durable request receipt', async () => {
+  const started = await ensureTeamRuntimeControl(teamName, identity, 'owner-a', { approvedLaunch: true })
+  const resuming = await mutateTeamRuntimeControl(teamName, { ...identity, expectedRevision: started.revision }, current => ({
+    ...current, status: 'resuming', pauseCause: 'system', epoch: current.epoch + 1,
+    resume: { requestId: 'system-request', epoch: current.epoch + 1, createdAt: 10, eligibleSessionIds: ['worker'], startedSessionIds: [] },
+  }))
+  expect(resuming.pauseCause).toBe('system')
+  const partial = await mutateTeamRuntimeControl(teamName, { ...identity, expectedEpoch: resuming.epoch }, current => ({
+    ...current, status: 'partial', error: 'leader did not confirm',
+  }))
+  expect(partial).toMatchObject({ status: 'partial', pauseCause: 'system', error: 'leader did not confirm', resume: resuming.resume })
+  expect(await readTeamRuntimeControl(teamName, identity)).toEqual(partial)
+  const retried = await mutateTeamRuntimeControl(teamName, { ...identity, expectedEpoch: partial.epoch }, current => {
+    const { pauseCause: _pauseCause, ...rest } = current
+    return { ...rest, status: 'running', error: undefined, resume: { ...current.resume!, startedSessionIds: ['worker'] } }
+  })
+  expect(retried.pauseCause).toBeUndefined()
+  expect(retried.resume?.requestId).toBe('system-request')
+})
+
+test('new owners carry a live resume receipt into the new epoch without reviving stale or completed ones', async () => {
+  await writeTeamFileAsync(teamName, {
+    name: teamName, createdAt: 123, leadSessionId: 'lead', leadAgentId: 'team-lead@control-fixture',
+    members: [
+      { agentId: 'team-lead@control-fixture', name: 'team-lead', joinedAt: 123, tmuxPaneId: '', cwd: home, subscriptions: [] },
+      { agentId: 'worker@control-fixture', name: 'worker', joinedAt: 124, tmuxPaneId: '', cwd: home, subscriptions: [], backendType: 'process' },
+    ],
+  })
+  const path = join(getTeamDir(teamName), 'runtime-control.json')
+  const running = await ensureTeamRuntimeControl(teamName, identity, 'owner-a', { approvedLaunch: true })
+
+  for (const status of ['paused', 'resuming'] as const) {
+    const resumed = {
+      requestId: `resume-${status}`, epoch: 7, createdAt: 10,
+      eligibleSessionIds: ['worker'], startedSessionIds: ['worker'], futureResume: true,
+    }
+    await writeFile(path, JSON.stringify({
+      ...running, ownerId: 'owner-old', status, epoch: 7, revision: 10, pausedAt: 500,
+      pauseCause: 'system', resume: resumed,
+    }))
+    const adopted = await ensureTeamRuntimeControl(teamName, identity, `owner-${status}`)
+    expect(adopted).toMatchObject({ ownerId: `owner-${status}`, status: 'paused', epoch: 8 })
+    expect(adopted.resume).toEqual({ ...resumed, epoch: 8 })
+  }
+
+  // A completed resume with member failures is not a pause barrier. A new
+  // owner keeps that meaning instead of turning it into a user Stop.
+  const partialResume = {
+    requestId: 'resume-partial', epoch: 7, createdAt: 10,
+    eligibleSessionIds: ['worker'], startedSessionIds: ['worker'], futureResume: true,
+  }
+  await writeFile(path, JSON.stringify({
+    ...running, ownerId: 'owner-old', status: 'partial', epoch: 7, revision: 10,
+    pausedAt: 500, error: 'worker failed', memberErrors: { worker: 'validation failed' }, resume: partialResume,
+  }))
+  const adoptedPartial = await ensureTeamRuntimeControl(teamName, identity, 'owner-partial')
+  expect(adoptedPartial).toMatchObject({
+    ownerId: 'owner-partial', status: 'partial', epoch: 8, revision: 11,
+    error: 'worker failed', memberErrors: { worker: 'validation failed' },
+    pauseBarrier: false,
+  })
+  expect(adoptedPartial.pauseCause).toBeUndefined()
+  expect(adoptedPartial.pausedAt).toBeUndefined()
+  expect(adoptedPartial.resume).toEqual({ ...partialResume, epoch: 8 })
+  expect(await ensureTeamRuntimeControl(teamName, identity, 'owner-partial')).toEqual(adoptedPartial)
+
+  // A pause already superseded this resume: takeover must not promote it.
+  const stale = {
+    requestId: 'resume-stale', epoch: 8, createdAt: 10,
+    eligibleSessionIds: ['worker'], startedSessionIds: ['worker'],
+  }
+  await writeFile(path, JSON.stringify({
+    ...running, ownerId: 'owner-stale', status: 'paused', epoch: 9, revision: 20,
+    pausedAt: 500, pauseCause: 'system', resume: stale,
+  }))
+  const adoptedStale = await ensureTeamRuntimeControl(teamName, identity, 'owner-stale-next')
+  expect(adoptedStale).toMatchObject({ status: 'paused', epoch: 10, resume: stale })
+
+  // A running team's resume already completed: restarting it is not a continuation.
+  const completed = {
+    requestId: 'resume-completed', epoch: 11, createdAt: 10,
+    eligibleSessionIds: ['worker'], startedSessionIds: ['worker'],
+  }
+  await writeFile(path, JSON.stringify({
+    ...running, ownerId: 'owner-completed', status: 'running', epoch: 11, revision: 30,
+    resume: completed,
+  }))
+  const restarted = await ensureTeamRuntimeControl(teamName, identity, 'owner-restarted')
+  expect(restarted).toMatchObject({ status: 'paused', pauseCause: 'restart', epoch: 12, resume: completed })
+})
+
+test('new owners keep a system-paused partial visible and preserve its errors and live receipt', async () => {
+  await writeTeamFileAsync(teamName, {
+    name: teamName, createdAt: 123, leadSessionId: 'lead', leadAgentId: 'team-lead@control-fixture',
+    members: [
+      { agentId: 'team-lead@control-fixture', name: 'team-lead', joinedAt: 123, tmuxPaneId: '', cwd: home, subscriptions: [] },
+      { agentId: 'worker@control-fixture', name: 'worker', joinedAt: 124, tmuxPaneId: '', cwd: home, subscriptions: [], backendType: 'process' },
+    ],
+  })
+  const path = join(getTeamDir(teamName), 'runtime-control.json')
+  const running = await ensureTeamRuntimeControl(teamName, identity, 'owner-a', { approvedLaunch: true })
+  const resume = {
+    requestId: 'resume-partial-system', epoch: 7, createdAt: 10,
+    eligibleSessionIds: ['worker'], startedSessionIds: ['worker'],
+  }
+  await writeFile(path, JSON.stringify({
+    ...running, ownerId: 'owner-old', status: 'partial', epoch: 7, revision: 10,
+    pausedAt: 500, pauseCause: 'system', error: 'worker did not stop',
+    memberErrors: { worker: 'stop failed' }, resume,
+  }))
+  const adopted = await ensureTeamRuntimeControl(teamName, identity, 'owner-next')
+  expect(adopted).toMatchObject({
+    ownerId: 'owner-next', status: 'partial', pauseCause: 'system', pausedAt: 500,
+    error: 'worker did not stop', memberErrors: { worker: 'stop failed' }, epoch: 8, revision: 11,
+  })
+  expect(adopted.resume).toEqual({ ...resume, epoch: 8 })
+  expect(await ensureTeamRuntimeControl(teamName, identity, 'owner-next')).toEqual(adopted)
+})
+
+test('new owners keep a paused record with unconfirmed stops as a barrier partial', async () => {
+  await writeTeamFileAsync(teamName, {
+    name: teamName, createdAt: 123, leadSessionId: 'lead', leadAgentId: 'team-lead@control-fixture',
+    members: [
+      { agentId: 'team-lead@control-fixture', name: 'team-lead', joinedAt: 123, tmuxPaneId: '', cwd: home, subscriptions: [] },
+      { agentId: 'worker@control-fixture', name: 'worker', joinedAt: 124, tmuxPaneId: '', cwd: home, subscriptions: [], backendType: 'process' },
+    ],
+  })
+  const path = join(getTeamDir(teamName), 'runtime-control.json')
+  const running = await ensureTeamRuntimeControl(teamName, identity, 'owner-a', { approvedLaunch: true })
+  const resume = {
+    requestId: 'resume-after-unconfirmed-stop', epoch: 7, createdAt: 10,
+    eligibleSessionIds: ['worker'], startedSessionIds: ['worker'],
+  }
+  const error = 'Some members have not confirmed that they stopped. Pause again before editing or resuming.'
+  await writeFile(path, JSON.stringify({
+    ...running, ownerId: 'owner-old', status: 'paused', epoch: 7, revision: 10,
+    pausedAt: 500, pauseCause: 'user', pauseBarrier: true, error,
+    memberErrors: { worker: 'stop failed' }, resume,
+  }))
+  const adopted = await ensureTeamRuntimeControl(teamName, identity, 'owner-next')
+  expect(adopted).toMatchObject({
+    ownerId: 'owner-next', status: 'partial', pauseCause: 'user', pauseBarrier: true,
+    pausedAt: 500, error, memberErrors: { worker: 'stop failed' }, epoch: 8, revision: 11,
+  })
+  expect(adopted.resume).toEqual({ ...resume, epoch: 8 })
+  expect(await ensureTeamRuntimeControl(teamName, identity, 'owner-next')).toEqual(adopted)
+
+  // An older owner could persist only the stop-failure text. Do not launder
+  // that record into a clean pause merely because memberErrors is absent.
+  await writeFile(path, JSON.stringify({
+    ...running, ownerId: 'owner-old-error-only', status: 'paused', epoch: 9, revision: 12,
+    pausedAt: 600, pauseCause: 'user', pauseBarrier: true, error,
+  }))
+  const legacy = await ensureTeamRuntimeControl(teamName, identity, 'owner-after-error-only')
+  expect(legacy).toMatchObject({
+    ownerId: 'owner-after-error-only', status: 'partial', pauseCause: 'user', pauseBarrier: true,
+    pausedAt: 600, error, epoch: 10, revision: 13,
+  })
+  expect(legacy.memberErrors).toBeUndefined()
+})
+
+test('new owners keep an unmarked legacy partial as a user pause barrier', async () => {
+  await writeTeamFileAsync(teamName, {
+    name: teamName, createdAt: 123, leadSessionId: 'lead', leadAgentId: 'team-lead@control-fixture',
+    members: [
+      { agentId: 'team-lead@control-fixture', name: 'team-lead', joinedAt: 123, tmuxPaneId: '', cwd: home, subscriptions: [] },
+      { agentId: 'worker@control-fixture', name: 'worker', joinedAt: 124, tmuxPaneId: '', cwd: home, subscriptions: [], backendType: 'process' },
+    ],
+  })
+  const path = join(getTeamDir(teamName), 'runtime-control.json')
+  const running = await ensureTeamRuntimeControl(teamName, identity, 'owner-a', { approvedLaunch: true })
+  const { pauseBarrier: _pauseBarrier, ...legacyRunning } = running
+  const staleResume = {
+    requestId: 'legacy-resume', epoch: 7, createdAt: 10,
+    eligibleSessionIds: ['worker'], startedSessionIds: ['worker'],
+  }
+  await writeFile(path, JSON.stringify({
+    ...legacyRunning, ownerId: 'owner-old', status: 'partial', epoch: 7, revision: 10,
+    pausedAt: 500, error: 'Could not confirm the team pause: storage failed',
+    memberErrors: { worker: 'stop failed' }, resume: staleResume,
+  }))
+  const adopted = await ensureTeamRuntimeControl(teamName, identity, 'owner-next')
+  expect(adopted).toMatchObject({
+    ownerId: 'owner-next', status: 'partial', pauseCause: 'user', pauseBarrier: true,
+    pausedAt: 500, epoch: 8, revision: 11,
+    error: 'Could not confirm the team pause: storage failed',
+    memberErrors: { worker: 'stop failed' },
+  })
+  expect(adopted.resume).toEqual({ ...staleResume, epoch: 8 })
+  expect(await ensureTeamRuntimeControl(teamName, identity, 'owner-next')).toEqual(adopted)
+})

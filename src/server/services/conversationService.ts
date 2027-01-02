@@ -17,6 +17,7 @@ import * as path from 'node:path'
 import { ProviderService } from './providerService.js'
 import { SettingsService } from './settingsService.js'
 import type { SessionRuntimeSelection } from '../../shared/sessionDelegation.js'
+import type { TeamRuntimePauseCause } from '../../shared/teamRuntimeControl.js'
 import {
   OPENAI_CODEX_OAUTH_FILE_ENV_KEY,
   OPENAI_OAUTH_PROVIDER_ENV_KEY,
@@ -488,9 +489,15 @@ export type TeamWorkerStart = {
  * processes, so the lead's process lifecycle must not decide their fate on its
  * own: a lead restart keeps them, and Stop lets the runtime pause them first.
  */
+export type TeamRuntimeInterruptResult = {
+  paused: boolean
+  /** Member sessions this interruption must leave running (an authorized resume). */
+  preservedSessionIds?: ReadonlySet<string>
+}
+
 export type TeamRuntimeListener = {
   /** Synchronously before Stop kills a lead's workers; true when it paused a running team. */
-  leadInterrupted?: (parentSessionId: string) => boolean | void
+  leadInterrupted?: (parentSessionId: string, cause: TeamRuntimePauseCause) => boolean | void | TeamRuntimeInterruptResult
   /** After any CLI session finished starting. */
   sessionStarted?: (sessionId: string, info: { isTeamWorker: boolean }) => void
 }
@@ -2540,27 +2547,37 @@ export class ConversationService {
     return sent
   }
 
-  pauseTeamWorkers(sessionId: string): boolean {
+  pauseTeamWorkers(sessionId: string, cause: TeamRuntimePauseCause = 'user'): boolean {
     // Stop ends all team activity immediately, but an approved team that is
     // already working is paused rather than destroyed: the runtime marks its
-    // members as user-stopped before their processes die, and a later message
+    // members as stopped before their processes die, and a later message
     // from the lead or the user resumes each member from its own transcript.
     let pausedTeam = false
+    const preservedSessionIds = new Set<string>()
     for (const listener of this.teamRuntimeListeners) {
       try {
-        if (listener.leadInterrupted?.(sessionId) === true) pausedTeam = true
+        const result = listener.leadInterrupted?.(sessionId, cause)
+        if (result === true) pausedTeam = true
+        else if (result && typeof result === 'object') {
+          if (result.paused) pausedTeam = true
+          for (const id of result.preservedSessionIds ?? []) preservedSessionIds.add(id)
+        }
       } catch (error) {
         console.error('[ConversationService] Team runtime interrupt hook failed', error)
       }
     }
-    const childStops = [...this.sessions].filter(([, child]) => child.teamWorker?.parentSessionId === sessionId)
+    const childStops = [...this.sessions]
+      .filter(([, child]) => child.teamWorker?.parentSessionId === sessionId)
+      // A runtime interruption must not kill the members of an authorized
+      // resume. The runtime reports those sessions; a user Stop preserves none.
+      .filter(([childId]) => cause === 'user' || !preservedSessionIds.has(childId))
       .map(([childId]) => this.stopSessionAndWait(childId, undefined, { requireExit: true }))
     // Keep rejected physical-exit confirmations owned until the queued team
     // operation records its partial state; never report a vanished map as exit.
     const childrenStopped = Promise.allSettled(childStops)
     const stop = (this.teamStopOperations.get(sessionId) ?? Promise.resolve()).then(async () => {
       const runtime = await import('./teamPlanRuntime.js')
-      await runtime.stopTeamPlanRuntimesForParent(sessionId, { pauseReleased: true })
+      await runtime.stopTeamPlanRuntimesForParent(sessionId, { pauseReleased: true, pauseCause: cause, pauseHeld: pausedTeam })
       await childrenStopped
     }).catch(error => {
       console.error('[ConversationService] Failed to revoke interrupted team launch', error)
@@ -2602,7 +2619,7 @@ export class ConversationService {
     this.teamStopOperations.set(sessionId, stop)
   }
 
-  sendInterrupt(sessionId: string): boolean {
+  sendInterrupt(sessionId: string, options?: { teamPauseCause?: TeamRuntimePauseCause }): boolean {
     const session = this.sessions.get(sessionId)
     if (session?.antigravity) {
       if (session.controlRevoked) return false
@@ -2612,7 +2629,7 @@ export class ConversationService {
       this.pauseAntigravitySwarmOnInterrupt(sessionId, session, nativeSessionId)
       return cancelled
     }
-    const pausedTeam = this.pauseTeamWorkers(sessionId)
+    const pausedTeam = this.pauseTeamWorkers(sessionId, options?.teamPauseCause ?? 'user')
     // A paused team's lead also holds the mail its members sent before the
     // Stop until the user speaks again; acting on it would start lead turns,
     // and restart members, that the user just stopped.

@@ -148,7 +148,7 @@ describe('Agent Teams Stop ownership without a leader process', () => {
         await flushMicrotasks()
         // The runtime owns independent workers even when no lead SDK channel
         // exists. Stop must reach that owner before displaying an idle turn.
-        expect(interrupt).toHaveBeenCalledWith(sessionId)
+        expect(interrupt).toHaveBeenCalledWith(sessionId, { teamPauseCause: 'user' })
       } finally {
         release?.()
         await flushMicrotasks()
@@ -793,7 +793,7 @@ describe('WebSocket handler session isolation', () => {
     handleWebSocket.open(ws)
     handleWebSocket.message(ws, JSON.stringify({ type: 'stop_generation' }))
     expect(interrupt).toHaveBeenCalledTimes(1)
-    expect(interrupt).toHaveBeenCalledWith(sessionId)
+    expect(interrupt).toHaveBeenCalledWith(sessionId, { teamPauseCause: 'user' })
   })
 
   it('restores a waiting teammate permission after the leader completes its turn', () => {
@@ -1856,7 +1856,7 @@ describe('WebSocket handler session isolation', () => {
 
     handleWebSocket.message(ws, JSON.stringify({ type: 'stop_generation' }))
 
-    expect(sendInterrupt).toHaveBeenCalledWith(sessionId)
+    expect(sendInterrupt).toHaveBeenCalledWith(sessionId, { teamPauseCause: 'user' })
     expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), 3_000)
     const expireForceKill = setTimeoutSpy.mock.calls[0]?.[0] as (() => void) | undefined
 
@@ -2089,7 +2089,7 @@ describe('WebSocket handler session isolation', () => {
     handleWebSocket.message(ws, JSON.stringify({ type: 'stop_generation' }))
     await flushMicrotasks()
 
-    expect(sendInterrupt).toHaveBeenCalledWith(sessionId)
+    expect(sendInterrupt).toHaveBeenCalledWith(sessionId, { teamPauseCause: 'user' })
     expect(requestControl).toHaveBeenCalledTimes(6)
     for (const taskId of [
       'agent-task-1',
@@ -2325,7 +2325,7 @@ describe('WebSocket handler session isolation', () => {
     await Promise.resolve()
 
     // Stop also revokes process teammates which are not local Agent tasks.
-    expect(sendInterrupt).toHaveBeenCalledWith(sessionId)
+    expect(sendInterrupt).toHaveBeenCalledWith(sessionId, { teamPauseCause: 'user' })
     expect(requestControl).toHaveBeenCalledWith(sessionId, {
       subtype: 'stop_task',
       task_id: 'agent-task-after-turn',
@@ -3898,7 +3898,7 @@ describe('WebSocket handler session isolation', () => {
     await flushMicrotasks(30)
 
     handleWebSocket.message(ws, JSON.stringify({ type: 'stop_generation' }))
-    expect(sendInterrupt).toHaveBeenCalledWith(sessionId)
+    expect(sendInterrupt).toHaveBeenCalledWith(sessionId, { teamPauseCause: 'user' })
 
     resolveSend(true)
     await flushMicrotasks(30)
@@ -4649,9 +4649,9 @@ describe('WebSocket handler session isolation', () => {
     const sessionId = `stop-idle-collaboration-${crypto.randomUUID()}`
     spyOn(conversationService, 'hasSession').mockReturnValue(true)
     const interrupt = spyOn(conversationService, 'sendInterrupt').mockReturnValue(true)
-    stopSessionTurn(sessionId)
+    stopSessionTurn(sessionId, 'user')
     expect(interrupt).toHaveBeenCalledTimes(1)
-    expect(interrupt).toHaveBeenCalledWith(sessionId)
+    expect(interrupt).toHaveBeenCalledWith(sessionId, { teamPauseCause: 'user' })
   })
 
   it('counts repeated Stop clicks once for the same foreground turn', async () => {
@@ -5558,7 +5558,7 @@ describe('WebSocket handler session isolation', () => {
       undefined,
       undefined,
     )
-    expect(conversationService.sendInterrupt).toHaveBeenCalledWith(sessionId)
+    expect(conversationService.sendInterrupt).toHaveBeenCalledWith(sessionId, { teamPauseCause: 'system' })
 
     // The CLI writes the interrupted result, then the restart runs.
     for (const callback of outputCallbacks) {
@@ -5975,7 +5975,7 @@ describe('WebSocket handler session isolation', () => {
       'Keep backwards compatibility for old clients.',
       undefined,
     )
-    expect(conversationService.sendInterrupt).toHaveBeenCalledWith(sessionId)
+    expect(conversationService.sendInterrupt).toHaveBeenCalledWith(sessionId, { teamPauseCause: 'system' })
 
     for (const callback of outputCallbacks) {
       callback({ type: 'result', subtype: 'success', is_error: false })
@@ -7258,7 +7258,7 @@ describe('resumable streams over the real session handler', () => {
 
       interruptUserSession(sessionId)
 
-      expect(sendInterrupt).toHaveBeenCalledWith(sessionId)
+      expect(sendInterrupt).toHaveBeenCalledWith(sessionId, { teamPauseCause: 'user' })
       expect(ws.sent.map(p => JSON.parse(p))).toContainEqual({ type: 'status', state: 'idle' })
       // Interrupted stream error must be suppressed when sessionStopRequested was set.
       expect(translateCliMessage({
@@ -7329,8 +7329,8 @@ describe('resumable streams over the real session handler', () => {
           description: 'Background build',
         })
 
-        stopSessionTurn(sessionId)
-        expect(sendInterrupt).toHaveBeenCalledWith(sessionId)
+        stopSessionTurn(sessionId, 'user')
+        expect(sendInterrupt).toHaveBeenCalledWith(sessionId, { teamPauseCause: 'user' })
         expect(timers).toHaveLength(1)
 
         // Interrupted turn settles while local_bash continues running in waiting_for_agents.

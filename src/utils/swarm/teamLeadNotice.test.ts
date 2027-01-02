@@ -15,6 +15,11 @@ describe('team lead notices', () => {
       '- b: no unfinished task',
       'A stopped member does nothing until it is messaged: if the work should go on, SendMessage each member that still has work, and it resumes from its saved conversation where it left off. Do not spawn replacements or redo their tasks. If a woken member fails again with the same error (a usage limit, billing, the network), tell the user instead of retrying. If the user wants the team to stay stopped, leave them.',
     ].join('\n'))
+    expect(teamStoppedNotice('t', 'system', ['- a: #1 Build (in_progress)'])).toBe([
+      "[Team runtime notice] Your team t was paused by a runtime interruption, not by the user's Stop. These members are stopped and keep their work so far:",
+      '- a: #1 Build (in_progress)',
+      'A stopped member does nothing until it is messaged: if the work should go on, SendMessage each member that still has work, and it resumes from its saved conversation where it left off. Do not spawn replacements or redo their tasks. If a woken member fails again with the same error (a usage limit, billing, the network), tell the user instead of retrying. If the user wants the team to stay stopped, leave them.',
+    ].join('\n'))
     expect(teamLaunchFailedNotice('t', false, 'CLI exited\nstderr: bad model')).toBe(
       '[Team runtime notice] Your team t did not start, so none of its members is running. The user can review the plan and start it again, or cancel the team, from the team card; do not create the team again yourself.\nWhat failed: CLI exited\nstderr: bad model',
     )
@@ -31,6 +36,7 @@ describe('team lead notices', () => {
       teamLaunchFailedNotice('t', true),
       teamLaunchFailedNotice('t', false, 'Teammate x failed to start\nstderr: …'),
       teamStoppedNotice('t', 'user', ['- a: no unfinished task']),
+      teamStoppedNotice('t', 'system', ['- a: no unfinished task']),
       teamStoppedNotice('t', 'restart', ['- a: no unfinished task']),
       teamStoppedNotice('t', 'error', ['- a (stopped on an error: 429): #2 Test (pending)']),
       teamPlanNotice('returned', 't', '换成三个成员\n前端单独一个'),
