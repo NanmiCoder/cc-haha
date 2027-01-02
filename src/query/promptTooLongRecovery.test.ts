@@ -11,6 +11,8 @@ let query: typeof import('../query.js')['query']
 let getDefaultAppState: typeof import('../state/AppStateStore.js')['getDefaultAppState']
 let messagesModule: typeof import('../utils/messages.js')
 let contextModule: typeof import('../utils/context.js')
+let autoCompactModule: typeof import('../services/compact/autoCompact.js')
+let contextSummaryModule: typeof import('../commands/context/context-noninteractive.js')
 let tokensModule: typeof import('../utils/tokens.js')
 let asSystemPrompt: typeof import('../utils/systemPromptType.js')['asSystemPrompt']
 let root: string
@@ -34,7 +36,11 @@ beforeAll(async () => {
     ANTHROPIC_BASE_URL: 'http://127.0.0.1:9',
     ANTHROPIC_API_KEY: 'sk-ant-test-fake',
     // The app believes in a 200K window; the fake provider rejects at 80K.
-    CLAUDE_CODE_MODEL_CONTEXT_WINDOWS: JSON.stringify({ 'custom-200k': 200_000 }),
+    CLAUDE_CODE_MODEL_CONTEXT_WINDOWS: JSON.stringify({
+      'custom-200k': 200_000,
+      'group/never-stuck': 1_048_576,
+      'auto/deepseek-v4.1-flash': 1_048_576,
+    }),
     CLAUDE_CODE_SIMPLE: '1',
     CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
     CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: '0',
@@ -55,6 +61,8 @@ beforeAll(async () => {
   getDefaultAppState = (await import('../state/AppStateStore.js')).getDefaultAppState
   messagesModule = await import('../utils/messages.js')
   contextModule = await import('../utils/context.js')
+  autoCompactModule = await import('../services/compact/autoCompact.js')
+  contextSummaryModule = await import('../commands/context/context-noninteractive.js')
   tokensModule = await import('../utils/tokens.js')
   asSystemPrompt = (await import('../utils/systemPromptType.js')).asSystemPrompt
 })
@@ -75,11 +83,11 @@ afterAll(async () => {
   await rm(root, { recursive: true, force: true })
 })
 
-function context(): ToolUseContext {
+function context(mainLoopModel = 'custom-200k'): ToolUseContext {
   let state = getDefaultAppState()
   return {
     options: {
-      commands: [], debug: false, mainLoopModel: 'custom-200k', tools: [],
+      commands: [], debug: false, mainLoopModel, tools: [],
       verbose: false, thinkingConfig: { type: 'disabled' },
       mcpClients: [], mcpResources: {}, isNonInteractiveSession: true,
       agentDefinitions: { activeAgents: [], allAgents: [] },
@@ -97,12 +105,13 @@ function context(): ToolUseContext {
 }
 
 const PROVIDER_REJECTION = "This model's maximum context length is 80000 tokens. However, you requested 112000 tokens. Please reduce the length of the messages."
+const FALLBACK_ROUTE_100K_REJECTION = "This model's maximum context length is 100000 tokens. However, you requested 430000 tokens. Please reduce the length of the messages."
 
-function tooLong() {
+function tooLong(errorDetails = PROVIDER_REJECTION) {
   return messagesModule.createAssistantAPIErrorMessage({
     content: 'Prompt is too long',
     error: 'invalid_request',
-    errorDetails: PROVIDER_REJECTION,
+    errorDetails,
     businessErrorCode: 'prompt_too_long',
   })
 }
@@ -127,22 +136,24 @@ function tooLarge() {
   })
 }
 
-function reply(text: string) {
+function reply(text: string, inputTokens = 30_000, model = 'custom-200k') {
   const message = messagesModule.createAssistantMessage({
     content: text,
-    usage: { input_tokens: 30_000, output_tokens: 50, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } as never,
+    usage: { input_tokens: inputTokens, output_tokens: 50, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } as never,
   })
-  message.message.model = 'custom-200k'
+  message.message.model = model
   return message
 }
 
-type Outcome = 'too_long' | 'too_long_without_counts' | 'too_large' | 'reply'
+type Outcome = 'too_long' | 'too_long_100k' | 'too_long_without_counts' | 'too_large' | 'reply' | 'reply_120k'
 
-const OUTCOMES: Record<Outcome, () => ReturnType<typeof tooLong>> = {
-  too_long: tooLong,
+const OUTCOMES: Record<Outcome, (model: string) => ReturnType<typeof tooLong>> = {
+  too_long: () => tooLong(),
+  too_long_100k: () => tooLong(FALLBACK_ROUTE_100K_REJECTION),
   too_long_without_counts: tooLongWithoutCounts,
   too_large: tooLarge,
-  reply: () => reply('done'),
+  reply: (model) => reply('done', 30_000, model),
+  reply_120k: (model) => reply('done', 120_000, model),
 }
 
 // Six user turns; with `answered`, an earlier answer reports the 30K-token
@@ -166,7 +177,9 @@ async function run(options: {
   compaction?: 'succeeds' | 'fails' | 'stopped'
   querySource?: QueryParams['querySource']
   history?: import('../types/message.js').Message[]
+  model?: string
 }) {
+  const model = options.model ?? 'custom-200k'
   const responses = [...options.responses]
   const sentToModel: number[] = []
   const compactedInputs: number[] = []
@@ -174,7 +187,7 @@ async function run(options: {
     sentToModel.push(request.messages.length)
     const next = responses.shift()
     if (!next) throw new Error('unexpected model call')
-    yield OUTCOMES[next]()
+    yield OUTCOMES[next](model)
   }
   const compactAfterPromptTooLong: NonNullable<QueryParams['deps']>['compactAfterPromptTooLong'] = async ({ messages, toolUseContext }) => {
     compactedInputs.push(messages.length)
@@ -197,7 +210,7 @@ async function run(options: {
     messages: history,
     systemPrompt: asSystemPrompt([]), userContext: {}, systemContext: {},
     canUseTool: async (_tool, input) => ({ behavior: 'allow', updatedInput: input }),
-    toolUseContext: context(), querySource: options.querySource ?? 'sdk',
+    toolUseContext: context(model), querySource: options.querySource ?? 'sdk',
     deps: {
       callModel,
       microcompact: async messages => ({ messages }),
@@ -329,5 +342,54 @@ describe('query recovery from a provider prompt-too-long rejection', () => {
 
     expect(result.compactedInputs).toEqual([])
     expect(result.tooLongErrors).toHaveLength(1)
+  })
+
+  test('recovers a Magpie routing group overflow without pinning the group window to one fallback limit (#2300)', async () => {
+    for (const groupModel of ['group/never-stuck', 'auto/deepseek-v4.1-flash']) {
+      expect(contextModule.getEffectiveModelContextWindow(groupModel)).toBe(1_048_576)
+
+      const result = await run({ model: groupModel, responses: ['too_long_100k', 'reply'] })
+
+      expect(result.terminal).toEqual({ reason: 'completed' })
+      expect(result.compactedInputs).toEqual([6])
+      expect(result.sentToModel).toEqual([6, 2])
+      expect(result.tooLongErrors).toHaveLength(0)
+
+      // Both the current process and any later desktop session keep the 1M window
+      // instead of collapsing to 100K (threshold 67K) and thrashing auto-compact.
+      expect(contextModule.getEffectiveModelContextWindow(groupModel)).toBe(1_048_576)
+      expect(autoCompactModule.getAutoCompactThreshold(groupModel)).toBe(1_015_576)
+
+      contextModule.resetProviderReportedContextLimitsForTesting({ keepPersisted: true })
+      expect(contextModule.getEffectiveModelContextWindow(groupModel)).toBe(1_048_576)
+      expect(autoCompactModule.getAutoCompactThreshold(groupModel)).toBe(1_015_576)
+
+      const summary = contextSummaryModule.collectContextSummary({
+        messages: [reply('after recovery', 71_834, groupModel)],
+        mainLoopModel: groupModel,
+      })
+      expect(summary).toMatchObject({
+        model: groupModel,
+        totalTokens: 71_884,
+        rawMaxTokens: 1_048_576,
+        percentage: 7,
+        autoCompactThreshold: 1_015_576,
+      })
+    }
+  })
+
+  test('clears a stale learned limit once a later non-media turn succeeds with a larger prompt', async () => {
+    await run({ responses: ['too_long', 'reply'] })
+    expect(contextModule.getEffectiveModelContextWindow('custom-200k')).toBe(80_000)
+
+    // Inflated usage on a media turn must not discard the learned limit.
+    await run({ responses: ['reply_120k'], history: historyMessages({ image: true }) })
+    expect(contextModule.getEffectiveModelContextWindow('custom-200k')).toBe(80_000)
+
+    // A normal non-media turn accepted at 120K proves the old 80K cap is stale.
+    await run({ responses: ['reply_120k'] })
+    expect(contextModule.getEffectiveModelContextWindow('custom-200k')).toBe(200_000)
+    contextModule.resetProviderReportedContextLimitsForTesting({ keepPersisted: true })
+    expect(contextModule.getEffectiveModelContextWindow('custom-200k')).toBe(200_000)
   })
 })

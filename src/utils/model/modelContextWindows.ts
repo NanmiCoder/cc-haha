@@ -103,6 +103,21 @@ export function normalizeModelContextKey(model: string): string {
     .toLowerCase()
 }
 
+/**
+ * Routing groups and auto-routers (Magpie's `group/*` and `auto/*`,
+ * OpenRouter's `openrouter/auto`) dispatch across multiple upstreams with
+ * different context limits. A single fallback route rejecting a prompt as
+ * too long does not establish a permanent cap for the whole routing group.
+ */
+export function isDynamicRoutingModel(model: string): boolean {
+  const normalized = normalizeModelContextKey(model)
+  return (
+    normalized.startsWith('group/') ||
+    normalized.startsWith('auto/') ||
+    normalized === 'openrouter/auto'
+  )
+}
+
 function normalizeModelLimit(value: unknown, min: number, max: number): number | undefined {
   if (typeof value !== 'number' || !Number.isInteger(value)) {
     return undefined

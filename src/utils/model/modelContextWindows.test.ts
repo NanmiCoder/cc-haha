@@ -4,6 +4,7 @@ import {
   findModelMaxOutputTokens,
   getConfiguredOrBuiltInModelContextWindow,
   getModelContextWindowFromEnvValue,
+  isDynamicRoutingModel,
 } from './modelContextWindows.js'
 
 describe('model context windows', () => {
@@ -58,5 +59,17 @@ describe('model context windows', () => {
     expect(findModelMaxOutputTokens('tiny', limits)).toBeUndefined()
     expect(findModelMaxOutputTokens('deepseek-flash', limits)).toBeUndefined()
     expect(findModelMaxOutputTokens('deepseek-flash', undefined)).toBeUndefined()
+  })
+
+  test('identifies dynamic multi-upstream routing group model ids', () => {
+    expect(isDynamicRoutingModel('group/never-stuck')).toBe(true)
+    expect(isDynamicRoutingModel('GROUP/Daily-Coding[1m]')).toBe(true)
+    expect(isDynamicRoutingModel('  auto/deepseek-v4.1-flash:1m  ')).toBe(true)
+    expect(isDynamicRoutingModel('openrouter/auto')).toBe(true)
+
+    expect(isDynamicRoutingModel('workbuddy-ai/deepseek-v4.1-flash')).toBe(false)
+    expect(isDynamicRoutingModel('sam/deepseek-v4.1-flash')).toBe(false)
+    expect(isDynamicRoutingModel('claude-opus-5-5[1m]')).toBe(false)
+    expect(isDynamicRoutingModel('custom-group-model')).toBe(false)
   })
 })

@@ -21,6 +21,7 @@ import {
   MODEL_CONTEXT_WINDOW_MIN,
   MODEL_MAX_OUTPUT_TOKENS_MAX,
   MODEL_MAX_OUTPUT_TOKENS_MIN,
+  isDynamicRoutingModel,
 } from '../../utils/model/modelContextWindows.js'
 import { getNetworkProxyFetchOptions, loadNetworkSettings } from './networkSettings.js'
 
@@ -217,13 +218,14 @@ export function parseMagpieModels(body: unknown): MagpieModel[] {
     // `magpie_label` is "<model> · <provider name>".
     const label = typeof record.magpie_label === 'string' ? record.magpie_label : ''
     const providerName = label.includes(' · ') ? label.slice(label.lastIndexOf(' · ') + 3).trim() : ''
+    const ownedBy = typeof record.owned_by === 'string' ? record.owned_by : ''
     models.push({
       id,
       runtimeId: magpieRuntimeModelId(id, contextWindow),
       displayName,
-      provider: typeof record.owned_by === 'string' ? record.owned_by : '',
+      provider: ownedBy,
       ...(providerName && { providerName }),
-      isGroup: id.startsWith('group/'),
+      isGroup: isDynamicRoutingModel(id) || ownedBy === 'group',
       ...(contextWindow !== undefined && { contextWindow }),
       ...(maxOutputTokens !== undefined && { maxOutputTokens }),
       reasoningEfforts: reasoningEffortsOf(record),

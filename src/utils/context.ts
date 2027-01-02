@@ -16,10 +16,12 @@ import {
   getConfiguredModelContextWindow,
   getConfiguredModelMaxOutputTokens,
   getConfiguredOrBuiltInModelContextWindow,
+  isDynamicRoutingModel,
 } from './model/modelContextWindows.js'
 import {
   persistProviderContextLimit,
   readPersistedProviderContextLimit,
+  removePersistedProviderContextLimit,
   resetProviderContextLimitCacheForTesting,
 } from './model/providerContextLimitCache.js'
 import { readProviderEnvForModel } from './model/providerEnvScope.js'
@@ -209,6 +211,7 @@ function providerContextLimitKey(model: string): string {
 
 export function rememberProviderContextLimit(model: string, limit: number): void {
   if (!Number.isSafeInteger(limit) || limit <= 0) return
+  if (isDynamicRoutingModel(model)) return
   const key = providerContextLimitKey(model)
   const known = providerReportedContextLimits.get(key)
   providerReportedContextLimits.set(key, known === undefined ? limit : Math.min(known, limit))
@@ -217,11 +220,29 @@ export function rememberProviderContextLimit(model: string, limit: number): void
 
 /** The hard limit a provider stated for this model, in this process or an earlier one. */
 export function getProviderReportedContextLimit(model: string): number | undefined {
+  if (isDynamicRoutingModel(model)) return undefined
   const key = providerContextLimitKey(model)
   const inProcess = providerReportedContextLimits.get(key)
   const persisted = readPersistedProviderContextLimit(key)
   if (inProcess === undefined) return persisted
   return persisted === undefined ? inProcess : Math.min(inProcess, persisted)
+}
+
+/**
+ * Drops a cached limit once a live response proves the provider accepted a
+ * larger prompt (for example after an upstream raised its limit or recovered
+ * from a smaller fallback).
+ */
+export function clearProviderContextLimitIfExceeded(
+  model: string,
+  acceptedPromptTokens: number,
+): void {
+  if (!Number.isSafeInteger(acceptedPromptTokens) || acceptedPromptTokens <= 0) return
+  const reported = getProviderReportedContextLimit(model)
+  if (reported === undefined || acceptedPromptTokens <= reported) return
+  const key = providerContextLimitKey(model)
+  providerReportedContextLimits.delete(key)
+  removePersistedProviderContextLimit(key)
 }
 
 /** `keepPersisted` leaves the cache file in place to stand in for a new process. */

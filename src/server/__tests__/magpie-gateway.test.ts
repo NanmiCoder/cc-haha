@@ -37,6 +37,10 @@ const CATALOG = {
     },
     { id: 'ollama/qwen3.6:27b', owned_by: 'ollama', display_name: 'Qwen3.6 27B' },
     { id: 'group/daily-coding', owned_by: 'group', display_name: '日常编码', context_window: 200_000 },
+    {
+      id: 'auto/deepseek-v4.1-flash', owned_by: 'workbuddy-ai', display_name: 'DeepSeek V4.1 Flash',
+      magpie_label: 'DeepSeek V4.1 Flash · routing group', context_window: 1_048_576, max_output_tokens: 65_536,
+    },
     { id: 'veo/veo-4', kind: 'video', owned_by: 'veo', modalities: { input: ['text', 'image'], output: ['video'] } },
     { id: 'tiny/model', context_window: 4_096, max_output_tokens: 512 },
   ],
@@ -75,7 +79,7 @@ describe('Magpie catalog', () => {
     const models = parseMagpieModels(CATALOG)
 
     expect(models.map((model) => model.id)).toEqual([
-      'kimi/kimi-k3', 'claude/claude-opus-5-5', 'ollama/qwen3.6:27b', 'group/daily-coding', 'tiny/model',
+      'kimi/kimi-k3', 'claude/claude-opus-5-5', 'ollama/qwen3.6:27b', 'group/daily-coding', 'auto/deepseek-v4.1-flash', 'tiny/model',
     ])
     expect(models[0]).toMatchObject({
       runtimeId: 'kimi/kimi-k3', displayName: 'Kimi K3', provider: 'kimi', providerName: 'Kimi Coding',
@@ -86,6 +90,7 @@ describe('Magpie catalog', () => {
     expect(models[2]).toMatchObject({ runtimeId: 'ollama/qwen3.6:27b', reasoningEfforts: [] })
     expect(models[2]!.contextWindow).toBeUndefined()
     expect(models[3]!.isGroup).toBe(true)
+    expect(models[4]).toMatchObject({ isGroup: true, contextWindow: 1_048_576, maxOutputTokens: 65_536 })
   })
 
   test('turns the catalog into the per-model maps, dropping values the runtime would reject', () => {
@@ -94,10 +99,12 @@ describe('Magpie catalog', () => {
         'kimi/kimi-k3': 262_144,
         'claude/claude-opus-5-5': 1_000_000,
         'group/daily-coding': 200_000,
+        'auto/deepseek-v4.1-flash': 1_048_576,
       },
       modelMaxOutputTokens: {
         'kimi/kimi-k3': 32_768,
         'claude/claude-opus-5-5': 128_000,
+        'auto/deepseek-v4.1-flash': 65_536,
       },
     })
   })
@@ -192,9 +199,16 @@ describe('Saved Magpie providers follow the running gateway', () => {
       const updated = await service.getProvider(provider.id)
       expect(updated.baseUrl).toBe(`http://127.0.0.1:${gateway.port}`)
       expect(updated.modelContextWindows).toEqual({
-        'kimi/kimi-k3': 262_144, 'claude/claude-opus-5-5': 1_000_000, 'group/daily-coding': 200_000,
+        'kimi/kimi-k3': 262_144,
+        'claude/claude-opus-5-5': 1_000_000,
+        'group/daily-coding': 200_000,
+        'auto/deepseek-v4.1-flash': 1_048_576,
       })
-      expect(updated.modelMaxOutputTokens).toEqual({ 'kimi/kimi-k3': 32_768, 'claude/claude-opus-5-5': 128_000 })
+      expect(updated.modelMaxOutputTokens).toEqual({
+        'kimi/kimi-k3': 32_768,
+        'claude/claude-opus-5-5': 128_000,
+        'auto/deepseek-v4.1-flash': 65_536,
+      })
 
       const env = await service.getProviderRuntimeEnv(provider.id)
       expect(env.ANTHROPIC_BASE_URL).toBe(`http://127.0.0.1:${gateway.port}`)
@@ -245,7 +259,7 @@ describe('Session model catalog', () => {
 
     const magpieIds = catalog.filter((item) => item.providerId === 'magpie-1').map((item) => item.modelId)
     expect(magpieIds).toEqual([
-      'kimi/kimi-k3', 'claude/claude-opus-5-5[1m]', 'ollama/qwen3.6:27b', 'group/daily-coding', 'tiny/model',
+      'kimi/kimi-k3', 'claude/claude-opus-5-5[1m]', 'ollama/qwen3.6:27b', 'group/daily-coding', 'auto/deepseek-v4.1-flash', 'tiny/model',
     ])
     expect(catalog.find((item) => item.modelId === 'ollama/qwen3.6:27b')?.modelName).toBe('Qwen3.6 27B')
     expect(catalog.filter((item) => item.providerId === 'other-1').map((item) => item.modelId)).toEqual(['m'])

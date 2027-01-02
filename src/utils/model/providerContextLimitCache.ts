@@ -82,6 +82,38 @@ export function readPersistedProviderContextLimit(
   }
 }
 
+function writeEntriesAtomically(
+  path: string,
+  entries: CacheEntries,
+  action: 'write' | 'remove',
+): void {
+  let temporary: string | undefined
+  try {
+    mkdirSync(dirname(path), { recursive: true })
+    temporary = `${path}.${process.pid}.${randomUUID()}.tmp`
+    // eslint-disable-next-line custom-rules/no-sync-fs -- see persistProviderContextLimit
+    writeFileSync(temporary, jsonStringify({ version: 1, entries }), {
+      encoding: 'utf-8',
+      mode: 0o600,
+    })
+    renameSync(temporary, path)
+    temporary = undefined
+    writtenPaths.add(path)
+    loadEntries.cache.set(path, entries)
+  } catch (error) {
+    logForDebugging(
+      `[providerContextLimitCache] ${action} skipped: ${error instanceof Error ? error.message : 'unknown'}`,
+    )
+    if (temporary) {
+      try {
+        rmSync(temporary, { force: true })
+      } catch {
+        // Nothing more to do; a stray temporary file is harmless.
+      }
+    }
+  }
+}
+
 /**
  * Records a limit the provider confirmed, keeping the smaller of it and a
  * fresh one already on disk. Concurrent CLI processes each read, merge and
@@ -95,41 +127,46 @@ export function persistProviderContextLimit(
   now: number = Date.now(),
 ): void {
   if (!Number.isSafeInteger(limit) || limit <= 0) return
-  let temporary: string | undefined
-  try {
-    const path = getCachePath()
-    // The file, not the memo: other processes may have written since.
-    const entries: CacheEntries = Object.fromEntries(
-      Object.entries(readEntries(path)).filter(([, entry]) => isFresh(entry, now)),
-    )
-    const stored = storedKey(key)
-    const known = Object.hasOwn(entries, stored) ? entries[stored] : undefined
-    entries[stored] =
-      known !== undefined && known.limit < limit ? known : { limit, updatedAt: now }
+  const path = getCachePath()
+  // The file, not the memo: other processes may have written since.
+  const entries: CacheEntries = Object.fromEntries(
+    Object.entries(readEntries(path)).filter(([, entry]) => isFresh(entry, now)),
+  )
+  const stored = storedKey(key)
+  const known = Object.hasOwn(entries, stored) ? entries[stored] : undefined
+  entries[stored] =
+    known !== undefined && known.limit < limit ? known : { limit, updatedAt: now }
+  writeEntriesAtomically(path, entries, 'write')
+}
 
-    mkdirSync(dirname(path), { recursive: true })
-    temporary = `${path}.${process.pid}.${randomUUID()}.tmp`
-    // eslint-disable-next-line custom-rules/no-sync-fs -- see the doc comment
-    writeFileSync(temporary, jsonStringify({ version: 1, entries }), {
-      encoding: 'utf-8',
-      mode: 0o600,
-    })
-    renameSync(temporary, path)
-    temporary = undefined
-    writtenPaths.add(path)
-    loadEntries.cache.set(path, entries)
-  } catch (error) {
-    logForDebugging(
-      `[providerContextLimitCache] write skipped: ${error instanceof Error ? error.message : 'unknown'}`,
-    )
-    if (temporary) {
-      try {
-        rmSync(temporary, { force: true })
-      } catch {
-        // Nothing more to do; a stray temporary file is harmless.
-      }
+/**
+ * Removes a cached limit once live responses prove the provider accepts a
+ * larger prompt. No-ops without touching disk when the key is not stored.
+ * Never throws.
+ */
+export function removePersistedProviderContextLimit(
+  key: string,
+  now: number = Date.now(),
+): void {
+  const path = getCachePath()
+  const current = readEntries(path)
+  const stored = storedKey(key)
+  if (!Object.hasOwn(current, stored)) {
+    const memoized = loadEntries.cache.get(path)
+    if (memoized && Object.hasOwn(memoized, stored)) {
+      const nextMemo = { ...memoized }
+      delete nextMemo[stored]
+      loadEntries.cache.set(path, nextMemo)
     }
+    return
   }
+
+  const entries: CacheEntries = Object.fromEntries(
+    Object.entries(current).filter(
+      ([entryKey, entry]) => entryKey !== stored && isFresh(entry, now),
+    ),
+  )
+  writeEntriesAtomically(path, entries, 'remove')
 }
 
 /**
